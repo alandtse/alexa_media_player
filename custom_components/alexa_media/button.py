@@ -7,9 +7,12 @@ For more details about this platform, please refer to the documentation at
 https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers-needed/58639
 """
 
+import asyncio
 import logging
 
-from alexapy import AlexapyConnectionError, AlexapyLoginError
+from aiohttp import ClientError
+from alexapy import AlexaAPI, AlexapyConnectionError, AlexapyLoginError
+from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.components.button import ButtonDeviceClass, ButtonEntity
 from homeassistant.const import CONF_EMAIL
 from homeassistant.core import callback
@@ -18,6 +21,7 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import EntityCategory
 
 from . import DATA_ALEXAMEDIA, DOMAIN
+from .const import CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
 from .helpers import (
     add_devices,
     async_restart_device,
@@ -29,10 +33,11 @@ from .helpers import (
 
 _LOGGER = logging.getLogger(__name__)
 
+ROUTINES_TIMEOUT = 30
+
 
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
     """Set up the Alexa button platform."""
-    devices: list[AlexaRestartButton] = []
     account = None
     if config:
         account = config.get(CONF_EMAIL)
@@ -44,7 +49,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
     entities = account_dict.setdefault("entities", {})
     buttons = entities.setdefault("button", {})
-    staged: dict[str, AlexaRestartButton] = {}
+    staged: dict[str, ButtonEntity] = {}
 
     for key, device in account_dict["devices"]["media_player"].items():
         if "ALEXA_DEVICE_REBOOT" not in device.get("capabilities", []):
@@ -61,11 +66,44 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
             )
             raise ConfigEntryNotReady
 
-        button = AlexaRestartButton(client, device)
-        staged[key] = button
-        devices.append(button)
+        staged[key] = AlexaRestartButton(client, device)
 
-    added = await add_devices(hide_email(account), devices, add_devices_callback)
+    login_obj = account_dict["login_obj"]
+    # A failed fetch must not stop the restart buttons from being added
+    try:
+        async with asyncio.timeout(ROUTINES_TIMEOUT):
+            automations = await AlexaAPI.get_automations(login_obj)
+    except AlexapyLoginError:
+        report_relogin_required(hass, login_obj, account)
+        automations = None
+    except (
+        AlexapyConnectionError,
+        AlexapyTooManyRequestsError,
+        ClientError,
+        TimeoutError,
+    ) as ex:
+        _LOGGER.debug("%s: Alexa routines fetch failed: %r", hide_email(account), ex)
+        automations = None
+    if automations is None:
+        _LOGGER.warning("%s: Unable to fetch Alexa routines", hide_email(account))
+        automations = []
+    for automation in automations:
+        if not isinstance(automation, dict):
+            continue
+        automation_id = automation.get("automationId")
+        name = automation.get("name")
+        if (
+            automation.get("status") != "ENABLED"
+            or not automation_id
+            or not isinstance(name, str)
+            or automation_id in buttons
+        ):
+            continue
+        staged[automation_id] = AlexaRoutineButton(account_dict, automation_id, name)
+
+    added = await add_devices(
+        hide_email(account), list(staged.values()), add_devices_callback
+    )
     if added:
         buttons.update(staged)
     return added
@@ -153,3 +191,117 @@ class AlexaRestartButton(ButtonEntity):
 
         if not success:
             raise HomeAssistantError(f"Unable to restart {self._client_name}")
+
+
+class AlexaRoutineButton(ButtonEntity):
+    """A button that runs an Alexa routine."""
+
+    _attr_icon = "mdi:play-circle-outline"
+
+    def __init__(self, account_dict, automation_id, name):
+        """Initialize the Alexa routine button."""
+        self._account_dict = account_dict
+        self._attr_unique_id = automation_id
+        self._attr_name = name
+
+    def _pick_echo(self):
+        """Return an Echo to run the routine from.
+
+        Amazon needs a device to run a routine on, which is used for any
+        action that targets the device you spoke to, so prefer the last one
+        spoken to.
+        """
+        clients = self._account_dict["entities"]["media_player"]
+        last_called = (self._account_dict.get("last_called") or {}).get("serialNumber")
+        return next(
+            (
+                client
+                for client in [clients.get(last_called), *clients.values()]
+                # Speaker groups can't take TTS, so can't speak a routine's replies
+                if client
+                and client.hass
+                and client.enabled
+                and client.available
+                and client.device_family != "WHA"
+            ),
+            None,
+        )
+
+    async def async_press(self) -> None:
+        """Run the routine."""
+        if (client := self._pick_echo()) is None:
+            raise HomeAssistantError(f"No Echo is available to run {self.name}")
+        client.check_login_changes()
+        try:
+            await self._run(client)
+        except AlexapyLoginError as ex:
+            report_relogin_required(self.hass, client._login, client._login.email)
+            raise HomeAssistantError(f"Unable to run {self.name}: {ex}") from ex
+        except (
+            AlexapyConnectionError,
+            AlexapyTooManyRequestsError,
+            ClientError,
+            TimeoutError,
+        ) as ex:
+            raise HomeAssistantError(f"Unable to run {self.name}: {ex}") from ex
+
+    async def _run(self, client) -> None:
+        """Run the routine on client by its current name."""
+        async with asyncio.timeout(ROUTINES_TIMEOUT):
+            automations = await AlexaAPI.get_automations(client._login)
+        if automations is None:
+            raise HomeAssistantError("Unable to fetch Alexa routines")
+        automations = [
+            automation for automation in automations if isinstance(automation, dict)
+        ]
+        # alexapy runs routines by name, so use the current one in case it was
+        # renamed in the Alexa app
+        automation = next(
+            (
+                automation
+                for automation in automations
+                if automation.get("automationId") == self.unique_id
+            ),
+            {},
+        )
+        if automation.get("status") != "ENABLED" or not isinstance(
+            name := automation.get("name"), str
+        ):
+            raise HomeAssistantError(f"{self.name} is not an enabled Alexa routine")
+        # alexapy runs the first routine whose name or phrase matches
+        if (
+            next(
+                (
+                    other
+                    for other in automations
+                    if name.casefold() in _run_names(other)
+                ),
+                None,
+            )
+            is not automation
+        ):
+            raise HomeAssistantError(f"Another Alexa routine is also called {name}")
+        queue_delay = self._account_dict["options"].get(
+            CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
+        )
+        # Cancelling during queue_delay would leave the routine in alexapy's queue
+        await asyncio.shield(
+            client.alexa_api.run_routine(name, queue_delay=queue_delay)
+        )
+
+
+def _run_names(automation) -> set[str]:
+    """Return the casefolded name and phrases alexapy matches a routine by."""
+    names = [automation.get("name")]
+    triggers = automation.get("triggers")
+    if (
+        isinstance(triggers, list)
+        and triggers
+        and isinstance(triggers[0], dict)
+        and triggers[0].get("type") == "CustomUtterance"
+        and isinstance(payload := triggers[0].get("payload"), dict)
+    ):
+        names.append(payload.get("utterance"))
+        if isinstance(utterances := payload.get("utterances"), list):
+            names += utterances
+    return {name.casefold() for name in names if isinstance(name, str)}

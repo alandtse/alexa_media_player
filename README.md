@@ -47,6 +47,7 @@ Allows for control of Amazon Echo products as home assistant media devices with 
   that list. Alexa keeps every completed item, and a list shows its open items
   and the newest completed ones: clearing the completed items removes those,
   and the next older ones show up afterwards.
+- Button for each enabled Alexa routine.
 
 # Services
 

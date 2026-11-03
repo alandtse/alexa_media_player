@@ -1908,6 +1908,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             # Small delay to let Alexa settle if we're polling explicitly
             await asyncio.sleep(4)
             raw_notifications = await AlexaAPI.get_notifications(login_obj)
+            if raw_notifications is None:
+                # Keep the last snapshot, or every alarm would look deleted.
+                return False
 
         previous = account_dict.get("notifications", {})
         notifications = {"process_timestamp": dt.utcnow()}

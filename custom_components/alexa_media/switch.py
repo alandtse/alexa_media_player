@@ -160,6 +160,11 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
             ),
             ("shuffle", ShuffleSwitch, "MUSIC_SKILL" in device.get("capabilities", {})),
             ("repeat", RepeatSwitch, "MUSIC_SKILL" in device.get("capabilities", {})),
+            (
+                "ascending_alarm",
+                AscendingAlarmSwitch,
+                safe_get(account_dict, ["devices", "switch", key, "ascending_alarm"]),
+            ),
         )
         for kind, switch_class, supported in switch_types:
             if supported and kind not in switches:
@@ -624,6 +629,61 @@ class RepeatSwitch(AlexaMediaSwitch):
     def icon(self):
         """Return the icon of the switch."""
         return super()._icon("mdi:repeat", "mdi:repeat-off")
+
+
+class AscendingAlarmSwitch(SwitchDevice, AlexaMedia):
+    """Representation of an Alexa ascending alarm switch."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "ascending_alarm"
+    _attr_icon = "mdi:alarm-plus"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, client):
+        """Initialize the Alexa switch."""
+        self._client = client
+        self._attr_unique_id = f"{client.unique_id}_ascending_alarm"
+        self._attr_device_info = {"identifiers": {(ALEXA_DOMAIN, client.unique_id)}}
+        super().__init__(client, client._login)
+
+    @property
+    def _device(self) -> dict:
+        return self.hass.data[DATA_ALEXAMEDIA]["accounts"][self.email]["devices"][
+            "media_player"
+        ].get(self._client.device_serial_number, {})
+
+    @property
+    def available(self):
+        """Return the availability of the switch."""
+        return self._client.available and self.is_on is not None
+
+    @property
+    def is_on(self):
+        """Return true if alarms start quietly and get louder."""
+        return self._device.get("ascending_alarm")
+
+    @_catch_login_errors
+    async def _set_ascending_alarm(self, enabled: bool) -> None:
+        device = self._device
+        if not await AlexaAPI.set_ascending_alarm(
+            self._login,
+            self._client.device_serial_number,
+            device["deviceType"],
+            enabled,
+        ):
+            raise HomeAssistantError(
+                f"Could not set ascending alarm on {self._client.device_name}"
+            )
+        device["ascending_alarm"] = enabled
+        self.async_write_ha_state()
+
+    async def async_turn_on(self, **kwargs):
+        """Turn on ascending alarm."""
+        await self._set_ascending_alarm(True)
+
+    async def async_turn_off(self, **kwargs):
+        """Turn off ascending alarm."""
+        await self._set_ascending_alarm(False)
 
 
 class SmartSwitch(CoordinatorEntity, SwitchDevice):

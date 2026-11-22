@@ -165,6 +165,13 @@ accounts for reauthentication; it does not delete their cookie files. Cookie
 files contain authentication credentials and should not be shared or attached to
 issues.
 
+# Quality scale
+
+This integration declares the Home Assistant **Bronze** quality scale. The
+status of every rule is tracked in
+[`quality_scale.yaml`](custom_components/alexa_media/quality_scale.yaml), so the
+remaining Silver, Gold and Platinum work stays visible.
+
 # Further Documentation
 
 Please see the [wiki](https://github.com/alandtse/alexa_media_player/wiki)

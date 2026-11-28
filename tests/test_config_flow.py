@@ -17,6 +17,7 @@ from custom_components.alexa_media.const import (
     CONF_USE_REPORTED_DOMAIN,
     DATA_ALEXAMEDIA,
 )
+from custom_components.alexa_media.proxy_interceptors import AmazonApCaptchaInterceptor
 
 
 class TestReauthReload:
@@ -600,6 +601,10 @@ class TestConfigFlowProxyReuse:
             ):
                 result = await flow.async_step_start_proxy()
             assert URL(result["url"]).path.endswith("/" + flow_id)
+            assert any(
+                isinstance(interceptor, AmazonApCaptchaInterceptor)
+                for interceptor in flow.proxy.interceptors
+            )
             return flow
 
         first = await start("first")

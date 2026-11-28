@@ -81,6 +81,7 @@ from .const import (
     ISSUE_URL,
 )
 from .helpers import calculate_uuid, config_entry_option
+from .proxy_interceptors import AmazonApCaptchaInterceptor
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -402,6 +403,12 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                         )
                     ),
                 )
+                # alexapy registers AmazonWAFInterceptor (CVF CAPTCHA); add the
+                # /aaut/verify/ap CAPTCHA shown on the email-first /ax/claim step.
+                self.proxy.interceptors = [
+                    *self.proxy.interceptors,
+                    AmazonApCaptchaInterceptor(),
+                ]
                 self.proxy.session_factory = lambda: create_async_httpx_client(
                     self.hass,
                     verify_ssl=True,

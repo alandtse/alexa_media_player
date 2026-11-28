@@ -49,11 +49,12 @@ def _js(value: str) -> str:
 
 def _shim(path_prefix: str, real: URL, waf_host: str) -> str:
     """Return the <script> that routes the CAPTCHA page's requests via the proxy."""
-    real_query = f"?{real.query_string}" if real.query_string else ""
+    # Raw (still percent-encoded) forms: a decoded %23 would become a fragment.
+    real_query = f"?{real.raw_query_string}" if real.raw_query_string else ""
     return (
         "<script>(function(){"
         f"var pp={_js(path_prefix)};"
-        f"var realPath={_js(real.path)};"
+        f"var realPath={_js(real.raw_path)};"
         f"var realQuery={_js(real_query)};"
         f"var amazonHost={_js(real.host or 'www.amazon.com')};"
         f"var wafHost={_js(waf_host)};"
@@ -61,7 +62,8 @@ def _shim(path_prefix: str, real: URL, waf_host: str) -> str:
         "try{if(location.pathname!==pp+realPath)"
         "history.replaceState(history.state,'',pp+realPath+realQuery);}catch(e){}"
         # 2. URL rewriting for scripted requests.
-        "var amz=/(^|\\.)(amazon\\.(com|ca|co\\.uk|de|fr|it|es|co\\.jp|com\\.au|in|com\\.br)"
+        # Any Amazon storefront (amazon.com, .ca, .co.uk, .com.mx, ...) or Cognito.
+        "var amz=/(^|\\.)(amazon\\.(com(\\.[a-z]{2})?|co\\.[a-z]{2}|[a-z]{2})"
         "|amazoncognito\\.com)$/i;"
         "function rw(u){try{"
         "var p=new URL(String(u),location.href);"
@@ -72,9 +74,10 @@ def _shim(path_prefix: str, real: URL, waf_host: str) -> str:
         "return pp+p.pathname+p.search;}"
         "if(/\\.awswaf\\.com$/i.test(p.hostname))"
         "return pp+'/__amzn_host__'+p.hostname+p.pathname+p.search;"
-        "if(amz.test(p.hostname)){"
+        # The account's own Amazon host first, independent of the pattern below.
         "if(p.hostname===amazonHost)return pp+p.pathname+p.search;"
-        "return pp+'/__amzn_host__'+p.hostname+p.pathname+p.search;}"
+        "if(amz.test(p.hostname))"
+        "return pp+'/__amzn_host__'+p.hostname+p.pathname+p.search;"
         "}catch(e){}return u;}"
         "var origOpen=XMLHttpRequest.prototype.open;"
         "XMLHttpRequest.prototype.open=function(m,u){"

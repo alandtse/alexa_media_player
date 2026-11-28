@@ -1,5 +1,6 @@
 """Tests for the login proxy interceptors."""
 
+import re
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -185,3 +186,54 @@ async def test_patch_failure_leaves_response_unchanged(caplog):
     assert ctx.text == PAGE
     assert ctx.body == PAGE.encode()
     assert caplog.text.count("Unable to patch /aaut/verify/ap CAPTCHA") == 2
+
+
+@pytest.mark.asyncio
+async def test_address_bar_keeps_percent_encoding():
+    """Encoded characters stay encoded; a decoded %23 would truncate at '#'."""
+    ctx = _ctx(
+        "https://www.amazon.com/ax/aaut/verify/ap/a%20b?aamationToken=A%23B&useDiv=true",
+        text=PAGE,
+    )
+
+    await AmazonApCaptchaInterceptor().on_page_html(ctx)
+
+    assert 'var realPath="/ax/aaut/verify/ap/a%20b";' in ctx.text
+    assert 'var realQuery="?aamationToken=A%23B&useDiv=true";' in ctx.text
+
+
+def _amz_pattern(shim: str) -> re.Pattern:
+    """Extract the injected storefront regex as a Python pattern."""
+    body = re.search(r"var amz=/(.*?)/i;", shim).group(1)
+    return re.compile(body, re.IGNORECASE)
+
+
+@pytest.mark.asyncio
+async def test_account_host_is_routed_for_every_storefront():
+    """amazon.com.mx (and other storefronts) route through the proxy."""
+    ctx = _ctx(
+        "https://www.amazon.com.mx/ax/aaut/verify/ap/challenge?aamationToken=T",
+        text=PAGE,
+    )
+
+    await AmazonApCaptchaInterceptor().on_page_html(ctx)
+
+    assert 'var amazonHost="www.amazon.com.mx";' in ctx.text
+    # The account's own host is matched before (and independently of) the pattern.
+    assert ctx.text.index("if(p.hostname===amazonHost)") < ctx.text.index(
+        "if(amz.test(p.hostname))"
+    )
+    amz = _amz_pattern(ctx.text)
+    for host in (
+        "www.amazon.com.mx",
+        "fls-na.amazon.com",
+        "www.amazon.co.uk",
+        "www.amazon.co.jp",
+        "www.amazon.com.au",
+        "www.amazon.de",
+        "unagi-na.amazon.ca",
+        "x.auth.amazoncognito.com",
+    ):
+        assert amz.search(host), host
+    for host in ("m.media-amazon.com", "amazon.evil.com", "ha.example.com"):
+        assert not amz.search(host), host

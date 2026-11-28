@@ -1,6 +1,7 @@
 """Tests for the login proxy interceptors."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from authcaptureproxy.interceptor import InterceptContext
 import pytest
@@ -124,3 +125,63 @@ async def test_script_values_are_escaped():
     shim = ctx.text[ctx.text.index("<script>(function(){") :]
     shim = shim[: shim.index("})();</script>")]
     assert "</script>" not in shim
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("page", "expected_prefix"),
+    [
+        # no <head>: shim goes before the first script
+        ('<body><p>x</p><script src="/a.js"></script></body>', "<body><p>x</p>"),
+        # no <head> and no scripts: shim goes first
+        ("<body><p>x</p></body>", ""),
+    ],
+)
+async def test_shim_position_without_head(page, expected_prefix):
+    """The shim is placed before any page script even without a <head>."""
+    ctx = _ctx(CHALLENGE_URL, text=page)
+
+    await AmazonApCaptchaInterceptor().on_page_html(ctx)
+
+    assert ctx.text.startswith(expected_prefix + "<script>(function(){var pp=")
+    assert ctx.text.endswith(page[len(expected_prefix) :])
+    assert 'var wafHost="";' in ctx.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "body", "response"),
+    [
+        (None, None, SimpleNamespace(url=URL(CHALLENGE_URL))),
+        ("", b"", SimpleNamespace(url=URL(CHALLENGE_URL))),
+        (PAGE, PAGE.encode(), None),
+    ],
+)
+async def test_missing_content_is_ignored(text, body, response):
+    """Empty bodies or a missing upstream response are left alone."""
+    ctx = _ctx(CHALLENGE_URL, text=text, body=body)
+    ctx.response = response
+    interceptor = AmazonApCaptchaInterceptor()
+
+    await interceptor.on_page_html(ctx)
+    await interceptor.on_ajax_html(ctx)
+
+    assert ctx.text == text
+    assert ctx.body == body
+
+
+@pytest.mark.asyncio
+async def test_patch_failure_leaves_response_unchanged(caplog):
+    """A patching error is logged and the original page is still served."""
+    ctx = _ctx(CHALLENGE_URL, text=PAGE, body=PAGE.encode())
+    interceptor = AmazonApCaptchaInterceptor()
+
+    with patch.object(
+        AmazonApCaptchaInterceptor, "patch_html", side_effect=ValueError("boom")
+    ):
+        await interceptor.on_page_html(ctx)
+        await interceptor.on_ajax_html(ctx)
+
+    assert ctx.text == PAGE
+    assert ctx.body == PAGE.encode()
+    assert caplog.text.count("Unable to patch /aaut/verify/ap CAPTCHA") == 2

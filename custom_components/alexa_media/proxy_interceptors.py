@@ -1,4 +1,5 @@
-"""Proxy interceptors used by the Alexa Media Player login flow.
+"""
+Proxy interceptors used by the Alexa Media Player login flow.
 
 SPDX-License-Identifier: Apache-2.0
 

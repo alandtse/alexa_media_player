@@ -8,6 +8,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 """
 
 import asyncio
+from collections.abc import AsyncIterator
 import contextlib
 from datetime import datetime, timedelta
 from json import JSONDecodeError, loads
@@ -713,6 +714,38 @@ def _store_and_dispatch_last_called(
         )
 
 
+def _last_called_429_backoff_active(account: dict) -> bool:
+    """Return whether an account is still cooling down after a history 429."""
+    return account.get(
+        "last_called_probe_backoff_s", 0.0
+    ) > 0 and time.monotonic() < account.get("last_called_probe_next_allowed", 0.0)
+
+
+@contextlib.asynccontextmanager
+async def _last_called_history_request(account: dict) -> AsyncIterator[bool]:
+    """Serialize history reads and publish a 429 deadline before releasing the lock."""
+    async with account["last_called_api_lock"]:
+        try:
+            yield not _last_called_429_backoff_active(account)
+        except AlexapyTooManyRequestsError:
+            previous = float(account.get("last_called_probe_backoff_s", 0.0) or 0.0)
+            floor = random.uniform(30.0, 63.0)  # nosec B311  # noqa: S311
+            backoff = (
+                LAST_CALLED_429_BACKOFF_INITIAL_S
+                if previous <= 0.0
+                else min(previous * 2.0, LAST_CALLED_429_BACKOFF_MAX_S)
+            )
+            backoff = max(backoff, floor)
+            jitter = random.uniform(
+                0.0, min(5.0, backoff * 0.1)
+            )  # nosec B311  # noqa: S311
+            account["last_called_probe_backoff_s"] = backoff
+            account["last_called_probe_next_allowed"] = (
+                time.monotonic() + backoff + jitter
+            )
+            raise
+
+
 async def _async_update_last_called_global(
     hass: HomeAssistant,
     login_obj,
@@ -747,21 +780,18 @@ async def _async_update_last_called_global(
         try:
             # Do not timebox this call; alexapy may back off/sleep on 429.
             # Serialize RVH calls per account to avoid parallel rate-limited requests.
-            api_lock = None
-            if account:
-                api_lock = account.get("last_called_api_lock")
-            if api_lock is None:
+            api_lock = account.get("last_called_api_lock") if account else None
+            if force and account is not None:
+                if api_lock is None:
+                    account["last_called_api_lock"] = asyncio.Lock()
+                async with _last_called_history_request(account) as allowed:
+                    if not allowed:
+                        return
+                    last_called = await AlexaAPI.get_last_device_serial(login_obj)
+            elif api_lock is None:
                 last_called = await AlexaAPI.get_last_device_serial(login_obj)
             else:
                 async with api_lock:
-                    # Explicit refreshes bypass probe scheduling, but honor its 429 backoff.
-                    if (
-                        force
-                        and account.get("last_called_probe_backoff_s", 0.0) > 0
-                        and time.monotonic()
-                        < account.get("last_called_probe_next_allowed", 0.0)
-                    ):
-                        return
                     last_called = await AlexaAPI.get_last_device_serial(login_obj)
         except asyncio.CancelledError:
             # Task cancelled during unload/shutdown; propagate cancellation.
@@ -2101,7 +2131,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             break
 
                         try:
-                            async with account_live["last_called_api_lock"]:
+                            async with _last_called_history_request(
+                                account_live
+                            ) as allowed:
+                                if not allowed:
+                                    # This probe may have queued before a forced 429.
+                                    skip_debounce = True
+                                    account_live["last_called_probe_event"].set()
+                                    break
                                 queue_snapshot = _snapshot_last_called_activity_queue(
                                     account_live
                                 )
@@ -2149,31 +2186,33 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     LAST_CALLED_ITEMS, len(queue_snapshot) + 2
                                 )
 
-                            try:
-                                records = await AlexaAPI.get_customer_history_records(
-                                    login_live,
-                                    start_time=start_time,
-                                    end_time=end_time,
-                                    max_record_size=max_record_size,
-                                )
-                            except TypeError as exc:
-                                # A serialization TypeError (e.g. a None header key
-                                # when the login is half-torn-down) is not transient
-                                # within a session: back off and do NOT re-arm. The
-                                # old behavior crash-looped ~every 11s, hammering the
-                                # API. Wait for the next genuine push trigger instead.
-                                backoff = max(LAST_CALLED_CONN_BACKOFF_S, 60.0)
-                                account_live["last_called_probe_next_allowed"] = (
-                                    time.monotonic() + backoff
-                                )
-                                _LOGGER.warning(
-                                    "%s: last_called probe API TypeError (%s): %s; "
-                                    "backing off, not re-arming",
-                                    hide_email(email),
-                                    trigger_cmd,
-                                    exc,
-                                )
-                                break
+                                try:
+                                    records = (
+                                        await AlexaAPI.get_customer_history_records(
+                                            login_live,
+                                            start_time=start_time,
+                                            end_time=end_time,
+                                            max_record_size=max_record_size,
+                                        )
+                                    )
+                                except TypeError as exc:
+                                    # A serialization TypeError (e.g. a None header key
+                                    # when the login is half-torn-down) is not transient
+                                    # within a session: back off and do NOT re-arm. The
+                                    # old behavior crash-looped ~every 11s, hammering the
+                                    # API. Wait for the next genuine push trigger instead.
+                                    backoff = max(LAST_CALLED_CONN_BACKOFF_S, 60.0)
+                                    account_live["last_called_probe_next_allowed"] = (
+                                        time.monotonic() + backoff
+                                    )
+                                    _LOGGER.warning(
+                                        "%s: last_called probe API TypeError (%s): %s; "
+                                        "backing off, not re-arming",
+                                        hide_email(email),
+                                        trigger_cmd,
+                                        exc,
+                                    )
+                                    break
 
                             if records is None:
                                 _LOGGER.warning(
@@ -2217,34 +2256,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         except asyncio.CancelledError:
                             raise
                         except AlexapyTooManyRequestsError:
-                            uk_floor = random.uniform(  # noqa: S311
-                                30.0, 63.0
-                            )  # nosec B311
-                            prev = float(
-                                account_live.get("last_called_probe_backoff_s", 0.0)
-                                or 0.0
-                            )
-                            backoff = (
-                                LAST_CALLED_429_BACKOFF_INITIAL_S
-                                if prev <= 0.0
-                                else min(prev * 2.0, LAST_CALLED_429_BACKOFF_MAX_S)
-                            )
-                            backoff = max(backoff, uk_floor)
-                            jitter = random.uniform(  # noqa: S311
-                                0.0, min(5.0, backoff * 0.1)
-                            )  # nosec B311
-
-                            account_live["last_called_probe_backoff_s"] = backoff
-                            account_live["last_called_probe_next_allowed"] = (
-                                time.monotonic() + backoff + jitter
-                            )
-
                             _LOGGER.debug(
-                                "%s: last_called probe rate-limited (%s); backing off %.1fs (%.1fs jitter) then self-retry",
+                                "%s: last_called probe rate-limited (%s); backing off %.1fs before self-retry",
                                 hide_email(email),
                                 trigger_cmd,
-                                backoff,
-                                jitter,
+                                account_live["last_called_probe_next_allowed"]
+                                - time.monotonic(),
                             )
                             skip_debounce = True
                             account_live["last_called_probe_event"].set()
@@ -2331,12 +2348,19 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     for item in queue_snapshot
                                     if item.get("serial")
                                 }
-                                _remove_last_called_activity_queue_entries(
-                                    account_live, unresolved_keys
-                                )
-
                                 try:
                                     async with account_live["last_called_api_lock"]:
+                                        if _last_called_429_backoff_active(
+                                            account_live
+                                        ):
+                                            skip_debounce = True
+                                            account_live[
+                                                "last_called_probe_event"
+                                            ].set()
+                                            break
+                                        _remove_last_called_activity_queue_entries(
+                                            account_live, unresolved_keys
+                                        )
                                         last_called = (
                                             await AlexaAPI.get_last_device_serial(
                                                 login_live,

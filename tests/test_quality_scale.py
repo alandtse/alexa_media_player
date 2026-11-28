@@ -20,6 +20,7 @@ from custom_components.alexa_media.const import (
     CONF_DEBUG,
     DATA_ALEXAMEDIA,
     DEFAULT_DEBUG,
+    LAST_CALLED_429_BACKOFF_MAX_S,
 )
 from custom_components.alexa_media.helpers import config_entry_option
 from custom_components.alexa_media.services import AlexaMediaServices
@@ -440,6 +441,91 @@ async def test_forced_last_called_dispatches_unchanged_payload():
         read.assert_awaited_once_with(login)
         dispatch.assert_not_called()
         assert account["last_called"] == payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("previous_backoff", "expected_backoff"),
+    [(0.0, 40.0), (40.0, 80.0), (600.0, LAST_CALLED_429_BACKOFF_MAX_S)],
+)
+async def test_forced_service_shares_429_backoff_until_deadline(
+    previous_backoff, expected_backoff
+):
+    """A forced 429 throttles only the affected account and leaves no retry task."""
+    other_email = "other@example.com"
+    accounts = {
+        email: {
+            "login_obj": MagicMock(
+                email=email, close_requested=False, status={"login_successful": True}
+            ),
+            "config_entry": MagicMock(state=ConfigEntryState.LOADED),
+            "last_called_api_lock": asyncio.Lock(),
+            "last_called_probe_event": asyncio.Event(),
+            "last_called_probe_trigger": MagicMock(),
+        }
+        for email in (EMAIL, other_email)
+    }
+    for account in accounts.values():
+        account["login_obj"].session.closed = False
+    account = accounts[EMAIL]
+    account.update(
+        last_called_probe_backoff_s=previous_backoff,
+        last_called_probe_next_allowed=100.0,
+    )
+    hass = MagicMock(data={DATA_ALEXAMEDIA: {"accounts": accounts}})
+    hass.async_create_task.side_effect = lambda coro, **kwargs: asyncio.create_task(
+        coro
+    )
+    clock = MagicMock(wraps=time)
+    clock.monotonic.return_value = 100.0
+    payload = {
+        "serialNumber": "echo",
+        "timestamp": 1700000000000,
+        "summary": "Echo test",
+    }
+
+    async def refresh(login):
+        await _async_update_last_called_global(hass, login, login.email, force=True)
+
+    services = AlexaMediaServices(hass, functions={"update_last_called": refresh})
+    call = MagicMock(data={"email": [EMAIL]})
+    with (
+        patch("custom_components.alexa_media.time", clock),
+        patch(
+            "custom_components.alexa_media.random.uniform", side_effect=[40.0, 2.0]
+        ) as jitter,
+        patch(
+            "custom_components.alexa_media.AlexaAPI.get_last_device_serial",
+            new=AsyncMock(side_effect=[AlexapyTooManyRequestsError, payload, payload]),
+        ) as read,
+        patch("custom_components.alexa_media.async_dispatcher_send") as dispatch,
+    ):
+        await services.last_call_handler(call)
+        deadline = 100.0 + expected_backoff + 2.0
+        assert account["last_called_probe_backoff_s"] == expected_backoff
+        assert account["last_called_probe_next_allowed"] == deadline
+        jitter.assert_any_call(30.0, 63.0)
+        jitter.assert_any_call(0.0, min(5.0, expected_backoff * 0.1))
+        assert "service_update_last_called_task" not in account
+        assert not account["last_called_probe_event"].is_set()
+        account["last_called_probe_trigger"].assert_not_called()
+        hass.async_create_background_task.assert_not_called()
+        dispatch.assert_not_called()
+
+        clock.monotonic.return_value = deadline - 0.001
+        await services.last_call_handler(call)
+        read.assert_awaited_once_with(account["login_obj"])
+        await services.last_call_handler(MagicMock(data={"email": [other_email]}))
+        assert read.await_count == 2
+        assert read.await_args.args == (accounts[other_email]["login_obj"],)
+        assert "last_called_probe_next_allowed" not in accounts[other_email]
+
+        clock.monotonic.return_value = deadline
+        await services.last_call_handler(call)
+        assert read.await_count == 3
+        assert read.await_args.args == (account["login_obj"],)
+        assert account["last_called"] == payload
+        assert dispatch.call_count == 2
 
 
 @pytest.mark.asyncio

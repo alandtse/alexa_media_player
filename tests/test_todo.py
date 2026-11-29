@@ -929,6 +929,13 @@ async def test_clearing_completed_items_past_the_cutoff(hass, api, entry, caplog
         pytest.param(None, id="no-page"),
         pytest.param({"itemInfoList": "milk"}, id="not-a-list"),
         pytest.param({"itemInfoList": [{"itemName": "milk"}]}, id="no-item-id"),
+        pytest.param(
+            {"itemInfoList": [{"itemId": "", "itemName": "milk"}]}, id="empty-item-id"
+        ),
+        pytest.param(
+            {"itemInfoList": [{"itemId": " ", "itemName": "milk"}]},
+            id="blank-item-id",
+        ),
         pytest.param({"itemInfoList": ["milk"]}, id="not-a-record"),
         pytest.param(
             {"itemInfoList": _records("ACTIVE", 1, "x"), "nextToken": 5},
@@ -947,6 +954,7 @@ async def test_a_malformed_item_page_keeps_the_cached_items(
     await _load(hass, entry)
     shop = _entity_id(hass, entry, "shop-1")
     custom = _entity_id(hass, entry, "custom-1")
+    cached = await _items(hass, shop)
     api.get_list_items_page.side_effect = lambda login, list_id, **kwargs: (
         deepcopy(page) if list_id == "shop-1" else {"itemInfoList": []}
     )
@@ -954,6 +962,8 @@ async def test_a_malformed_item_page_keeps_the_cached_items(
     await account[ACCOUNT_KEY].async_refresh()
 
     assert hass.states.get(shop).state == "1"
+    # The cached items stay, not a page that only has as many items.
+    assert await _items(hass, shop) == cached
     assert hass.states.get(custom).state == "0"
 
 

@@ -277,7 +277,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             if not isinstance(records, list) or not all(
                 isinstance(record, dict)
                 and isinstance(record.get("itemId"), str)
-                and record["itemId"]
+                and record["itemId"].strip()
                 for record in records
             ):
                 return None

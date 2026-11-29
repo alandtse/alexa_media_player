@@ -29,6 +29,8 @@ OTHER_EMAIL = "other@example.com"
 GROUP_ID = "amzn1.HomeAutomation.ApplianceGroup.CUSTOMER.GROUP"
 ENDPOINT_ID = "amzn1.alexa.endpoint.LAMP"
 APPLIANCE_ID = "AAA_SonarCloudService_LAMP"
+ECHO_SERIAL = "G0ECHOSERIAL"
+ECHO_TYPE = "A32DOYMUN6DTXA"
 
 GROUPS = [
     {
@@ -37,6 +39,14 @@ GROUPS = [
         "type": "SPACE",
         "applianceIds": [APPLIANCE_ID, None],
         "defaults": [],
+        # Echo devices assigned to the room are listed here, not in applianceIds.
+        "dmsEndpoints": [
+            {
+                "__type": "AmazonBridgeIdentity",
+                "deviceType": ECHO_TYPE,
+                "deviceSerialNumber": ECHO_SERIAL,
+            }
+        ],
     },
     {"groupId": "amzn1.HomeAutomation.ApplianceGroup.CUSTOMER.EMPTY", "name": "attic"},
     {"name": "No ID"},
@@ -188,8 +198,16 @@ async def test_get_smart_home_groups_maps_groups_to_devices(call, amazon, accoun
                 "id": "amzn1.HomeAutomation.ApplianceGroup.CUSTOMER.EMPTY",
                 "name": "attic",
                 "appliance_ids": [],
+                "echo_devices": [],
             },
-            {"id": GROUP_ID, "name": "Office", "appliance_ids": [APPLIANCE_ID]},
+            {
+                "id": GROUP_ID,
+                "name": "Office",
+                "appliance_ids": [APPLIANCE_ID],
+                "echo_devices": [
+                    {"serial_number": ECHO_SERIAL, "device_type": ECHO_TYPE}
+                ],
+            },
         ],
         "devices": [
             {
@@ -237,6 +255,7 @@ async def test_create_smart_home_group_returns_new_group(call, amazon, accounts)
         "id": GROUP_ID,
         "name": "Office",
         "appliance_ids": [APPLIANCE_ID],
+        "echo_devices": [],
     }
 
 
@@ -302,24 +321,34 @@ async def test_creations_on_one_account_do_not_overlap(call, amazon):
     running = 0
     overlaps = []
 
-    async def _create(_login, name, _appliance_ids):
-        nonlocal running
+    created = 0
+
+    async def _create(_login, name, appliance_ids):
+        nonlocal running, created
         running += 1
         overlaps.append(running)
         await asyncio.sleep(0.01)
         running -= 1
-        return {"groupId": f"{GROUP_ID}.{name}", "name": name}
+        created += 1
+        return {
+            "groupId": f"{GROUP_ID}.{created}",
+            "name": name,
+            "applianceIds": list(appliance_ids),
+        }
 
     amazon.create_appliance_group.side_effect = _create
 
     first, second = await asyncio.gather(
-        call("create_smart_home_group", {"name": "Office"}),
-        call("create_smart_home_group", {"name": "Office"}),
+        call("create_smart_home_group", {"name": "Office", "appliance_ids": ["A1"]}),
+        call("create_smart_home_group", {"name": "Office", "appliance_ids": ["A2"]}),
     )
 
     assert overlaps == [1, 1]
-    assert first["id"] == second["id"] == f"{GROUP_ID}.Office"
     assert amazon.create_appliance_group.await_count == 2
+    # Each caller gets the group its own request created, with its own members.
+    assert {first["id"], second["id"]} == {f"{GROUP_ID}.1", f"{GROUP_ID}.2"}
+    assert first["appliance_ids"] == ["A1"]
+    assert second["appliance_ids"] == ["A2"]
 
 
 async def test_creation_lock_is_per_account(call, amazon, accounts):
@@ -525,3 +554,48 @@ def test_schemas_normalize_input():
     assert SET_SMART_HOME_DEVICE_ENABLED_SCHEMA(
         {"endpoint_id": ENDPOINT_ID, "enabled": "off"}
     ) == {"endpoint_id": ENDPOINT_ID, "enabled": False}
+
+
+async def test_member_change_keeps_the_echo_devices_of_the_room(call, amazon):
+    """The documented read-modify-write flow does not touch Echo assignments.
+
+    Alexa keeps the Echo devices of a room in dmsEndpoints, not in applianceIds,
+    and the member change writes applianceIds only.
+    """
+    read = await call("get_smart_home_groups")
+    office = next(group for group in read["groups"] if group["id"] == GROUP_ID)
+    assert office["echo_devices"] == [
+        {"serial_number": ECHO_SERIAL, "device_type": ECHO_TYPE}
+    ]
+
+    await call(
+        "set_smart_home_group_members",
+        {"group_id": GROUP_ID, "appliance_ids": [*office["appliance_ids"], "NEW"]},
+    )
+
+    amazon.set_appliance_group_members.assert_awaited_once()
+    _login, group_id, appliance_ids = amazon.set_appliance_group_members.await_args.args
+    assert group_id == GROUP_ID
+    assert appliance_ids == [APPLIANCE_ID, "NEW"]
+
+
+async def test_member_change_refuses_members_it_cannot_list(call, amazon):
+    """A member stored in another form would be dropped, so nothing is written."""
+    amazon.get_appliance_groups.return_value = [
+        {
+            "groupId": GROUP_ID,
+            "name": "Office",
+            "applianceIds": [
+                APPLIANCE_ID,
+                {"dsn": ECHO_SERIAL, "deviceType": ECHO_TYPE},
+            ],
+        }
+    ]
+
+    with pytest.raises(ServiceValidationError, match="cannot list"):
+        await call(
+            "set_smart_home_group_members",
+            {"group_id": GROUP_ID, "appliance_ids": [APPLIANCE_ID]},
+        )
+
+    amazon.set_appliance_group_members.assert_not_awaited()

@@ -305,7 +305,12 @@ def next_alarm_time(
 
 
 def smart_home_group(group: dict[str, Any]) -> dict[str, Any]:
-    """Return the fields of an Alexa smart-home group that services expose."""
+    """Return the fields of an Alexa smart-home group that services expose.
+
+    Echo devices assigned to a group are not in ``applianceIds`` but in
+    ``dmsEndpoints``. A member change writes ``applianceIds`` only, so the Echo
+    assignments stay; they are listed as ``echo_devices`` for reference.
+    """
     return {
         "id": group["groupId"],
         "name": group.get("name"),
@@ -313,6 +318,14 @@ def smart_home_group(group: dict[str, Any]) -> dict[str, Any]:
             appliance_id
             for appliance_id in group.get("applianceIds") or []
             if isinstance(appliance_id, str)
+        ],
+        "echo_devices": [
+            {
+                "serial_number": echo["deviceSerialNumber"],
+                "device_type": echo.get("deviceType"),
+            }
+            for echo in group.get("dmsEndpoints") or []
+            if isinstance(echo, dict) and echo.get("deviceSerialNumber")
         ],
     }
 
@@ -1444,12 +1457,48 @@ class AlexaMediaServices:
         """Replace the members of a smart-home group."""
         group_id = call.data[ATTR_GROUP_ID]
         async with self._smart_home_group_lock(group_id):
+            await self._refuse_unlisted_members(call, group_id)
             await self._change_smart_home(
                 call,
                 f"change the members of the smart-home group {group_id}",
                 AlexaAPI.set_appliance_group_members,
                 group_id,
                 call.data[ATTR_APPLIANCE_IDS],
+            )
+
+    async def _refuse_unlisted_members(self, call: ServiceCall, group_id: str) -> None:
+        """Refuse a member change that would drop members the service cannot list.
+
+        The response lists appliance IDs (strings) only, and the replacement
+        writes the whole applianceIds list. A member Alexa stores in another
+        form could therefore not be carried forward and would be removed.
+        """
+        email, login_obj = await self._smart_home_account(call)
+        groups = await self._smart_home_request(
+            email,
+            login_obj,
+            f"read the smart-home group {group_id}",
+            AlexaAPI.get_appliance_groups,
+        )
+        group = next(
+            (
+                group
+                for group in groups or []
+                if isinstance(group, dict) and group.get("groupId") == group_id
+            ),
+            None,
+        )
+        if group is None:
+            # AlexaPy reports a missing group itself.
+            return
+        if any(
+            member is not None and not isinstance(member, str)
+            for member in group.get("applianceIds") or []
+        ):
+            raise ServiceValidationError(
+                f"The smart-home group {group_id} has members that "
+                "get_smart_home_groups cannot list; change its members in the "
+                "Alexa app so they are not removed"
             )
 
     async def delete_smart_home_group(self, call: ServiceCall) -> None:

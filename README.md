@@ -77,16 +77,18 @@ administrators can call them. Each call uses one account: set `email` when more
 than one account is set up.
 
 `alexa_media.get_smart_home_groups` returns the groups (rooms) with their `id`,
-`name` and `appliance_ids`, and the devices with their `endpoint_id`,
+`name`, `appliance_ids` and `echo_devices`, and the devices with their `endpoint_id`,
 `appliance_id` and `name`. Groups list their devices by `appliance_id`, so use
 these IDs for `create_smart_home_group` and `set_smart_home_group_members`. The
 device services take the `endpoint_id`.
 
-`set_smart_home_group_members` replaces all members of a group. Echo devices
-assigned to the room are members too and appear in its `appliance_ids` (some as
-`{"dsn": …, "deviceType": …}`): leave them in the list, or the Echo loses its
-room and no longer acts on "lights on" for it. Read the group with
-`get_smart_home_groups` first and change only what should change.
+`set_smart_home_group_members` replaces the `appliance_ids` of a group. Read the
+group with `get_smart_home_groups` first, keep the IDs that should stay and add
+or remove only what should change. Echo devices assigned to the room are not in
+`appliance_ids`; they are listed as `echo_devices` and keep their room. Change
+the room of an Echo in the Alexa app. If a group holds a member that
+`get_smart_home_groups` cannot list, the service refuses the change instead of
+removing it.
 
 ```yaml
 action: alexa_media.create_smart_home_group

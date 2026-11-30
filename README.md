@@ -78,9 +78,10 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 
 ## Smart-home groups and devices
 
-The smart-home services change the Alexa account itself, so only Home Assistant
-administrators can call them. Each call uses one account: set `email` when more
-than one account is set up.
+The smart-home services change the Alexa account itself, so a call made by a
+user needs a Home Assistant administrator. Calls without a user, such as from
+automations and scripts, are allowed too. Each call uses one account: set
+`email` when more than one account is set up.
 
 `alexa_media.get_smart_home_groups` returns the groups (rooms) with their `id`,
 `name`, `appliance_ids` and `echo_devices`, and the devices with their `endpoint_id`,

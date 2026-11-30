@@ -33,7 +33,6 @@ from homeassistant.const import CONF_EMAIL
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
-from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.entity import EntityDescription
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
@@ -135,9 +134,6 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             name=f"{DOMAIN} lists",
             config_entry=config_entry,
             update_interval=LISTS_SCAN_INTERVAL,
-            request_refresh_debouncer=Debouncer(
-                hass, _LOGGER, cooldown=LISTS_REFRESH_COOLDOWN, immediate=False
-            ),
         )
         self.email: str = config_entry.data[CONF_EMAIL]
         # True once the account turned out to have no list API (marketplace).
@@ -145,6 +141,9 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         self._fetch_lock = asyncio.Lock()
         # Set while an authentication failure of the list API is reported.
         self._relogin_reported = False
+        # A requested read that has not started yet, and the task that runs it.
+        self._read_requested = False
+        self._request_task: asyncio.Task | None = None
 
     @property
     def login(self):
@@ -324,10 +323,35 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             data[list_id] = replace(
                 current, items=items, older_completed=older_completed
             )
-            # async_set_updated_data would cancel a refresh that a push for
-            # another list requested, so publish without touching the timers.
+            # Publish without async_set_updated_data, which would restart the
+            # polling timer.
             self.data = data
         self.async_update_listeners()
+
+    async def async_request_refresh(self) -> None:
+        """Read the lists soon, after a push event or an update request.
+
+        Requests within the cooldown share one read. A request that arrives
+        while a read runs causes another read, because the running one may
+        have captured the lists before the change. The debouncer of Home
+        Assistant can drop such a request.
+        """
+        if self.unsupported:
+            return
+        self._read_requested = True
+        if self._request_task is None or self._request_task.done():
+            self._request_task = self.config_entry.async_create_background_task(
+                self.hass,
+                self._async_read_requested(),
+                name=f"{DOMAIN} lists requested read",
+            )
+
+    async def _async_read_requested(self) -> None:
+        """Run the requested reads; Home Assistant cancels this on unload."""
+        while self._read_requested:
+            await asyncio.sleep(LISTS_REFRESH_COOLDOWN)
+            self._read_requested = False
+            await self.async_refresh()
 
     async def async_discover(self) -> None:
         """Read the lists for the first time, retrying a failed read a few times.

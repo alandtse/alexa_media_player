@@ -526,6 +526,8 @@ async def test_unsupported_marketplace_creates_nothing(hass, api, entry, account
     assert _entity_id(hass, entry, "shop-1") is None
     assert account[ACCOUNT_KEY].unsupported is True
 
+    # A push does not ask for a read either.
+    await account[ACCOUNT_KEY].async_request_refresh()
     async_fire_time_changed(hass, dt_util.utcnow() + LISTS_SCAN_INTERVAL * 2)
     await hass.async_block_till_done()
     api.get_lists.assert_not_awaited()
@@ -565,6 +567,47 @@ async def test_polling_and_push_refresh(hass, api, entry, account):
     await hass.async_block_till_done()
     # Two push events within the cooldown cause one read.
     api.get_lists.assert_awaited_once()
+
+
+async def test_a_push_during_a_running_read_causes_another_read(
+    hass, api, entry, account
+):
+    """A push that arrives while a read runs is not lost."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    shop = _entity_id(hass, entry, "shop-1")
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def _slow_read(login, list_id, **kwargs):
+        records = deepcopy(api.items[list_id])
+        if list_id == "shop-1" and not started.is_set():
+            started.set()
+            await release.wait()
+        return records
+
+    api.read_items.side_effect = _slow_read
+    api.get_lists.reset_mock()
+    delay = timedelta(seconds=LISTS_REFRESH_COOLDOWN + 1)
+    await coordinator.async_request_refresh()
+    async_fire_time_changed(hass, dt_util.utcnow() + delay)
+    await asyncio.wait_for(started.wait(), 1)
+
+    # The list changes after the running read captured it, and the cooldown of
+    # the second push ends while that read still runs.
+    api.items["shop-1"].append(
+        {"itemId": "tea", "itemName": "tea", "itemStatus": "ACTIVE", "version": 1}
+    )
+    await coordinator.async_request_refresh()
+    async_fire_time_changed(hass, dt_util.utcnow() + delay)
+    await asyncio.sleep(0)
+    release.set()
+    for _ in range(2):
+        await asyncio.sleep(0)
+        async_fire_time_changed(hass, dt_util.utcnow() + delay)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert hass.states.get(shop).state == "2"
+    assert api.get_lists.await_count == 2
 
 
 async def test_unload_stops_the_lists(hass, api, entry, account):

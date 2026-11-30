@@ -1,9 +1,9 @@
 """Tests for the smart-home group and device services."""
 
 import asyncio
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from alexapy import AlexapyLoginError
+from alexapy import AlexaAPI, AlexapyLoginError
 from alexapy.errors import AlexapyConnectionError, AlexapyTooManyRequestsError
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context, SupportsResponse
@@ -599,3 +599,35 @@ async def test_member_change_refuses_members_it_cannot_list(call, amazon):
         )
 
     amazon.set_appliance_group_members.assert_not_awaited()
+
+
+@pytest.mark.parametrize("first_read", [None, []], ids=["unreadable", "missing"])
+async def test_member_change_stops_when_the_group_cannot_be_checked(
+    call, accounts, first_read
+):
+    """Without the group to check, no PUT is sent, even if a later read finds it."""
+    later_read = [
+        {
+            "groupId": GROUP_ID,
+            "name": "Office",
+            "applianceIds": [
+                APPLIANCE_ID,
+                {"dsn": ECHO_SERIAL, "deviceType": ECHO_TYPE},
+            ],
+        }
+    ]
+    with (
+        patch.object(
+            AlexaAPI,
+            "get_appliance_groups",
+            AsyncMock(side_effect=[first_read, later_read]),
+        ),
+        patch.object(AlexaAPI, "_static_request", AsyncMock()) as request,
+        pytest.raises(HomeAssistantError),
+    ):
+        await call(
+            "set_smart_home_group_members",
+            {"group_id": GROUP_ID, "appliance_ids": [APPLIANCE_ID]},
+        )
+
+    assert not [c for c in request.await_args_list if c.args[0] == "put"]

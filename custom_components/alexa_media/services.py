@@ -1471,7 +1471,8 @@ class AlexaMediaServices:
 
         The response lists appliance IDs (strings) only, and the replacement
         writes the whole applianceIds list. A member Alexa stores in another
-        form could therefore not be carried forward and would be removed.
+        form could therefore not be carried forward and would be removed. If
+        the group cannot be checked, nothing is written either.
         """
         email, login_obj = await self._smart_home_account(call)
         groups = await self._smart_home_request(
@@ -1480,17 +1481,24 @@ class AlexaMediaServices:
             f"read the smart-home group {group_id}",
             AlexaAPI.get_appliance_groups,
         )
+        if not isinstance(groups, list):
+            raise HomeAssistantError(
+                f"Unable to read the smart-home group {group_id}, "
+                "so its members were not changed"
+            )
         group = next(
             (
                 group
-                for group in groups or []
+                for group in groups
                 if isinstance(group, dict) and group.get("groupId") == group_id
             ),
             None,
         )
         if group is None:
-            # AlexaPy reports a missing group itself.
-            return
+            raise ServiceValidationError(
+                f"Alexa has no smart-home group {group_id}; "
+                "check the IDs with get_smart_home_groups"
+            )
         if any(
             member is not None and not isinstance(member, str)
             for member in group.get("applianceIds") or []

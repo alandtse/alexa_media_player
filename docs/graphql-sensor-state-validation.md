@@ -7,10 +7,8 @@ login object changes. Failed rediscovery keeps the current login's snapshot.
 Partial state responses preserve the original sample timestamps for metrics
 missing from the reply.
 
-AlexaPy 1.38.0 retains legacy Phoenix polling. With the GraphQL state API,
-mapped Echo temperatures and AQM entities use GraphQL. Lights and smart switches
-join that path when both the GraphQL state and control APIs are available and
-discovery returns a usable endpoint mapping. Without a usable mapping or the
+Published AlexaPy 1.40.0 provides both GraphQL APIs and is pinned by AMP.
+Mapped Echo temperatures, AQM entities, lights, and smart switches use GraphQL. Without a usable mapping or the
 required APIs, lights and smart switches continue to poll through Phoenix.
 Guard and standalone contact and battery sensors remain on Phoenix.
 
@@ -20,16 +18,13 @@ commands do not retry through Phoenix.
 
 ## Validation
 
-Run the normal AMP test suite against the published dependency. The focused
-tests mock the GraphQL method to cover the first poll, failed rediscovery,
-partial metric responses, and recovery.
-
-For a second run in an isolated Linux test environment, put the AlexaPy draft
-checkout on the Python import path. Use this only in the test shell.
+Install the locked dependencies with Poetry and run the focused tests and the full suite in an isolated environment.
 
 ```sh
-PYTHONPATH=/absolute/path/to/alexapy poetry run python -c 'import alexapy; print(alexapy.__file__); assert hasattr(alexapy.AlexaAPI, "get_entity_state_gql")'
-PYTHONPATH=/absolute/path/to/alexapy poetry run pytest -q tests/test_alexa_entity.py tests/test_update_data_timeout.py
+poetry install
+bash tests/setup.sh
+poetry run pytest -q tests/test_alexa_entity.py tests/test_update_data_timeout.py tests/test_aqm_led.py tests/test_sensor.py tests/test_graphql_smart_home_control.py
+poetry run pytest -q tests
 ```
 
 For affected-account testing, compare temperatures and individual AQM metrics

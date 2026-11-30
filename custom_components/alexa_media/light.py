@@ -363,9 +363,9 @@ def ha_brightness_to_alexa(ha_brightness: Optional[float]) -> Optional[float]:
     return (ha_brightness / 255 * 100) if ha_brightness is not None else None
 
 
-def alexa_brightness_to_ha(alexa: Optional[float]) -> Optional[float]:
+def alexa_brightness_to_ha(alexa: Optional[float]) -> Optional[int]:
     """Convert Alexa brightness to HA brightness."""
-    return (alexa / 100 * 255) if alexa is not None else None
+    return round(alexa / 100 * 255) if alexa is not None else None
 
 
 # This is a fairly complete list of all the colors that Alexa will respond to and their associated RGB value.

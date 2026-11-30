@@ -1,43 +1,28 @@
 # Phase 2 GraphQL live validation
 
-Use a disposable Linux Home Assistant Container with its own configuration directory and a test Amazon account with safe test loads. Keep both Phase 2 reviews in Draft while collecting results. These instructions use a fresh Home Assistant 2026.11.3 configuration. See the [Home Assistant Container documentation](https://www.home-assistant.io/installation/linux#install-home-assistant-container).
+Use a disposable Linux Home Assistant Container with its own configuration directory and a test Amazon account with safe test loads. These instructions use a fresh Home Assistant 2026.11.3 configuration. See the [Home Assistant Container documentation](https://www.home-assistant.io/installation/linux#install-home-assistant-container).
 
-| Component                | Revision                                   |
-| ------------------------ | ------------------------------------------ |
-| AMP Phase 2 code         | `158613e131a84309f56394194ceaec9837e5bef1` |
-| AMP Phase 1 parent       | `7fa786edd7d63e86aed803fd348de047e0429fe6` |
-| AlexaPy Phase 2          | `2b5dd7d202c39a765bdc0479f7eaf854022e2884` |
-| AlexaPy Phase 1 parent   | `2127bb31b1c5722afad8dc2961bce15985d4c03f` |
-| AMP published dependency | `alexapy==1.38.0`                          |
+AMP pins published AlexaPy 1.40.0, which includes both GraphQL APIs. Use the
+Phase 2 branch and record the exact AMP commit and installed AlexaPy version
+with each result.
 
 ## Install
 
-1. In a fresh directory on a disposable Linux host, run the commands below. Keep the config and its backup on that host.
-2. Open `http://127.0.0.1:18123` on that host, complete onboarding and add Alexa Media Player with the test account. Enable **Extended entity discovery** for lights and plugs. For remote access, use a trusted tunnel to the host's loopback port.
-3. Confirm the source module path and that both GraphQL methods are available. Verify the exact SHAs before recording results. On a second independent instance, omit the AlexaPy mount and `PYTHONPATH` to compare the published dependency. A published-dependency failure on a Phoenix-blocked account is an expected comparison result.
+1. On a disposable Linux host, run the commands below in a fresh directory.
+2. Open the container on loopback, finish onboarding and add Alexa Media Player with the test account. Enable **Extended entity discovery** for lights and plugs.
+3. Verify the installed AlexaPy version and both APIs after adding the integration.
 
 ```sh
 set -eu
-git clone https://github.com/danielbrunt57/alexa_media_player.git amp
-git clone https://gitlab.com/b366/alexapy.git alexapy-src
-git -C amp checkout --detach 158613e131a84309f56394194ceaec9837e5bef1
-git -C alexapy-src checkout --detach 2b5dd7d202c39a765bdc0479f7eaf854022e2884
+git clone --branch draft/graphql-smart-home-control https://github.com/danielbrunt57/alexa_media_player.git amp
 git -C amp rev-parse HEAD
-git -C alexapy-src rev-parse HEAD
 mkdir -p ha-phase2-config/custom_components
 cp -a amp/custom_components/alexa_media ha-phase2-config/custom_components/
-docker run -d --name ha-alexa-phase2 \
-  -p 127.0.0.1:18123:8123 \
-  --mount "type=bind,source=$PWD/ha-phase2-config,target=/config" \
-  --mount "type=bind,source=$PWD/alexapy-src,target=/opt/alexapy-phase2,readonly" \
-  -e PYTHONPATH=/opt/alexapy-phase2 \
-  ghcr.io/home-assistant/home-assistant:2026.11.3
+docker run -d --name ha-alexa-phase2   -p 127.0.0.1:18123:8123   --mount "type=bind,source=$PWD/ha-phase2-config,target=/config"   ghcr.io/home-assistant/home-assistant:2026.11.3
 ```
 
-After adding the integration, verify the import from the container.
-
 ```sh
-docker exec ha-alexa-phase2 python -c 'import alexapy; print(alexapy.__file__); assert alexapy.__file__.startswith("/opt/alexapy-phase2/"); assert hasattr(alexapy.AlexaAPI, "get_entity_state_gql"); assert hasattr(alexapy.AlexaAPI, "set_light_state_gql")'
+docker exec ha-alexa-phase2 python -c 'import alexapy; from importlib.metadata import version; assert version("alexapy") == "1.40.0"; assert hasattr(alexapy.AlexaAPI, "get_entity_state_gql"); assert hasattr(alexapy.AlexaAPI, "set_light_state_gql")'
 ```
 
 ## Live test matrix
@@ -51,7 +36,7 @@ Record pass, fail or unsupported for each row. Record marketplace, device model,
 | AQM LED                   | Turn it off and on from HA and repeat from the Alexa app if available.                                                                          | Physical indicator and switch feedback                                                     |
 | Smart plug                | Toggle off and on in HA with a safe test load.                                                                                                  | Physical response and switch feedback                                                      |
 | Bulb power                | Toggle off and on in HA.                                                                                                                        | Physical response and light feedback                                                       |
-| Brightness                | Test zero, intermediate and maximum. Record whether the HA UI converts zero to off.                                                             | Values sent and read back, including any device-specific clamping                          |
+| Brightness                | Test zero, intermediate and maximum. Record whether the HA UI converts zero to off.                                                             | Values sent and read back, including integer HA brightness and device-specific clamping    |
 | Colour                    | Set two distinct hues and a lower saturation.                                                                                                   | Colour feedback and brightness retained or explicitly updated                              |
 | Colour temperature        | Set warm and cool values supported by the device.                                                                                               | Reported kelvin or device rounding                                                         |
 | External changes          | Change plug, light and supported attributes in the Alexa app while HA is idle.                                                                  | HA feedback on the next poll                                                               |
@@ -69,4 +54,4 @@ For zero brightness, distinguish an HA service call that becomes a power-off com
 
 ## Rollback
 
-Stop the test container with `docker stop ha-alexa-phase2`. Preserve its config and private logs if needed. To return the disposable instance to a previously working version, start a fresh container with the prior AMP release and a matching pretest config backup, without the source mount or `PYTHONPATH`. Restore the config only into the disposable instance. If no prior working version exists, leave the test instance stopped or create a clean published-build comparison.
+Stop the test container with `docker stop ha-alexa-phase2`. Preserve its config and private logs if needed. To return the disposable instance to a previously working version, start a fresh container with the prior AMP release and a matching pretest config backup, without the draft integration files. Restore the config only into the disposable instance. If no prior working version exists, leave the test instance stopped or create a clean published-build comparison.

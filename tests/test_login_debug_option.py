@@ -138,7 +138,7 @@ async def test_startup_authenticates_with_one_login_call(hass, login_factory, sa
 
     def create_login(*args, **kwargs):
         client = FakeAlexaLogin(*args, **kwargs)
-        client._session = session
+        client._session = client.session = session
         client.load_cookie.return_value = saved
         client.test_loggedin = AsyncMock(return_value=True)
         return client

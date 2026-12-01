@@ -1,11 +1,19 @@
 rules:
   # Bronze
   action-setup: done
-  appropriate-polling: done
-  brands: done
+  appropriate-polling:
+    status: done
+    comment: The integration polls every 60 seconds; the interval is not exposed as a config-flow field, and existing entries keep any stored custom value.
+  brands:
+    status: done
+    comment: The brand mark is square, so icon.png and icon@2x.png are the complete asset set; Home Assistant falls back to the icon for the logo.
   common-modules: done
-  config-flow-test-coverage: done
-  config-flow: done
+  config-flow-test-coverage:
+    status: done
+    comment: config_flow.py has 100% test coverage, and the tests cover error recovery, duplicate detection and unique IDs.
+  config-flow:
+    status: done
+    comment: Connection data stays in ConfigEntry.data and settings in ConfigEntry.options; every config and options field has a label and a data_description in strings.json.
   dependency-transparency: done
   docs-actions: done
   docs-conditions:
@@ -43,7 +51,7 @@ rules:
     comment: The integration logs failures, but not one transition message when it becomes unavailable and one when it recovers.
   parallel-updates:
     status: todo
-    comment: The entity platforms do not set PARALLEL_UPDATES yet.
+    comment: Only todo.py sets PARALLEL_UPDATES; the remaining entity platforms do not set it yet.
   reauthentication-flow: done
   test-coverage:
     status: todo

@@ -317,16 +317,12 @@ async def add_devices(
         selected: list[Entity] = []
 
         include_mode = bool(include_set)
-        if include_mode and exclude_set:
-            _LOGGER.debug(
-                "%s: include_devices set; ignoring exclude_devices per documented precedence",
-                account,
-            )
 
         for dev in devs:
             dev_name = _norm_filter_token(_device_name(dev))
 
-            # INCLUDE MODE: only include explicitly listed names
+            # INCLUDE MODE: only include explicitly listed names. An included
+            # Echo also keeps the child switches that belong to it.
             if include_mode:
                 parent_name = _parent_echo_name(dev)
                 if (dev_name and dev_name in include_set) or (
@@ -347,18 +343,22 @@ async def add_devices(
                             _device_label(dev),
                             dev_name,
                         )
-                continue
+                    continue
 
-            # EXCLUDE MODE: exclude listed names
-            if exclude_set and dev_name and dev_name in exclude_set:
-                _LOGGER.debug(
-                    "%s: Excluding device: %s (match key=%r)",
-                    account,
-                    _device_label(dev),
-                    dev_name,
-                )
-                continue
-
+            # EXCLUDE MODE: exclude listed names, even when they also match the
+            # include list. An excluded Echo also excludes its child switches.
+            if exclude_set:
+                parent_name = _parent_echo_name(dev)
+                if (dev_name and dev_name in exclude_set) or (
+                    parent_name and parent_name in exclude_set
+                ):
+                    _LOGGER.debug(
+                        "%s: Excluding device: %s (match key=%r)",
+                        account,
+                        _device_label(dev),
+                        dev_name,
+                    )
+                    continue
             selected.append(dev)
 
         return selected

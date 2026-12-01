@@ -202,6 +202,31 @@ class TestAddDevices:
         add_devices_callback.assert_called_once_with(devices, False)
 
     @pytest.mark.asyncio
+    async def test_exclude_wins_over_included_echo_and_its_child(self):
+        """An excluded Echo and its child switches stay out in include mode."""
+        echo_client = MagicMock()
+        echo_client._device_name = "Kitchen"
+        child = MagicMock(spec=[])
+        child.name = None
+        child._client = echo_client
+        child._unique_id_suffix = "do not disturb"
+        echo = MagicMock(spec=[])
+        echo.name = "Kitchen"
+        devices = [echo, child]
+
+        add_devices_callback = MagicMock()
+        result = await add_devices(
+            "test_account",
+            devices,
+            add_devices_callback,
+            include_filter=["Kitchen"],
+            exclude_filter=["Kitchen"],
+        )
+
+        assert result is True
+        add_devices_callback.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_add_devices_with_exclude_filter(self):
         """Test device filtering with exclude filter."""
         device1 = MagicMock()
@@ -261,7 +286,7 @@ class TestAddDevices:
         )
 
         assert result is True
-        add_devices_callback.assert_called_once_with([device1, device2], False)
+        add_devices_callback.assert_called_once_with([device1], False)
 
 
 class TestAddDevicesFilterDefaults:

@@ -4,7 +4,7 @@ Follow-up to #3771. The Bronze `runtime-data` rule asks for runtime state in
 `ConfigEntry.runtime_data`, not in `hass.data`. This integration already sets
 `entry.runtime_data = AlexaRuntimeData(...)`, so the hassfest validator passes,
 but the account dictionary in `hass.data[DATA_ALEXAMEDIA]["accounts"][email]`
-is still the source of truth for most platforms (about 198 references).
+is still the source of truth for most platforms (more than 200 references).
 
 This document is the working plan for the migration. The draft pull request that
 contains it is a tracking PR, not a merge candidate until the phases below are

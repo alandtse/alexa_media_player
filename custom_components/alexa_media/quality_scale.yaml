@@ -3,7 +3,7 @@ rules:
   action-setup: done
   appropriate-polling:
     status: done
-    comment: The base polling interval is 60 seconds; with an active HTTP2 push connection it becomes 600 seconds, and polling without push stays at 60 seconds. The interval is not exposed as a config-flow field, and existing entries keep any stored custom value.
+    comment: The default base polling interval is 60 seconds. With an active HTTP2 push connection the coordinator polls at ten times the base interval (600 seconds by default); without push it stays at the base interval. A custom interval stored by an existing entry is used as the base, so the same multiplier applies. The interval is not exposed as a config-flow field.
   brands:
     status: done
     comment: The brand mark is square, so icon.png and icon@2x.png are the complete asset set; Home Assistant falls back to the icon for the logo.

@@ -183,16 +183,19 @@ def _queue_last_called_activity(
 
     queue: list[dict] = account.setdefault("last_called_activity_queue", [])
 
-    for item in queue:
+    for index, item in enumerate(queue):
         if (
             item.get("serial") == device_serial
             and item.get("customer_id") == customer_id
         ):
             # Keep earliest timestamp like alexa-remote does for the queued burst.
             prev_ts = int(item.get("activity_ts") or 0)
-            if ts and (prev_ts == 0 or ts < prev_ts):
-                item["activity_ts"] = ts
-            item["command"] = command
+            # Replace the entry so an in-flight probe can distinguish a new push.
+            queue[index] = {
+                **item,
+                "activity_ts": ts if ts and (prev_ts == 0 or ts < prev_ts) else prev_ts,
+                "command": command,
+            }
             return
 
     queue.append(
@@ -206,9 +209,9 @@ def _queue_last_called_activity(
 
 
 def _snapshot_last_called_activity_queue(account: dict) -> list[dict]:
-    """Return a shallow snapshot of queued activity entries."""
+    """Snapshot queue entries, which are replaced rather than mutated."""
     queue = account.get("last_called_activity_queue") or []
-    return [dict(item) for item in queue if isinstance(item, dict)]
+    return [item for item in queue if isinstance(item, dict)]
 
 
 def _remove_last_called_activity_queue_entries(
@@ -2298,6 +2301,17 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 await asyncio.sleep(LAST_CALLED_RETRY_DELAY_S)
                                 continue
 
+                            # Retire only entries seen by the final request. A push
+                            # may have queued or replaced an entry while it ran.
+                            exhausted_ids = {id(item) for item in queue_snapshot}
+                            account_live["last_called_activity_queue"] = [
+                                item
+                                for item in account_live["last_called_activity_queue"]
+                                if id(item) not in exhausted_ids
+                            ]
+                            if not account_live["last_called_probe_event"].is_set():
+                                account_live["last_called_probe_trigger_ts"] = 0
+
                             if trigger_cmd in (
                                 "GLOBAL_REFRESH",
                                 "SERVICE_REFRESH",
@@ -2306,15 +2320,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 _LOGGER.debug(
                                     "%s: queued activity unresolved after retries; falling back to direct refresh",
                                     hide_email(email),
-                                )
-
-                                unresolved_keys = {
-                                    (item.get("serial"), item.get("customer_id"))
-                                    for item in queue_snapshot
-                                    if item.get("serial")
-                                }
-                                _remove_last_called_activity_queue_entries(
-                                    account_live, unresolved_keys
                                 )
 
                                 try:
@@ -2353,9 +2358,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                         trigger_cmd,
                                         exc,
                                     )
-                                account_live["last_called_probe_trigger_ts"] = 0
-                                account_live["last_called_probe_event"].clear()
-
                             break
 
                         account_live["last_called_probe_backoff_s"] = 0.0

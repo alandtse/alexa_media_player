@@ -652,6 +652,7 @@ async def test_user_step_reuses_loaded_login_and_creates_proxy():
         CONF_DEBUG: False,
     }
     flow.async_step_start_proxy = AsyncMock(return_value={"type": "external"})
+    flow.explicitly_removed.add(CONF_OTPSECRET)
 
     with (
         patch(
@@ -667,6 +668,7 @@ async def test_user_step_reuses_loaded_login_and_creates_proxy():
 
     assert result == {"type": "external"}
     assert flow.login is login
+    login.set_totp.assert_called_once_with("")
 
 
 @pytest.mark.asyncio

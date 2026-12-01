@@ -329,6 +329,10 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             self.login = self._reuse_login_for(self.config.get(CONF_EMAIL))
             if self.login is not None:
                 self._loaded_login = self.login
+        if self.login is not None and CONF_OTPSECRET in self.explicitly_removed:
+            # The OTP was cleared before a reused login was loaded; remove its
+            # generator too.
+            self.login.set_totp("")
         try:
             if not self.login or self.login.session.closed:
                 _LOGGER.debug("Creating new login")

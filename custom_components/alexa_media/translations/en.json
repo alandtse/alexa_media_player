@@ -61,7 +61,8 @@
           "queue_delay": "Delay to queue multiple commands together (seconds)",
           "securitycode": "One-time password (OTP)",
           "should_get_network": "Discover Alexa network",
-          "url": "Amazon region domain (e.g., amazon.co.uk)"
+          "url": "Amazon region domain (e.g., amazon.co.uk)",
+          "remove_otp_secret": "Remove stored authenticator key"
         },
         "data_description": {
           "debug": "Enables very verbose, trace-level logging for advanced troubleshooting.\nNot recommended for normal operation due to increased log volume.\nEnsure logger levels are set to DEBUG for full output.",
@@ -76,7 +77,8 @@
           "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
           "securitycode": "One-time password from the authenticator app, if Amazon asks for it.",
           "should_get_network": "Run Alexa network discovery during setup to find devices on the local network.",
-          "url": "Amazon region domain, for example amazon.com or amazon.co.uk."
+          "url": "Amazon region domain, for example amazon.com or amazon.co.uk.",
+          "remove_otp_secret": "Clear the saved two-step verification key and its generator. Leave unchecked to keep the current key."
         }
       }
     }

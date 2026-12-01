@@ -63,6 +63,7 @@ from .const import (
     CONF_INCLUDE_DEVICES,
     CONF_OAUTH,
     CONF_OTPSECRET,
+    CONF_OTPSECRET_REMOVE,
     CONF_PROXY_WARNING,
     CONF_PUBLIC_URL,
     CONF_QUEUE_DELAY,
@@ -200,6 +201,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 (vol.Required(CONF_EMAIL), str),
                 (vol.Required(CONF_PASSWORD), str),
                 (vol.Optional(CONF_OTPSECRET), str),
+                (vol.Optional(CONF_OTPSECRET_REMOVE, default=False), bool),
                 (vol.Optional(CONF_SECURITYCODE), str),
                 (vol.Optional(CONF_PUBLIC_URL), str),
                 (vol.Optional(CONF_INCLUDE_DEVICES, default=""), str),
@@ -265,6 +267,10 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                         CONF_OTPSECRET, default=self.config.get(CONF_OTPSECRET, "")
                     ),
                     str,
+                ),
+                (
+                    vol.Optional(CONF_OTPSECRET_REMOVE, default=False),
+                    bool,
                 ),
                 (
                     vol.Optional(
@@ -990,7 +996,12 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             self.config[CONF_SECURITYCODE] = self.securitycode
         elif CONF_SECURITYCODE in self.config:
             self.config.pop(CONF_SECURITYCODE)
-        if user_input.get(CONF_OTPSECRET) and user_input.get(CONF_OTPSECRET).replace(
+        if user_input.get(CONF_OTPSECRET_REMOVE):
+            self.config.pop(CONF_OTPSECRET, None)
+            self.explicitly_removed.add(CONF_OTPSECRET)
+            if self.login is not None:
+                self.login.set_totp("")
+        elif user_input.get(CONF_OTPSECRET) and user_input.get(CONF_OTPSECRET).replace(
             " ", ""
         ):
             self.config[CONF_OTPSECRET] = user_input[CONF_OTPSECRET].replace(" ", "")
@@ -1067,6 +1078,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 vol.Required(
                     CONF_OTPSECRET, default=self.config.get(CONF_OTPSECRET, "")
                 ): str,
+                vol.Optional(CONF_OTPSECRET_REMOVE, default=False): bool,
                 vol.Optional(
                     CONF_PUBLIC_URL,
                     default=self.config.get(CONF_PUBLIC_URL, DEFAULT_PUBLIC_URL),

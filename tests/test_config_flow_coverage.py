@@ -32,6 +32,7 @@ from custom_components.alexa_media.const import (
     CONF_HASS_URL,
     CONF_INCLUDE_DEVICES,
     CONF_OTPSECRET,
+    CONF_OTPSECRET_REMOVE,
     CONF_PROXY_WARNING,
     CONF_PUBLIC_URL,
     CONF_QUEUE_DELAY,
@@ -156,6 +157,25 @@ def test_clearing_otp_clears_login_generator():
 
     flow.login = None
     flow._save_user_input_to_config({CONF_OTPSECRET: ""})
+
+
+def test_remove_otp_checkbox_clears_secret_and_generator():
+    """The explicit remove checkbox clears the secret and the live generator."""
+    flow = _flow()
+    flow.login = MagicMock()
+    flow.config = {CONF_OTPSECRET: "OLD-SECRET"}
+
+    flow._save_user_input_to_config({CONF_OTPSECRET_REMOVE: True})
+
+    assert CONF_OTPSECRET not in flow.config
+    flow.login.set_totp.assert_called_once_with("")
+
+    # An omitted OTP field means unchanged, not removed.
+    flow.login = MagicMock()
+    flow.config = {CONF_OTPSECRET: "KEEP-SECRET"}
+    flow._save_user_input_to_config({})
+    assert flow.config[CONF_OTPSECRET] == "KEEP-SECRET"
+    flow.login.set_totp.assert_not_called()
 
 
 def test_update_schema_defaults_uses_saved_config():

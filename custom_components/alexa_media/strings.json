@@ -42,7 +42,7 @@
           "hass_url": "Local URL Home Assistant uses to reach the Alexa login proxy. Leave empty to detect it automatically.",
           "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
           "password": "Amazon account password.",
-          "public_url": "External URL shared with Amazon for the login proxy. Leave empty to use the detected external URL.",
+          "public_url": "External URL shared with external services. Leave the detected value, or clear it to keep the URL unset.",
           "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
           "securitycode": "One-time password from the authenticator app, if Amazon asks for it.",
           "should_get_network": "Run Alexa network discovery during setup to find devices on the local network.",
@@ -102,7 +102,7 @@
           "exclude_devices": "Comma-separated device names to exclude. Ignored when include_devices is set.",
           "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
           "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
-          "public_url": "External URL shared with Amazon for the login proxy. Leave empty to use the detected external URL.",
+          "public_url": "External URL shared with external services. Leave empty to keep it unset.",
           "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
           "should_get_network": "Run Alexa network discovery during setup to find devices on the local network."
         }

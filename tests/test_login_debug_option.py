@@ -151,7 +151,7 @@ async def test_startup_authenticates_with_one_login_call(hass, login_factory, sa
 
     client = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["login_obj"]
     client.login.assert_awaited_once_with(cookies=saved)
-    client.test_loggedin.assert_not_awaited()
+    client.test_loggedin.assert_not_called()
     session.get.assert_not_called()
 
 
@@ -180,6 +180,6 @@ async def test_login_validates_rejected_cookies_once_before_recovery(tmp_path):
             call(cookies=saved),
             call(refresh=True),
         ]
-        creds.assert_awaited_once()
+        creds.assert_awaited_once_with({})
     finally:
         await client.close()

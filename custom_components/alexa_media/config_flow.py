@@ -992,9 +992,12 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             self.config[CONF_OTPSECRET] = user_input[CONF_OTPSECRET].replace(" ", "")
             self.explicitly_removed.discard(CONF_OTPSECRET)
         elif CONF_OTPSECRET in user_input:
-            # A blank line or a cleared field removes the stored secret.
+            # A blank line or a cleared field removes the stored secret and the
+            # in-memory generator on a reused login.
             self.config.pop(CONF_OTPSECRET, None)
             self.explicitly_removed.add(CONF_OTPSECRET)
+            if self.login is not None:
+                self.login.set_totp("")
         if CONF_EMAIL in user_input:
             self.config[CONF_EMAIL] = user_input[CONF_EMAIL]
         if CONF_PASSWORD in user_input:

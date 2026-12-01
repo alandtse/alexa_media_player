@@ -143,6 +143,21 @@ def test_save_user_input_covers_all_branches():
     assert flow.config[CONF_INCLUDE_DEVICES] == "office"
 
 
+def test_clearing_otp_clears_login_generator():
+    """Clearing the OTP field also removes the in-memory TOTP generator."""
+    flow = _flow()
+    flow.login = MagicMock()
+    flow.config = {CONF_OTPSECRET: "OLD-SECRET"}
+
+    flow._save_user_input_to_config({CONF_OTPSECRET: ""})
+
+    assert CONF_OTPSECRET not in flow.config
+    flow.login.set_totp.assert_called_once_with("")
+
+    flow.login = None
+    flow._save_user_input_to_config({CONF_OTPSECRET: ""})
+
+
 def test_update_schema_defaults_uses_saved_config():
     """The legacy schema reflects the current config and security code."""
     flow = _flow()

@@ -494,6 +494,55 @@ def _select_last_called_payload_from_records(
     return None, set()
 
 
+def _superseded_last_called_activity_keys(
+    records: list[dict],
+    queue_snapshot: list[dict],
+    existing_serials_local: set[str],
+) -> set[tuple[str, str | None]]:
+    """Return the queued activity keys that a newer voice record has overtaken.
+
+    A queued entry is only a hint that a device was probably spoken to. An Echo
+    can push the volume/equalizer pair without any speech, so the hint never
+    gets a history record of its own. Other devices are spoken to without
+    pushing a hint at all: a Sonos pushes the volume change alone. Once the
+    history holds a valid voice record that is newer than a hint, that hint can
+    no longer name the last called device, and retrying for it only delays the
+    caller.
+    """
+    newest_ts = 0
+    for record in records or []:
+        if not isinstance(record, dict):
+            continue
+        serial = record.get("deviceSerialNumber")
+        if not serial or serial not in existing_serials_local:
+            continue
+        if not _valid_utterance_type(record):
+            continue
+        description = record.get("description")
+        summary = description.get("summary") if isinstance(description, dict) else None
+        if not _valid_voice_summary(summary):
+            continue
+        try:
+            ts = int(record.get("creationTimestamp") or 0)
+        except (TypeError, ValueError):
+            continue
+        newest_ts = max(newest_ts, ts)
+
+    superseded: set[tuple[str, str | None]] = set()
+    for item in queue_snapshot or []:
+        serial = item.get("serial")
+        if not serial:
+            continue
+        try:
+            activity_ts = int(item.get("activity_ts") or 0)
+        except (TypeError, ValueError):
+            continue
+        # A hint without a timestamp cannot be ordered against the history.
+        if activity_ts and newest_ts > activity_ts + LAST_CALLED_STALE_FUDGE_MS:
+            superseded.add((serial, item.get("customer_id")))
+    return superseded
+
+
 def _collect_new_voice_records(
     records: list[dict],
     lower_ts: int,
@@ -2294,7 +2343,32 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         )
 
                         if not payload:
-                            if attempt < LAST_CALLED_RETRY_LIMIT:
+                            # Drop the hints a newer voice record has overtaken;
+                            # only retry for the ones still worth waiting on.
+                            superseded_keys = _superseded_last_called_activity_keys(
+                                records,
+                                queue_snapshot,
+                                existing_serials_local,
+                            )
+                            if superseded_keys:
+                                _debug(
+                                    "last_called dropping superseded queued activity (%s): %s",
+                                    trigger_cmd,
+                                    sorted(
+                                        hide_serial(serial)
+                                        for serial, _customer in superseded_keys
+                                    ),
+                                )
+                                _remove_last_called_activity_queue_entries(
+                                    account_live, superseded_keys
+                                )
+                            still_pending = any(
+                                item.get("serial")
+                                and (item.get("serial"), item.get("customer_id"))
+                                not in superseded_keys
+                                for item in queue_snapshot
+                            )
+                            if still_pending and attempt < LAST_CALLED_RETRY_LIMIT:
                                 await asyncio.sleep(LAST_CALLED_RETRY_DELAY_S)
                                 continue
 
@@ -2304,7 +2378,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 "POLL_REFRESH",
                             ):
                                 _LOGGER.debug(
-                                    "%s: queued activity unresolved after retries; falling back to direct refresh",
+                                    "%s: queued activity unresolved; falling back to direct refresh",
                                     hide_email(email),
                                 )
 

@@ -192,6 +192,13 @@ def _queue_last_called_activity(
             prev_ts = int(item.get("activity_ts") or 0)
             if ts and (prev_ts == 0 or ts < prev_ts):
                 item["activity_ts"] = ts
+            # The newest push decides whether the hint is still worth waiting on,
+            # and the count shows that a push arrived after a snapshot was taken.
+            # A push without a timestamp leaves the hint with no known time.
+            item["latest_activity_ts"] = (
+                max(int(item.get("latest_activity_ts") or 0), ts) if ts else 0
+            )
+            item["pushes"] = int(item.get("pushes") or 1) + 1
             item["command"] = command
             return
 
@@ -200,9 +207,40 @@ def _queue_last_called_activity(
             "serial": device_serial,
             "customer_id": customer_id,
             "activity_ts": ts,
+            "latest_activity_ts": ts,
+            "pushes": 1,
             "command": command,
         }
     )
+
+
+def _remove_last_called_activity_entries_unless_renewed(
+    account: dict,
+    queue_snapshot: list[dict],
+    keys: set[tuple[str, str | None]],
+) -> set[tuple[str, str | None]]:
+    """Remove the given queue entries unless a push renewed them since the snapshot.
+
+    A push that arrives while the worker is awaiting the history updates the live
+    entry and sets the probe event. Removing that entry would leave the worker
+    with an empty queue and the new activity would never be probed.
+    """
+    if not keys:
+        return set()
+    snapshot_pushes = {
+        (item.get("serial"), item.get("customer_id")): item.get("pushes")
+        for item in queue_snapshot or []
+    }
+    removed: set[tuple[str, str | None]] = set()
+    kept: list[dict] = []
+    for item in account.get("last_called_activity_queue") or []:
+        key = (item.get("serial"), item.get("customer_id"))
+        if key in keys and item.get("pushes") == snapshot_pushes.get(key):
+            removed.add(key)
+            continue
+        kept.append(item)
+    account["last_called_activity_queue"] = kept
+    return removed
 
 
 def _snapshot_last_called_activity_queue(account: dict) -> list[dict]:
@@ -534,13 +572,47 @@ def _superseded_last_called_activity_keys(
         if not serial:
             continue
         try:
-            activity_ts = int(item.get("activity_ts") or 0)
+            # activity_ts is the earliest push of the burst; a later push on the
+            # same device renews the hint, so compare against the newest one.
+            newest_push = (
+                item["latest_activity_ts"]
+                if "latest_activity_ts" in item
+                else item.get("activity_ts")
+            )
+            activity_ts = int(newest_push or 0)
         except (TypeError, ValueError):
             continue
         # A hint without a timestamp cannot be ordered against the history.
         if activity_ts and newest_ts > activity_ts + LAST_CALLED_STALE_FUDGE_MS:
             superseded.add((serial, item.get("customer_id")))
     return superseded
+
+
+def _drop_superseded_last_called_activity(
+    account: dict,
+    records: list[dict],
+    queue_snapshot: list[dict],
+    existing_serials_local: set[str],
+) -> tuple[set[tuple[str, str | None]], bool]:
+    """Remove superseded hints from the live queue.
+
+    Return the removed keys and whether the snapshot still holds a hint worth
+    retrying for. The snapshot predates the history request, so a live entry
+    that received another push since then is kept: that push set the probe
+    event and must still find its entry when the worker handles it.
+    """
+    superseded = _superseded_last_called_activity_keys(
+        records, queue_snapshot, existing_serials_local
+    )
+    still_pending = any(
+        item.get("serial")
+        and (item.get("serial"), item.get("customer_id")) not in superseded
+        for item in queue_snapshot or []
+    )
+    removed = _remove_last_called_activity_entries_unless_renewed(
+        account, queue_snapshot, superseded
+    )
+    return removed, still_pending
 
 
 def _collect_new_voice_records(
@@ -2345,29 +2417,23 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         if not payload:
                             # Drop the hints a newer voice record has overtaken;
                             # only retry for the ones still worth waiting on.
-                            superseded_keys = _superseded_last_called_activity_keys(
-                                records,
-                                queue_snapshot,
-                                existing_serials_local,
+                            dropped_keys, still_pending = (
+                                _drop_superseded_last_called_activity(
+                                    account_live,
+                                    records,
+                                    queue_snapshot,
+                                    existing_serials_local,
+                                )
                             )
-                            if superseded_keys:
+                            if dropped_keys:
                                 _debug(
-                                    "last_called dropping superseded queued activity (%s): %s",
+                                    "last_called dropped superseded queued activity (%s): %s",
                                     trigger_cmd,
                                     sorted(
                                         hide_serial(serial)
-                                        for serial, _customer in superseded_keys
+                                        for serial, _customer in dropped_keys
                                     ),
                                 )
-                                _remove_last_called_activity_queue_entries(
-                                    account_live, superseded_keys
-                                )
-                            still_pending = any(
-                                item.get("serial")
-                                and (item.get("serial"), item.get("customer_id"))
-                                not in superseded_keys
-                                for item in queue_snapshot
-                            )
                             if still_pending and attempt < LAST_CALLED_RETRY_LIMIT:
                                 await asyncio.sleep(LAST_CALLED_RETRY_DELAY_S)
                                 continue
@@ -2387,8 +2453,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     for item in queue_snapshot
                                     if item.get("serial")
                                 }
-                                _remove_last_called_activity_queue_entries(
-                                    account_live, unresolved_keys
+                                _remove_last_called_activity_entries_unless_renewed(
+                                    account_live, queue_snapshot, unresolved_keys
                                 )
 
                                 try:
@@ -2429,6 +2495,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     )
                                 account_live["last_called_probe_trigger_ts"] = 0
                                 account_live["last_called_probe_event"].clear()
+                                # Anything still queued arrived after the snapshot,
+                                # so it has not been probed yet.
+                                if account_live.get("last_called_activity_queue"):
+                                    account_live["last_called_probe_event"].set()
 
                             break
 

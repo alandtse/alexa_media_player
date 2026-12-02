@@ -7,7 +7,11 @@ that was really spoken to.
 """
 
 from custom_components.alexa_media import (
+    _drop_superseded_last_called_activity,
+    _queue_last_called_activity,
+    _remove_last_called_activity_entries_unless_renewed,
     _select_last_called_payload_from_records,
+    _snapshot_last_called_activity_queue,
     _superseded_last_called_activity_keys,
 )
 from custom_components.alexa_media.const import LAST_CALLED_STALE_FUDGE_MS as FUDGE
@@ -125,3 +129,170 @@ def test_empty_inputs_return_nothing():
     assert _superseded_last_called_activity_keys(None, queue, SERIALS) == set()
     assert _superseded_last_called_activity_keys(records, [], SERIALS) == set()
     assert _superseded_last_called_activity_keys(records, None, SERIALS) == set()
+
+
+def _push(account, serial, ts, customer_id="CUSTOMER"):
+    _queue_last_called_activity(
+        account,
+        device_serial=serial,
+        customer_id=customer_id,
+        activity_ts=ts,
+        command="PUSH_VOLUME_CHANGE",
+    )
+
+
+def test_later_push_renews_a_hint_without_moving_its_earliest_timestamp():
+    """The burst keeps its earliest timestamp; the newest push is tracked too."""
+    account: dict = {}
+
+    _push(account, "ECHO_A", 1_060_000)
+    _push(account, "ECHO_A", 1_000_000)
+    _push(account, "ECHO_A", 1_120_000)
+
+    assert account["last_called_activity_queue"] == [
+        {
+            "serial": "ECHO_A",
+            "customer_id": "CUSTOMER",
+            "activity_ts": 1_000_000,
+            "latest_activity_ts": 1_120_000,
+            "pushes": 3,
+            "command": "PUSH_VOLUME_CHANGE",
+        }
+    ]
+
+
+def test_renewed_hint_is_judged_by_its_newest_push():
+    """A device with an old unresolved hint is spoken to again.
+
+    Its record has not reached the history yet, and another device has a record
+    between the two pushes. The hint must be retried for, not dropped.
+    """
+    account: dict = {}
+    _push(account, "ECHO_A", 1_000_000)
+    _push(account, "ECHO_A", 1_120_000)
+    snapshot = _snapshot_last_called_activity_queue(account)
+    records = [_record("SONOS", 1_060_000, "alexa check the washing")]
+
+    removed, still_pending = _drop_superseded_last_called_activity(
+        account, records, snapshot, SERIALS
+    )
+
+    assert removed == set()
+    assert still_pending is True
+    assert [item["serial"] for item in account["last_called_activity_queue"]] == [
+        "ECHO_A"
+    ]
+
+
+def test_push_during_the_history_request_keeps_its_queue_entry():
+    """A push that arrives after the snapshot must still find its entry.
+
+    Regression for review of #3783: the snapshot shows only the old hint, the
+    history supersedes it, and a second push for the same device arrives while
+    the history request is in flight.
+    """
+    account: dict = {}
+    _push(account, "ECHO_A", 1_000_000)
+    snapshot = _snapshot_last_called_activity_queue(account)
+    _push(account, "ECHO_A", 1_120_000)
+    records = [_record("SONOS", 1_060_000, "alexa check the washing")]
+
+    removed, still_pending = _drop_superseded_last_called_activity(
+        account, records, snapshot, SERIALS
+    )
+
+    assert removed == set()
+    assert still_pending is False
+    assert account["last_called_activity_queue"] == [
+        {
+            "serial": "ECHO_A",
+            "customer_id": "CUSTOMER",
+            "activity_ts": 1_000_000,
+            "latest_activity_ts": 1_120_000,
+            "pushes": 2,
+            "command": "PUSH_VOLUME_CHANGE",
+        }
+    ]
+
+
+def test_superseded_hint_without_a_second_push_is_removed():
+    """The same sequence without the second push drops the stale hint."""
+    account: dict = {}
+    _push(account, "ECHO_A", 1_000_000)
+    snapshot = _snapshot_last_called_activity_queue(account)
+    records = [_record("SONOS", 1_060_000, "alexa check the washing")]
+
+    removed, still_pending = _drop_superseded_last_called_activity(
+        account, records, snapshot, SERIALS
+    )
+
+    assert removed == {("ECHO_A", "CUSTOMER")}
+    assert still_pending is False
+    assert account["last_called_activity_queue"] == []
+
+
+def test_drop_keeps_entries_that_are_not_superseded():
+    """A fresh hint on another device stays queued and keeps the retry going."""
+    account: dict = {}
+    _push(account, "ECHO_A", 1_000_000)
+    _push(account, "ECHO_B", 1_061_000)
+    snapshot = _snapshot_last_called_activity_queue(account)
+    records = [_record("SONOS", 1_060_000, "alexa check the washing")]
+
+    removed, still_pending = _drop_superseded_last_called_activity(
+        account, records, snapshot, SERIALS
+    )
+
+    assert removed == {("ECHO_A", "CUSTOMER")}
+    assert still_pending is True
+    assert [item["serial"] for item in account["last_called_activity_queue"]] == [
+        "ECHO_B"
+    ]
+
+
+def test_refresh_fallback_removal_keeps_a_renewed_entry():
+    """The fallback clears the snapshot's hints, but not one pushed again since."""
+    account: dict = {}
+    _push(account, "ECHO_A", 1_000_000)
+    _push(account, "ECHO_B", 1_000_500)
+    snapshot = _snapshot_last_called_activity_queue(account)
+    _push(account, "ECHO_B", 1_120_000)
+    keys = {("ECHO_A", "CUSTOMER"), ("ECHO_B", "CUSTOMER")}
+
+    removed = _remove_last_called_activity_entries_unless_renewed(
+        account, snapshot, keys
+    )
+
+    assert removed == {("ECHO_A", "CUSTOMER")}
+    assert [item["serial"] for item in account["last_called_activity_queue"]] == [
+        "ECHO_B"
+    ]
+    assert (
+        _remove_last_called_activity_entries_unless_renewed(account, snapshot, set())
+        == set()
+    )
+
+
+def test_push_without_a_timestamp_renews_a_hint():
+    """A renewing push with no timestamp makes the hint impossible to order.
+
+    The old push must not be used to call the hint stale: the device was pushed
+    again, only without a time to compare against the history.
+    """
+    account: dict = {}
+    _push(account, "ECHO_A", 1_000_000)
+    _push(account, "ECHO_A", None)
+    snapshot = _snapshot_last_called_activity_queue(account)
+    records = [_record("SONOS", 1_060_000, "alexa check the washing")]
+
+    removed, still_pending = _drop_superseded_last_called_activity(
+        account, records, snapshot, SERIALS
+    )
+
+    assert removed == set()
+    assert still_pending is True
+    assert account["last_called_activity_queue"][0]["activity_ts"] == 1_000_000
+
+    _push(account, "ECHO_A", 1_120_000)
+
+    assert account["last_called_activity_queue"][0]["latest_activity_ts"] == 1_120_000

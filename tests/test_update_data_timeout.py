@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from alexapy import AlexaAPI
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_URL
-from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -69,6 +69,9 @@ def amazon_api():
         patch.object(AlexaAPI, "get_device_preferences", AsyncMock(return_value={})),
         patch.object(AlexaAPI, "get_dnd_state", AsyncMock(return_value={})),
         patch.object(AlexaAPI, "get_notification_states", AsyncMock(return_value=[])),
+        patch.object(
+            AlexaAPI, "get_ascending_alarm_states", AsyncMock(return_value=[])
+        ),
         patch.object(AlexaAPI, "get_authentication", AsyncMock(return_value={})),
         patch.object(AlexaAPI, "get_entity_state_gql", None, create=True),
         patch.object(
@@ -577,3 +580,155 @@ async def test_setup_forwards_the_lists_once(hass, amazon_api):
     assert entry.state is ConfigEntryState.LOADED
     assert [call.args[1] for call in forward.await_args_list].count(["todo"]) == 1
     assert hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["todo_forwarded"] is True
+
+
+async def test_failed_notifications_fetch_keeps_snapshot(hass, amazon_api):
+    """A notifications fetch that returns nothing must not look like no alarms."""
+    devices, _ = amazon_api
+    devices.return_value = [_sample_echo_device()]
+    entry, _ = _entry_with_registered_device(hass)
+    alarm = {
+        "deviceSerialNumber": DEVICE_SERIAL,
+        "type": "Alarm",
+        "notificationIndex": "idx-1",
+        "originalDate": "2026-11-02",
+        "originalTime": "07:00:00.000",
+        "status": "ON",
+    }
+
+    with (
+        patch(
+            "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+            AsyncMock(return_value=None),
+        ),
+        patch.object(
+            AlexaAPI,
+            "get_notifications",
+            AsyncMock(side_effect=[[alarm], None, [{**alarm, "status": "OFF"}]]),
+        ) as notifications,
+        patch("custom_components.alexa_media.asyncio.sleep", AsyncMock()),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+
+        def status():
+            return account["notifications"][DEVICE_SERIAL]["Alarm"]["idx-1"]["status"]
+
+        assert status() == "ON"
+        for expected in ("ON", "OFF"):
+            account["last_notif_poll"] = 0.0
+            await account["coordinator"].async_refresh()
+            await hass.async_block_till_done()
+            assert status() == expected
+
+    assert notifications.await_count == 3
+
+
+async def test_alarm_settings_follow_the_echo(hass, amazon_api):
+    """An Echo gets an ascending alarm switch and an alarm sound select."""
+    entry, _device = _entry_with_registered_device(hass)
+    devices, _ = amazon_api
+    # A new dict on every call, as from Amazon
+    devices.side_effect = lambda *_: [
+        {
+            "serialNumber": DEVICE_SERIAL,
+            "accountName": "Kitchen Echo",
+            "deviceType": "A3S5BH2HU6VAYF",
+            "deviceFamily": "ECHO",
+            "online": True,
+            "appDeviceList": [],
+            "clusterMembers": [],
+            "parentClusters": [],
+            "deviceOwnerCustomerId": "CUSTOMER",
+            "softwareVersion": "123456",
+            "capabilities": [
+                "MUSIC_SKILL",
+                "ASCENDING_ALARM_VOLUME",
+                "CUSTOM_ALARM_TONE",
+            ],
+        }
+    ]
+    auth = {
+        "authenticated": True,
+        "canAccessPrimeMusicContent": False,
+        "customerEmail": EMAIL,
+        "customerId": "CUSTOMER",
+        "customerName": "Test",
+    }
+    sound = {"id": "system_alerts_melodic_01", "displayName": "Simple Alarm"}
+    registry = er.async_get(hass)
+
+    def state(domain, suffix):
+        entity_id = registry.async_get_entity_id(
+            domain, DOMAIN, f"{DEVICE_SERIAL}_{suffix}"
+        )
+        return hass.states.get(entity_id).state
+
+    with (
+        patch.object(
+            AlexaAPI,
+            "get_ascending_alarm_states",
+            AsyncMock(
+                side_effect=[
+                    [
+                        {
+                            "deviceSerialNumber": DEVICE_SERIAL,
+                            "ascendingAlarmEnabled": True,
+                        }
+                    ],
+                    [
+                        {
+                            "deviceSerialNumber": DEVICE_SERIAL,
+                            "ascendingAlarmEnabled": False,
+                        }
+                    ],
+                    None,
+                    [],
+                ]
+            ),
+        ),
+        patch.object(
+            AlexaAPI, "get_notification_sounds", AsyncMock(return_value=[sound])
+        ),
+        patch.object(
+            AlexaAPI, "get_default_notification_sound", AsyncMock(return_value=sound)
+        ),
+        patch.object(AlexaAPI, "get_authentication", AsyncMock(return_value=auth)),
+        # The media player's own API client isn't needed here
+        patch(
+            "custom_components.alexa_media.entity.AlexaAPI",
+            MagicMock(return_value=AsyncMock()),
+        ),
+    ):
+        await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        assert state("switch", "ascending_alarm") == "on"
+        assert state("select", "alarm_sound") == "Simple Alarm"
+
+        async def refresh():
+            # Expire the cached devices
+            hass.data[DATA_ALEXAMEDIA]["metrics"].api_cache.clear()
+            await account["coordinator"].async_refresh()
+            await hass.async_block_till_done()
+
+        await refresh()
+        assert (
+            account["devices"]["media_player"][DEVICE_SERIAL]["ascending_alarm"]
+            is False
+        )
+
+        # A failed read keeps the last state
+        await refresh()
+        assert (
+            account["devices"]["media_player"][DEVICE_SERIAL]["ascending_alarm"]
+            is False
+        )
+
+        # A refresh without the Echo's state drops it rather than keeping the old one
+        await refresh()
+        assert (
+            "ascending_alarm" not in account["devices"]["media_player"][DEVICE_SERIAL]
+        )
+        assert devices.await_count == 4

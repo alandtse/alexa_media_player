@@ -76,6 +76,11 @@
         "name": "Alarm and notification volume"
       }
     },
+    "select": {
+      "alarm_sound": {
+        "name": "Alarm sound"
+      }
+    },
     "sensor": {
       "air_quality": {
         "name": "Air quality"
@@ -114,6 +119,9 @@
     "switch": {
       "adaptive_brightness": {
         "name": "Adaptive brightness"
+      },
+      "ascending_alarm": {
+        "name": "Ascending alarm"
       },
       "display_power": {
         "name": "Display"

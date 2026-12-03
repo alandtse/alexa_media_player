@@ -7,6 +7,7 @@ For more details about this platform, please refer to the documentation at
 https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers-needed/58639
 """
 
+from datetime import timedelta
 import logging
 
 from alexapy import AlexaAPI
@@ -14,11 +15,16 @@ from homeassistant.components.select import SelectEntity
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 
-from . import CONF_EMAIL, DATA_ALEXAMEDIA, hide_email
+from . import CONF_EMAIL, DATA_ALEXAMEDIA, DOMAIN as ALEXA_DOMAIN, hide_email
+from .alexa_media import AlexaMedia
 from .amazon_kids import KIDS_CAPABLE_FAMILIES, OPTION_NONE, async_get_state
 from .helpers import _catch_login_errors, add_devices, config_entry_config, safe_get
 
 _LOGGER = logging.getLogger(__name__)
+
+# Only the alarm sound select polls, one request per Echo
+SCAN_INTERVAL = timedelta(minutes=30)
+PARALLEL_UPDATES = 1
 
 
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
@@ -50,6 +56,22 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         devices.append(
             AmazonKidsChildSelect(kids_state, login_obj, client, device_type)
         )
+
+    listed = {select.unique_id for select in account_dict["entities"]["select"]}
+    sound_devices: list[SelectEntity] = []
+    for key, device in account_dict["devices"]["media_player"].items():
+        client = media_players.get(key)
+        if client is None or "CUSTOM_ALARM_TONE" not in device.get("capabilities", []):
+            continue
+        sound_select = AlexaAlarmSoundSelect(client)
+        if sound_select.unique_id not in listed:
+            sound_devices.append(sound_select)
+    if sound_devices:
+        if not await add_devices(
+            hide_email(account), sound_devices, add_devices_callback
+        ):
+            return False
+        account_dict["entities"]["select"].extend(sound_devices)
 
     if not devices:
         return True
@@ -159,3 +181,83 @@ class AmazonKidsChildSelect(SelectEntity):
                 self._login, self._serial, self._device_type, child_id
             )
         await self._kids.async_refresh()
+
+
+class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
+    """The sound an Echo uses for new alarms."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "alarm_sound"
+    _attr_icon = "mdi:alarm-note"
+    _attr_entity_category = EntityCategory.CONFIG
+
+    def __init__(self, client) -> None:
+        """Initialize the Alexa select."""
+        self._client = client
+        self._sounds: dict[str, str] = {}
+        self._sound_id: str | None = None
+        self._attr_unique_id = f"{client.unique_id}_alarm_sound"
+        self._attr_device_info = {"identifiers": {(ALEXA_DOMAIN, client.unique_id)}}
+        super().__init__(client, client._login)
+
+    @property
+    def _device(self) -> dict:
+        return self.hass.data[DATA_ALEXAMEDIA]["accounts"][self.email]["devices"][
+            "media_player"
+        ].get(self._client.device_serial_number, {})
+
+    @property
+    def options(self) -> list[str]:
+        """Return the names of the sounds."""
+        return list(dict.fromkeys(self._sounds.values()))
+
+    @property
+    def current_option(self) -> str | None:
+        """Return the name of the default alarm sound."""
+        return self._sounds.get(self._sound_id)
+
+    @property
+    def available(self):
+        """Return the availability of the select."""
+        return self._client.available and bool(self._sounds)
+
+    async def async_added_to_hass(self):
+        """Read the sounds once the entity is added."""
+        self.async_schedule_update_ha_state(True)
+
+    @_catch_login_errors
+    async def async_update(self) -> None:
+        """Read the default alarm sound, and the sound list the first time."""
+        device = self._device
+        if not self._sounds:
+            sounds = await AlexaAPI.get_notification_sounds(
+                self._login,
+                self._client.device_serial_number,
+                device["deviceType"],
+                device.get("softwareVersion", ""),
+            )
+            for sound in sounds or []:
+                name = sound.get("displayName")
+                if sound.get("id") and name:
+                    self._sounds[sound["id"]] = name
+        sound = await AlexaAPI.get_default_notification_sound(
+            self._login, self._client.device_serial_number, device["deviceType"]
+        )
+        if sound:
+            self._sound_id = sound.get("id")
+
+    @_catch_login_errors
+    async def async_select_option(self, option: str) -> None:
+        """Set the default alarm sound."""
+        sound_id = next(key for key, name in self._sounds.items() if name == option)
+        if not await AlexaAPI.set_default_notification_sound(
+            self._login,
+            self._client.device_serial_number,
+            self._device["deviceType"],
+            sound_id,
+        ):
+            raise HomeAssistantError(
+                f"Could not set the alarm sound of {self._client.device_name}"
+            )
+        self._sound_id = sound_id
+        self.async_write_ha_state()

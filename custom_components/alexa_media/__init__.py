@@ -18,7 +18,6 @@ import time
 from typing import Optional
 from urllib.parse import urlparse
 
-import aiohttp
 from alexapy import (
     AlexaAPI,
     AlexaLogin,
@@ -198,6 +197,13 @@ def _queue_last_called_activity(
             prev_ts = int(item.get("activity_ts") or 0)
             if ts and (prev_ts == 0 or ts < prev_ts):
                 item["activity_ts"] = ts
+            # The newest push decides whether the hint is still worth waiting on,
+            # and the count shows that a push arrived after a snapshot was taken.
+            # A push without a timestamp leaves the hint with no known time.
+            item["latest_activity_ts"] = (
+                max(int(item.get("latest_activity_ts") or 0), ts) if ts else 0
+            )
+            item["pushes"] = int(item.get("pushes") or 1) + 1
             item["command"] = command
             return
 
@@ -206,9 +212,40 @@ def _queue_last_called_activity(
             "serial": device_serial,
             "customer_id": customer_id,
             "activity_ts": ts,
+            "latest_activity_ts": ts,
+            "pushes": 1,
             "command": command,
         }
     )
+
+
+def _remove_last_called_activity_entries_unless_renewed(
+    account: dict,
+    queue_snapshot: list[dict],
+    keys: set[tuple[str, str | None]],
+) -> set[tuple[str, str | None]]:
+    """Remove the given queue entries unless a push renewed them since the snapshot.
+
+    A push that arrives while the worker is awaiting the history updates the live
+    entry and sets the probe event. Removing that entry would leave the worker
+    with an empty queue and the new activity would never be probed.
+    """
+    if not keys:
+        return set()
+    snapshot_pushes = {
+        (item.get("serial"), item.get("customer_id")): item.get("pushes")
+        for item in queue_snapshot or []
+    }
+    removed: set[tuple[str, str | None]] = set()
+    kept: list[dict] = []
+    for item in account.get("last_called_activity_queue") or []:
+        key = (item.get("serial"), item.get("customer_id"))
+        if key in keys and item.get("pushes") == snapshot_pushes.get(key):
+            removed.add(key)
+            continue
+        kept.append(item)
+    account["last_called_activity_queue"] = kept
+    return removed
 
 
 def _snapshot_last_called_activity_queue(account: dict) -> list[dict]:
@@ -537,6 +574,89 @@ def _select_last_called_payload_from_records(
             return payload, {key}
 
     return None, set()
+
+
+def _superseded_last_called_activity_keys(
+    records: list[dict],
+    queue_snapshot: list[dict],
+    existing_serials_local: set[str],
+) -> set[tuple[str, str | None]]:
+    """Return the queued activity keys that a newer voice record has overtaken.
+
+    A queued entry is only a hint that a device was probably spoken to. An Echo
+    can push the volume/equalizer pair without any speech, so the hint never
+    gets a history record of its own. Other devices are spoken to without
+    pushing a hint at all: a Sonos pushes the volume change alone. Once the
+    history holds a valid voice record that is newer than a hint, that hint can
+    no longer name the last called device, and retrying for it only delays the
+    caller.
+    """
+    newest_ts = 0
+    for record in records or []:
+        if not isinstance(record, dict):
+            continue
+        serial = record.get("deviceSerialNumber")
+        if not serial or serial not in existing_serials_local:
+            continue
+        if not _valid_utterance_type(record):
+            continue
+        description = record.get("description")
+        summary = description.get("summary") if isinstance(description, dict) else None
+        if not _valid_voice_summary(summary):
+            continue
+        try:
+            ts = int(record.get("creationTimestamp") or 0)
+        except (TypeError, ValueError):
+            continue
+        newest_ts = max(newest_ts, ts)
+
+    superseded: set[tuple[str, str | None]] = set()
+    for item in queue_snapshot or []:
+        serial = item.get("serial")
+        if not serial:
+            continue
+        try:
+            # activity_ts is the earliest push of the burst; a later push on the
+            # same device renews the hint, so compare against the newest one.
+            newest_push = (
+                item["latest_activity_ts"]
+                if "latest_activity_ts" in item
+                else item.get("activity_ts")
+            )
+            activity_ts = int(newest_push or 0)
+        except (TypeError, ValueError):
+            continue
+        # A hint without a timestamp cannot be ordered against the history.
+        if activity_ts and newest_ts > activity_ts + LAST_CALLED_STALE_FUDGE_MS:
+            superseded.add((serial, item.get("customer_id")))
+    return superseded
+
+
+def _drop_superseded_last_called_activity(
+    account: dict,
+    records: list[dict],
+    queue_snapshot: list[dict],
+    existing_serials_local: set[str],
+) -> tuple[set[tuple[str, str | None]], bool]:
+    """Remove superseded hints from the live queue.
+
+    Return the removed keys and whether the snapshot still holds a hint worth
+    retrying for. The snapshot predates the history request, so a live entry
+    that received another push since then is kept: that push set the probe
+    event and must still find its entry when the worker handles it.
+    """
+    superseded = _superseded_last_called_activity_keys(
+        records, queue_snapshot, existing_serials_local
+    )
+    still_pending = any(
+        item.get("serial")
+        and (item.get("serial"), item.get("customer_id")) not in superseded
+        for item in queue_snapshot or []
+    )
+    removed = _remove_last_called_activity_entries_unless_renewed(
+        account, queue_snapshot, superseded
+    )
+    return removed, still_pending
 
 
 def _collect_new_voice_records(
@@ -1149,59 +1269,35 @@ async def async_setup_entry(hass, config_entry):
         _drop_listeners(previous_unsubs)
         _t = time.monotonic()
         cookies = await login.load_cookie()
-        cookie_login_ok = False
-        if cookies:
-            try:
-                if login._session is None or getattr(login._session, "closed", False):
-                    login._create_session(True)
-                async with login._session.get(
-                    "https://alexa.amazon.com/api/bootstrap",
-                    cookies=cookies,
-                    ssl=login._ssl,
-                    allow_redirects=False,
-                ) as response:
-                    if response.status == 200:
-                        data = loads(await response.text())
-                        auth = (data or {}).get("authentication") or {}
-                        customer_email = (auth.get("customerEmail") or "").lower()
-                        if (
-                            auth.get("authenticated")
-                            and customer_email == email.lower()
-                        ):
-                            # Bootstrap authenticates the request. AlexaPy must
-                            # validate and adopt its own API cookies and CSRF.
-                            cookie_login_ok = await login.test_loggedin(
-                                cookies=cookies, rebuild_session=False
-                            )
-            except (JSONDecodeError, ValueError, aiohttp.ClientError) as ex:
-                _LOGGER.debug("[BOOT] Bootstrap cookie auth check failed: %s", ex)
-        if not cookie_login_ok:
-            try:
-                async with async_timeout.timeout(LOGIN_MAX_WAIT_S):
-                    await login.login(cookies=cookies)
-            except (RuntimeError, ValueError) as err:
-                if "Session is closed" in str(err) or "unrecoverable" in str(err):
-                    _LOGGER.warning(
-                        "Alexa Media Player session is closed. Triggering Re-authentication flow."
-                    )
-                    # This tells Home Assistant to show a persistent notification requiring reauth
-                    raise ConfigEntryAuthFailed(
-                        "Amazon session closed. Please reconfigure your credentials."
-                    ) from err
-                raise
-            except asyncio.TimeoutError as err:
-                # An interrupted login can leave partial request state on the
-                # client, which alexapy resumes from on the next attempt. Both
-                # hass.data and runtime_data would hand that same client to the
-                # retry, so drop it and let the retry build a fresh one; the
-                # saved cookie is left in place.
-                with contextlib.suppress(Exception):
-                    await login.close()
-                hass.data[DATA_ALEXAMEDIA]["accounts"][email].pop("login_obj", None)
-                config_entry.runtime_data = None
-                raise ConfigEntryNotReady(
-                    f"Login did not complete within {LOGIN_MAX_WAIT_S:.0f}s"
+        # login(cookies=...) validates the saved cookies once, adopts the API
+        # cookies and CSRF, and only then falls back to refresh-token and
+        # credential recovery. A separate probe would validate them twice.
+        try:
+            async with async_timeout.timeout(LOGIN_MAX_WAIT_S):
+                await login.login(cookies=cookies)
+        except (RuntimeError, ValueError) as err:
+            if "Session is closed" in str(err) or "unrecoverable" in str(err):
+                _LOGGER.warning(
+                    "Alexa Media Player session is closed. Triggering Re-authentication flow."
+                )
+                # This tells Home Assistant to show a persistent notification requiring reauth
+                raise ConfigEntryAuthFailed(
+                    "Amazon session closed. Please reconfigure your credentials."
                 ) from err
+            raise
+        except asyncio.TimeoutError as err:
+            # An interrupted login can leave partial request state on the
+            # client, which alexapy resumes from on the next attempt. Both
+            # hass.data and runtime_data would hand that same client to the
+            # retry, so drop it and let the retry build a fresh one; the
+            # saved cookie is left in place.
+            with contextlib.suppress(Exception):
+                await login.close()
+            hass.data[DATA_ALEXAMEDIA]["accounts"][email].pop("login_obj", None)
+            config_entry.runtime_data = None
+            raise ConfigEntryNotReady(
+                f"Login did not complete within {LOGIN_MAX_WAIT_S:.0f}s"
+            ) from err
         _LOGGER.debug("[BOOT] login completed in %.2fs", time.monotonic() - _t)
         _t = time.monotonic()
         login_success_unsub = hass.bus.async_listen(
@@ -1356,6 +1452,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         preferences = {}
         dnd = {}
         notification_states = []
+        ascending_alarm_states = None
         entity_state = {}
 
         # Try to get cached data for faster boot
@@ -1406,6 +1503,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     [],
                     "get_notification_states",
                 ),
+                _timed(
+                    AlexaAPI.get_ascending_alarm_states(login_obj),
+                    None,
+                    "get_ascending_alarm_states",
+                ),
             ]
         else:
             tasks = [
@@ -1421,6 +1523,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     AlexaAPI.get_notification_states(login_obj),
                     [],
                     "get_notification_states",
+                ),
+                _timed(
+                    AlexaAPI.get_ascending_alarm_states(login_obj),
+                    None,
+                    "get_ascending_alarm_states",
                 ),
             ]
         if new_devices:
@@ -1451,6 +1558,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             preferences,
                             dnd,
                             notification_states,
+                            ascending_alarm_states,
                             *optional_task_results,
                         ) = await asyncio.gather(*tasks)
                     else:
@@ -1460,6 +1568,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             preferences,
                             dnd,
                             notification_states,
+                            ascending_alarm_states,
                             *optional_task_results,
                         ) = await asyncio.gather(*tasks)
 
@@ -1761,8 +1870,26 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         _LOGGER.debug("%s: DND %s", dev_name, device["dnd"])
                         hass.data[DATA_ALEXAMEDIA]["accounts"][email]["devices"][
                             "switch"
-                        ].setdefault(serial, {"dnd": True})
+                        ].setdefault(serial, {})["dnd"] = True
                         break
+
+            # A failed read keeps the last state
+            if ascending_alarm_states is None:
+                last = hass.data[DATA_ALEXAMEDIA]["accounts"][email]["devices"][
+                    "media_player"
+                ].get(serial, {})
+                if "ascending_alarm" in last:
+                    device["ascending_alarm"] = last["ascending_alarm"]
+            else:
+                device.pop("ascending_alarm", None)
+                if "ASCENDING_ALARM_VOLUME" in device.get("capabilities", []):
+                    for dev in ascending_alarm_states:
+                        if (
+                            dev.get("deviceSerialNumber") == serial
+                            and "ascendingAlarmEnabled" in dev
+                        ):
+                            device["ascending_alarm"] = dev["ascendingAlarmEnabled"]
+                            break
 
             # Cached devices keep the last volume, so drop it if this refresh has none
             device.pop("notification_volume", None)
@@ -1966,6 +2093,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             # Small delay to let Alexa settle if we're polling explicitly
             await asyncio.sleep(4)
             raw_notifications = await AlexaAPI.get_notifications(login_obj)
+            if raw_notifications is None:
+                # Keep the last snapshot, or every alarm would look deleted.
+                return False
 
         previous = account_dict.get("notifications", {})
         notifications = {"process_timestamp": dt.utcnow()}
@@ -2223,7 +2353,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 )
                                 records = []
 
-                            # 🔎 DEBUG: inspect raw history result
+                            # ðŸ”Ž DEBUG: inspect raw history result
                             _LOGGER.debug(
                                 "%s: last_called probe retrieved %s history records",
                                 hide_email(email),
@@ -2352,7 +2482,26 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         )
 
                         if not payload:
-                            if attempt < LAST_CALLED_RETRY_LIMIT:
+                            # Drop the hints a newer voice record has overtaken;
+                            # only retry for the ones still worth waiting on.
+                            dropped_keys, still_pending = (
+                                _drop_superseded_last_called_activity(
+                                    account_live,
+                                    records,
+                                    queue_snapshot,
+                                    existing_serials_local,
+                                )
+                            )
+                            if dropped_keys:
+                                _debug(
+                                    "last_called dropped superseded queued activity (%s): %s",
+                                    trigger_cmd,
+                                    sorted(
+                                        hide_serial(serial)
+                                        for serial, _customer in dropped_keys
+                                    ),
+                                )
+                            if still_pending and attempt < LAST_CALLED_RETRY_LIMIT:
                                 await asyncio.sleep(LAST_CALLED_RETRY_DELAY_S)
                                 continue
 
@@ -2362,7 +2511,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 "POLL_REFRESH",
                             ):
                                 _LOGGER.debug(
-                                    "%s: queued activity unresolved after retries; falling back to direct refresh",
+                                    "%s: queued activity unresolved; falling back to direct refresh",
                                     hide_email(email),
                                 )
 
@@ -2371,8 +2520,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     for item in queue_snapshot
                                     if item.get("serial")
                                 }
-                                _remove_last_called_activity_queue_entries(
-                                    account_live, unresolved_keys
+                                _remove_last_called_activity_entries_unless_renewed(
+                                    account_live, queue_snapshot, unresolved_keys
                                 )
 
                                 try:
@@ -2413,6 +2562,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     )
                                 account_live["last_called_probe_trigger_ts"] = 0
                                 account_live["last_called_probe_event"].clear()
+                                # Anything still queued arrived after the snapshot,
+                                # so it has not been probed yet.
+                                if account_live.get("last_called_activity_queue"):
+                                    account_live["last_called_probe_event"].set()
 
                             break
 

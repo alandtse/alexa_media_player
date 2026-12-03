@@ -359,7 +359,7 @@ def parse_alexa_entities(
     if debug:
         _LOGGER.debug("Processing network_details")
 
-    # Build an applianceId → appliance map first so bridged devices
+    # Build an applianceId â†’ appliance map first so bridged devices
     # can resolve their bridge regardless of list ordering.
     for appliance in network_details:
         appliance_id = appliance.get("applianceId")
@@ -391,7 +391,7 @@ def parse_alexa_entities(
         if debug and "#" in appliance_id:
             bridge_id = device_bridge.get("applianceId") if device_bridge else None
             _LOGGER.debug(
-                "[%s] [ADV] Matter bridge resolution: appliance=%s → bridge=%s (connectedVia=%s, bridge=%s)",
+                "[%s] [ADV] Matter bridge resolution: appliance=%s â†’ bridge=%s (connectedVia=%s, bridge=%s)",
                 function_name,
                 appliance_id,
                 bridge_id,

@@ -420,7 +420,15 @@
         "name": "Display brightness"
       }
     },
+    "select": {
+      "alarm_sound": {
+        "name": "Alarm sound"
+      }
+    },
     "switch": {
+      "ascending_alarm": {
+        "name": "Ascending alarm"
+      },
       "do_not_disturb": {
         "name": "Do not disturb"
       },

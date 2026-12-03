@@ -1097,6 +1097,45 @@ async def test_update_after_an_unconfirmed_write_reads_the_list_first(hass, api,
     }
 
 
+async def test_a_change_on_an_unconfirmed_list_with_an_old_version_is_reported(
+    hass, api, entry, account
+):
+    """A real change on unconfirmed items goes out; Alexa refuses the old version.
+
+    The failure is reported, and the read after it confirms the list, so the
+    same change works on the next try.
+    """
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    failing = {"shop-1": True}
+    _fail_reads(api, failing)
+    # Alexa checks off milk, which raises its version, while the read fails.
+    api.items["shop-1"][0].update(itemStatus="COMPLETE", version=8)
+    await account[ACCOUNT_KEY].async_refresh()
+    failing["shop-1"] = False
+
+    async def _versioned(login, list_id, item_id, version, *, name, completed):
+        record = next(r for r in api.items[list_id] if r["itemId"] == item_id)
+        if version != record["version"]:
+            return None
+        if name:
+            record["itemName"] = name
+        record["version"] = version + 1
+        return {"itemInfo": {"itemId": item_id}}
+
+    api.update_list_item.side_effect = _versioned
+
+    with pytest.raises(HomeAssistantError, match="Unable to update the item"):
+        await _update(hass, shop, {"item": "milk", "rename": "oat milk"})
+    assert api.update_list_item.await_args.args[3] == 7
+
+    await _update(hass, shop, {"item": "milk", "rename": "oat milk"})
+    assert api.update_list_item.await_args.args[3] == 8
+    assert {"summary": "oat milk", "status": "completed", "uid": "milk"} in (
+        await _items(hass, shop)
+    )
+
+
 async def test_update_on_an_unconfirmed_list_fails_when_alexa_cannot_be_read(
     hass, api, entry, account
 ):

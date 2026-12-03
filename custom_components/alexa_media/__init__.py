@@ -2042,7 +2042,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         ts_ms = int(ts) if ts else None
 
                         if serial and isinstance(json_payload, dict):
-                            activity.observe_volume(serial, ts_ms)
+                            activity.observe_volume(serial, json_payload, ts_ms)
 
                     except Exception:
                         _LOGGER.exception(

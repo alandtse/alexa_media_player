@@ -22,6 +22,7 @@ ECHO = "ECHO"
 SONOS = "SONOS"
 ORIGINAL_HISTORY = activity.AlexaAPI.get_customer_history_records
 EQ = {"bass": 6, "midrange": 0, "treble": 0}
+SONOS_VOLUME = {"volumeSetting": 13, "isMuted": False}
 
 
 def record(serial, ts, summary, kind="GENERAL", response=None):
@@ -78,16 +79,139 @@ def voice(runtime):
     ]
 
 
+@pytest.mark.parametrize(
+    ("kind", "payload", "changed"),
+    [
+        ("volume", SONOS_VOLUME, {**SONOS_VOLUME, "volumeSetting": 14}),
+        ("volume", SONOS_VOLUME, {**SONOS_VOLUME, "isMuted": True}),
+        ("volume", SONOS_VOLUME, {**SONOS_VOLUME, "isMuted": 0}),
+        ("volume", SONOS_VOLUME, {"volumeSetting": 13}),
+        ("volume", {"volumeSetting": 13}, {"volumeSetting": 13, "isMuted": None}),
+        ("equalizer", EQ, {**EQ, "bass": 7}),
+        ("equalizer", EQ, {**EQ, "midrange": 1}),
+        ("equalizer", EQ, {**EQ, "treble": 1}),
+    ],
+)
+def test_first_unchanged_and_rejected_pushes(
+    runtime, monkeypatch, kind, payload, changed
+):
+    """First and unchanged samples qualify independently and rejects update the cache."""
+    worker = runtime.worker
+    hint = Mock()
+    monkeypatch.setattr(worker, "hint", hint)
+    observe = getattr(worker, f"observe_{kind}")
+    observe(SONOS, payload, NOW)
+    assert hint.call_count == 1
+    observe(SONOS, payload, NOW + 1)
+    assert hint.call_count == 2
+    observe(SONOS, changed, NOW + 2)
+    assert hint.call_count == 2
+    observe(SONOS, changed, NOW + 3)
+    assert hint.call_count == 3
+    observe(ECHO, changed, NOW + 4)
+    assert hint.call_count == 4
+
+
+@pytest.mark.parametrize("first", ["volume", "equalizer"])
+@pytest.mark.parametrize(
+    ("age", "pair_serial", "qualifies"),
+    [(1.999, SONOS, True), (2, SONOS, False), (2.001, SONOS, False), (1, ECHO, False)],
+)
+def test_cross_push_window(runtime, monkeypatch, first, age, pair_serial, qualifies):
+    """Check both push orders and pair against the last receipt, even a rejected push."""
+    worker = runtime.worker
+    clock = Mock()
+    monkeypatch.setattr(activity, "time", clock)
+    hint = Mock()
+    monkeypatch.setattr(worker, "hint", hint)
+    second = "equalizer" if first == "volume" else "volume"
+    payloads = {"volume": SONOS_VOLUME, "equalizer": EQ}
+    changes = {"volume": {"volumeSetting": 14}, "equalizer": {"bass": 7}}
+    observe_first = getattr(worker, f"observe_{first}")
+    observe_second = getattr(worker, f"observe_{second}")
+
+    clock.monotonic.return_value = 10
+    observe_first(pair_serial, payloads[first], NOW)
+    observe_second(SONOS, payloads[second], NOW)
+    clock.monotonic.return_value = 20
+    hint.reset_mock()
+    observe_first(pair_serial, {**payloads[first], **changes[first]}, NOW)
+    hint.assert_not_called()
+    clock.monotonic.return_value = 20 + age
+    observe_second(SONOS, {**payloads[second], **changes[second]}, NOW)
+    assert hint.call_count == int(qualifies)
+
+
 @pytest.mark.asyncio
-async def test_unhinted_sonos_beats_nearby_echo_arbitration(runtime):
+@pytest.mark.parametrize("warm", [False, True])
+async def test_volume_only_sonos_replay(runtime, monkeypatch, warm):
+    """A first or unchanged Sonos volume push can discover its own voice record."""
+    worker = runtime.worker
+    clock = Mock()
+    clock.monotonic.return_value = 10
+    monkeypatch.setattr(activity, "time", clock)
+    if warm:
+        worker.observe_volume(SONOS, SONOS_VOLUME, NOW - 10_000)
+        runtime.history.return_value = [record(SONOS, NOW - 10_000, "previous")]
+        await worker.task
+        runtime.history.reset_mock()
+    clock.monotonic.return_value = 20
+    runtime.history.return_value = [record(SONOS, NOW, "check the washing")]
+    worker.observe_volume(SONOS, SONOS_VOLUME, NOW)
+    await worker.task
+    runtime.history.assert_awaited_once_with(
+        runtime.login, start_time=NOW - 60_000, max_record_size=10
+    )
+    assert runtime.account["last_called"]["serialNumber"] == SONOS
+    assert voice(runtime)[-1]["summary"] == "check the washing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("envelope", [NOW + 61_000, None])
+async def test_envelope_and_receipt_history_anchors(runtime, monkeypatch, envelope):
+    """Isolate how a future-skewed envelope affects the existing history anchor."""
+    clock = Mock()
+    clock.monotonic.return_value = 10
+    clock.time.return_value = NOW / 1000
+    monkeypatch.setattr(activity, "time", clock)
+    runtime.history.return_value = [record(SONOS, NOW, "check the washing")]
+    runtime.worker.observe_volume(SONOS, SONOS_VOLUME, envelope)
+    await runtime.worker.task
+    start = (envelope or NOW) - 60_000
+    assert runtime.history.await_count == (3 if envelope else 1)
+    assert {call.kwargs["start_time"] for call in runtime.history.await_args_list} == {
+        start
+    }
+    assert [item["serial"] for item in voice(runtime)] == ([] if envelope else [SONOS])
+
+
+@pytest.mark.asyncio
+async def test_snapshot_retires_two_device_hints_after_one_match(runtime):
+    """The second hinted device can become visible after the successful snapshot retires."""
+    worker = runtime.worker
+    first = record(ECHO, NOW, "first")
+    delayed = record(SONOS, NOW + 1, "delayed")
+    runtime.history.side_effect = [[first], [first, delayed]]
+    worker.observe_equalizer(ECHO, EQ, NOW)
+    worker.observe_volume(SONOS, SONOS_VOLUME, NOW + 1)
+    await worker.task
+    runtime.history.assert_awaited_once()
+    assert worker.pending is None
+    assert [item["serial"] for item in voice(runtime)] == [ECHO]
+
+
+@pytest.mark.asyncio
+async def test_unhinted_sonos_beats_nearby_echo_arbitration(runtime, monkeypatch):
     """A qualifying Echo burst triggers account history, including Alexa+ transcripts."""
     worker = runtime.worker
-    worker.observe_volume(SONOS, NOW)
+    # Establish a different prior volume without adding a hint to this burst.
+    with monkeypatch.context() as setup:
+        setup.setattr(worker, "hint", Mock())
+        worker.observe_volume(SONOS, {**SONOS_VOLUME, "volumeSetting": 12}, NOW - 1)
+    worker.observe_volume(SONOS, SONOS_VOLUME, NOW)
     assert worker.task is None
-    worker.observe_equalizer(ECHO, EQ, NOW)
-    assert worker.task is None
-    worker.observe_volume(ECHO, NOW + 20)
-    worker.observe_equalizer(ECHO, EQ, NOW + 50)
+    worker.observe_equalizer(ECHO, EQ, NOW + 20)
+    worker.observe_volume(ECHO, SONOS_VOLUME, NOW + 50)
     runtime.history.return_value = [
         record(ECHO, NOW + 1, "nearby device", "DEVICE_ARBITRATION"),
         record(SONOS, str(NOW), "  lights on ", "NO_TEXT_OR_AUDIO_STORED", " OK "),
@@ -140,7 +264,7 @@ async def test_post_publication_hint_can_precede_delayed_activity(runtime, next_
     runtime.history.side_effect = [[first], [first], [first, arbitration], last_page]
 
     worker.observe_equalizer(ECHO, EQ, NOW - 30)
-    worker.observe_volume(ECHO, NOW - 20)
+    worker.observe_volume(ECHO, SONOS_VOLUME, NOW - 20)
     worker.observe_equalizer(ECHO, EQ, NOW + 10)
     await worker.task
     assert runtime.history.await_count == 1

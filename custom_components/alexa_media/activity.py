@@ -28,6 +28,21 @@ from .helpers import report_relogin_required
 
 _LOGGER = logging.getLogger(__name__)
 _HISTORY_REQUEST_TIMEOUT = 10.0
+_MISSING = object()
+
+
+def _same_push_settings(previous: tuple, current: tuple) -> bool:
+    """Compare JSON settings with JavaScript strict equality."""
+    for before, after in zip(previous, current, strict=True):
+        if type(before) in (int, float) and type(after) in (int, float):
+            if before != after:
+                return False
+        elif isinstance(before, (bool, str)) and type(before) is type(after):
+            if before != after:
+                return False
+        elif before is not after:
+            return False
+    return True
 
 
 def network_allowed(login) -> bool:
@@ -115,7 +130,7 @@ class ActivityWorker:
         self.stopped = False
         self.task: asyncio.Task | None = None
         self.next_probe = 0.0
-        self.volumes: dict[str, int] = {}
+        self.volumes: dict[str, tuple[tuple, int]] = {}
         self.equalizers: dict[str, tuple[tuple, int]] = {}
         _LOGGER.debug("%s: Created account activity worker", self.email)
 
@@ -125,27 +140,40 @@ class ActivityWorker:
         if self.task is not None:
             self.task.cancel()
 
-    def observe_volume(self, serial: str, timestamp: int | None) -> None:
-        """A lone volume push is insufficient evidence of account activity."""
+    def observe_volume(self, serial: str, payload: dict, timestamp: int | None) -> None:
+        """Recognize first or unchanged volume state, or a nearby equalizer push."""
         now = int(time.monotonic() * 1000)
+        settings = (
+            payload.get("volumeSetting", _MISSING),
+            payload.get("isMuted", _MISSING),
+        )
+        previous = self.volumes.get(serial)
         equalizer = self.equalizers.get(serial)
-        if equalizer and now - equalizer[1] < LAST_CALLED_COALESCE_WINDOW_MS:
+        if previous is None:
+            self.hint(timestamp, "first volume")
+        elif _same_push_settings(previous[0], settings):
+            self.hint(timestamp, "repeated volume")
+        elif equalizer and now - equalizer[1] < LAST_CALLED_COALESCE_WINDOW_MS:
             self.hint(timestamp, "volume after equalizer")
         else:
             _LOGGER.debug("%s: Activity hint rejected: isolated volume", self.email)
-        self.volumes[serial] = now
+        self.volumes[serial] = (settings, now)
 
     def observe_equalizer(
         self, serial: str, payload: dict, timestamp: int | None
     ) -> None:
-        """Recognize repeated equalizer state or a nearby volume push."""
+        """Recognize first or unchanged equalizer state, or a nearby volume push."""
         now = int(time.monotonic() * 1000)
-        settings = tuple(payload.get(key) for key in ("bass", "treble", "midrange"))
+        settings = tuple(
+            payload.get(key, _MISSING) for key in ("bass", "treble", "midrange")
+        )
         previous = self.equalizers.get(serial)
         volume = self.volumes.get(serial)
-        if previous and previous[0] == settings:
+        if previous is None:
+            self.hint(timestamp, "first equalizer")
+        elif _same_push_settings(previous[0], settings):
             self.hint(timestamp, "repeated equalizer")
-        elif volume is not None and now - volume < LAST_CALLED_COALESCE_WINDOW_MS:
+        elif volume and now - volume[1] < LAST_CALLED_COALESCE_WINDOW_MS:
             self.hint(timestamp, "equalizer after volume")
         else:
             _LOGGER.debug("%s: Activity hint rejected: isolated equalizer", self.email)

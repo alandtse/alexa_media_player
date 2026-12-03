@@ -18,7 +18,6 @@ import time
 from typing import Optional
 from urllib.parse import urlparse
 
-import aiohttp
 from alexapy import (
     AlexaAPI,
     AlexaLogin,
@@ -1104,59 +1103,35 @@ async def async_setup_entry(hass, config_entry):
         _drop_listeners(previous_unsubs)
         _t = time.monotonic()
         cookies = await login.load_cookie()
-        cookie_login_ok = False
-        if cookies:
-            try:
-                if login._session is None or getattr(login._session, "closed", False):
-                    login._create_session(True)
-                async with login._session.get(
-                    "https://alexa.amazon.com/api/bootstrap",
-                    cookies=cookies,
-                    ssl=login._ssl,
-                    allow_redirects=False,
-                ) as response:
-                    if response.status == 200:
-                        data = loads(await response.text())
-                        auth = (data or {}).get("authentication") or {}
-                        customer_email = (auth.get("customerEmail") or "").lower()
-                        if (
-                            auth.get("authenticated")
-                            and customer_email == email.lower()
-                        ):
-                            # Bootstrap authenticates the request. AlexaPy must
-                            # validate and adopt its own API cookies and CSRF.
-                            cookie_login_ok = await login.test_loggedin(
-                                cookies=cookies, rebuild_session=False
-                            )
-            except (JSONDecodeError, ValueError, aiohttp.ClientError) as ex:
-                _LOGGER.debug("[BOOT] Bootstrap cookie auth check failed: %s", ex)
-        if not cookie_login_ok:
-            try:
-                async with async_timeout.timeout(LOGIN_MAX_WAIT_S):
-                    await login.login(cookies=cookies)
-            except (RuntimeError, ValueError) as err:
-                if "Session is closed" in str(err) or "unrecoverable" in str(err):
-                    _LOGGER.warning(
-                        "Alexa Media Player session is closed. Triggering Re-authentication flow."
-                    )
-                    # This tells Home Assistant to show a persistent notification requiring reauth
-                    raise ConfigEntryAuthFailed(
-                        "Amazon session closed. Please reconfigure your credentials."
-                    ) from err
-                raise
-            except asyncio.TimeoutError as err:
-                # An interrupted login can leave partial request state on the
-                # client, which alexapy resumes from on the next attempt. Both
-                # hass.data and runtime_data would hand that same client to the
-                # retry, so drop it and let the retry build a fresh one; the
-                # saved cookie is left in place.
-                with contextlib.suppress(Exception):
-                    await login.close()
-                hass.data[DATA_ALEXAMEDIA]["accounts"][email].pop("login_obj", None)
-                config_entry.runtime_data = None
-                raise ConfigEntryNotReady(
-                    f"Login did not complete within {LOGIN_MAX_WAIT_S:.0f}s"
+        # login(cookies=...) validates the saved cookies once, adopts the API
+        # cookies and CSRF, and only then falls back to refresh-token and
+        # credential recovery. A separate probe would validate them twice.
+        try:
+            async with async_timeout.timeout(LOGIN_MAX_WAIT_S):
+                await login.login(cookies=cookies)
+        except (RuntimeError, ValueError) as err:
+            if "Session is closed" in str(err) or "unrecoverable" in str(err):
+                _LOGGER.warning(
+                    "Alexa Media Player session is closed. Triggering Re-authentication flow."
+                )
+                # This tells Home Assistant to show a persistent notification requiring reauth
+                raise ConfigEntryAuthFailed(
+                    "Amazon session closed. Please reconfigure your credentials."
                 ) from err
+            raise
+        except asyncio.TimeoutError as err:
+            # An interrupted login can leave partial request state on the
+            # client, which alexapy resumes from on the next attempt. Both
+            # hass.data and runtime_data would hand that same client to the
+            # retry, so drop it and let the retry build a fresh one; the
+            # saved cookie is left in place.
+            with contextlib.suppress(Exception):
+                await login.close()
+            hass.data[DATA_ALEXAMEDIA]["accounts"][email].pop("login_obj", None)
+            config_entry.runtime_data = None
+            raise ConfigEntryNotReady(
+                f"Login did not complete within {LOGIN_MAX_WAIT_S:.0f}s"
+            ) from err
         _LOGGER.debug("[BOOT] login completed in %.2fs", time.monotonic() - _t)
         _t = time.monotonic()
         login_success_unsub = hass.bus.async_listen(

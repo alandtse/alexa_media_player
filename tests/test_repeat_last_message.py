@@ -368,6 +368,30 @@ class TestRepeatLastMessage:
         async with asyncio.timeout(1):
             await self._repeat(hass, entity_ids)
 
+    async def test_cancelled_call_still_reports_login_error(self, hass):
+        """A login error after cancelling the call still asks for a relogin."""
+        (kitchen,) = await self._setup(hass, "Kitchen")
+        await self._notify(hass, "Dinner is ready", ["media_player.kitchen"])
+        started, release = asyncio.Event(), asyncio.Event()
+        events = async_capture_events(hass, "alexa_media_relogin_required")
+
+        async def send(*args, **kwargs):
+            started.set()
+            await release.wait()
+            raise AlexapyLoginError
+
+        kitchen.alexa_api.send_tts.side_effect = send
+        call = asyncio.create_task(self._repeat(hass, "media_player.kitchen"))
+        async with asyncio.timeout(1):
+            await started.wait()
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            release.set()
+            await hass.async_block_till_done()
+
+        assert len(events) == 1
+
     async def test_cancelled_call_still_sends(self, hass):
         """Cancelling the call doesn't leave the message in alexapy's queue."""
         (kitchen,) = await self._setup(hass, "Kitchen")

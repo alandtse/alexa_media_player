@@ -1968,12 +1968,21 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             send = self.alexa_api.send_tts(
                 message, customer_id=self._customer_id, queue_delay=queue_delay
             )
-        try:
-            # Cancelling alexapy mid-queue would send the message with a later one
-            await asyncio.shield(self.hass.async_create_task(send))
-        except AlexapyLoginError:
-            report_relogin_required(self.hass, self._login, self.email)
-            raise
+
+        async def _send() -> None:
+            """Report a login error even when the caller is cancelled."""
+            nonlocal login_error
+            try:
+                await send
+            except AlexapyLoginError as err:
+                report_relogin_required(self.hass, self._login, self.email)
+                login_error = err
+
+        login_error: AlexapyLoginError | None = None
+        # Cancelling alexapy mid-queue would send the message with a later one
+        await asyncio.shield(self.hass.async_create_task(_send()))
+        if login_error is not None:
+            raise login_error
 
     @_catch_login_errors
     async def async_play_tts_cloud_say(self, public_url, media_id, **kwargs):

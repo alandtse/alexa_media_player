@@ -6,8 +6,8 @@ Tests the notification service using pytest-homeassistant-custom-component.
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from runtime_test_helpers import install_account
 
-from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.notify import AlexaNotificationService
 
 # =============================================================================
@@ -34,11 +34,14 @@ class TestNotifyDevicesProperty:
     condition is True.
     """
 
-    def _create_service(self, hass_data: dict) -> AlexaNotificationService:
-        """Create a notification service with the given hass.data."""
+    def _create_service(
+        self, accounts: dict[str, dict] | None = None
+    ) -> AlexaNotificationService:
+        """Create a notification service with runtime accounts."""
         service = object.__new__(AlexaNotificationService)
         service.hass = MagicMock()
-        service.hass.data = hass_data
+        for email, account in (accounts or {}).items():
+            install_account(service.hass, email, account)
         return service
 
     def test_devices_keyerror_when_accounts_missing(self):
@@ -49,14 +52,7 @@ class TestNotifyDevicesProperty:
         The bug: Using `and` instead of `or` caused Python to evaluate
         `data["accounts"]` even when "accounts" was not in the dict.
         """
-        service = self._create_service(
-            {
-                DATA_ALEXAMEDIA: {
-                    # 'accounts' key is intentionally MISSING
-                    "config_flows": {},
-                }
-            }
-        )
+        service = self._create_service()
 
         # This MUST NOT raise KeyError
         try:
@@ -76,7 +72,7 @@ class TestNotifyDevicesProperty:
 
     def test_devices_empty_when_accounts_key_missing(self):
         """Test devices returns empty list when accounts key is missing."""
-        service = self._create_service({DATA_ALEXAMEDIA: {"config_flows": {}}})
+        service = self._create_service()
 
         result = service.devices
 
@@ -84,14 +80,7 @@ class TestNotifyDevicesProperty:
 
     def test_devices_empty_when_accounts_is_empty_dict(self):
         """Test devices returns empty list when accounts exists but is empty."""
-        service = self._create_service(
-            {
-                DATA_ALEXAMEDIA: {
-                    "accounts": {},
-                    "config_flows": {},
-                }
-            }
-        )
+        service = self._create_service()
 
         result = service.devices
 
@@ -114,18 +103,13 @@ class TestNotifyDevicesProperty:
 
         service = self._create_service(
             {
-                DATA_ALEXAMEDIA: {
-                    "accounts": {
-                        "test@example.com": {
-                            "entities": {
-                                "media_player": {
-                                    "serial1": mock_player_1,
-                                    "serial2": mock_player_2,
-                                }
-                            }
+                "test@example.com": {
+                    "entities": {
+                        "media_player": {
+                            "serial1": mock_player_1,
+                            "serial2": mock_player_2,
                         }
-                    },
-                    "config_flows": {},
+                    }
                 }
             }
         )
@@ -143,17 +127,12 @@ class TestNotifyDevicesProperty:
 
         service = self._create_service(
             {
-                DATA_ALEXAMEDIA: {
-                    "accounts": {
-                        "user1@example.com": {
-                            "entities": {"media_player": {"serial1": mock_player_1}}
-                        },
-                        "user2@example.com": {
-                            "entities": {"media_player": {"serial2": mock_player_2}}
-                        },
-                    },
-                    "config_flows": {},
-                }
+                "user1@example.com": {
+                    "entities": {"media_player": {"serial1": mock_player_1}}
+                },
+                "user2@example.com": {
+                    "entities": {"media_player": {"serial2": mock_player_2}}
+                },
             }
         )
 
@@ -199,16 +178,14 @@ class TestAsyncSendMessageGroupExpansion:
             hass.states.get().
         """
         hass = MagicMock()
-        hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    "test@example.com": {
-                        "entities": {"media_player": {}},
-                        "options": {},
-                    }
-                }
-            }
-        }
+        install_account(
+            hass,
+            "test@example.com",
+            {
+                "entities": {"media_player": {}},
+                "options": {},
+            },
+        )
 
         def _states_get(entity_id):
             if states and entity_id in states:

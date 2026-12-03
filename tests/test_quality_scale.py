@@ -7,7 +7,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context
 from homeassistant.exceptions import ServiceValidationError
 import pytest
-from runtime_test_helpers import install_account
+from runtime_test_helpers import install_account, remove_account
 
 from custom_components.alexa_media import async_setup, async_unload_entry
 from custom_components.alexa_media.config_flow import OptionsFlowHandler
@@ -145,10 +145,12 @@ async def test_async_setup_registers_services_once():
     assert callable(callbacks["update_last_called"])
     schedule = MagicMock()
     other_schedule = MagicMock()
-    hass.data[DATA_ALEXAMEDIA]["accounts"] = {
-        EMAIL: {"schedule_notifications_refresh": schedule},
-        "other@example.com": {"schedule_notifications_refresh": other_schedule},
-    }
+    install_account(hass, EMAIL, {"schedule_notifications_refresh": schedule})
+    install_account(
+        hass,
+        "other@example.com",
+        {"schedule_notifications_refresh": other_schedule},
+    )
     callbacks["schedule_notifications_refresh"](
         hass, EMAIL, device_serial="serial", reason="create_alarm"
     )
@@ -159,13 +161,11 @@ async def test_async_setup_registers_services_once():
     callbacks["schedule_notifications_refresh"](hass, "unloaded@example.com")
     # The persistent service must look up the current account after reload.
     replacement = MagicMock()
-    hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {
-        "schedule_notifications_refresh": replacement
-    }
+    install_account(hass, EMAIL, {"schedule_notifications_refresh": replacement})
     callbacks["schedule_notifications_refresh"](hass, EMAIL)
     replacement.assert_called_once_with(hass, EMAIL, device_serial=None, reason="")
     assert schedule.call_count == 1
-    del hass.data[DATA_ALEXAMEDIA]["accounts"]
+    remove_account(hass, EMAIL)
     callbacks["schedule_notifications_refresh"](hass, EMAIL)
     assert replacement.call_count == 1
     services.register.assert_awaited_once()
@@ -176,7 +176,7 @@ async def test_async_setup_registers_services_once():
 async def test_force_logout_without_accounts_raises_service_error():
     """Registered services explain when no account has a login object."""
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: {}}}}
+    install_account(hass, EMAIL, {})
     services = AlexaMediaServices(hass)
     call = MagicMock()
     call.data = {}
@@ -189,17 +189,15 @@ async def test_force_logout_without_accounts_raises_service_error():
 async def test_force_logout_rejects_requested_unknown_account():
     """A request naming an unknown account is rejected before any change."""
     hass = MagicMock()
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "accounts": {
-                EMAIL: {
-                    "login_obj": MagicMock(email=EMAIL),
-                    "config_entry": MagicMock(state=ConfigEntryState.LOADED),
-                    "relogin_unsubs": (MagicMock(),),
-                }
-            }
-        }
-    }
+    install_account(
+        hass,
+        EMAIL,
+        {
+            "login_obj": MagicMock(email=EMAIL),
+            "config_entry": MagicMock(state=ConfigEntryState.LOADED),
+            "relogin_unsubs": (MagicMock(),),
+        },
+    )
     services = AlexaMediaServices(hass)
     call = MagicMock()
     call.data = {"email": ["other@example.com"]}
@@ -212,16 +210,14 @@ async def test_force_logout_rejects_requested_unknown_account():
 async def test_last_called_reports_requested_account_not_loaded():
     """An explicit email that is not loaded is reported, not silently skipped."""
     hass = MagicMock()
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "accounts": {
-                EMAIL: {
-                    "login_obj": MagicMock(email=EMAIL),
-                    "config_entry": MagicMock(state=ConfigEntryState.LOADED),
-                }
-            }
-        }
-    }
+    install_account(
+        hass,
+        EMAIL,
+        {
+            "login_obj": MagicMock(email=EMAIL),
+            "config_entry": MagicMock(state=ConfigEntryState.LOADED),
+        },
+    )
     services = AlexaMediaServices(hass, functions={"update_last_called": AsyncMock()})
     call = MagicMock()
     call.data = {"email": ["other@example.com"]}
@@ -236,17 +232,15 @@ async def test_update_last_called_service_uses_registered_callback():
     login = MagicMock(email=EMAIL)
     callback = AsyncMock()
     hass = MagicMock()
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "accounts": {
-                EMAIL: {
-                    "login_obj": login,
-                    "config_entry": MagicMock(state=ConfigEntryState.LOADED),
-                    "service_update_last_called_task": None,
-                }
-            }
-        }
-    }
+    install_account(
+        hass,
+        EMAIL,
+        {
+            "login_obj": login,
+            "config_entry": MagicMock(state=ConfigEntryState.LOADED),
+            "service_update_last_called_task": None,
+        },
+    )
     tasks = []
 
     def _create_task(coro, name=None):
@@ -283,28 +277,27 @@ async def test_cancelled_last_called_task_preserves_replacement(reload_account):
         }
 
     hass = MagicMock()
-    accounts = {EMAIL: account()}
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": accounts}}
+    acct = install_account(hass, EMAIL, account())
     hass.async_create_task.side_effect = lambda coro, **kwargs: asyncio.create_task(
         coro
     )
     services = AlexaMediaServices(hass, functions={"update_last_called": callback})
     call = MagicMock(data={"email": [EMAIL]})
     await services.last_call_handler(call)
-    old = accounts[EMAIL]["service_update_last_called_task"]
+    old = acct["service_update_last_called_task"]
     await started.wait()
     if reload_account:
         old.cancel()
-        accounts[EMAIL] = account()
+        acct = install_account(hass, EMAIL, account())
     await services.last_call_handler(call)
-    new = accounts[EMAIL]["service_update_last_called_task"]
+    new = acct["service_update_last_called_task"]
     try:
         await asyncio.gather(old, return_exceptions=True)
-        assert accounts[EMAIL].get("service_update_last_called_task") is new
+        assert acct.get("service_update_last_called_task") is new
     finally:
         release.set()
         await asyncio.gather(old, new, return_exceptions=True)
-    assert "service_update_last_called_task" not in accounts[EMAIL]
+    assert "service_update_last_called_task" not in acct
 
 
 @pytest.mark.asyncio

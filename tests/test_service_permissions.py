@@ -7,6 +7,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context
 from homeassistant.exceptions import Unauthorized, UnknownUser
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
 from custom_components.alexa_media.services import AlexaMediaServices
@@ -46,15 +47,15 @@ async def test_service_entity_permissions(
         "recurringPattern": "XXXX-WD",
         "status": "ON",
     }
-    hass.data[DATA_ALEXAMEDIA] = {
-        "accounts": {
-            EMAIL: {
-                "config_entry": MagicMock(state=ConfigEntryState.LOADED),
-                "login_obj": login,
-                "notifications": {SERIAL: {"Alarm": {"idx": alarm}}},
-            },
+    install_account(
+        hass,
+        EMAIL,
+        {
+            "config_entry": MagicMock(state=ConfigEntryState.LOADED),
+            "login_obj": login,
+            "notifications": {SERIAL: {"Alarm": {"idx": alarm}}},
         },
-    }
+    )
     hass.states.async_set(ENTITY_ID, "idle", {"previous_volume": 0.25})
     volume_set = AsyncMock()
     hass.services.async_register("media_player", "volume_set", volume_set)

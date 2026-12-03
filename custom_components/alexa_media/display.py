@@ -81,7 +81,9 @@ def display_registration_is_current(
     entry = account_dict.get("config_entry")
     runtime_data = getattr(entry, "runtime_data", None)
     if runtime_data is not None:
-        return runtime_data is account_dict
+        if runtime_data is not account_dict:
+            return False
+        return entry in hass.config_entries.async_entries(DOMAIN)
     # Legacy unit fixtures keep the account in hass.data only.
     return get_account_or_none(hass, account) is account_dict
 

@@ -6,6 +6,7 @@ Tests the helper functions using pytest-homeassistant-custom-component.
 from unittest.mock import MagicMock, patch
 
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.helpers import (
@@ -37,7 +38,6 @@ def test_existing_serials_no_email():
     hass = MagicMock()
     login_obj = MagicMock()
     login_obj.email = "test@example.com"
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {}}}
 
     result = _existing_serials(hass, login_obj)
     assert result == []
@@ -50,16 +50,14 @@ def test_existing_serials_with_devices():
     email = "test@example.com"
     login_obj.email = email
 
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "accounts": {
-                email: {
-                    "entities": {"media_player": {"device1": {}, "device2": {}}},
-                    "devices": {"media_player": {"device1": {}, "device2": {}}},
-                }
-            }
-        }
-    }
+    install_account(
+        hass,
+        email,
+        {
+            "entities": {"media_player": {"device1": {}, "device2": {}}},
+            "devices": {"media_player": {"device1": {}, "device2": {}}},
+        },
+    )
 
     result = _existing_serials(hass, login_obj)
     assert sorted(result) == ["device1", "device2"]
@@ -72,26 +70,24 @@ def test_existing_serials_with_app_devices():
     email = "test@example.com"
     login_obj.email = email
 
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "accounts": {
-                email: {
-                    "entities": {"media_player": {"device1": {}}},
-                    "devices": {
-                        "media_player": {
-                            "device1": {
-                                "appDeviceList": [
-                                    {"serialNumber": "app1"},
-                                    {"serialNumber": "app2"},
-                                    {"serialNumber": "device1"},
-                                ]
-                            }
-                        }
-                    },
+    install_account(
+        hass,
+        email,
+        {
+            "entities": {"media_player": {"device1": {}}},
+            "devices": {
+                "media_player": {
+                    "device1": {
+                        "appDeviceList": [
+                            {"serialNumber": "app1"},
+                            {"serialNumber": "app2"},
+                            {"serialNumber": "device1"},
+                        ]
+                    }
                 }
-            }
-        }
-    }
+            },
+        },
+    )
 
     result = _existing_serials(hass, login_obj)
     assert sorted(result) == ["app1", "app2", "device1", "device1"]
@@ -104,25 +100,23 @@ def test_existing_serials_with_invalid_app_devices():
     email = "test@example.com"
     login_obj.email = email
 
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "accounts": {
-                email: {
-                    "entities": {"media_player": {"device1": {}}},
-                    "devices": {
-                        "media_player": {
-                            "device1": {
-                                "appDeviceList": [
-                                    {"invalid": "data"},
-                                    {"serialNumber": "app1"},
-                                ]
-                            }
-                        }
-                    },
+    install_account(
+        hass,
+        email,
+        {
+            "entities": {"media_player": {"device1": {}}},
+            "devices": {
+                "media_player": {
+                    "device1": {
+                        "appDeviceList": [
+                            {"invalid": "data"},
+                            {"serialNumber": "app1"},
+                        ]
+                    }
                 }
-            }
-        }
-    }
+            },
+        },
+    )
 
     result = _existing_serials(hass, login_obj)
     assert sorted(result) == ["app1", "device1"]
@@ -407,9 +401,8 @@ def test_is_http2_enabled_hass_none():
 
 def test_is_http2_enabled_http2_none():
     """Test that http2 set to None results in a False return value."""
-    hass = make_hass_data_http2(
-        {DATA_ALEXAMEDIA: {"accounts": {"test@example.com": {"http2": None}}}}
-    )
+    hass = MagicMock()
+    install_account(hass, "test@example.com", {"http2": None})
 
     assert is_http2_enabled(hass, "test@example.com") is False
 
@@ -418,13 +411,8 @@ def test_is_http2_enabled_http2_object():
     """Test that a non-None http2 object results in a True return value."""
     mock_http2_client = MagicMock()
 
-    hass = make_hass_data_http2(
-        {
-            DATA_ALEXAMEDIA: {
-                "accounts": {"test@example.com": {"http2": mock_http2_client}}
-            }
-        }
-    )
+    hass = MagicMock()
+    install_account(hass, "test@example.com", {"http2": mock_http2_client})
 
     assert is_http2_enabled(hass, "test@example.com") is True
 

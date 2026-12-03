@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_URL
 import pytest
+from runtime_test_helpers import install_account
 from yarl import URL
 
 from custom_components.alexa_media.config_flow import (
@@ -67,7 +68,6 @@ class TestReauthReload:
         # Setup hass.data structure
         flow.hass.data = {
             DATA_ALEXAMEDIA: {
-                "accounts": {},
                 "config_flows": {},
             }
         }
@@ -124,7 +124,6 @@ class TestReauthReload:
 
         flow.hass.data = {
             DATA_ALEXAMEDIA: {
-                "accounts": {},
                 "config_flows": {},
             }
         }
@@ -175,7 +174,6 @@ class TestReauthReload:
 
         flow.hass.data = {
             DATA_ALEXAMEDIA: {
-                "accounts": {},
                 "config_flows": {},
             }
         }
@@ -235,7 +233,6 @@ class TestReauthReload:
 
         flow.hass.data = {
             DATA_ALEXAMEDIA: {
-                "accounts": {},
                 "config_flows": {},
             }
         }
@@ -299,14 +296,7 @@ class TestReauthReload:
         }
         mock_entry.runtime_data = account_data
 
-        flow.hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    old_email: account_data,
-                },
-                "config_flows": {},
-            }
-        }
+        install_account(flow.hass, old_email, account_data)
 
         flow.async_set_unique_id = AsyncMock(return_value=mock_entry)
 
@@ -363,7 +353,7 @@ class TestReauthReload:
         other_entry.unique_id = f"{new_email} - {mock_login.url}"
 
         flow.hass.data = {
-            DATA_ALEXAMEDIA: {"accounts": {}, "config_flows": {}},
+            DATA_ALEXAMEDIA: {"config_flows": {}},
         }
         flow.hass.config_entries.async_entries = MagicMock(
             return_value=[mock_entry, other_entry]
@@ -885,9 +875,7 @@ class TestConfigFlowRegionalDomain:
         flow.config[CONF_EMAIL] = "test@example.com"
         flow.config[CONF_DEBUG] = False
         flow._loaded_login = login
-        flow.hass.data = {
-            DATA_ALEXAMEDIA: {"accounts": {"test@example.com": {"login_obj": login}}}
-        }
+        install_account(flow.hass, "test@example.com", {"login_obj": login})
         flow.proxy = MagicMock()
         await flow.async_step_finish_proxy()
 

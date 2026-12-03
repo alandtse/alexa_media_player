@@ -14,6 +14,7 @@ from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers.network import NoURLAvailableError
 import httpx
 import pytest
+from runtime_test_helpers import attach_account, install_account, remove_account
 from yarl import URL as YarlURL
 
 from custom_components.alexa_media.config_flow import (
@@ -51,7 +52,7 @@ def _flow() -> AlexaMediaFlowHandler:
     flow.hass = MagicMock()
     flow.hass.config.country = "US"
     flow.hass.config.path = MagicMock(return_value="/config")
-    flow.hass.data = {DATA_ALEXAMEDIA: {"accounts": {}, "config_flows": {}}}
+    flow.hass.data = {DATA_ALEXAMEDIA: {"config_flows": {}}}
     flow.async_show_form = MagicMock(
         side_effect=lambda **kwargs: {"type": "form", **kwargs}
     )
@@ -299,7 +300,7 @@ async def test_legacy_reuses_loaded_login_and_resumes_status():
     """A loaded login can be reused without creating a new AlexaLogin."""
     flow = _flow()
     existing = _login({"login_successful": True})
-    flow.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {"login_obj": existing}
+    install_account(flow.hass, EMAIL, {"login_obj": existing})
     flow.config = {
         "reauth": True,
         CONF_EMAIL: EMAIL,
@@ -460,9 +461,7 @@ async def test_test_login_reauth_account_ownership_and_email_move():
     flow.hass.bus.async_fire = MagicMock()
     flow.async_abort = MagicMock(return_value={"type": "abort"})
 
-    flow.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {
-        "config_entry": MagicMock(entry_id="other")
-    }
+    install_account(flow.hass, EMAIL, {"config_entry": MagicMock(entry_id="other")})
     with patch(
         "custom_components.alexa_media.config_flow.async_dismiss_persistent_notification"
     ):
@@ -472,10 +471,8 @@ async def test_test_login_reauth_account_ownership_and_email_move():
 
     # Same account email, existing runtime account: update the login object.
     flow.async_abort.reset_mock()
-    flow.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {
-        "config_entry": existing,
-        "login_obj": None,
-    }
+    attach_account(existing, {"login_obj": None})
+    flow.hass.config_entries.async_entries.return_value = [existing]
     with patch(
         "custom_components.alexa_media.config_flow.async_dismiss_persistent_notification"
     ):
@@ -582,7 +579,7 @@ async def test_user_step_reuses_loaded_login_and_creates_proxy():
     flow = _flow()
     login = _login()
     flow.login = None
-    flow.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {"login_obj": login}
+    install_account(flow.hass, EMAIL, {"login_obj": login})
     flow.config = {
         CONF_EMAIL: EMAIL,
         CONF_URL: URL,
@@ -910,7 +907,7 @@ async def test_reauth_reuses_loaded_login_and_handles_missing_account():
         "login_timestamp": __import__("datetime").datetime.now()
         - __import__("datetime").timedelta(minutes=5)
     }
-    flow.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {"login_obj": login}
+    install_account(flow.hass, EMAIL, {"login_obj": login})
     flow.async_step_user_legacy = AsyncMock(return_value={"type": "create_entry"})
 
     with patch("custom_components.alexa_media.config_flow.sleep", new=AsyncMock()):
@@ -919,7 +916,7 @@ async def test_reauth_reuses_loaded_login_and_handles_missing_account():
     assert flow.login is login
 
     # No runtime account: the KeyError branch leaves login unset.
-    flow.hass.data[DATA_ALEXAMEDIA]["accounts"].clear()
+    remove_account(flow.hass, EMAIL)
     flow.login = None
     with patch("custom_components.alexa_media.config_flow.sleep", new=AsyncMock()):
         result = await flow.async_step_reauth(None)
@@ -1003,7 +1000,7 @@ async def test_reauth_uses_total_seconds_for_login_age():
     flow_old.config = {CONF_EMAIL: EMAIL}
     old_login = _login()
     old_login.stats = {"login_timestamp": now - timedelta(days=1, seconds=30)}
-    flow_old.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {"login_obj": old_login}
+    install_account(flow_old.hass, EMAIL, {"login_obj": old_login})
     flow_old.async_step_user_legacy = AsyncMock(return_value={"type": "create_entry"})
 
     with (
@@ -1023,9 +1020,7 @@ async def test_reauth_uses_total_seconds_for_login_age():
     flow_recent.config = {CONF_EMAIL: EMAIL}
     recent_login = _login()
     recent_login.stats = {"login_timestamp": now - timedelta(seconds=30)}
-    flow_recent.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {
-        "login_obj": recent_login
-    }
+    install_account(flow_recent.hass, EMAIL, {"login_obj": recent_login})
     flow_recent.async_step_user_legacy = AsyncMock(
         return_value={"type": "create_entry"}
     )

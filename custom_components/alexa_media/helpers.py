@@ -99,6 +99,13 @@ def get_account_for_entry_or_email(
 
 def _account_url(runtime_data: Any, entry) -> str:
     """Return the Amazon URL a runtime record belongs to."""
+    if isinstance(runtime_data, dict):
+        login = runtime_data.get("login_obj")
+        return str(
+            getattr(login, "url", "")
+            or runtime_data.get(CONF_URL, "")
+            or entry.data.get(CONF_URL, "")
+        )
     return str(getattr(runtime_data, "url", "") or entry.data.get(CONF_URL, ""))
 
 

@@ -7,6 +7,7 @@ from aiohttp import ClientConnectionError, ClientPayloadError
 from alexapy import AlexaAPI
 from homeassistant.exceptions import HomeAssistantError
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.alexa_entity import (
     get_entity_data,
@@ -411,7 +412,7 @@ async def test_setup_filters_and_duplicates(appliance, include, exclude, count):
         "login_obj": MagicMock(),
     }
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {"test@example.com": account}}}
+    install_account(hass, "test@example.com", account)
     config = {
         "email": "test@example.com",
         "include_devices": include,

@@ -365,6 +365,41 @@ async def test_services_only_expose_loaded_runtime_data(hass, fake_login):
     assert OTHER_EMAIL in recovery
 
 
+async def test_abandoned_reauth_keeps_stored_email_and_listener_cleanup(hass):
+    """A failed reauth with a new email must not change the live account."""
+    from custom_components.alexa_media.config_flow import AlexaMediaFlowHandler
+
+    entry = _entry("old@example.com")
+    login = MagicMock(email="old@example.com", url="amazon.com")
+    login.session.closed = False
+    login.save_cookiefile = AsyncMock()
+    login.close = AsyncMock()
+    runtime = AlexaRuntimeData(login_obj=login, config_entry=entry)
+    unsub = MagicMock()
+    runtime["relogin_unsubs"] = (unsub,)
+    entry.runtime_data = runtime
+    entry.add_to_hass(hass)
+
+    flow = AlexaMediaFlowHandler()
+    flow.hass = hass
+    flow.reauth_entry = entry
+    flow._reuse_loaded_login = True
+    flow.login = None
+
+    assert flow._reuse_login_for("new@example.com") is None
+    # Even a stale shared login email cannot change the stored identity.
+    login.email = "new@example.com"
+    assert runtime.email == "old@example.com"
+    assert get_account(hass, "old@example.com") is runtime
+    assert get_account_or_none(hass, "new@example.com") is None
+    assert entry.data[CONF_EMAIL] == "old@example.com"
+
+    with patch("custom_components.alexa_media.ALEXA_COMPONENTS", []):
+        assert await alexa_media.async_unload_entry(hass, entry)
+
+    unsub.assert_called_once()
+
+
 async def test_config_flow_reuses_runtime_login_before_an_entry_loads(hass):
     """The reauth step reuses a login owned by an existing runtime record."""
     from custom_components.alexa_media.config_flow import AlexaMediaFlowHandler

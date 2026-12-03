@@ -118,6 +118,24 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             "amazon.com",
         )
 
+    def _reuse_login_for(self, email: str | None):
+        """Return a loaded login only when it belongs to this email and entry."""
+        if not email:
+            return None
+        account = get_account_or_none(self.hass, email)
+        if account is None:
+            return None
+        reauth_entry = getattr(self, "reauth_entry", None)
+        if reauth_entry is not None and account.get("config_entry") is not reauth_entry:
+            return None
+        login = account.get("login_obj")
+        if login is None:
+            return None
+        login_email = (getattr(login, "email", "") or "").casefold()
+        if login_email != email.casefold():
+            return None
+        return login
+
     def _update_ord_dict(self, old_dict: OrderedDict, new_dict: dict) -> OrderedDict:
         result: OrderedDict = OrderedDict()
         for k, v in old_dict.items():  # pylint: disable=invalid-name
@@ -283,9 +301,8 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 description_placeholders={"message": ""},
             )
         if self.login is None and self._reuse_loaded_login:
-            account = get_account_or_none(self.hass, self.config.get(CONF_EMAIL))
-            if account is not None:
-                self.login = account.get("login_obj")
+            self.login = self._reuse_login_for(self.config.get(CONF_EMAIL))
+            if self.login is not None:
                 self._loaded_login = self.login
         try:
             if not self.login or self.login.session.closed:
@@ -307,8 +324,6 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 )
             else:
                 _LOGGER.debug("Using existing login")
-                if self.config.get(CONF_EMAIL):
-                    self.login.email = self.config.get(CONF_EMAIL)
                 if self.config.get(CONF_PASSWORD):
                     self.login.password = self.config.get(CONF_PASSWORD)
                 if self.config.get(CONF_OTPSECRET):
@@ -552,9 +567,8 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 description_placeholders={"message": ""},
             )
         if self.login is None and self._reuse_loaded_login:
-            account = get_account_or_none(self.hass, self.config.get(CONF_EMAIL))
-            if account is not None:
-                self.login = account.get("login_obj")
+            self.login = self._reuse_login_for(self.config.get(CONF_EMAIL))
+            if self.login is not None:
                 self._loaded_login = self.login
         try:
             if not self.login or self.login.session.closed:
@@ -575,8 +589,6 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 )
             else:
                 _LOGGER.debug("Using existing login")
-                if self.config.get("reauth") and self.config.get(CONF_EMAIL):
-                    self.login.email = self.config[CONF_EMAIL]
             if (
                 not self.config.get("reauth")
                 and user_input
@@ -703,9 +715,8 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         )
         self.automatic_steps = 0
         if self.login is None and self._reuse_loaded_login:
-            account = get_account_or_none(self.hass, self.config.get(CONF_EMAIL))
-            if account is not None:
-                self.login = account.get("login_obj")
+            self.login = self._reuse_login_for(self.config.get(CONF_EMAIL))
+            if self.login is not None:
                 self._loaded_login = self.login
         seconds_since_login: int = (
             int(

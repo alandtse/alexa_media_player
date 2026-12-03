@@ -73,6 +73,7 @@ def install_account(
         entry.runtime_data = runtime_data
         hass._runtime_test_entries = entries
         hass.config_entries.async_entries.return_value = entries
+        hass.config_entries.async_get_entry.return_value = entry
 
     # Services resolve the owning entry from the runtime record.
     runtime_data.setdefault("config_entry", entry)

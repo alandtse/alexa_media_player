@@ -160,11 +160,18 @@ class AlexaRuntimeData:
 
     @property
     def email(self) -> str:
-        """Return the account email, even before the login object exists."""
+        """Return the stored account email.
+
+        The config entry is authoritative: a reauth can temporarily change the
+        shared login email before it succeeds, and lookups must keep using the
+        stored email until the entry itself is updated.
+        """
+        if self.config_entry is not None:
+            email = self.config_entry.data.get(CONF_EMAIL)
+            if email:
+                return email
         if self.login_obj is not None:
             return self.login_obj.email or ""
-        if self.config_entry is not None:
-            return self.config_entry.data.get(CONF_EMAIL, "")
         return ""
 
     @property

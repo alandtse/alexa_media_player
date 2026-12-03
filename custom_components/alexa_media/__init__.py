@@ -56,10 +56,13 @@ import voluptuous as vol
 
 from .account_auth import publish_authentication
 from .alexa_entity import (
+    _RETAINED_SAMPLE_TTL,
     AlexaEntityData,
+    SampleKey,
+    SampleObservation,
     get_entity_data,
-    merge_entity_samples,
     parse_alexa_entities,
+    retain_entity_samples,
     sensor_polling_endpoints,
 )
 from .config_flow import in_progress_instances
@@ -1380,6 +1383,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     bootstrap_pending = True
     # The coordinator clears its published data when authentication is unavailable.
     last_good_entity_state: AlexaEntityData = {}
+    # When each retained capability was last reported, so a device that stops
+    # answering expires instead of being republished indefinitely.
+    last_entity_state_seen: dict[tuple[str, SampleKey], SampleObservation] = {}
+    entity_poll_sequence = 0
 
     async def poll_entity_data(login, entity_ids):
         """Fetch current samples with this login's discovery snapshot."""
@@ -1411,7 +1418,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         media_player since this object is one per account.
         Each AlexaAPI call generally results in two webpage requests.
         """
-        nonlocal bootstrap_pending, discovery_login, last_good_entity_state, polling_endpoints
+        nonlocal bootstrap_pending, discovery_login, entity_poll_sequence
+        nonlocal last_good_entity_state, last_entity_state_seen, polling_endpoints
+        # Stamp the refresh when it starts, not when it merges: a slow response
+        # can arrive after a later refresh already published newer samples.
+        entity_poll_sequence += 1
+        entity_poll_started = time.monotonic()
         email = config.get(CONF_EMAIL)
         accounts = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {})
         account = accounts.get(email)
@@ -2048,8 +2060,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             # The first successful discovery can seed entities before registration.
             monitored.update(bootstrap_ids - registered)
             bootstrap_pending = False
-        last_good_entity_state = merge_entity_samples(
-            monitored, last_good_entity_state, entity_state
+        last_good_entity_state, last_entity_state_seen = retain_entity_samples(
+            monitored,
+            last_good_entity_state,
+            last_entity_state_seen,
+            entity_state,
+            poll_sequence=entity_poll_sequence,
+            now=entity_poll_started,
+            ttl=_RETAINED_SAMPLE_TTL,
         )
         return last_good_entity_state
 

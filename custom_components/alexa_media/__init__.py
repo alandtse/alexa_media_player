@@ -1452,6 +1452,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         preferences = {}
         dnd = {}
         notification_states = []
+        ascending_alarm_states = None
         entity_state = {}
 
         # Try to get cached data for faster boot
@@ -1502,6 +1503,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     [],
                     "get_notification_states",
                 ),
+                _timed(
+                    AlexaAPI.get_ascending_alarm_states(login_obj),
+                    None,
+                    "get_ascending_alarm_states",
+                ),
             ]
         else:
             tasks = [
@@ -1517,6 +1523,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     AlexaAPI.get_notification_states(login_obj),
                     [],
                     "get_notification_states",
+                ),
+                _timed(
+                    AlexaAPI.get_ascending_alarm_states(login_obj),
+                    None,
+                    "get_ascending_alarm_states",
                 ),
             ]
         if new_devices:
@@ -1547,6 +1558,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             preferences,
                             dnd,
                             notification_states,
+                            ascending_alarm_states,
                             *optional_task_results,
                         ) = await asyncio.gather(*tasks)
                     else:
@@ -1556,6 +1568,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             preferences,
                             dnd,
                             notification_states,
+                            ascending_alarm_states,
                             *optional_task_results,
                         ) = await asyncio.gather(*tasks)
 
@@ -1847,8 +1860,26 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         _LOGGER.debug("%s: DND %s", dev_name, device["dnd"])
                         hass.data[DATA_ALEXAMEDIA]["accounts"][email]["devices"][
                             "switch"
-                        ].setdefault(serial, {"dnd": True})
+                        ].setdefault(serial, {})["dnd"] = True
                         break
+
+            # A failed read keeps the last state
+            if ascending_alarm_states is None:
+                last = hass.data[DATA_ALEXAMEDIA]["accounts"][email]["devices"][
+                    "media_player"
+                ].get(serial, {})
+                if "ascending_alarm" in last:
+                    device["ascending_alarm"] = last["ascending_alarm"]
+            else:
+                device.pop("ascending_alarm", None)
+                if "ASCENDING_ALARM_VOLUME" in device.get("capabilities", []):
+                    for dev in ascending_alarm_states:
+                        if (
+                            dev.get("deviceSerialNumber") == serial
+                            and "ascendingAlarmEnabled" in dev
+                        ):
+                            device["ascending_alarm"] = dev["ascendingAlarmEnabled"]
+                            break
 
             # Cached devices keep the last volume, so drop it if this refresh has none
             device.pop("notification_volume", None)

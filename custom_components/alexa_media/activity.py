@@ -42,7 +42,12 @@ def network_allowed(login) -> bool:
 @asynccontextmanager
 async def history_request(hass, account, login) -> AsyncIterator[bool]:
     """Serialize history reads and set the cooldown before releasing the lock."""
-    async with account.setdefault("last_called_api_lock", asyncio.Lock()):
+    lock = account.setdefault("last_called_api_lock", asyncio.Lock())
+    if lock.locked():
+        _LOGGER.debug(
+            "%s: Waiting for Alexa history request lock", hide_email(login.email)
+        )
+    async with lock:
         allowed = (
             not account.get("last_called_unloading")
             and account.get("login_obj", login) is login
@@ -185,8 +190,12 @@ class ActivityWorker:
                     outcome = await self.probe(
                         max(0, earliest - LAST_CALLED_LOOKBACK_MS)
                     )
-                except Exception:
-                    _LOGGER.exception("%s: Unexpected activity probe error", self.email)
+                except Exception as error:
+                    _LOGGER.debug(
+                        "%s: Unexpected activity probe error (%s)",
+                        self.email,
+                        type(error).__name__,
+                    )
                     outcome = "exception"
                 _LOGGER.debug(
                     "%s: Activity retired %d hints (%s), preserved %d pending",

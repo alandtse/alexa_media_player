@@ -1,15 +1,20 @@
 """Account-scoped GraphQL control for smart-home entities."""
 
+from collections.abc import Callable
+
 from alexapy import AlexaAPI
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import DATA_ALEXAMEDIA
 
 
-async def async_control_gql(entity, power_on, **kwargs):
+async def async_control_gql(
+    entity, power_on, *, on_accepted: Callable[[], None] | None = None, **kwargs
+):
     """Send a GraphQL command and reconcile it through coordinator state.
 
     Return False when GraphQL control is unavailable for this entity.
+    Call on_accepted before requesting a confirmation refresh.
     """
     setter = getattr(AlexaAPI, "set_light_state_gql", None)
     if not callable(setter):
@@ -44,6 +49,8 @@ async def async_control_gql(entity, power_on, **kwargs):
             endpoints=endpoints,
             **kwargs,
         )
+        if accepted is True and on_accepted is not None:
+            on_accepted()
     finally:
         debouncer = account.get("confirm_refresh_debouncer")
         if debouncer:

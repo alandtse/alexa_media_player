@@ -268,18 +268,23 @@ class AlexaLight(CoordinatorEntity, LightEntity):
                 color = (adjusted_hs[0], adjusted_hs[1] / 100, level / 100)
             # The confirmation refresh can collect a newer sample during the write.
             requested_at = datetime.datetime.now(datetime.timezone.utc)
+
+            def record_accepted_brightness() -> None:
+                self._requested_ha_brightness = brightness
+                self._requested_brightness_at = requested_at
+
             if await async_control_gql(
                 self,
                 power_on,
+                on_accepted=(
+                    record_accepted_brightness if brightness is not None else None
+                ),
                 brightness=round(percent) if percent is not None else None,
                 color=color,
                 color_temperature=(
                     round(adjusted_kelvin) if adjusted_kelvin is not None else None
                 ),
             ):
-                if brightness is not None:
-                    self._requested_ha_brightness = brightness
-                    self._requested_brightness_at = requested_at
                 return
 
         response = await AlexaAPI.set_light_state(

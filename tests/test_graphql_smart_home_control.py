@@ -225,6 +225,7 @@ async def test_published_graphql_control_and_state_feedback(
     ("route", "expected"),
     [
         ("graphql", 204),
+        ("graphql_refresh_raised", 204),
         ("graphql_rejected", 51),
         ("graphql_raised", 51),
         ("legacy", 204),
@@ -278,13 +279,22 @@ async def test_light_color_only_preserves_accepted_brightness(
     monkeypatch.setattr(entity, "schedule_update_ha_state", MagicMock())
 
     assert entity.brightness == 51
-    if route in {"graphql_rejected", "graphql_raised"}:
+    if route == "graphql_refresh_raised":
+        coordinator.async_request_refresh.side_effect = RuntimeError(
+            "Confirmation refresh failed"
+        )
+        with pytest.raises(RuntimeError, match="Confirmation refresh failed"):
+            await entity.async_turn_on(brightness=204)
+        coordinator.async_request_refresh.assert_awaited_once()
+        coordinator.async_request_refresh.side_effect = None
+    elif route in {"graphql_rejected", "graphql_raised"}:
         with pytest.raises(HomeAssistantError, match="confirm every|request failed"):
             await entity.async_turn_on(brightness=204)
     else:
         await entity.async_turn_on(brightness=204)
     assert entity.brightness == expected
     assert entity._requested_ha_brightness == (204 if expected == 204 else None)
+    assert (entity._requested_brightness_at is not None) == (expected == 204)
 
     if use_legacy:
         setter.assert_not_awaited()
@@ -299,6 +309,7 @@ async def test_light_color_only_preserves_accepted_brightness(
     setter.return_value = True
     setter.side_effect = None
     for hs_color in ((0, 100), (240, 100)):
+        assert coordinator.data["bulb"][0]["value"] == 20
         await entity.async_turn_on(hs_color=hs_color)
         assert setter.await_args.kwargs["brightness"] is None
         assert setter.await_args.kwargs["color"][2] == expected / 255

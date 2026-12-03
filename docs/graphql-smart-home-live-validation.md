@@ -47,10 +47,15 @@ Record pass, fail or unsupported for each row. Record marketplace, device model,
 
 For zero brightness, distinguish an HA service call that becomes a power-off command from an actual GraphQL brightness payload of zero. The latter is covered by the AlexaPy mock even if the HA frontend converts zero to off.
 
-For consecutive commands, start at 20% brightness, set brightness to 80%, then
-send two colour-only commands before the next state refresh. Confirm the bulb
-stays at 80%. The regression test holds the coordinator sample at 20% and checks
-both GraphQL colour payloads.
+For a rapid-command smoke test, start at 20% brightness, set brightness to 80%,
+then send two colour-only commands in quick succession. Confirm the bulb stays
+at 80%. The coordinator cooldown governs refresh scheduling. A completed refresh
+can still retain the previous brightness sample. Count the live result as
+evidence of stale-sample handling only if the coordinator demonstrably still
+holds the 20% sample when each colour command is sent. The
+[automated regression tests](../tests/test_graphql_smart_home_control.py)
+deterministically hold the sample at 20% and check that both GraphQL colour
+payloads carry 80%, including when the confirmation refresh raises.
 
 ## Abbotsford HAOS smoke test
 

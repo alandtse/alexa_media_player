@@ -77,12 +77,33 @@ def test_manifest_is_a_version_location():
     assert (str(MANIFEST), "version") in configured_locations()
 
 
+def matches_release_branch(pattern: str) -> bool:
+    """Mirror PSR's branch match, including its plain-wildcard special case."""
+    return bool(re.match(".*" if pattern == "*" else pattern, "master"))
+
+
 def test_release_branch_is_declared():
     """Releases only happen on a branch matched by a release group."""
     config = semantic_release_config()
     matches = [group.get("match", "") for group in config.get("branches", {}).values()]
 
-    assert any(re.match(pattern, "master") for pattern in matches)
+    assert any(matches_release_branch(pattern) for pattern in matches)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        ("(main|master)", True),
+        ("master", True),
+        ("^m.*$", True),
+        ("*", True),
+        ("master-old", False),
+        ("main", False),
+    ],
+)
+def test_matches_release_branch(pattern, expected):
+    """Guard the test's own mirror of PSR's matcher."""
+    assert matches_release_branch(pattern) is expected
 
 
 def test_no_dead_keys_remain():

@@ -72,7 +72,14 @@ from .const import (
     SERVICE_SKIP_NEXT_ALARM,
     SERVICE_UPDATE_LAST_CALLED,
 )
-from .helpers import _catch_login_errors, report_relogin_required, safe_get
+from .helpers import (
+    _catch_login_errors,
+    get_account_or_none,
+    iter_account_runtime_data,
+    iter_accounts,
+    report_relogin_required,
+    safe_get,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -514,7 +521,7 @@ class AlexaMediaServices:
 
     def _get_accounts(self, *, require_loaded: bool = True) -> dict[str, Any]:
         """Return usable accounts, allowing recovery during setup when requested."""
-        accounts = self.hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts") or {}
+        accounts = dict(iter_accounts(self.hass))
         # Recovery needs a live relogin handler and an entry that can still
         # recover: a login object alone can be a setup or unload window where
         # the event would be lost.
@@ -644,10 +651,7 @@ class AlexaMediaServices:
                     )
                 finally:
                     # Clean up task reference when done
-                    accounts = self.hass.data.get(DATA_ALEXAMEDIA, {}).get(
-                        "accounts", {}
-                    )
-                    account = accounts.get(email)
+                    account = get_account_or_none(self.hass, email)
                     if (
                         account is not None
                         and account.get("service_update_last_called_task")
@@ -775,7 +779,7 @@ class AlexaMediaServices:
 
     async def _async_refresh_kids(self, login_obj) -> None:
         """Refresh the shared Amazon Kids state of the account."""
-        for account_dict in self.hass.data[DATA_ALEXAMEDIA]["accounts"].values():
+        for account_dict in iter_account_runtime_data(self.hass):
             if account_dict.get("login_obj") is not login_obj:
                 continue
             kids_state = account_dict.get("amazon_kids")
@@ -875,9 +879,10 @@ class AlexaMediaServices:
         login_obj, serial, device_type = self._resolve_device(entity_id)
         if not login_obj:
             raise ServiceValidationError(f"{entity_id} is not an Alexa Media device")
+        account = get_account_or_none(self.hass, login_obj.email)
         time_zone_id = safe_get(
-            self.hass.data[DATA_ALEXAMEDIA]["accounts"],
-            [login_obj.email, "devices", "media_player", serial, "timeZoneId"],
+            account,
+            ["devices", "media_player", serial, "timeZoneId"],
         )
         time_zone = dt_util.get_time_zone(time_zone_id) if time_zone_id else None
         return login_obj, serial, device_type, time_zone
@@ -885,11 +890,8 @@ class AlexaMediaServices:
     def _resolve_alarm(self, entity_id, alarm_id):
         """Resolve a media_player entity_id and alarm id to (login_obj, serial, alarm, time_zone)."""
         login_obj, serial, _, time_zone = self._resolve_alarm_device(entity_id)
-        alarms = safe_get(
-            self.hass.data[DATA_ALEXAMEDIA]["accounts"],
-            [login_obj.email, "notifications", serial, "Alarm"],
-            {},
-        )
+        account = get_account_or_none(self.hass, login_obj.email)
+        alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
         for index, alarm in alarms.items():
             if alarm_id in (index, alarm.get("id")):
                 return login_obj, serial, alarm, time_zone
@@ -934,11 +936,8 @@ class AlexaMediaServices:
         import uuid
 
         result = {}
-        notifications = (
-            self.hass.data[DATA_ALEXAMEDIA]["accounts"]
-            .get(login_obj.email, {})
-            .get("notifications", {})
-        )
+        account = get_account_or_none(self.hass, login_obj.email)
+        notifications = account.get("notifications", {}) if account else {}
         for device_notifications in notifications.values():
             if not isinstance(device_notifications, dict):
                 continue
@@ -1029,14 +1028,8 @@ class AlexaMediaServices:
         entity_id = call.data[ATTR_ENTITY_ID]
         await self._check_entity_permissions(call, (entity_id,), POLICY_READ)
         login_obj, serial, _, _ = self._resolve_alarm_device(entity_id)
-        alarms = (
-            safe_get(
-                self.hass.data[DATA_ALEXAMEDIA]["accounts"],
-                [login_obj.email, "notifications", serial, "Alarm"],
-                {},
-            )
-            or {}
-        )
+        account = get_account_or_none(self.hass, login_obj.email)
+        alarms = safe_get(account, ["notifications", serial, "Alarm"], {}) or {}
         result = []
         for alarm in alarms.values():
             result.append(

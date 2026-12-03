@@ -246,11 +246,7 @@ def _summarize_coordinator(coordinator: DataUpdateCoordinator) -> dict:
 # AMP-specific (non-coordinator) runtime summaries
 # --------------------
 def _summarize_amp_entry_runtime(entry_runtime: Any) -> dict:
-    """
-    Best-effort summary of hass.data[DOMAIN][entry_id] runtime.
-
-    AMP may not store anything here; keep robust.
-    """
+    """Best-effort summary of the config entry's ``runtime_data``."""
     out: dict[str, Any] = {"present": entry_runtime is not None}
 
     if isinstance(entry_runtime, Mapping):
@@ -361,20 +357,16 @@ async def async_get_config_entry_diagnostics(
     domain_data = hass.data.get(DOMAIN)
     safe_title = _get_safe_config_entry_title(config_entry)
 
-    # AMP currently doesn't store runtime under entry_id.
-    # This adds future-proofing for if and when it does.
-    entry_runtime = None
-    if isinstance(domain_data, Mapping):
-        entry_runtime = domain_data.get(config_entry.entry_id)
+    entry_runtime = getattr(config_entry, "runtime_data", None)
 
     # Coordinator discovery:
-    # 1) Try under entry_runtime (best practice)
+    # 1) Try the entry's runtime data (best practice)
     # 2) If none found and domain_data is a mapping, try domain_data as a whole
     coordinators: list[DataUpdateCoordinator] = []
     searched: list[str] = []
 
     if entry_runtime is not None:
-        searched.append("hass.data[DOMAIN][entry_id]")
+        searched.append("entry.runtime_data")
         coordinators = _find_coordinators(entry_runtime)
 
     if not coordinators and isinstance(domain_data, Mapping):

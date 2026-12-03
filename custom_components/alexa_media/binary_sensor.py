@@ -31,7 +31,13 @@ from .alexa_entity import parse_detection_state_from_coordinator
 from .amazon_kids import KIDS_CAPABLE_FAMILIES, async_get_state
 from .connectivity import connectivity_state
 from .const import CONF_EXTENDED_ENTITY_DISCOVERY
-from .helpers import add_devices, config_entry_config, safe_get
+from .helpers import (
+    add_devices,
+    config_entry_config,
+    get_account,
+    get_account_or_none,
+    safe_get,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,7 +67,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account = safe_get(discovery_info, ["config", CONF_EMAIL])
     if account is None:
         raise ConfigEntryNotReady
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account(hass, account)
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
     coordinator = account_dict["coordinator"]
@@ -149,7 +155,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
     account = entry.data[CONF_EMAIL]
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account(hass, account)
     account_dict.pop("connectivity_discovery_unsub", lambda: None)()
     _LOGGER.debug("Attempting to unload binary sensors")
     for binary_sensor in tuple(account_dict["entities"]["binary_sensor"]):

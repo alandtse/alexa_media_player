@@ -7,6 +7,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context
 from homeassistant.exceptions import ServiceValidationError
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media import async_setup, async_unload_entry
 from custom_components.alexa_media.config_flow import OptionsFlowHandler
@@ -312,13 +313,12 @@ async def test_services_survive_unloading_last_account():
     hass = MagicMock()
     services = AlexaMediaServices(hass, functions={"update_last_called": AsyncMock()})
     other_email = "other@example.com"
+    install_account(hass, EMAIL, {"login_obj": MagicMock()})
+    install_account(hass, other_email, {"login_obj": MagicMock()})
+    first, second = hass._runtime_test_entries
     hass.data = {
         DATA_ALEXAMEDIA: {
             "services": services,
-            "accounts": {
-                EMAIL: {"login_obj": MagicMock()},
-                other_email: {"login_obj": MagicMock()},
-            },
             "metrics": MagicMock(),
             "notify_service": MagicMock(),
         }
@@ -332,11 +332,11 @@ async def test_services_survive_unloading_last_account():
             "custom_components.alexa_media.close_connections", new_callable=AsyncMock
         ),
     ):
-        assert await async_unload_entry(hass, MagicMock(data={"email": EMAIL}))
-        assert other_email in hass.data[DATA_ALEXAMEDIA]["accounts"]
-        assert await async_unload_entry(hass, MagicMock(data={"email": other_email}))
+        assert await async_unload_entry(hass, first)
+        first.state = ConfigEntryState.NOT_LOADED
+        assert second.runtime_data is not None
+        assert await async_unload_entry(hass, second)
     assert hass.data[DATA_ALEXAMEDIA]["services"] is services
-    assert "accounts" not in hass.data[DATA_ALEXAMEDIA]
     assert "metrics" not in hass.data[DATA_ALEXAMEDIA]
     assert "notify_service" not in hass.data[DATA_ALEXAMEDIA]
     assert hass.services.async_register.call_count == registrations

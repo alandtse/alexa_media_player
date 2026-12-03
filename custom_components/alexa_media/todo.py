@@ -42,7 +42,12 @@ from homeassistant.helpers.update_coordinator import (
 
 from . import account_device_identifier
 from .const import DATA_ALEXAMEDIA, DOMAIN
-from .helpers import is_http2_enabled, report_relogin_required
+from .helpers import (
+    get_account,
+    get_account_or_none,
+    is_http2_enabled,
+    report_relogin_required,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -148,9 +153,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
     @property
     def login(self):
         """Return the current login of the account, which a relogin replaces."""
-        account = (
-            self.hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {}).get(self.email)
-        )
+        account = get_account_or_none(self.hass, self.email)
         login = account.get("login_obj") if isinstance(account, dict) else None
         if login is None:
             raise HomeAssistantError("The Alexa account is not loaded")
@@ -375,7 +378,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities) -> bool:
     does not delay the setup of the account. The entities appear once the
     lists are read. Home Assistant cancels the task when the entry unloads.
     """
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][config_entry.data[CONF_EMAIL]]
+    account = get_account(hass, config_entry.data[CONF_EMAIL])
     coordinator = AlexaListsCoordinator(hass, config_entry)
     account[ACCOUNT_KEY] = coordinator
 

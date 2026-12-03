@@ -11,7 +11,7 @@ import logging
 
 from alexapy import AlexaAPI, hide_email
 
-from .const import DATA_ALEXAMEDIA
+from .helpers import get_account
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -29,7 +29,7 @@ class AlexaMedia:
     def check_login_changes(self):
         """Update Login object if it has changed."""
         try:
-            login = self.hass.data[DATA_ALEXAMEDIA]["accounts"][self.email]["login_obj"]
+            login = get_account(self.hass, self.email)["login_obj"]
         except (AttributeError, KeyError):
             return
         if self.alexa_api.update_login(login):

@@ -647,7 +647,7 @@ async def test_entry_unload_unloads_the_lists_only_when_loaded(forwarded):
     hass.data = {
         DATA_ALEXAMEDIA: {"services": MagicMock(), "accounts": {EMAIL: account}}
     }
-    config_entry = MagicMock(data={"email": EMAIL})
+    config_entry = MagicMock(data={"email": EMAIL}, runtime_data=None)
     with (
         patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
         patch("custom_components.alexa_media.DEPENDENT_ALEXA_COMPONENTS", []),
@@ -680,7 +680,7 @@ async def test_a_failed_list_unload_keeps_the_account(unload):
     hass.data = {
         DATA_ALEXAMEDIA: {"services": MagicMock(), "accounts": {EMAIL: account}}
     }
-    config_entry = MagicMock(data={"email": EMAIL})
+    config_entry = MagicMock(data={"email": EMAIL}, runtime_data=None)
     with patch(
         "custom_components.alexa_media.close_connections", new_callable=AsyncMock
     ) as close_connections:

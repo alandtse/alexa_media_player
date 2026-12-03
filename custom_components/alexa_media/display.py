@@ -24,7 +24,7 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 
 from .const import DATA_ALEXAMEDIA, DOMAIN
-from .helpers import report_relogin_required
+from .helpers import get_account_or_none, report_relogin_required
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -78,8 +78,7 @@ def display_registration_is_current(
     ``DisplayState`` and the registration loop skips stopped states; this check
     covers a result that arrives after the account record is gone.
     """
-    accounts = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {})
-    return accounts.get(account) is account_dict
+    return get_account_or_none(hass, account) is account_dict
 
 
 def _normalize_setting_value(setting: str, value: Any) -> Any | None:
@@ -166,33 +165,24 @@ async def _await_with_throttle_watch(login: AlexaLogin, awaitable) -> tuple[Any,
     return result, throttled
 
 
-def _display_relogin_reported(hass: HomeAssistant) -> set:
-    """Return the accounts already reported for display reauthentication."""
-    data = getattr(hass, "data", None)
-    if not isinstance(data, dict):
-        return set()
-    return data.setdefault(DATA_ALEXAMEDIA, {}).setdefault(
-        "display_relogin_reported", set()
-    )
-
-
 def _report_display_relogin(hass: HomeAssistant, login: AlexaLogin) -> None:
     """Report a display authentication failure once per account episode."""
     email = getattr(login, "email", None)
     if not email:
         return
-    reported = _display_relogin_reported(hass)
-    if email in reported:
+    account = get_account_or_none(hass, email)
+    if account is None or account.get("display_relogin_reported"):
         return
     if report_relogin_required(hass, login, email, require_status=False):
-        reported.add(email)
+        account["display_relogin_reported"] = True
 
 
 def _clear_display_relogin(hass: HomeAssistant, login: AlexaLogin) -> None:
     """Allow a future failure to report once authentication recovers."""
     email = getattr(login, "email", None)
-    if email:
-        _display_relogin_reported(hass).discard(email)
+    account = get_account_or_none(hass, email) if email else None
+    if account is not None:
+        account["display_relogin_reported"] = False
 
 
 def _auth_recovered(login: AlexaLogin) -> bool:
@@ -534,28 +524,9 @@ class DisplayState:
         return False
 
 
-def _display_entry_state(
-    hass: HomeAssistant, account_dict: dict[str, Any]
-) -> dict | None:
-    """Return entry-scoped display recovery state that survives reloads."""
-    entry = account_dict.get("config_entry")
-    entry_id = getattr(entry, "entry_id", None)
-    if entry_id is None:
-        return None
-    data = getattr(hass, "data", None)
-    if not isinstance(data, dict):
-        return None
-    states = data.setdefault(DATA_ALEXAMEDIA, {}).setdefault("display_entry_states", {})
-    return states.setdefault(entry_id, {})
-
-
 def _display_pending(hass: HomeAssistant, account_dict: dict[str, Any]) -> set:
     """Return the serials whose display probe still needs recovery."""
-    state = _display_entry_state(hass, account_dict)
-    if state is not None:
-        pending = state.setdefault("pending", set())
-    else:
-        pending = account_dict.setdefault("display_probe_pending", set())
+    pending = account_dict.setdefault("display_probe_pending", set())
     # Drop serials for devices that no longer exist so a stale entry cannot
     # keep the reload budget consumed forever. Only prune against a real
     # inventory; partial test or setup dicts have no device map.
@@ -579,12 +550,15 @@ def _display_pending(hass: HomeAssistant, account_dict: dict[str, Any]) -> set:
     return pending
 
 
+# Home Assistant deletes ``ConfigEntry.runtime_data`` on every successful
+# unload, so the automatic display-reload budget has to survive a reload on its
+# own. It is keyed by entry id and cleared when the entry is removed.
+_DISPLAY_RELOAD_BUDGET: dict[str, int] = {}
+
+
 def _display_reload_budget(hass: HomeAssistant, account_dict: dict[str, Any]) -> dict:
-    """Return the automatic display reload budget for this Home Assistant run."""
-    data = getattr(hass, "data", None)
-    if not isinstance(data, dict):
-        return account_dict.setdefault("_display_reload_budget", {})
-    return data.setdefault(DATA_ALEXAMEDIA, {}).setdefault("display_reload_budget", {})
+    """Return the automatic display reload budget shared across reloads."""
+    return _DISPLAY_RELOAD_BUDGET
 
 
 def _cancel_display_reload(account_dict: dict[str, Any]) -> None:

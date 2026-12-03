@@ -44,7 +44,13 @@ from .alexa_entity import (
     parse_power_from_coordinator,
 )
 from .const import CONF_EXTENDED_ENTITY_DISCOVERY
-from .helpers import add_devices, config_entry_config, safe_get
+from .helpers import (
+    add_devices,
+    config_entry_config,
+    get_account,
+    get_account_or_none,
+    safe_get,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,7 +67,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account = safe_get(discovery_info, ["config", CONF_EMAIL])
     if account is None:
         raise ConfigEntryNotReady
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account(hass, account)
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
     coordinator = account_dict["coordinator"]
@@ -105,7 +111,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
     account = entry.data[CONF_EMAIL]
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account(hass, account)
     _LOGGER.debug("Attempting to unload lights")
     for light in account_dict["entities"]["light"]:
         await light.async_remove()
@@ -289,7 +295,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         self.schedule_update_ha_state()
 
         # Confirm quickly, but debounce to avoid spamming during slider drags.
-        account = self.hass.data[DATA_ALEXAMEDIA]["accounts"].get(self._login.email)
+        account = get_account_or_none(self.hass, self._login.email)
         if account:
             debouncer = account.get("confirm_refresh_debouncer")
             if debouncer:

@@ -27,7 +27,14 @@ from .display import (
     can_probe_display,
     display_registration_is_current,
 )
-from .helpers import _catch_login_errors, add_devices, config_entry_config, safe_get
+from .helpers import (
+    _catch_login_errors,
+    add_devices,
+    config_entry_config,
+    get_account,
+    get_account_or_none,
+    safe_get,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,7 +48,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account = safe_get(discovery_info, ["config", CONF_EMAIL])
     if account is None:
         raise ConfigEntryNotReady
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account(hass, account)
     numbers = account_dict["entities"]["number"]
     staged: dict[str, NumberEntity] = {}
     _LOGGER.debug("%s: Loading numbers", hide_email(account))
@@ -171,7 +178,7 @@ async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
     account = entry.data[CONF_EMAIL]
     _LOGGER.debug("Attempting to unload numbers")
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account(hass, account)
     for number in account_dict["entities"]["number"].values():
         await number.async_remove()
     return True
@@ -198,9 +205,9 @@ class AlexaNotificationVolume(NumberEntity, AlexaMedia):
 
     @property
     def _device(self) -> dict:
-        return self.hass.data[DATA_ALEXAMEDIA]["accounts"][self.email]["devices"][
-            "media_player"
-        ].get(self._client.device_serial_number, {})
+        return get_account(self.hass, self.email)["devices"]["media_player"].get(
+            self._client.device_serial_number, {}
+        )
 
     @property
     def available(self):

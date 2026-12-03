@@ -59,6 +59,8 @@ from .helpers import (
     add_devices,
     alarm_just_dismissed,
     config_entry_config,
+    get_account,
+    get_account_or_none,
     is_http2_enabled,
     safe_get,
 )
@@ -90,10 +92,10 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
     debug = bool(config.get(CONF_DEBUG, False))
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account(hass, account)
     _LOGGER.debug("%s: Loading sensors", hide_email(account))
     if "sensor" not in account_dict["entities"]:
-        hass.data[DATA_ALEXAMEDIA]["accounts"][account]["entities"]["sensor"] = {}
+        get_account(hass, account)["entities"]["sensor"] = {}
     for key, device in account_dict["devices"]["media_player"].items():
         if key not in account_dict["entities"]["media_player"]:
             _LOGGER.debug(
@@ -182,7 +184,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
     )
     if not result:
         return False
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][config_entry.data[CONF_EMAIL]]
+    account = get_account(hass, config_entry.data[CONF_EMAIL])
     account["sensor_add_devices"] = async_add_devices
     if not account.get("account_sensor_forwarded"):
         async_add_devices([AlexaAccountAuthenticationSensor(account, config_entry)])
@@ -193,7 +195,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
     account = entry.data[CONF_EMAIL]
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account(hass, account)
     _LOGGER.debug("Attempting to unload sensors")
 
     for key, sensors in list(account_dict["entities"]["sensor"].items()):
@@ -1192,7 +1194,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 return
         except AttributeError:
             pass
-        account_dict = self.hass.data[DATA_ALEXAMEDIA]["accounts"][self._account]
+        account_dict = get_account(self.hass, self._account)
         notifications = account_dict.get("notifications")
         if notifications is None:
             _LOGGER.debug(

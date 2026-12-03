@@ -297,6 +297,7 @@ class TestReauthReload:
             "login_obj": MagicMock(),
             "config_entry": mock_entry,
         }
+        mock_entry.runtime_data = account_data
 
         flow.hass.data = {
             DATA_ALEXAMEDIA: {
@@ -321,13 +322,10 @@ class TestReauthReload:
         ):
             await flow._test_login()
 
-        accounts = flow.hass.data[DATA_ALEXAMEDIA]["accounts"]
+        runtime_data = mock_entry.runtime_data
 
-        assert old_email not in accounts
-        assert new_email in accounts
-
-        assert accounts[new_email]["config_entry"] is mock_entry
-        assert accounts[new_email]["login_obj"] is flow.login
+        assert runtime_data["config_entry"] is mock_entry
+        assert runtime_data["login_obj"] is flow.login
 
         flow.hass.config_entries.async_reload.assert_called_once_with(
             mock_entry.entry_id

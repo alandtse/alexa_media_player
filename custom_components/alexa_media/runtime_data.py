@@ -1,7 +1,8 @@
-"""Runtime data for Alexa Media Player integration.
+"""Runtime data for the Alexa Media Player integration.
 
-This module implements the Platinum architecture using entry.runtime_data
-instead of the legacy hass.data[DOMAIN] pattern.
+The integration keeps every per-entry value in :class:`AlexaRuntimeData`, which
+Home Assistant exposes as ``ConfigEntry.runtime_data``. Nothing in this module
+reads or writes ``hass.data``.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Callable
 
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import CONF_EMAIL, CONF_URL
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import (
@@ -27,23 +29,28 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+_MISSING = object()
+
 
 @dataclass
 class AlexaRuntimeData:
-    """Runtime data for Alexa Media Player.
+    """Runtime state owned by one config entry.
 
-    This replaces the legacy dict-based storage in hass.data[DATA_ALEXAMEDIA]["accounts"][email].
-    All fields are type-safe and properly initialized.
+    The typed fields cover the values shared by several platforms. Values that
+    only one platform uses are still accepted through the mapping helpers
+    (``data["key"]``, ``data.get``, ``data.setdefault`` and friends) so a
+    platform can keep its own bookkeeping without a shared dictionary.
     """
 
     # Core components (optional to support partial initialisation)
     login_obj: AlexaLogin | None = None
     config_entry: ConfigEntry | None = None
     coordinator: AlexaMediaCoordinator | None = None
+    setup_alexa: Callable | None = None
 
     # HTTP2 Push connection
     http2: HTTP2EchoClient | None = None
-    http2_error: int = 0
+    http2error: int = 0
     http2_lastattempt: float = 0.0
     http2_commands: dict[str, float] = field(default_factory=dict)
     http2_activity: dict[str, Any] = field(
@@ -55,6 +62,7 @@ class AlexaRuntimeData:
         default_factory=lambda: {
             "media_player": {},
             "switch": {},
+            "number": {},
             "guard": [],
             "light": [],
             "binary_sensor": [],
@@ -66,6 +74,9 @@ class AlexaRuntimeData:
         default_factory=lambda: {
             "media_player": {},
             "switch": {},
+            "number": {},
+            "amazon_kids_switch": [],
+            "select": [],
             "sensor": {},
             "light": [],
             "binary_sensor": [],
@@ -81,6 +92,8 @@ class AlexaRuntimeData:
     auth_info: dict[str, Any] | None = None
     should_get_network: bool = True
     second_account_index: int = 0
+    first_run: bool = True
+    display_states: dict[str, Any] = field(default_factory=dict)
 
     # Notifications
     notifications: dict[str, Any] = field(default_factory=dict)
@@ -102,6 +115,9 @@ class AlexaRuntimeData:
 
     # Listeners for cleanup
     listeners: list[Callable] = field(default_factory=list)
+
+    # Platform-owned bookkeeping that has no dedicated typed field yet.
+    extra: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def __post_init__(self):
         """Initialize computed fields after dataclass creation."""
@@ -145,14 +161,97 @@ class AlexaRuntimeData:
 
     @property
     def email(self) -> str:
-        """Return account email."""
-        return self.login_obj.email if self.login_obj else ""
+        """Return the account email, even before the login object exists."""
+        if self.login_obj is not None:
+            return self.login_obj.email or ""
+        if self.config_entry is not None:
+            return self.config_entry.data.get(CONF_EMAIL, "")
+        return ""
 
     @property
     def url(self) -> str:
-        """Return account URL."""
-        return self.login_obj.url if self.login_obj else ""
+        """Return the account URL, even before the login object exists."""
+        if self.login_obj is not None:
+            return self.login_obj.url or ""
+        if self.config_entry is not None:
+            return self.config_entry.data.get(CONF_URL, "")
+        return ""
 
+    # ------------------------------------------------------------------
+    # Legacy mapping access
+    # ------------------------------------------------------------------
+    def _known_field(self, key: str) -> Any:
+        """Return a typed field value or ``_MISSING``."""
+        if key in self.__dataclass_fields__ and key != "extra":
+            return getattr(self, key)
+        return _MISSING
+
+    def __getitem__(self, key: str) -> Any:
+        """Return a runtime value by its legacy dictionary key."""
+        value = self._known_field(key)
+        if value is not _MISSING:
+            return value
+        try:
+            return self.extra[key]
+        except KeyError:
+            raise KeyError(key) from None
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        """Store a runtime value under its legacy dictionary key."""
+        if key in self.__dataclass_fields__ and key != "extra":
+            setattr(self, key, value)
+            return
+        self.extra[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        """Delete a runtime value by its legacy dictionary key."""
+        if key in self.__dataclass_fields__ and key != "extra":
+            raise KeyError(key)
+        del self.extra[key]
+
+    def __contains__(self, key: object) -> bool:
+        """Return whether a legacy key is present."""
+        if not isinstance(key, str):
+            return False
+        if key in self.__dataclass_fields__ and key != "extra":
+            return True
+        return key in self.extra
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """Return a runtime value by key, or ``default`` when absent."""
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def pop(self, key: str, default: Any = _MISSING) -> Any:
+        """Remove and return a legacy key."""
+        if key in self.__dataclass_fields__ and key != "extra":
+            value = getattr(self, key)
+            setattr(self, key, None)
+            return value
+        if key in self.extra:
+            return self.extra.pop(key)
+        if default is _MISSING:
+            raise KeyError(key)
+        return default
+
+    def setdefault(self, key: str, default: Any = None) -> Any:
+        """Return a legacy key, creating it with ``default`` when absent."""
+        try:
+            return self[key]
+        except KeyError:
+            self[key] = default
+            return default
+
+    def update(self, values: dict[str, Any]) -> None:
+        """Apply several legacy keys at once."""
+        for key, value in values.items():
+            self[key] = value
+
+    # ------------------------------------------------------------------
+    # Entity helpers
+    # ------------------------------------------------------------------
     def get_device(self, device_type: str, serial: str) -> Any | None:
         """Get a device by type and serial."""
         devices = self.devices.get(device_type, {})

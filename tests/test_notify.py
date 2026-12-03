@@ -101,10 +101,7 @@ class TestNotifyDevicesProperty:
         """Test devices handles missing DATA_ALEXAMEDIA gracefully."""
         service = self._create_service({})
 
-        # Should raise KeyError for DATA_ALEXAMEDIA - this is expected behavior
-        # The fix only addresses the accounts key, not DATA_ALEXAMEDIA itself
-        with pytest.raises(KeyError):
-            _ = service.devices
+        assert service.devices == []
 
     def test_devices_returns_media_players(self):
         """Test devices returns media players when accounts exist."""

@@ -341,6 +341,29 @@ class TestNotificationSensorAvailability:
             mock_update.assert_not_called()
 
 
+def test_alarm_brief_lists_repeat_days() -> None:
+    """Each alarm in brief lists the days it repeats on."""
+    client = SimpleNamespace(unique_id="SERIAL123", assumed_state=False)
+    sensor = AlarmSensor(client, {}, "test@example.com")
+    sensor._all = [
+        # recurringPattern only names the first of several days.
+        (
+            "a",
+            {
+                "id": "a",
+                "recurringPattern": "XXXX-WXX-1",
+                "rRuleData": {"byWeekDays": ["MO", "WE"]},
+            },
+        ),
+        ("b", {"id": "b", "recurringPattern": "XXXX-WE"}),
+        ("c", {"id": "c", "recurringPattern": None}),
+    ]
+
+    brief = sensor.extra_state_attributes["brief"]["all"]
+
+    assert [entry["days"] for entry in brief] == [["mon", "wed"], ["sat", "sun"], []]
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [

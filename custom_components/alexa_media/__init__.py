@@ -18,7 +18,6 @@ import time
 from typing import Optional
 from urllib.parse import urlparse
 
-import aiohttp
 from alexapy import (
     AlexaAPI,
     AlexaLogin,
@@ -56,7 +55,13 @@ from homeassistant.util import dt, slugify
 import voluptuous as vol
 
 from .account_auth import publish_authentication
-from .alexa_entity import AlexaEntityData, get_entity_data, parse_alexa_entities
+from .alexa_entity import (
+    AlexaEntityData,
+    get_entity_data,
+    merge_entity_samples,
+    parse_alexa_entities,
+    sensor_polling_endpoints,
+)
 from .config_flow import in_progress_instances
 from .connectivity import connectivity_state
 from .const import (
@@ -192,6 +197,13 @@ def _queue_last_called_activity(
             prev_ts = int(item.get("activity_ts") or 0)
             if ts and (prev_ts == 0 or ts < prev_ts):
                 item["activity_ts"] = ts
+            # The newest push decides whether the hint is still worth waiting on,
+            # and the count shows that a push arrived after a snapshot was taken.
+            # A push without a timestamp leaves the hint with no known time.
+            item["latest_activity_ts"] = (
+                max(int(item.get("latest_activity_ts") or 0), ts) if ts else 0
+            )
+            item["pushes"] = int(item.get("pushes") or 1) + 1
             item["command"] = command
             return
 
@@ -200,9 +212,40 @@ def _queue_last_called_activity(
             "serial": device_serial,
             "customer_id": customer_id,
             "activity_ts": ts,
+            "latest_activity_ts": ts,
+            "pushes": 1,
             "command": command,
         }
     )
+
+
+def _remove_last_called_activity_entries_unless_renewed(
+    account: dict,
+    queue_snapshot: list[dict],
+    keys: set[tuple[str, str | None]],
+) -> set[tuple[str, str | None]]:
+    """Remove the given queue entries unless a push renewed them since the snapshot.
+
+    A push that arrives while the worker is awaiting the history updates the live
+    entry and sets the probe event. Removing that entry would leave the worker
+    with an empty queue and the new activity would never be probed.
+    """
+    if not keys:
+        return set()
+    snapshot_pushes = {
+        (item.get("serial"), item.get("customer_id")): item.get("pushes")
+        for item in queue_snapshot or []
+    }
+    removed: set[tuple[str, str | None]] = set()
+    kept: list[dict] = []
+    for item in account.get("last_called_activity_queue") or []:
+        key = (item.get("serial"), item.get("customer_id"))
+        if key in keys and item.get("pushes") == snapshot_pushes.get(key):
+            removed.add(key)
+            continue
+        kept.append(item)
+    account["last_called_activity_queue"] = kept
+    return removed
 
 
 def _snapshot_last_called_activity_queue(account: dict) -> list[dict]:
@@ -338,6 +381,45 @@ def _register_account_device(hass, config_entry) -> None:
         manufacturer="Amazon",
         model="Alexa Account",
     )
+
+
+def _state_entity_ids(entities: dict) -> tuple[set[str], set[str]]:
+    """Return the registered and enabled IDs for coordinator-polled capabilities."""
+    registered = set()
+    enabled = set()
+
+    def add(entity, entity_id):
+        if entity_id:
+            registered.add(entity_id)
+            if entity.enabled:
+                enabled.add(entity_id)
+
+    for per_serial in entities["sensor"].values():
+        if not isinstance(per_serial, dict):
+            continue
+
+        for kind in ("Temperature", "Battery"):
+            if sensor := per_serial.get(kind):
+                add(sensor, sensor.alexa_entity_id)
+
+        air_quality = per_serial.get("Air_Quality")
+        # Older setups may store a single air-quality entity instead of a mapping.
+        sensors = (
+            air_quality.values() if isinstance(air_quality, dict) else (air_quality,)
+        )
+        for sensor in sensors:
+            if sensor:
+                add(sensor, getattr(sensor, "alexa_entity_id", None))
+
+    for kind in ("light", "binary_sensor", "smart_switch"):
+        for entity in entities.get(kind, []):
+            # Amazon Kids binary sensors poll separately and have no Alexa entity ID.
+            add(entity, getattr(entity, "alexa_entity_id", None))
+
+    for guard in entities.get("alarm_control_panel", {}).values():
+        add(guard, guard.unique_id)
+
+    return registered, enabled
 
 
 def _entity_backed_device_identifiers(account_dict: dict) -> set[str]:
@@ -492,6 +574,89 @@ def _select_last_called_payload_from_records(
             return payload, {key}
 
     return None, set()
+
+
+def _superseded_last_called_activity_keys(
+    records: list[dict],
+    queue_snapshot: list[dict],
+    existing_serials_local: set[str],
+) -> set[tuple[str, str | None]]:
+    """Return the queued activity keys that a newer voice record has overtaken.
+
+    A queued entry is only a hint that a device was probably spoken to. An Echo
+    can push the volume/equalizer pair without any speech, so the hint never
+    gets a history record of its own. Other devices are spoken to without
+    pushing a hint at all: a Sonos pushes the volume change alone. Once the
+    history holds a valid voice record that is newer than a hint, that hint can
+    no longer name the last called device, and retrying for it only delays the
+    caller.
+    """
+    newest_ts = 0
+    for record in records or []:
+        if not isinstance(record, dict):
+            continue
+        serial = record.get("deviceSerialNumber")
+        if not serial or serial not in existing_serials_local:
+            continue
+        if not _valid_utterance_type(record):
+            continue
+        description = record.get("description")
+        summary = description.get("summary") if isinstance(description, dict) else None
+        if not _valid_voice_summary(summary):
+            continue
+        try:
+            ts = int(record.get("creationTimestamp") or 0)
+        except (TypeError, ValueError):
+            continue
+        newest_ts = max(newest_ts, ts)
+
+    superseded: set[tuple[str, str | None]] = set()
+    for item in queue_snapshot or []:
+        serial = item.get("serial")
+        if not serial:
+            continue
+        try:
+            # activity_ts is the earliest push of the burst; a later push on the
+            # same device renews the hint, so compare against the newest one.
+            newest_push = (
+                item["latest_activity_ts"]
+                if "latest_activity_ts" in item
+                else item.get("activity_ts")
+            )
+            activity_ts = int(newest_push or 0)
+        except (TypeError, ValueError):
+            continue
+        # A hint without a timestamp cannot be ordered against the history.
+        if activity_ts and newest_ts > activity_ts + LAST_CALLED_STALE_FUDGE_MS:
+            superseded.add((serial, item.get("customer_id")))
+    return superseded
+
+
+def _drop_superseded_last_called_activity(
+    account: dict,
+    records: list[dict],
+    queue_snapshot: list[dict],
+    existing_serials_local: set[str],
+) -> tuple[set[tuple[str, str | None]], bool]:
+    """Remove superseded hints from the live queue.
+
+    Return the removed keys and whether the snapshot still holds a hint worth
+    retrying for. The snapshot predates the history request, so a live entry
+    that received another push since then is kept: that push set the probe
+    event and must still find its entry when the worker handles it.
+    """
+    superseded = _superseded_last_called_activity_keys(
+        records, queue_snapshot, existing_serials_local
+    )
+    still_pending = any(
+        item.get("serial")
+        and (item.get("serial"), item.get("customer_id")) not in superseded
+        for item in queue_snapshot or []
+    )
+    removed = _remove_last_called_activity_entries_unless_renewed(
+        account, queue_snapshot, superseded
+    )
+    return removed, still_pending
 
 
 def _collect_new_voice_records(
@@ -1104,59 +1269,35 @@ async def async_setup_entry(hass, config_entry):
         _drop_listeners(previous_unsubs)
         _t = time.monotonic()
         cookies = await login.load_cookie()
-        cookie_login_ok = False
-        if cookies:
-            try:
-                if login._session is None or getattr(login._session, "closed", False):
-                    login._create_session(True)
-                async with login._session.get(
-                    "https://alexa.amazon.com/api/bootstrap",
-                    cookies=cookies,
-                    ssl=login._ssl,
-                    allow_redirects=False,
-                ) as response:
-                    if response.status == 200:
-                        data = loads(await response.text())
-                        auth = (data or {}).get("authentication") or {}
-                        customer_email = (auth.get("customerEmail") or "").lower()
-                        if (
-                            auth.get("authenticated")
-                            and customer_email == email.lower()
-                        ):
-                            # Bootstrap authenticates the request. AlexaPy must
-                            # validate and adopt its own API cookies and CSRF.
-                            cookie_login_ok = await login.test_loggedin(
-                                cookies=cookies, rebuild_session=False
-                            )
-            except (JSONDecodeError, ValueError, aiohttp.ClientError) as ex:
-                _LOGGER.debug("[BOOT] Bootstrap cookie auth check failed: %s", ex)
-        if not cookie_login_ok:
-            try:
-                async with async_timeout.timeout(LOGIN_MAX_WAIT_S):
-                    await login.login(cookies=cookies)
-            except (RuntimeError, ValueError) as err:
-                if "Session is closed" in str(err) or "unrecoverable" in str(err):
-                    _LOGGER.warning(
-                        "Alexa Media Player session is closed. Triggering Re-authentication flow."
-                    )
-                    # This tells Home Assistant to show a persistent notification requiring reauth
-                    raise ConfigEntryAuthFailed(
-                        "Amazon session closed. Please reconfigure your credentials."
-                    ) from err
-                raise
-            except asyncio.TimeoutError as err:
-                # An interrupted login can leave partial request state on the
-                # client, which alexapy resumes from on the next attempt. Both
-                # hass.data and runtime_data would hand that same client to the
-                # retry, so drop it and let the retry build a fresh one; the
-                # saved cookie is left in place.
-                with contextlib.suppress(Exception):
-                    await login.close()
-                hass.data[DATA_ALEXAMEDIA]["accounts"][email].pop("login_obj", None)
-                config_entry.runtime_data = None
-                raise ConfigEntryNotReady(
-                    f"Login did not complete within {LOGIN_MAX_WAIT_S:.0f}s"
+        # login(cookies=...) validates the saved cookies once, adopts the API
+        # cookies and CSRF, and only then falls back to refresh-token and
+        # credential recovery. A separate probe would validate them twice.
+        try:
+            async with async_timeout.timeout(LOGIN_MAX_WAIT_S):
+                await login.login(cookies=cookies)
+        except (RuntimeError, ValueError) as err:
+            if "Session is closed" in str(err) or "unrecoverable" in str(err):
+                _LOGGER.warning(
+                    "Alexa Media Player session is closed. Triggering Re-authentication flow."
+                )
+                # This tells Home Assistant to show a persistent notification requiring reauth
+                raise ConfigEntryAuthFailed(
+                    "Amazon session closed. Please reconfigure your credentials."
                 ) from err
+            raise
+        except asyncio.TimeoutError as err:
+            # An interrupted login can leave partial request state on the
+            # client, which alexapy resumes from on the next attempt. Both
+            # hass.data and runtime_data would hand that same client to the
+            # retry, so drop it and let the retry build a fresh one; the
+            # saved cookie is left in place.
+            with contextlib.suppress(Exception):
+                await login.close()
+            hass.data[DATA_ALEXAMEDIA]["accounts"][email].pop("login_obj", None)
+            config_entry.runtime_data = None
+            raise ConfigEntryNotReady(
+                f"Login did not complete within {LOGIN_MAX_WAIT_S:.0f}s"
+            ) from err
         _LOGGER.debug("[BOOT] login completed in %.2fs", time.monotonic() - _t)
         _t = time.monotonic()
         login_success_unsub = hass.bus.async_listen(
@@ -1234,6 +1375,20 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     pending_dnd_updates: dict[str, bool] = {}
     scheduled_dnd_tasks: dict[str, asyncio.Task] = {}
 
+    discovery_login = None
+    polling_endpoints = []
+    bootstrap_pending = True
+    # The coordinator clears its published data when authentication is unavailable.
+    last_good_entity_state: AlexaEntityData = {}
+
+    async def poll_entity_data(login, entity_ids):
+        """Fetch current samples with this login's discovery snapshot."""
+        return await get_entity_data(
+            login,
+            entity_ids,
+            endpoints=polling_endpoints if login is discovery_login else None,
+        )
+
     async def async_update_data() -> Optional[AlexaEntityData]:
         # noqa pylint: disable=too-many-branches
         """Fetch data from API endpoint.
@@ -1256,6 +1411,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         media_player since this object is one per account.
         Each AlexaAPI call generally results in two webpage requests.
         """
+        nonlocal bootstrap_pending, discovery_login, last_good_entity_state, polling_endpoints
         email = config.get(CONF_EMAIL)
         accounts = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {})
         account = accounts.get(email)
@@ -1284,6 +1440,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         should_get_network = hass.data[DATA_ALEXAMEDIA]["accounts"][email][
             "should_get_network"
         ]
+        use_graphql = callable(getattr(AlexaAPI, "get_entity_state_gql", None))
+        if use_graphql and discovery_login is not login_obj:
+            discovery_login = None
+            polling_endpoints = []
+            should_get_network = True
         first_run = hass.data[DATA_ALEXAMEDIA]["accounts"][email]["first_run"]
         network_discovery_failed = False
         devices = {}
@@ -1361,69 +1522,19 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if new_devices:
             tasks.append(AlexaAPI.get_authentication(login_obj))
 
-        entities_to_monitor = set()
-
-        # Temperature sensors (stored as entities["sensor"][serial]["Temperature"] = sensor)
-        for per_serial in hass.data[DATA_ALEXAMEDIA]["accounts"][email]["entities"][
-            "sensor"
-        ].values():
-            if not isinstance(per_serial, dict):
-                continue
-
-            temp = per_serial.get("Temperature")
-            if temp and temp.enabled:
-                entities_to_monitor.add(temp.alexa_entity_id)
-
-            # Air Quality sensors:
-            # entities["sensor"][serial]["Air_Quality"][unique_id] = sensor
-            airq = per_serial.get("Air_Quality")
-            if isinstance(airq, dict):
-                for aq_sensor in airq.values():
-                    if aq_sensor and aq_sensor.enabled:
-                        entities_to_monitor.add(aq_sensor.alexa_entity_id)
-            elif airq and getattr(airq, "enabled", False):
-                # Backwards compat if some installs still have a single sensor stored
-                entities_to_monitor.add(airq.alexa_entity_id)
-
-            battery = per_serial.get("Battery")
-            if battery and battery.enabled:
-                entities_to_monitor.add(battery.alexa_entity_id)
-
-        for light in hass.data[DATA_ALEXAMEDIA]["accounts"][email]["entities"].get(
-            "light", []
-        ):
-            if light.enabled:
-                entities_to_monitor.add(light.alexa_entity_id)
-
-        for binary_sensor in hass.data[DATA_ALEXAMEDIA]["accounts"][email][
-            "entities"
-        ].get("binary_sensor", []):
-            # AmazonKidsSensor is stored alongside the coordinator-backed
-            # AlexaContact sensors but is not derived from an Alexa entity: it
-            # polls the Echo on its own interval and has no alexa_entity_id.
-            alexa_entity_id = getattr(binary_sensor, "alexa_entity_id", None)
-            if alexa_entity_id and binary_sensor.enabled:
-                entities_to_monitor.add(alexa_entity_id)
-
-        for guard in (
-            hass.data[DATA_ALEXAMEDIA]["accounts"][email]["entities"]
-            .get("alarm_control_panel", {})
-            .values()
-        ):
-            if guard.enabled:
-                entities_to_monitor.add(guard.unique_id)
-
-        for smart_switch in hass.data[DATA_ALEXAMEDIA]["accounts"][email][
-            "entities"
-        ].get("smart_switch", []):
-            if smart_switch.enabled:
-                entities_to_monitor.add(smart_switch.alexa_entity_id)
-
+        registered_at_start, entities_to_monitor = _state_entity_ids(
+            account["entities"]
+        )
+        bootstrap_ids: set[str] | None = None
         if entities_to_monitor:
-            tasks.append(get_entity_data(login_obj, list(entities_to_monitor)))
+            tasks.append(poll_entity_data(login_obj, list(entities_to_monitor)))
 
         if should_get_network:
-            tasks.append(AlexaAPI.get_network_details(login_obj))
+            tasks.append(
+                AlexaAPI.get_devices_gql(login_obj)
+                if use_graphql
+                else AlexaAPI.get_network_details(login_obj)
+            )
 
         optional_task_results = []
         try:
@@ -1471,13 +1582,22 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         if not optional_task_results:
                             network_discovery_failed = True
                         else:
-                            # First run is a special case. Get the state of all entities(including disabled)
-                            # This ensures all entities have state during startup without needing to request coordinator refresh
-
                             _LOGGER.info(
                                 "%s: Network Discovery: Checking", hide_email(email)
                             )
                             api_devices = optional_task_results.pop()
+                            if use_graphql:
+                                endpoint_rows = api_devices
+                                api_devices = (
+                                    [
+                                        row["legacyAppliance"]
+                                        for row in endpoint_rows
+                                        if isinstance(row, dict)
+                                        and isinstance(row.get("legacyAppliance"), dict)
+                                    ]
+                                    if isinstance(endpoint_rows, list)
+                                    else []
+                                )
                             if not api_devices:
                                 network_discovery_failed = True
                                 _LOGGER.warning(
@@ -1508,6 +1628,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 hass.data[DATA_ALEXAMEDIA]["accounts"][email][
                                     "devices"
                                 ].update(alexa_entities)
+                                if use_graphql:
+                                    polling_endpoints = sensor_polling_endpoints(
+                                        endpoint_rows, alexa_entities
+                                    )
+                                    discovery_login = login_obj
 
                                 _entities_to_monitor = set()
                                 for type_of_entity, entities in alexa_entities.items():
@@ -1531,12 +1656,22 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     hide_email(email),
                                     len(list(_entities_to_monitor)),
                                 )
+                                if bootstrap_pending:
+                                    registered, _ = _state_entity_ids(
+                                        account["entities"]
+                                    )
+                                    bootstrap_ids = (
+                                        _entities_to_monitor
+                                        - registered_at_start
+                                        - registered
+                                    )
                                 # Use shorter timeout for entity data to avoid blocking
                                 _t_ed = time.monotonic()
                                 try:
                                     entity_state = await asyncio.wait_for(
-                                        get_entity_data(
-                                            login_obj, list(_entities_to_monitor)
+                                        poll_entity_data(
+                                            login_obj,
+                                            list(_entities_to_monitor),
                                         ),
                                         timeout=10.0,
                                     )
@@ -1876,7 +2011,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if connectivity_generation >= connectivity._invalidated_generation:
             connectivity.account_available = True
         connectivity.notify()
-        return entity_state
+        # Merge only after the final await so another refresh's samples are visible.
+        registered, monitored = _state_entity_ids(account["entities"])
+        if bootstrap_pending and bootstrap_ids is not None:
+            # The first successful discovery can seed entities before registration.
+            monitored.update(bootstrap_ids - registered)
+            bootstrap_pending = False
+        last_good_entity_state = merge_entity_samples(
+            monitored, last_good_entity_state, entity_state
+        )
+        return last_good_entity_state
 
     @_catch_login_errors
     async def process_notifications(login_obj, raw_notifications=None) -> bool:
@@ -1908,6 +2052,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             # Small delay to let Alexa settle if we're polling explicitly
             await asyncio.sleep(4)
             raw_notifications = await AlexaAPI.get_notifications(login_obj)
+            if raw_notifications is None:
+                # Keep the last snapshot, or every alarm would look deleted.
+                return False
 
         previous = account_dict.get("notifications", {})
         notifications = {"process_timestamp": dt.utcnow()}
@@ -2294,7 +2441,26 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         )
 
                         if not payload:
-                            if attempt < LAST_CALLED_RETRY_LIMIT:
+                            # Drop the hints a newer voice record has overtaken;
+                            # only retry for the ones still worth waiting on.
+                            dropped_keys, still_pending = (
+                                _drop_superseded_last_called_activity(
+                                    account_live,
+                                    records,
+                                    queue_snapshot,
+                                    existing_serials_local,
+                                )
+                            )
+                            if dropped_keys:
+                                _debug(
+                                    "last_called dropped superseded queued activity (%s): %s",
+                                    trigger_cmd,
+                                    sorted(
+                                        hide_serial(serial)
+                                        for serial, _customer in dropped_keys
+                                    ),
+                                )
+                            if still_pending and attempt < LAST_CALLED_RETRY_LIMIT:
                                 await asyncio.sleep(LAST_CALLED_RETRY_DELAY_S)
                                 continue
 
@@ -2304,7 +2470,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 "POLL_REFRESH",
                             ):
                                 _LOGGER.debug(
-                                    "%s: queued activity unresolved after retries; falling back to direct refresh",
+                                    "%s: queued activity unresolved; falling back to direct refresh",
                                     hide_email(email),
                                 )
 
@@ -2313,8 +2479,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     for item in queue_snapshot
                                     if item.get("serial")
                                 }
-                                _remove_last_called_activity_queue_entries(
-                                    account_live, unresolved_keys
+                                _remove_last_called_activity_entries_unless_renewed(
+                                    account_live, queue_snapshot, unresolved_keys
                                 )
 
                                 try:
@@ -2355,6 +2521,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     )
                                 account_live["last_called_probe_trigger_ts"] = 0
                                 account_live["last_called_probe_event"].clear()
+                                # Anything still queued arrived after the snapshot,
+                                # so it has not been probed yet.
+                                if account_live.get("last_called_activity_queue"):
+                                    account_live["last_called_probe_event"].set()
 
                             break
 

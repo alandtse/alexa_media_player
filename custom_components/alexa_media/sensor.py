@@ -62,6 +62,7 @@ from .helpers import (
     is_http2_enabled,
     safe_get,
 )
+from .services import alarm_days
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1268,6 +1269,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 self._sensor_property: when_val,
                 "lastUpdatedDate": entry.get("lastUpdatedDate"),
             }
+            if self._type == "Alarm":
+                data["days"] = alarm_days(entry)
             return data
 
         if self._all:

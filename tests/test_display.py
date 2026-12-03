@@ -1490,7 +1490,9 @@ async def test_display_retry_stops_when_entry_is_unloaded(monkeypatch):
         "coordinator": MagicMock(),
         "login_obj": MagicMock(),
     }
-    entry = SimpleNamespace(data={"email": EMAIL}, options={})
+    entry = SimpleNamespace(
+        data={"email": EMAIL}, options={}, async_on_unload=MagicMock()
+    )
     account_dict["config_entry"] = entry
     hass = MagicMock()
     hass.config.as_dict.return_value = {"components": set()}

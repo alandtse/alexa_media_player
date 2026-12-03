@@ -124,6 +124,7 @@ async def test_published_graphql_control_and_state_feedback(
     }
     cls = SmartSwitch if kind == "switch" else AlexaLight
     entity = cls(coordinator, login, details)
+    monkeypatch.setattr(entity, "schedule_update_ha_state", MagicMock())
     commands = {}
 
     def reply(data):
@@ -218,6 +219,67 @@ async def test_published_graphql_control_and_state_feedback(
         assert entity.brightness == 128
         assert entity.hs_color == (0, 100)
         assert entity.color_temp_kelvin == 2700
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_switch_records_only_accepted_power_before_refresh(monkeypatch, accepted):
+    """Preserve accepted power while the coordinator still has an older sample."""
+    login = SimpleNamespace(email="test")
+    coordinator = MagicMock()
+    sample = {
+        "namespace": "Alexa.PowerController",
+        "name": "powerState",
+        "value": "OFF",
+        "timeOfSample": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+    }
+    coordinator.data = {"plug": [sample]}
+    entity = SmartSwitch(coordinator, login, {"id": "plug", "name": "Plug"})
+    write = MagicMock()
+    monkeypatch.setattr(entity, "schedule_update_ha_state", write)
+    monkeypatch.setattr(
+        AlexaAPI, "set_light_state_gql", AsyncMock(return_value=accepted)
+    )
+    legacy = AsyncMock()
+    monkeypatch.setattr(AlexaAPI, "set_light_state", legacy)
+
+    async def refresh():
+        assert entity.is_on is accepted
+        assert (entity._requested_state_at is not None) is accepted
+        assert write.call_count == int(accepted)
+
+    coordinator.async_request_refresh = AsyncMock(side_effect=refresh)
+    account = {
+        "login_obj": login,
+        "control_endpoint_snapshot": (
+            login,
+            [{"id": "endpoint", "legacyAppliance": {"entityId": "plug"}}],
+        ),
+    }
+    entity.hass = SimpleNamespace(
+        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
+    )
+    assert entity.is_on is False
+    if accepted:
+        await entity.async_turn_on()
+        assert entity.is_on is True
+        coordinator.data = {
+            "plug": [
+                {
+                    **sample,
+                    "timeOfSample": (
+                        entity._requested_state_at + timedelta(milliseconds=1)
+                    ).isoformat(),
+                }
+            ]
+        }
+        assert entity.is_on is False
+    else:
+        with pytest.raises(HomeAssistantError, match="did not confirm"):
+            await entity.async_turn_on()
+        assert entity.is_on is False
+    coordinator.async_request_refresh.assert_awaited_once()
+    legacy.assert_not_awaited()
 
 
 @pytest.mark.asyncio

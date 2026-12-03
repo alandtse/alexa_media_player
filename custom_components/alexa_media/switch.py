@@ -743,7 +743,12 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
         return not last_refresh_success
 
     async def _set_state(self, power_on: bool) -> None:
-        if await async_control_gql(self, power_on):
+        def record_accepted_power() -> None:
+            self._requested_power = power_on
+            self._requested_state_at = datetime.datetime.now(datetime.timezone.utc)
+            self.schedule_update_ha_state()
+
+        if await async_control_gql(self, power_on, on_accepted=record_accepted_power):
             return
         response = await AlexaAPI.set_light_state(
             self._login,
@@ -766,11 +771,7 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
                 await self.coordinator.async_request_refresh()
                 return
 
-        self._requested_power = power_on
-        self._requested_state_at = datetime.datetime.now(
-            datetime.timezone.utc
-        )  # must be set last so that previous getters work properly
-        self.schedule_update_ha_state()
+        record_accepted_power()
 
         # Confirm quickly, but debounce to avoid spamming across multiple entities.
         account = self.hass.data[DATA_ALEXAMEDIA]["accounts"].get(self._login.email)

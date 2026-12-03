@@ -30,7 +30,7 @@ rules:
   has-entity-name: done
   runtime-data:
     status: done
-    comment: Per-entry login, coordinator and runtime state live in AlexaRuntimeData on entry.runtime_data, and hassfest passes this rule. The account cache keyed by email still holds runtime state in hass.data because it is shared across entries for the same Amazon account; the full migration to entry.runtime_data is not complete and is planned as a follow-up pull request, not as part of this declaration.
+    comment: Every per-entry value lives in AlexaRuntimeData on entry.runtime_data; platforms, services, the config flow and diagnostics resolve accounts through it. The hass.data account dictionary was removed; only domain-wide registries remain in hass.data.
   test-before-configure: done
   test-before-setup: done
   unique-config-entry: done

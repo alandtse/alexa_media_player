@@ -325,11 +325,10 @@ async def add_devices(
             # Echo also keeps the child switches that belong to it.
             if include_mode:
                 parent_name = _parent_echo_name(dev)
-                if (dev_name and dev_name in include_set) or (
-                    parent_name and parent_name in include_set
+                if not (
+                    (dev_name and dev_name in include_set)
+                    or (parent_name and parent_name in include_set)
                 ):
-                    selected.append(dev)
-                else:
                     if not dev_name:
                         _LOGGER.debug(
                             "%s: Not including device (no name yet): %s",
@@ -359,6 +358,7 @@ async def add_devices(
                         dev_name,
                     )
                     continue
+
             selected.append(dev)
 
         return selected

@@ -13,7 +13,6 @@ from datetime import datetime, timedelta
 from json import JSONDecodeError, loads
 import logging
 import os
-import random
 import time
 from typing import Optional
 from urllib.parse import urlparse
@@ -29,7 +28,6 @@ from alexapy import (
     hide_serial,
     obfuscate,
 )
-from alexapy.errors import AlexapyTooManyRequestsError
 from alexapy.helpers import delete_cookie as alexapy_delete_cookie
 import async_timeout
 from homeassistant.components.persistent_notification import (
@@ -56,6 +54,7 @@ from homeassistant.util import dt, slugify
 import voluptuous as vol
 
 from .account_auth import publish_authentication
+from .activity import ActivityWorker, network_allowed
 from .alexa_entity import AlexaEntityData, get_entity_data, parse_alexa_entities
 from .config_flow import in_progress_instances
 from .connectivity import connectivity_state
@@ -81,18 +80,6 @@ from .const import (
     DOMAIN,
     HTTP2_ERROR_THRESHOLD,
     ISSUE_URL,
-    LAST_CALLED_429_BACKOFF_INITIAL_S,
-    LAST_CALLED_429_BACKOFF_MAX_S,
-    LAST_CALLED_COALESCE_WINDOW_MS,
-    LAST_CALLED_CONN_BACKOFF_S,
-    LAST_CALLED_DEBOUNCE_S,
-    LAST_CALLED_ITEMS,
-    LAST_CALLED_LOGIN_BACKOFF_S,
-    LAST_CALLED_LOOKBACK_MS,
-    LAST_CALLED_RETRY_DELAY_S,
-    LAST_CALLED_RETRY_LIMIT,
-    LAST_CALLED_STALE_FUDGE_MS,
-    LAST_CALLED_SUCCESS_PACE_S,
     LAST_PING_MAX_AGE_SECONDS,
     LAST_PUSH_INACTIVITY_SECONDS,
     LOGIN_MAX_WAIT_S,
@@ -113,16 +100,12 @@ from .helpers import (
     calculate_uuid,
     config_entry_option,
     hide_email,
-    is_http2_enabled,
-    last_called_player,
     report_relogin_required,
     safe_get,
 )
+from .last_called import is_dnd_voice_toggle, publish_activity, refresh_last_called
 from .metrics import AlexaMetrics, get_metrics
-from .notify import (
-    async_refresh_notify_targets,
-    async_unload_entry as notify_async_unload_entry,
-)
+from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
 from .services import AlexaMediaServices
 
@@ -161,89 +144,6 @@ CONFIG_SCHEMA = vol.Schema(
 )
 
 
-def _valid_voice_summary(summary: object) -> bool:
-    """Return True if summary looks like a real spoken utterance."""
-    if not isinstance(summary, str):
-        return False
-    summary = summary.strip()
-    return bool(summary) and any(ch.isalnum() for ch in summary)
-
-
-def _queue_last_called_activity(
-    account: dict,
-    *,
-    device_serial: str,
-    customer_id: str | None,
-    activity_ts: int | None,
-    command: str,
-) -> None:
-    """Queue or refresh a last_called activity candidate keyed by device/customer."""
-    if not device_serial:
-        return
-
-    try:
-        ts = int(activity_ts) if activity_ts is not None else 0
-    except (TypeError, ValueError):
-        ts = 0
-
-    queue: list[dict] = account.setdefault("last_called_activity_queue", [])
-
-    for item in queue:
-        if (
-            item.get("serial") == device_serial
-            and item.get("customer_id") == customer_id
-        ):
-            # Keep earliest timestamp like alexa-remote does for the queued burst.
-            prev_ts = int(item.get("activity_ts") or 0)
-            if ts and (prev_ts == 0 or ts < prev_ts):
-                item["activity_ts"] = ts
-            item["command"] = command
-            return
-
-    queue.append(
-        {
-            "serial": device_serial,
-            "customer_id": customer_id,
-            "activity_ts": ts,
-            "command": command,
-        }
-    )
-
-
-def _snapshot_last_called_activity_queue(account: dict) -> list[dict]:
-    """Return a shallow snapshot of queued activity entries."""
-    queue = account.get("last_called_activity_queue") or []
-    return [dict(item) for item in queue if isinstance(item, dict)]
-
-
-def _remove_last_called_activity_queue_entries(
-    account: dict, resolved_keys: set[tuple[str, str | None]]
-) -> None:
-    """Remove resolved queue entries by (serial, customer_id)."""
-    queue = account.get("last_called_activity_queue") or []
-    account["last_called_activity_queue"] = [
-        item
-        for item in queue
-        if (
-            item.get("serial"),
-            item.get("customer_id"),
-        )
-        not in resolved_keys
-    ]
-
-
-def _valid_utterance_type(record: dict) -> bool:
-    """Filter utterance types similar to Node-RED/alexa-remote logic."""
-    utterance_type = record.get("utteranceType")
-    if utterance_type in {
-        "DEVICE_ARBITRATION",
-        "ASR_TIMEOUT",
-        "WAKE_WORD_ONLY",
-    }:
-        return False
-    return True
-
-
 def _push_healthy(account: dict) -> bool:
     """Return True if HTTP2 push is likely usable (enough to skip polling last_called)."""
     http2 = account.get("http2")
@@ -277,16 +177,6 @@ def _push_healthy(account: dict) -> bool:
             _LOGGER.debug("Could not evaluate http2 ping age: %s", exc)
 
     # Unknown state: object exists and client isn't closed -> assume usable.
-    return True
-
-
-def _network_allowed(login_obj) -> bool:
-    if login_obj.close_requested:
-        return False
-    if login_obj.session.closed:
-        return False
-    if not login_obj.status.get("login_successful"):
-        return False
     return True
 
 
@@ -415,176 +305,6 @@ def _entity_backed_serials(account: dict) -> set[str]:
     return serials
 
 
-def _select_last_called_payload_from_records(
-    records: list[dict],
-    queue_snapshot: list[dict],
-    account: dict,
-    existing_serials_local: set[str],
-) -> tuple[dict | None, set[tuple[str, str | None]]]:
-    """Select the best last_called payload from raw customer history records."""
-    if not records or not queue_snapshot:
-        return None, set()
-
-    watermark = int(account.get("last_called_customer_history_ts") or 0)
-    last_pushed_activity = account.get("last_called_last_pushed_activity") or {}
-
-    queue_by_key = {
-        (item.get("serial"), item.get("customer_id")): item
-        for item in queue_snapshot
-        if item.get("serial")
-    }
-
-    def _record_ts(record: dict) -> int:
-        try:
-            return int(record.get("creationTimestamp") or 0)
-        except (TypeError, ValueError):
-            return 0
-
-    sorted_records = sorted(
-        (r for r in records if isinstance(r, dict)),
-        key=_record_ts,
-        reverse=True,
-    )
-
-    for record in sorted_records:
-        serial = record.get("deviceSerialNumber")
-        if not serial or serial not in existing_serials_local:
-            continue
-
-        if not _valid_utterance_type(record):
-            continue
-
-        summary = ((record.get("description") or {}).get("summary") or "").strip()
-        if not _valid_voice_summary(summary):
-            continue
-
-        try:
-            ts = int(record.get("creationTimestamp") or 0)
-        except (TypeError, ValueError):
-            continue
-
-        if ts <= watermark:
-            continue
-
-        if ts <= int(last_pushed_activity.get(serial) or 0):
-            continue
-
-        for key, queued in queue_by_key.items():
-            queued_serial, _queued_customer = key
-            queued_ts = int(queued.get("activity_ts") or 0)
-
-            if serial != queued_serial:
-                continue
-
-            # Future enhancement: customer/user matching.
-            # The push payload includes destinationUserId, but the current
-            # get_customer_history_records() helper does not expose a matching
-            # user identifier from the raw RVH records, so this check is currently
-            # ineffective. Leave in place in case the API helper is extended later.
-            #
-            # if queued_customer and record.get("customerId") not in (None, queued_customer):
-            #    continue
-
-            if queued_ts and ts < (queued_ts - LAST_CALLED_STALE_FUDGE_MS):
-                continue
-
-            payload = {
-                "serialNumber": serial,
-                "timestamp": ts,
-                "summary": summary,
-                "response": (record.get("alexaResponse") or "").strip() or None,
-            }
-            return payload, {key}
-
-    return None, set()
-
-
-def _collect_new_voice_records(
-    records: list[dict],
-    lower_ts: int,
-    upper_ts: int,
-    existing_serials_local: set[str],
-) -> list[dict]:
-    """Return valid voice records with lower_ts < ts <= upper_ts, oldest first."""
-    found: list[dict] = []
-    for record in records or []:
-        if not isinstance(record, dict):
-            continue
-        serial = record.get("deviceSerialNumber")
-        if not serial or serial not in existing_serials_local:
-            continue
-        if not _valid_utterance_type(record):
-            continue
-        description = record.get("description")
-        summary = description.get("summary") if isinstance(description, dict) else None
-        if not _valid_voice_summary(summary):
-            continue
-        summary = summary.strip()
-        try:
-            ts = int(record.get("creationTimestamp") or 0)
-        except (TypeError, ValueError):
-            continue
-        if not lower_ts < ts <= upper_ts:
-            continue
-        found.append(
-            {
-                "serial": serial,
-                "timestamp": ts,
-                "summary": summary,
-                "response": str(record.get("alexaResponse") or "").strip() or None,
-            }
-        )
-    found.sort(key=lambda item: item["timestamp"])
-    return found
-
-
-def _take_new_voice_records(
-    account: dict,
-    records: list[dict],
-    upper_ts: int,
-    earliest_ts: int,
-    existing_serials_local: set[str],
-) -> list[dict]:
-    """Return voice records not yet emitted for alexa_media_voice_command."""
-    watermark = int(account.get("last_called_customer_history_ts") or 0)
-    floor = int(account.get("last_called_voice_floor_ts") or 0)
-    if not floor:
-        # Never reach below the first window, so history from before startup
-        # is not replayed.
-        if watermark:
-            floor = watermark
-        elif earliest_ts:
-            floor = earliest_ts - LAST_CALLED_STALE_FUDGE_MS
-        else:
-            floor = upper_ts - LAST_CALLED_STALE_FUDGE_MS
-        account["last_called_voice_floor_ts"] = floor
-
-    # History can list a record after a newer one, so keep an overlap below
-    # the watermark and dedupe against what was already emitted. Only while
-    # this function emitted up to the watermark: refresh paths advance it
-    # without emitting, and the overlap would replay their records late.
-    lower_ts = max(floor, watermark)
-    if watermark <= int(account.get("last_called_voice_upper_ts") or 0):
-        lower_ts = max(floor, watermark - LAST_CALLED_STALE_FUDGE_MS)
-    account["last_called_voice_upper_ts"] = upper_ts
-    emitted: set[tuple[str, int]] = account.setdefault(
-        "last_called_voice_emitted", set()
-    )
-    for key in [key for key in emitted if key[1] <= lower_ts]:
-        emitted.discard(key)
-
-    new_records = []
-    for voice_record in _collect_new_voice_records(
-        records, lower_ts, upper_ts, existing_serials_local
-    ):
-        key = (voice_record["serial"], voice_record["timestamp"])
-        if key in emitted:
-            continue
-        emitted.add(key)
-        new_records.append(voice_record)
-    return new_records
-
-
 async def async_setup(hass, config):
     """Set up the Alexa domain."""
     # Initialize metrics
@@ -597,7 +317,7 @@ async def async_setup(hass, config):
 
         async def _service_update_last_called(login_obj):
             """Update last_called for the account behind a login object."""
-            await _async_update_last_called_global(hass, login_obj, login_obj.email)
+            await refresh_last_called(hass, login_obj, login_obj.email, force=True)
 
         def _service_schedule_notifications_refresh(
             hass, email, device_serial=None, reason=""
@@ -650,212 +370,6 @@ async def async_setup(hass, config):
         )
         return False
     return True
-
-
-async def _store_and_dispatch_last_called(
-    hass: HomeAssistant,
-    email: str,
-    last_called: dict,
-    force: bool = False,
-    *,
-    account: dict,
-    login_obj,
-) -> None:
-    """Publish one account transition after writing its media-player states."""
-
-    def account_is_live():
-        accounts = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {})
-        return (
-            accounts.get(email) is account
-            and account.get("login_obj", login_obj) is login_obj
-            and not account.get("last_called_unloading")
-        )
-
-    serial = last_called.get("serialNumber")
-    try:
-        ts = int(last_called.get("timestamp") or 0)
-    except (TypeError, ValueError, OverflowError):
-        return
-    if not isinstance(serial, str) or not serial or ts <= 0:
-        return
-    if ts < 10_000_000_000:
-        ts *= 1000
-    payload = {**last_called, "timestamp": ts}
-
-    if not account_is_live():
-        return
-    async with account.setdefault("last_called_transition_lock", asyncio.Lock()):
-        if not account_is_live():
-            return
-
-        prev = account.get("last_called") or {}
-        prev_ts = prev.get("timestamp") or 0
-        if ts < prev_ts:
-            return
-
-        account["last_called_customer_history_ts"] = max(
-            int(account.get("last_called_customer_history_ts") or 0), ts
-        )
-        players = tuple(
-            player
-            for player in account.get("entities", {}).get("media_player", {}).values()
-            if player is not None and player.last_called_ready
-        )
-        winner = last_called_player(players, serial)
-        seen_serials = (
-            account.get("last_called_serials_at_timestamp", {prev.get("serialNumber")})
-            if ts == prev_ts
-            else set()
-        )
-        signal = f"{DOMAIN}_{hide_email(email)}"[0:32]
-        if serial in seen_serials or (
-            winner is not None
-            and any(
-                last_called_player(players, seen) is winner for seen in seen_serials
-            )
-        ):
-            if force:
-                async_dispatcher_send(hass, signal, {"last_called_change": dict(prev)})
-            return
-
-        account["last_called"] = payload
-        account["last_called_serials_at_timestamp"] = seen_serials | {serial}
-        changed = [
-            player
-            for player in players
-            if player.apply_last_called(payload, player is winner)
-        ]
-        for player in changed:
-            player.async_write_ha_state()
-
-        if changed:
-            await async_refresh_notify_targets(hass)
-
-        if not account_is_live():
-            return
-        if winner is not None and winner.last_called_ready:
-            hass.bus.async_fire(
-                "alexa_media_last_called_event",
-                {
-                    "last_called": winner.device_serial_number,
-                    "name": winner.device_name,
-                    "timestamp": ts,
-                    "summary": payload.get("summary"),
-                    "response": payload.get("response"),
-                    "entity_id": winner.entity_id,
-                },
-            )
-        async_dispatcher_send(hass, signal, {"last_called_change": dict(payload)})
-
-        # The polling fallback still refreshes playback on every ready player.
-        if not is_http2_enabled(hass, email):
-            for player in players:
-                if player.last_called_ready:
-                    player.async_schedule_update_ha_state(force_refresh=True)
-
-
-async def _async_update_last_called_global(
-    hass: HomeAssistant,
-    login_obj,
-    email: str,
-    last_called: dict | None = None,
-    force: bool = False,
-) -> None:
-    """Update the last called device globally (standalone function).
-
-    This version is defined at module level for use in background tasks.
-    It delegates storage/dispatch to _store_and_dispatch_last_called.
-    """
-    if not _network_allowed(login_obj):
-        return
-
-    accounts = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {})
-    account = accounts.get(email)
-    if account is None or account.get("last_called_unloading"):
-        return
-
-    # If we're doing a "refresh" (no payload) and not forcing, prefer the probe worker
-    # whenever it's available, regardless of http2 connection.
-    if (
-        (not isinstance(last_called, dict) or not last_called.get("summary"))
-        and not force
-        and account
-    ):
-        trigger = account.get("last_called_probe_trigger")
-        if callable(trigger):
-            trigger("GLOBAL_REFRESH", None)
-            return
-
-    if not isinstance(last_called, dict) or not last_called.get("summary"):
-        try:
-            # Do not timebox this call; alexapy may back off/sleep on 429.
-            # Serialize RVH calls per account to avoid parallel rate-limited requests.
-            api_lock = None
-            if account:
-                api_lock = account.get("last_called_api_lock")
-            if api_lock is None:
-                last_called = await AlexaAPI.get_last_device_serial(login_obj)
-            else:
-                async with api_lock:
-                    last_called = await AlexaAPI.get_last_device_serial(login_obj)
-        except asyncio.CancelledError:
-            # Task cancelled during unload/shutdown; propagate cancellation.
-            raise
-        except AlexapyTooManyRequestsError:
-            _LOGGER.debug(
-                "%s: Rate limited during last_called update; skipping",
-                hide_email(email),
-            )
-            return
-        except AlexapyConnectionError as exc:
-            _LOGGER.debug(
-                "%s: Connection error during last_called update: %s",
-                hide_email(email),
-                exc,
-            )
-            return
-        except AlexapyLoginError:
-            _LOGGER.debug(
-                "%s: Login error during last_called update", hide_email(email)
-            )
-            report_relogin_required(hass, login_obj, email)
-            return
-        except TypeError:
-            _LOGGER.debug(
-                "%s: Error updating last_called: %s",
-                hide_email(email),
-                repr(last_called),
-            )
-            return
-
-        if last_called is None:
-            _LOGGER.debug(
-                "%s: No last_called activity returned by AlexaPy",
-                hide_email(email),
-            )
-            return
-
-        if not isinstance(last_called, dict):
-            _LOGGER.debug(
-                "%s: Error updating last_called: unexpected response %s",
-                hide_email(email),
-                repr(last_called),
-            )
-            return
-
-    if not _valid_voice_summary(last_called.get("summary")):
-        _LOGGER.debug(
-            "%s: Ignoring last_called with invalid summary",
-            hide_email(email),
-        )
-        return
-
-    _LOGGER.debug(
-        "%s: Updated last_called: %s", hide_email(email), hide_serial(last_called)
-    )
-    await _store_and_dispatch_last_called(
-        hass, email, last_called, force, account=account, login_obj=login_obj
-    )
 
 
 # @retry_async(limit=5, delay=5, catch_exceptions=True)
@@ -1319,7 +833,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         connectivity = connectivity_state(account)
         login_obj = account.get("login_obj")
-        if not login_obj or not _network_allowed(login_obj):
+        if not login_obj or not network_allowed(login_obj):
             connectivity.invalidate()
             return None
         connectivity_generation = connectivity.generation
@@ -1916,17 +1430,18 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             )
 
         if first_run or not _push_healthy(account):
-            if _network_allowed(login_obj):
-                trigger = account.get("last_called_probe_trigger")
-                if callable(trigger):
-                    trigger("POLL_REFRESH", None)
-                else:
-                    # fallback if probe not initialized for some reason
-                    hass.async_create_background_task(
-                        _async_update_last_called_global(hass, login_obj, email),
-                        f"{DOMAIN}_last_called_poll_{hide_email(email)}",
+            if network_allowed(login_obj):
+                if not first_run and (
+                    (poll := account.get("last_called_poll_task")) is None
+                    or poll.done()
+                ):
+                    account["last_called_poll_task"] = (
+                        hass.async_create_background_task(
+                            refresh_last_called(hass, login_obj, email),
+                            f"{DOMAIN}_last_called_poll_{hide_email(email)}",
+                        )
                     )
-                hass.data[DATA_ALEXAMEDIA]["accounts"][email]["first_run"] = False
+                account["first_run"] = False
 
         if connectivity_generation >= connectivity._invalidated_generation:
             connectivity.account_available = True
@@ -2023,601 +1538,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         return True
 
     # ---------------------------------------------------------------------
-    # Near-real-time last_called probing (customer history), single worker
-    # Initialize ONCE per account (setup_alexa), not inside http2_handler.
-    # ---------------------------------------------------------------------
-    def _init_last_called_probe_worker(account: dict) -> None:
-        """Initialize per-account last_called probe worker trigger function."""
-        account.setdefault("last_called_api_lock", asyncio.Lock())
-        account.setdefault(
-            "last_called_customer_history_ts", 0
-        )  # ms epoch last applied
-        account.setdefault("last_called_probe_backoff_s", 0.0)
-        account.setdefault("last_called_probe_event", asyncio.Event())
-        account.setdefault("last_called_probe_next_allowed", 0.0)  # monotonic seconds
-        account.setdefault("last_called_probe_task", None)
-        account.setdefault("last_called_probe_trigger_cmd", "")
-        account.setdefault("last_called_probe_trigger_serial", None)
-        account.setdefault("last_called_probe_trigger_ts", 0)  # newest push ts (ms)
-        account.setdefault("last_called_probe_trigger", None)
-        account.setdefault("last_called_activity_queue", [])
-        account.setdefault("last_called_last_pushed_activity", {})
-        account.setdefault("last_called_voice_emitted", set())
-        account.setdefault("last_called_voice_floor_ts", 0)
-        account.setdefault("last_called_voice_upper_ts", 0)
-        account.setdefault("last_volumes", {})
-        account.setdefault("last_equalizer", {})
-
-        if callable(account.get("last_called_probe_trigger")):
-            return
-
-        async def _last_called_probe_worker() -> None:
-            """Single worker per account: debounce bursts, then quick-retry until history >= trigger_ts."""
-            skip_debounce = False
-            try:
-                while True:
-                    accounts = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {})
-                    account_live = accounts.get(email)
-                    if not account_live:
-                        return
-
-                    def _debug(msg, *args):
-                        if debug:
-                            _LOGGER.debug("%s: " + msg, hide_email(email), *args)
-
-                    login_live = account_live.get("login_obj")
-                    if not login_live or not _network_allowed(login_live):
-                        await asyncio.sleep(5)
-                        continue
-                    # Stop this worker if the login object has been torn down (entry
-                    # reload/unload) so it cannot orphan onto a dead login and keep
-                    # hammering the API across reloads.
-                    if getattr(login_live, "close_requested", False) or (
-                        getattr(login_live, "session", None) is not None
-                        and login_live.session.closed
-                    ):
-                        return
-                    # Skip probing while the login is unhealthy: the request would be
-                    # built with a missing csrf / None header and raise a serialization
-                    # TypeError, and hammering the history API while logged-out can
-                    # hinder re-auth. Poll quietly until the login recovers.
-                    _status = getattr(login_live, "status", None)
-                    if not (_status and _status.get("login_successful")):
-                        await asyncio.sleep(15)
-                        continue
-                    # Bounded wait so that if the login is torn down while we are
-                    # idle here, the next iteration's teardown guard exits promptly
-                    # instead of parking on the event forever.
-                    try:
-                        await asyncio.wait_for(
-                            account_live["last_called_probe_event"].wait(),
-                            timeout=15,
-                        )
-                    except asyncio.TimeoutError:
-                        continue
-                    account_live["last_called_probe_event"].clear()
-
-                    if not skip_debounce:
-                        await asyncio.sleep(
-                            LAST_CALLED_DEBOUNCE_S
-                            + random.uniform(0.0, 0.05)  # nosec B311  # noqa: S311
-                        )
-                        if account_live["last_called_probe_event"].is_set():
-                            continue
-                    skip_debounce = False
-
-                    preempted = False
-                    while True:
-                        now = time.monotonic()
-                        next_allowed = float(
-                            account_live.get("last_called_probe_next_allowed", 0.0)
-                            or 0.0
-                        )
-                        delay = max(0.0, next_allowed - now)
-                        if delay <= 0:
-                            break
-                        try:
-                            await asyncio.wait_for(
-                                account_live["last_called_probe_event"].wait(),
-                                timeout=delay,
-                            )
-                            account_live["last_called_probe_event"].clear()
-                            preempted = True
-                            break
-                        except asyncio.TimeoutError:
-                            break
-                    if preempted:
-                        continue
-
-                    trigger_cmd = str(
-                        account_live.get("last_called_probe_trigger_cmd") or "push"
-                    )
-
-                    for attempt in range(LAST_CALLED_RETRY_LIMIT + 1):
-                        if account_live["last_called_probe_event"].is_set():
-                            break
-
-                        try:
-                            async with account_live["last_called_api_lock"]:
-                                queue_snapshot = _snapshot_last_called_activity_queue(
-                                    account_live
-                                )
-                                if not queue_snapshot:
-                                    if trigger_cmd in (
-                                        "GLOBAL_REFRESH",
-                                        "SERVICE_REFRESH",
-                                        "POLL_REFRESH",
-                                    ):
-                                        last_called = (
-                                            await AlexaAPI.get_last_device_serial(
-                                                login_live, items=LAST_CALLED_ITEMS
-                                            )
-                                        )
-                                        if isinstance(
-                                            last_called, dict
-                                        ) and _valid_voice_summary(
-                                            last_called.get("summary")
-                                        ):
-                                            await update_last_called(
-                                                login_live, last_called
-                                            )
-                                        account_live["last_called_probe_trigger_ts"] = 0
-                                    break
-
-                                earliest_ts = min(
-                                    (
-                                        int(item.get("activity_ts") or 0)
-                                        for item in queue_snapshot
-                                        if item.get("activity_ts")
-                                    ),
-                                    default=0,
-                                )
-
-                                rvh_window_ms = max(
-                                    LAST_CALLED_LOOKBACK_MS, 15 * 60 * 1000
-                                )
-                                start_time = (
-                                    max(0, earliest_ts - rvh_window_ms)
-                                    if earliest_ts
-                                    else int((time.time() * 1000) - rvh_window_ms)
-                                )
-                                end_time = int(time.time() * 1000) + rvh_window_ms
-                                max_record_size = max(
-                                    LAST_CALLED_ITEMS, len(queue_snapshot) + 2
-                                )
-
-                            try:
-                                records = await AlexaAPI.get_customer_history_records(
-                                    login_live,
-                                    start_time=start_time,
-                                    end_time=end_time,
-                                    max_record_size=max_record_size,
-                                )
-                            except TypeError as exc:
-                                # A serialization TypeError (e.g. a None header key
-                                # when the login is half-torn-down) is not transient
-                                # within a session: back off and do NOT re-arm. The
-                                # old behavior crash-looped ~every 11s, hammering the
-                                # API. Wait for the next genuine push trigger instead.
-                                backoff = max(LAST_CALLED_CONN_BACKOFF_S, 60.0)
-                                account_live["last_called_probe_next_allowed"] = (
-                                    time.monotonic() + backoff
-                                )
-                                _LOGGER.warning(
-                                    "%s: last_called probe API TypeError (%s): %s; "
-                                    "backing off, not re-arming",
-                                    hide_email(email),
-                                    trigger_cmd,
-                                    exc,
-                                )
-                                break
-
-                            if records is None:
-                                _LOGGER.warning(
-                                    "%s: last_called probe API returned None (%s)",
-                                    hide_email(email),
-                                    trigger_cmd,
-                                )
-                                records = []
-
-                            # 🔎 DEBUG: inspect raw history result
-                            _LOGGER.debug(
-                                "%s: last_called probe retrieved %s history records",
-                                hide_email(email),
-                                len(records or []),
-                            )
-                            if isinstance(records, list):
-                                _debug(
-                                    "last_called probe raw records (%s): %s",
-                                    trigger_cmd,
-                                    [
-                                        {
-                                            "summary": (
-                                                item.get("description") or {}
-                                            ).get("summary"),
-                                            "response": item.get("alexaResponse"),
-                                            "serial": item.get("deviceSerialNumber"),
-                                            "ts": item.get("creationTimestamp"),
-                                            "utteranceType": item.get("utteranceType"),
-                                        }
-                                        for item in records[:10]
-                                        if isinstance(item, dict)
-                                    ],
-                                )
-                            else:
-                                _debug(
-                                    "last_called probe returned unexpected type (%s): %r",
-                                    trigger_cmd,
-                                    records,
-                                )
-
-                        except asyncio.CancelledError:
-                            raise
-                        except AlexapyTooManyRequestsError:
-                            uk_floor = random.uniform(  # noqa: S311
-                                30.0, 63.0
-                            )  # nosec B311
-                            prev = float(
-                                account_live.get("last_called_probe_backoff_s", 0.0)
-                                or 0.0
-                            )
-                            backoff = (
-                                LAST_CALLED_429_BACKOFF_INITIAL_S
-                                if prev <= 0.0
-                                else min(prev * 2.0, LAST_CALLED_429_BACKOFF_MAX_S)
-                            )
-                            backoff = max(backoff, uk_floor)
-                            jitter = random.uniform(  # noqa: S311
-                                0.0, min(5.0, backoff * 0.1)
-                            )  # nosec B311
-
-                            account_live["last_called_probe_backoff_s"] = backoff
-                            account_live["last_called_probe_next_allowed"] = (
-                                time.monotonic() + backoff + jitter
-                            )
-
-                            _LOGGER.debug(
-                                "%s: last_called probe rate-limited (%s); backing off %.1fs (%.1fs jitter) then self-retry",
-                                hide_email(email),
-                                trigger_cmd,
-                                backoff,
-                                jitter,
-                            )
-                            skip_debounce = True
-                            account_live["last_called_probe_event"].set()
-                            break
-                        except AlexapyLoginError:
-                            account_live["last_called_probe_next_allowed"] = (
-                                time.monotonic() + LAST_CALLED_LOGIN_BACKOFF_S
-                            )
-                            _LOGGER.debug(
-                                "%s: last_called probe login error (%s); skipping",
-                                hide_email(email),
-                                trigger_cmd,
-                            )
-                            report_relogin_required(hass, login_live, email)
-                            break
-                        except AlexapyConnectionError as exc:
-                            account_live["last_called_probe_next_allowed"] = (
-                                time.monotonic() + LAST_CALLED_CONN_BACKOFF_S
-                            )
-                            _LOGGER.debug(
-                                "%s: last_called probe connection error (%s): %s",
-                                hide_email(email),
-                                trigger_cmd,
-                                exc,
-                            )
-                            break
-
-                        existing_serials_local = set(
-                            _existing_serials(hass, login_live)
-                        )
-                        existing_serials_local |= _entity_backed_serials(account_live)
-
-                        payload, resolved_keys = (
-                            _select_last_called_payload_from_records(
-                                records,
-                                queue_snapshot,
-                                account_live,
-                                existing_serials_local,
-                            )
-                        )
-
-                        _debug(
-                            "last_called queue match (%s): queued=%s matched=%s resolved=%s",
-                            trigger_cmd,
-                            [
-                                {
-                                    "serial": item.get("serial"),
-                                    "customer_id": item.get("customer_id"),
-                                    "activity_ts": item.get("activity_ts"),
-                                    "command": item.get("command"),
-                                }
-                                for item in queue_snapshot
-                            ],
-                            (
-                                {
-                                    "serialNumber": payload.get("serialNumber"),
-                                    "timestamp": payload.get("timestamp"),
-                                    "summary": payload.get("summary"),
-                                    "response": payload.get("response"),
-                                }
-                                if payload
-                                else None
-                            ),
-                            sorted(resolved_keys),
-                        )
-
-                        if not payload:
-                            if attempt < LAST_CALLED_RETRY_LIMIT:
-                                await asyncio.sleep(LAST_CALLED_RETRY_DELAY_S)
-                                continue
-
-                            if trigger_cmd in (
-                                "GLOBAL_REFRESH",
-                                "SERVICE_REFRESH",
-                                "POLL_REFRESH",
-                            ):
-                                _LOGGER.debug(
-                                    "%s: queued activity unresolved after retries; falling back to direct refresh",
-                                    hide_email(email),
-                                )
-
-                                unresolved_keys = {
-                                    (item.get("serial"), item.get("customer_id"))
-                                    for item in queue_snapshot
-                                    if item.get("serial")
-                                }
-                                _remove_last_called_activity_queue_entries(
-                                    account_live, unresolved_keys
-                                )
-
-                                try:
-                                    async with account_live["last_called_api_lock"]:
-                                        last_called = (
-                                            await AlexaAPI.get_last_device_serial(
-                                                login_live,
-                                                items=LAST_CALLED_ITEMS,
-                                            )
-                                        )
-                                    if isinstance(
-                                        last_called, dict
-                                    ) and _valid_voice_summary(
-                                        last_called.get("summary")
-                                    ):
-                                        await update_last_called(
-                                            login_live, last_called
-                                        )
-                                except asyncio.CancelledError:
-                                    raise
-                                except AlexapyLoginError as exc:
-                                    _LOGGER.debug(
-                                        "%s: fallback last_called refresh failed (%s): %s",
-                                        hide_email(email),
-                                        trigger_cmd,
-                                        exc,
-                                    )
-                                    report_relogin_required(hass, login_live, email)
-                                except (
-                                    AlexapyTooManyRequestsError,
-                                    AlexapyConnectionError,
-                                ) as exc:
-                                    _LOGGER.debug(
-                                        "%s: fallback last_called refresh failed (%s): %s",
-                                        hide_email(email),
-                                        trigger_cmd,
-                                        exc,
-                                    )
-                                account_live["last_called_probe_trigger_ts"] = 0
-                                account_live["last_called_probe_event"].clear()
-
-                            break
-
-                        account_live["last_called_probe_backoff_s"] = 0.0
-                        account_live["last_called_probe_next_allowed"] = (
-                            time.monotonic()
-                            + LAST_CALLED_SUCCESS_PACE_S
-                            + random.uniform(0.0, 0.25)  # nosec B311  # noqa: S311
-                        )
-
-                        trigger_serial = account_live.get(
-                            "last_called_probe_trigger_serial"
-                        )
-                        _LOGGER.debug(
-                            "%s: Updating last_called via %s (triggered by %s): %s",
-                            hide_email(email),
-                            trigger_cmd,
-                            (
-                                hide_serial(trigger_serial)
-                                if trigger_serial
-                                else "unknown"
-                            ),
-                            hide_serial(payload["serialNumber"]),
-                        )
-
-                        media_players = (account_live.get("entities") or {}).get(
-                            "media_player"
-                        ) or {}
-                        for voice_record in _take_new_voice_records(
-                            account_live,
-                            records,
-                            int(payload["timestamp"]),
-                            earliest_ts,
-                            existing_serials_local,
-                        ):
-                            player = media_players.get(voice_record["serial"])
-                            hass.bus.async_fire(
-                                "alexa_media_voice_command",
-                                event_data={
-                                    **voice_record,
-                                    "entity_id": getattr(player, "entity_id", None),
-                                },
-                            )
-
-                        await update_last_called(login_live, payload)
-                        account_live["last_called_last_pushed_activity"][
-                            payload["serialNumber"]
-                        ] = payload["timestamp"]
-                        _remove_last_called_activity_queue_entries(
-                            account_live, resolved_keys
-                        )
-                        account_live["last_called_probe_trigger_ts"] = 0
-                        account_live["last_called_probe_event"].clear()
-                        break
-            except asyncio.CancelledError:
-                raise
-
-            except Exception:  # pylint: disable=broad-except
-                _LOGGER.exception(
-                    "%s: last_called probe worker crashed",
-                    hide_email(email),
-                )
-
-        def _trigger_last_called_probe(
-            trigger_command: str, trigger_ts_ms: int | None
-        ) -> None:
-            """Record newest trigger + wake worker. Does NOT cancel running worker."""
-            accounts = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {})
-            account_live = accounts.get(email)
-            if not account_live:
-                return
-
-            if trigger_ts_ms is not None:
-                try:
-                    ts = int(trigger_ts_ms)
-                except (TypeError, ValueError):
-                    ts = 0
-
-                prev = int(account_live.get("last_called_probe_trigger_ts") or 0)
-                if ts > prev:
-                    account_live["last_called_probe_trigger_ts"] = ts
-                account_live["last_called_probe_trigger_cmd"] = trigger_command
-            else:
-                # Manual refresh triggers clear any push watermark
-                if trigger_command in (
-                    "GLOBAL_REFRESH",
-                    "SERVICE_REFRESH",
-                    "POLL_REFRESH",
-                ):
-                    account_live["last_called_probe_trigger_ts"] = 0
-                    account_live["last_called_probe_trigger_serial"] = None
-                account_live["last_called_probe_trigger_cmd"] = trigger_command
-
-            task = account_live.get("last_called_probe_task")
-            if task is None or task.done():
-                account_live["last_called_probe_task"] = (
-                    hass.async_create_background_task(
-                        _last_called_probe_worker(),
-                        name=f"{DOMAIN}_last_called_probe_{hide_email(email)}",
-                    )
-                )
-
-            account_live["last_called_probe_event"].set()
-
-        # Store the trigger on the live account as well (so reload swaps don't strand it)
-        account["last_called_probe_trigger"] = _trigger_last_called_probe
-
-    def _is_dnd_voice_toggle(last_called: dict) -> bool:
-        summary = " ".join(((last_called.get("summary") or "").strip().lower()).split())
-        response = " ".join(
-            ((last_called.get("response") or "").strip().lower()).split()
-        )
-
-        # Normalize apostrophes (replace smart quotes with ASCII)
-        summary = summary.replace("\u2019", "'").replace("\u2018", "'")
-        response = response.replace("\u2019", "'").replace("\u2018", "'")
-
-        return (
-            "do not disturb" in summary
-            or "won't disturb you" in response
-            or "do not disturb is now off" in response
-        )
-
-    @_catch_login_errors
-    async def update_last_called(login_obj, last_called=None, force=False):
-        """Update the last called device for the login_obj.
-
-        Stores the last_called in hass.data and fires an event to notify listeners.
-        Delegates storage/dispatch to the module-level _store_and_dispatch_last_called helper.
-        """
-        account = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {}).get(email)
-        if account is None or account.get("last_called_unloading"):
-            return
-        if not isinstance(last_called, dict) or not last_called.get("summary"):
-            try:
-                # Serialize calls per account to avoid parallel rate-limited requests.
-                api_lock = account.get("last_called_api_lock") if account else None
-
-                if api_lock is None:
-                    last_called = await AlexaAPI.get_last_device_serial(login_obj)
-                else:
-                    async with api_lock:
-                        last_called = await AlexaAPI.get_last_device_serial(login_obj)
-
-            except asyncio.CancelledError:
-                raise
-
-            except AlexapyTooManyRequestsError:
-                _LOGGER.debug(
-                    "%s: Rate limited during last_called update; skipping",
-                    hide_email(email),
-                )
-                return
-
-            except AlexapyLoginError:
-                _LOGGER.debug(
-                    "%s: Login error during last_called update",
-                    hide_email(email),
-                )
-                report_relogin_required(hass, login_obj, email)
-                return
-
-            except AlexapyConnectionError as exc:
-                _LOGGER.debug(
-                    "%s: Connection error during last_called update: %s",
-                    hide_email(email),
-                    exc,
-                )
-                return
-
-            except TypeError:
-                _LOGGER.debug(
-                    "%s: Error updating last_called: %s",
-                    hide_email(email),
-                    repr(last_called),
-                )
-                return
-
-            if not isinstance(last_called, dict):
-                _LOGGER.debug(
-                    "%s: Error updating last_called: unexpected response %s",
-                    hide_email(email),
-                    repr(last_called),
-                )
-                return
-
-        # Central voice-only gate
-        if not _valid_voice_summary(last_called.get("summary")):
-            _LOGGER.debug(
-                "%s: Ignoring last_called with invalid/non-voice summary: %s",
-                hide_email(email),
-                repr(last_called.get("summary")),
-            )
-            return
-
-        _LOGGER.debug(
-            "%s: Updated last_called: %s", hide_email(email), hide_serial(last_called)
-        )
-        await _store_and_dispatch_last_called(
-            hass, email, last_called, force, account=account, login_obj=login_obj
-        )
-
-        if _is_dnd_voice_toggle(last_called):
-            _LOGGER.debug(
-                "%s: last_called indicates DND voice toggle", hide_email(email)
-            )
-            await update_dnd_state(login_obj)
-
     @_catch_login_errors
     async def update_bluetooth_state(login_obj, device_serial):
         """Update the bluetooth state on ws bluetooth event."""
@@ -2947,111 +1867,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         coordinator = hass.data[DATA_ALEXAMEDIA]["accounts"][email].get("coordinator")
         account = hass.data[DATA_ALEXAMEDIA]["accounts"][email]
 
-        def _now_ms() -> int:
-            return int(time.time() * 1000)
-
-        def simulate_activity(
-            device_serial: str,
-            customer_id: str | None,
-            trigger_command: str,
-            trigger_ts_ms: int | None,
-        ) -> None:
-            _queue_last_called_activity(
-                account,
-                device_serial=device_serial,
-                customer_id=customer_id,
-                activity_ts=trigger_ts_ms,
-                command=trigger_command,
-            )
-            account["last_called_probe_trigger_serial"] = device_serial
-            trigger = account.get("last_called_probe_trigger")
-            if callable(trigger):
-                trigger(trigger_command, trigger_ts_ms)
-
-        def _handle_volume_change_activity(
-            serial: str,
-            json_payload: dict,
-            trigger_ts_ms: int | None,
-        ) -> None:
-            """Mirror alexa-remote.ts PUSH_VOLUME_CHANGE -> simulateActivity() conditions."""
-            last_volumes: dict = account.setdefault("last_volumes", {})
-            last_equalizer: dict = account.setdefault("last_equalizer", {})
-
-            vol = json_payload.get("volumeSetting")
-            muted = json_payload.get("isMuted")
-
-            prev = last_volumes.get(serial)
-            eq_prev = last_equalizer.get(serial)
-
-            should_simulate = (
-                eq_prev is not None
-                and abs(_now_ms() - int(eq_prev.get("updated", 0)))
-                < LAST_CALLED_COALESCE_WINDOW_MS
-            )
-
-            if should_simulate:
-                _LOGGER.debug(
-                    "[_handle_volume_change_activity] Simulating activity",
-                )
-                simulate_activity(
-                    serial,
-                    json_payload.get("destinationUserId"),
-                    "PUSH_VOLUME_CHANGE",
-                    trigger_ts_ms,
-                )
-            else:
-                _LOGGER.debug(
-                    "[_handle_volume_change_activity] Not simulating activity",
-                )
-
-            last_volumes[serial] = {
-                "volumeSetting": vol,
-                "isMuted": muted,
-                "updated": _now_ms(),
-            }
-
-        def _handle_equalizer_change_activity(
-            serial: str,
-            json_payload: dict,
-            trigger_ts_ms: int | None,
-        ) -> None:
-            """Mirror alexa-remote.ts PUSH_EQUALIZER_STATE_CHANGE -> simulateActivity() conditions."""
-            last_volumes: dict = account.setdefault("last_volumes", {})
-            last_equalizer: dict = account.setdefault("last_equalizer", {})
-
-            bass = json_payload.get("bass")
-            treble = json_payload.get("treble")
-            midrange = json_payload.get("midrange")
-
-            prev = last_equalizer.get(serial)
-            vol_prev = last_volumes.get(serial)
-
-            should_simulate = (
-                prev is not None
-                and prev.get("bass") == bass
-                and prev.get("treble") == treble
-                and prev.get("midrange") == midrange
-            ) or (
-                vol_prev is not None
-                and abs(_now_ms() - int(vol_prev.get("updated", 0)))
-                < LAST_CALLED_COALESCE_WINDOW_MS
-            )
-
-            if should_simulate:
-                simulate_activity(
-                    serial,
-                    json_payload.get("destinationUserId"),
-                    "PUSH_EQUALIZER_STATE_CHANGE",
-                    trigger_ts_ms,
-                )
-
-            last_equalizer[serial] = {
-                "bass": bass,
-                "treble": treble,
-                "midrange": midrange,
-                "updated": _now_ms(),
-            }
-
         # ---------------------------------------------------------------------
         # Main http2push parsing / dispatch
         # ---------------------------------------------------------------------
@@ -3152,7 +1967,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         ts_ms = int(ts) if ts else None
 
                         if serial and isinstance(json_payload, dict):
-                            _handle_volume_change_activity(serial, json_payload, ts_ms)
+                            activity.observe_volume(serial, ts_ms)
 
                     except Exception:
                         _LOGGER.exception(
@@ -3193,9 +2008,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         ts_ms = int(ts) if ts else None
 
                         if serial and isinstance(json_payload, dict):
-                            _handle_equalizer_change_activity(
-                                serial, json_payload, ts_ms
-                            )
+                            activity.observe_equalizer(serial, json_payload, ts_ms)
 
                     except Exception:
                         _LOGGER.exception(
@@ -3510,7 +2323,21 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     publish_authentication(hass.data[DATA_ALEXAMEDIA]["accounts"][email])
 
     # Initialize the per-account probe worker exactly once here (not per push message).
-    _init_last_called_probe_worker(hass.data[DATA_ALEXAMEDIA]["accounts"][email])
+    activity_account = hass.data[DATA_ALEXAMEDIA]["accounts"][email]
+
+    async def process_activity(records, start):
+        serials = set(_existing_serials(hass, login_obj)) | _entity_backed_serials(
+            activity_account
+        )
+        winner = await publish_activity(
+            hass, activity_account, login_obj, records, start, serials
+        )
+        if winner and is_dnd_voice_toggle(winner):
+            await update_dnd_state(login_obj)
+        return bool(winner)
+
+    activity = ActivityWorker(hass, activity_account, login_obj, process_activity)
+    activity_account["activity_worker"] = activity
 
     _t = time.monotonic()
     http2_enabled = hass.data[DATA_ALEXAMEDIA]["accounts"][email]["http2"] = (
@@ -3591,7 +2418,7 @@ async def _async_update_last_called_background(
 ) -> None:
     """Update last_called in background to avoid blocking startup."""
     try:
-        await _async_update_last_called_global(hass, login_obj, email)
+        await refresh_last_called(hass, login_obj, email)
         _LOGGER.debug("%s: Background last_called update completed", hide_email(email))
 
         # Record metrics
@@ -3658,7 +2485,11 @@ async def async_unload_entry(hass, entry) -> bool:
         budget = integration_data.get("display_reload_budget")
         if isinstance(budget, dict):
             budget.pop(entry.entry_id, None)
+    if activity := account.pop("activity_worker", None):
+        account["activity_task"] = activity.task
     for task_key in (
+        "activity_task",
+        "last_called_poll_task",
         "notifications_refresh_task",
         "notifications_init_task",
         "last_called_init_task",
@@ -3672,24 +2503,6 @@ async def async_unload_entry(hass, entry) -> bool:
             except asyncio.CancelledError:
                 # Expected during unload/shutdown
                 pass
-    last_called_task = hass.data[DATA_ALEXAMEDIA]["accounts"][email].get(
-        "last_called_probe_task"
-    )
-    if last_called_task and not last_called_task.done():
-        last_called_task.cancel()
-        try:
-            await last_called_task
-        except asyncio.CancelledError:
-            # Expected during unload/shutdown
-            pass
-        except Exception as err:  # pragma: no cover
-            _LOGGER.debug(
-                "%s: Exception while cancelling last_called_probe_task: %s",
-                hide_email(email),
-                err,
-            )
-    hass.data[DATA_ALEXAMEDIA]["accounts"][email]["last_called_probe_task"] = None
-
     debouncer = hass.data[DATA_ALEXAMEDIA]["accounts"][email].get(
         "confirm_refresh_debouncer"
     )

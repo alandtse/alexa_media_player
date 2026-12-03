@@ -11,11 +11,10 @@ from pytest_homeassistant_custom_component.common import (
     async_capture_events,
 )
 
-from custom_components.alexa_media import (
-    _async_update_last_called_global,
-    async_unload_entry,
-)
+from custom_components.alexa_media import async_unload_entry
+from custom_components.alexa_media.activity import ActivityWorker
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
+from custom_components.alexa_media.last_called import refresh_last_called
 from custom_components.alexa_media.media_player import AlexaClient
 from custom_components.alexa_media.notify import AlexaNotificationService
 
@@ -74,7 +73,7 @@ async def account(hass):
 
 async def publish(hass, account, serial, timestamp, **kwargs):
     """Exercise the production update path with a supplied history result."""
-    await _async_update_last_called_global(
+    await refresh_last_called(
         hass,
         account["login_obj"],
         EMAIL,
@@ -245,3 +244,34 @@ async def test_player_added_after_history_refresh(hass, account):
     assert notify.registered_targets["alexa_media_last_called"] == "CURRENT"
     assert not events
     await current.async_will_remove_from_hass()
+
+
+async def test_unload_cancels_active_history_request(hass, account, monkeypatch):
+    """An in-flight history read is cancelled before unloading players."""
+    runtime, _, _, _ = account
+    started = asyncio.Event()
+
+    async def read(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        "custom_components.alexa_media.activity.LAST_CALLED_DEBOUNCE_S", 0
+    )
+    monkeypatch.setattr(
+        "custom_components.alexa_media.activity.AlexaAPI.get_customer_history_records",
+        read,
+    )
+    publish_records = AsyncMock()
+    worker = ActivityWorker(hass, runtime, runtime["login_obj"], publish_records)
+    runtime["activity_worker"] = worker
+    runtime["login_obj"].save_cookiefile = AsyncMock()
+    runtime["login_obj"].close = AsyncMock()
+    monkeypatch.setattr(hass.config_entries, "async_forward_entry_unload", AsyncMock())
+    worker.hint(TIMESTAMP)
+    await asyncio.wait_for(started.wait(), 2)
+
+    assert await async_unload_entry(hass, MockConfigEntry(data={"email": EMAIL}))
+    assert worker.task.cancelled()
+    assert not runtime["last_called_api_lock"].locked()
+    publish_records.assert_not_awaited()

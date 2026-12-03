@@ -83,6 +83,30 @@ player states and refreshing the legacy notify targets when available. The
 event includes the selected player's `entity_id` and its existing
 `last_called` serial, `name`, `timestamp`, `summary`, and `response` fields.
 
+The `alexa_media.update_last_called` action waits for each selected account's
+history refresh to finish. It reads directly even if a push probe is pending,
+and shares the account's API lock and rate-limit cooldown. An unchanged or
+older result sends the compatibility signal with the cached Last Called value.
+Only a new transition rewrites player states, refreshes notify targets, and
+fires the public Last Called event.
+
+A qualifying HTTP/2 push schedules an account-wide recent voice history read.
+AMP asks for one page of 10 records per attempt, starting 60 seconds before
+the earliest pending push. AlexaPy supplies its default end time, 24 hours
+ahead. The worker tries up to three times when history has yet to show new
+activity. New hints received during the request or publication are picked up in
+a subsequent probe. Like [alexa-remote's push worker](https://github.com/Apollon77/alexa-remote/blob/master/alexa-remote.js),
+this uses a single-page POST per attempt. AMP accepts eligible records across
+the account, including a Sonos command found after a nearby Echo's push.
+
+AMP uses AlexaPy's normalized transcripts and excludes device arbitration,
+wake-word-only records, timeouts, and empty or punctuation-only transcripts.
+An Alexa+ `NO_TEXT_OR_AUDIO_STORED` record with a meaningful transcript can
+qualify. Startup and fallback polling use the existing AlexaPy historical
+lookup and do not emit historical voice-command events. With push working, a
+command that produces no qualifying push anywhere on the account may require
+an explicit refresh. A busy history window can exceed the single-page limit.
+
 ## Smart-home groups and devices
 
 The smart-home services change the Alexa account itself, so a call made by a

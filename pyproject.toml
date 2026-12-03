@@ -38,15 +38,12 @@ version_toml = [
   "pyproject.toml:tool.poetry.version"
 ]
 version_variables = [
-  "custom_components/alexa_media/const.py:VERSION",
   "custom_components/alexa_media/manifest.json:version"
 ]
-upload_to_pypi = false
-upload_to_release = false
-changelog_sections = "feature,fix,breaking,documentation,performance,refactor"
 build_command = "echo"
-branch = "main"
-commit_subject = "[skip ci] {version}"
+
+[tool.semantic_release.branches.master]
+match = "master"
 
 [tool.semantic_release.changelog]
 template_dir = ".github/.release-templates"

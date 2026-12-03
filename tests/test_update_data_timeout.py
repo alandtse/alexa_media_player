@@ -508,7 +508,7 @@ async def test_overlapping_polls_without_timestamps_keep_newest_samples(
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        account = entry.runtime_data
         coordinator = account["coordinator"]
         account["entities"]["sensor"]["AQMSERIAL0000001"] = {
             "Temperature": MagicMock(enabled=True, alexa_entity_id=entity_id)

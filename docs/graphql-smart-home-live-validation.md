@@ -38,13 +38,29 @@ Record pass, fail or unsupported for each row. Record marketplace, device model,
 | Bulb power                | Toggle off and on in HA.                                                                                                                        | Physical response and light feedback                                                       |
 | Brightness                | Test zero, intermediate and maximum. Record whether the HA UI converts zero to off.                                                             | Values sent and read back, including integer HA brightness and device-specific clamping    |
 | Colour                    | Set two distinct hues and a lower saturation.                                                                                                   | Colour feedback and brightness retained or explicitly updated                              |
-| Colour temperature        | Set warm and cool values supported by the device.                                                                                               | Reported kelvin or device rounding                                                         |
+| Colour mode               | On a bulb supporting both modes, set a saturated RGB colour, then warm and cool white, then a different saturated RGB colour.                   | Physical output, HA `color_mode` in both directions, and reported kelvin or colour         |
 | External changes          | Change plug, light and supported attributes in the Alexa app while HA is idle.                                                                  | HA feedback on the next poll                                                               |
 | Post-mutation convergence | Make successive changes, including after integration reload.                                                                                    | Time to confirmed state and any old sample shown after a newer one                         |
 | Rejection and offline     | Disconnect a test endpoint and issue a command. Capture any naturally rejected or unsupported command.                                          | HA error, no optimistic state change and no Phoenix retry for the rejected GraphQL command |
+| Unmapped device           | If available, toggle a discovered light or plug with no GraphQL endpoint mapping.                                                               | Phoenix control is used directly, with no GraphQL mutation for that entity                 |
 | Accounts and recovery     | If a second test account is available, use different devices and reauthenticate one account. Disable and re-enable a test entity during a poll. | Each account and entity retains only its own eligible samples                              |
 
 For zero brightness, distinguish an HA service call that becomes a power-off command from an actual GraphQL brightness payload of zero. The latter is covered by the AlexaPy mock even if the HA frontend converts zero to off.
+
+## Abbotsford HAOS smoke test
+
+Record the exact AMP candidate SHA, HAOS/Core versions, AlexaPy 1.40.0 and the
+Amazon marketplace. Use a harmless load on the Amazon Wi-Fi Smart Plug.
+
+1. Toggle the plug and a Sengled Bluetooth bulb from Home Assistant. Confirm
+   physical output and HA state, then repeat from the Alexa app and watch HA
+   converge. Try back-to-back changes and watch for a return to stale state.
+2. On a dimmable Sengled bulb, check low, medium and full brightness. On
+   a bulb that supports both colour modes, run the RGB-to-warm/cool-to-RGB
+   sequence and check `color_mode` in Developer Tools → States. Record
+   unsupported capabilities as such.
+3. Reload the integration, repeat one plug and bulb change, and record
+   pass, fail or unsupported, including any lag or errors.
 
 ## Diagnostics and evidence
 

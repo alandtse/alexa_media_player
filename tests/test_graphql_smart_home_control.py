@@ -1,13 +1,16 @@
 """Tests for account-scoped GraphQL smart-home routing."""
 
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from homeassistant.components.light import ColorMode
 from homeassistant.exceptions import HomeAssistantError
 import pytest
 
 from custom_components.alexa_media.alexa_entity import (
     get_entity_data,
+    retain_entity_samples,
     sensor_polling_endpoints,
 )
 from custom_components.alexa_media.light import AlexaLight
@@ -20,7 +23,7 @@ from custom_components.alexa_media.switch import SmartSwitch
 
 
 def test_smart_home_mapping_opt_in():
-    """Preserve the sensor-only path on published AlexaPy."""
+    """Include smart-home mappings only when control is enabled."""
     entities = {
         "light": [{"id": "bulb"}],
         "smart_switch": [{"id": "plug"}],
@@ -215,3 +218,130 @@ async def test_published_graphql_control_and_state_feedback(
         assert entity.brightness == 128
         assert entity.hs_color == (0, 100)
         assert entity.color_temp_kelvin == 2700
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cls", [AlexaLight, SmartSwitch])
+@pytest.mark.parametrize("route", ["unmapped", "ambiguous", "rejected", "raised"])
+async def test_control_does_not_retry_after_graphql(monkeypatch, cls, route):
+    """Use Phoenix only when discovery has no mapping for the entity."""
+    login = SimpleNamespace(email="test")
+    coordinator = MagicMock(async_request_refresh=AsyncMock())
+    details = {
+        "id": "device",
+        "name": "Device",
+        "brightness": False,
+        "color": False,
+        "color_temperature": False,
+    }
+    entity = cls(coordinator, login, details)
+    endpoint_ids = {
+        "unmapped": [],
+        "ambiguous": ["first", "second"],
+        "rejected": ["endpoint"],
+        "raised": ["endpoint"],
+    }[route]
+    rows = [
+        {"id": endpoint_id, "legacyAppliance": {"entityId": "device"}}
+        for endpoint_id in endpoint_ids
+    ]
+    account = {"login_obj": login, "control_endpoint_snapshot": (login, rows)}
+    entity.hass = SimpleNamespace(
+        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
+    )
+    setter = AsyncMock(return_value=False)
+    if route == "raised":
+        setter.side_effect = HomeAssistantError("GraphQL request failed")
+    legacy = AsyncMock(return_value={"controlResponses": [{"code": "SUCCESS"}]})
+    monkeypatch.setattr(AlexaAPI, "set_light_state_gql", setter)
+    monkeypatch.setattr(AlexaAPI, "set_light_state", legacy)
+    monkeypatch.setattr(entity, "schedule_update_ha_state", MagicMock())
+
+    if route == "unmapped":
+        await entity.async_turn_off()
+        setter.assert_not_awaited()
+        assert legacy.await_args.args[:3] == (login, "device", False)
+    elif route == "ambiguous":
+        with pytest.raises(HomeAssistantError, match="multiple GraphQL endpoints"):
+            await entity.async_turn_off()
+        setter.assert_not_awaited()
+        legacy.assert_not_awaited()
+        coordinator.async_request_refresh.assert_not_awaited()
+    else:
+        with pytest.raises(HomeAssistantError, match="confirm every|request failed"):
+            await entity.async_turn_off()
+        setter.assert_awaited_once()
+        legacy.assert_not_awaited()
+        coordinator.async_request_refresh.assert_awaited_once()
+
+
+@pytest.mark.parametrize("timestamped", [False, True])
+@pytest.mark.parametrize("rgb_first", [False, True])
+def test_graphql_light_mode_follows_confirmed_transition(timestamped, rgb_first):
+    """An omitted property from the old mode must not override confirmed state."""
+    device = "bulb"
+    color = {
+        "namespace": "Alexa.ColorController",
+        "name": "color",
+        "value": {"hue": 0, "saturation": 1, "brightness": 0.5},
+    }
+    temperature = {
+        "namespace": "Alexa.ColorTemperatureController",
+        "name": "colorTemperatureInKelvin",
+        "value": 2700,
+    }
+    first, second = (color, temperature) if rgb_first else (temperature, color)
+    old_mode, new_mode = (
+        (ColorMode.HS, ColorMode.COLOR_TEMP)
+        if rgb_first
+        else (ColorMode.COLOR_TEMP, ColorMode.HS)
+    )
+    if timestamped:
+        first["timeOfSample"] = "2026-11-27T12:00:00Z"
+        second["timeOfSample"] = "2026-11-27T12:00:01Z"
+
+    coordinator = MagicMock()
+    light = AlexaLight(
+        coordinator,
+        SimpleNamespace(email="test"),
+        {
+            "id": device,
+            "name": "Bulb",
+            "brightness": True,
+            "color": True,
+            "color_temperature": True,
+        },
+    )
+    coordinator.data, observed = retain_entity_samples(
+        [device],
+        None,
+        None,
+        {device: [first]},
+        poll_sequence=1,
+        now=1,
+        ttl=timedelta(minutes=1),
+        graphql_light_ids={device},
+    )
+    assert light.color_mode == old_mode
+    legacy_data, _ = retain_entity_samples(
+        [device],
+        coordinator.data,
+        observed,
+        {device: [second]},
+        poll_sequence=2,
+        now=2,
+        ttl=timedelta(minutes=1),
+    )
+    assert legacy_data[device] == [first, second]
+    coordinator.data, _ = retain_entity_samples(
+        [device],
+        coordinator.data,
+        observed,
+        {device: [second]},
+        poll_sequence=2,
+        now=2,
+        ttl=timedelta(minutes=1),
+        graphql_light_ids={device},
+    )
+    assert coordinator.data[device] == [second]
+    assert light.color_mode == new_mode

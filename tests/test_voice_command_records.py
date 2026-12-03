@@ -374,3 +374,73 @@ async def test_alexapy_one_page_defaults_and_normalizes_alexa_plus(
     assert (size, token, headers) == (10, None, {})
     assert voice(runtime)[0]["summary"] == "lights"
     assert voice(runtime)[0]["response"] == "Okay"
+
+
+@pytest.mark.asyncio
+async def test_stalled_history_read_does_not_strand_later_hint(runtime, monkeypatch):
+    """Bound the history lock owner even when AlexaPy never returns."""
+    worker = runtime.worker
+    entered = asyncio.Event()
+    blocked = asyncio.Event()
+    later = NOW + 90_000
+
+    async def read(*args, **kwargs):
+        if runtime.history.await_count == 1:
+            entered.set()
+            await blocked.wait()
+        if kwargs["start_time"] == later - 60_000:
+            return [record(ECHO, later, "after stall")]
+        return []
+
+    monkeypatch.setattr(activity, "_HISTORY_REQUEST_TIMEOUT", 0.05, raising=False)
+    monkeypatch.setattr(activity, "LAST_CALLED_CONN_BACKOFF_S", 0)
+    runtime.history.side_effect = read
+    worker.hint(NOW)
+    task = worker.task
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        worker.hint(later)
+        await asyncio.wait_for(asyncio.shield(task), 1)
+    finally:
+        blocked.set()
+        await task
+    assert [item["summary"] for item in voice(runtime)] == ["after stall"]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_activity_task_allows_new_cycle(runtime):
+    """A cancelled worker must not prevent future qualified hints from probing."""
+    worker = runtime.worker
+    worker.hint(NOW)
+    old_task = worker.task
+    old_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await old_task
+
+    later = NOW + 90_000
+    runtime.history.return_value = [record(SONOS, later, "after cancellation")]
+    worker.hint(later)
+    assert worker.task is not old_task
+    await worker.task
+    assert [item["summary"] for item in voice(runtime)] == ["after cancellation"]
+
+
+@pytest.mark.asyncio
+async def test_activity_resumes_after_authentication_recovers(runtime, monkeypatch):
+    """An auth failure retires its burst and a later hint starts a fresh cycle."""
+    worker = runtime.worker
+    report = Mock()
+    monkeypatch.setattr(activity, "report_relogin_required", report)
+    monkeypatch.setattr(activity, "LAST_CALLED_LOGIN_BACKOFF_S", 0)
+    runtime.history.side_effect = activity.AlexapyLoginError("expired")
+    worker.hint(NOW)
+    await worker.task
+    report.assert_called_once_with(runtime.hass, runtime.login, EMAIL)
+    assert worker.pending is None
+
+    later = NOW + 90_000
+    runtime.history.side_effect = None
+    runtime.history.return_value = [record(ECHO, later, "after relogin")]
+    worker.hint(later)
+    await worker.task
+    assert [item["summary"] for item in voice(runtime)] == ["after relogin"]

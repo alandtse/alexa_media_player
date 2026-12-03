@@ -45,7 +45,9 @@ def configured_locations() -> list[tuple[str, str]]:
 
 def test_version_locations_exist():
     """A missing file aborts the release after it has already tagged."""
-    missing = [path for path, _ in configured_locations() if not (REPO_ROOT / path).is_file()]
+    missing = [
+        path for path, _ in configured_locations() if not (REPO_ROOT / path).is_file()
+    ]
 
     assert missing == []
 

@@ -150,6 +150,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         self._requested_state_at = None  # When was state last set in UTC
         self._requested_power = None
         self._requested_ha_brightness = None
+        self._requested_brightness_at = None
         self._requested_kelvin = None
         self._requested_hs = None
 
@@ -199,7 +200,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
     def brightness(self):
         """Return brightness."""
         bright = parse_brightness_from_coordinator(
-            self.coordinator, self.alexa_entity_id, self._requested_state_at
+            self.coordinator, self.alexa_entity_id, self._requested_brightness_at
         )
         if bright is None:
             return self._requested_ha_brightness
@@ -265,6 +266,8 @@ class AlexaLight(CoordinatorEntity, LightEntity):
                 if level is None:
                     level = 100
                 color = (adjusted_hs[0], adjusted_hs[1] / 100, level / 100)
+            # The confirmation refresh can collect a newer sample during the write.
+            requested_at = datetime.datetime.now(datetime.timezone.utc)
             if await async_control_gql(
                 self,
                 power_on,
@@ -274,6 +277,9 @@ class AlexaLight(CoordinatorEntity, LightEntity):
                     round(adjusted_kelvin) if adjusted_kelvin is not None else None
                 ),
             ):
+                if brightness is not None:
+                    self._requested_ha_brightness = brightness
+                    self._requested_brightness_at = requested_at
                 return
 
         response = await AlexaAPI.set_light_state(
@@ -310,6 +316,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         self._requested_state_at = datetime.datetime.now(
             datetime.timezone.utc
         )  # must be set last so that previous getters work properly
+        self._requested_brightness_at = self._requested_state_at
         self.schedule_update_ha_state()
 
         # Confirm quickly, but debounce to avoid spamming during slider drags.

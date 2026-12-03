@@ -1,6 +1,6 @@
 """Tests for account-scoped GraphQL smart-home routing."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -218,6 +218,101 @@ async def test_published_graphql_control_and_state_feedback(
         assert entity.brightness == 128
         assert entity.hs_color == (0, 100)
         assert entity.color_temp_kelvin == 2700
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        ("graphql", 204),
+        ("graphql_rejected", 51),
+        ("graphql_raised", 51),
+        ("legacy", 204),
+        ("legacy_rejected", 51),
+        ("legacy_missing_confirmation", 51),
+    ],
+)
+async def test_light_color_only_preserves_accepted_brightness(
+    monkeypatch, route, expected
+):
+    """Keep the accepted brightness while the coordinator still reports 20%."""
+    login = SimpleNamespace(email="test")
+    rows = [{"id": "endpoint", "legacyAppliance": {"entityId": "bulb"}}]
+    coordinator = MagicMock(async_request_refresh=AsyncMock())
+    sample = {
+        "namespace": "Alexa.BrightnessController",
+        "name": "brightness",
+        "value": 20,
+    }
+    coordinator.data = {"bulb": [sample]}
+    entity = AlexaLight(
+        coordinator,
+        login,
+        {
+            "id": "bulb",
+            "name": "Bulb",
+            "brightness": True,
+            "color": True,
+            "color_temperature": False,
+        },
+    )
+    use_legacy = route.startswith("legacy")
+    account = {
+        "login_obj": login,
+        "control_endpoint_snapshot": (login, [] if use_legacy else rows),
+    }
+    entity.hass = SimpleNamespace(
+        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
+    )
+    setter = AsyncMock(return_value=route != "graphql_rejected")
+    if route == "graphql_raised":
+        setter.side_effect = HomeAssistantError("GraphQL request failed")
+    legacy_response = {
+        "legacy": {"controlResponses": [{"code": "SUCCESS"}]},
+        "legacy_rejected": {"controlResponses": [{"code": "FAILED"}]},
+        "legacy_missing_confirmation": {},
+    }
+    legacy = AsyncMock(return_value=legacy_response.get(route))
+    monkeypatch.setattr(AlexaAPI, "set_light_state_gql", setter)
+    monkeypatch.setattr(AlexaAPI, "set_light_state", legacy)
+    monkeypatch.setattr(entity, "schedule_update_ha_state", MagicMock())
+
+    assert entity.brightness == 51
+    if route in {"graphql_rejected", "graphql_raised"}:
+        with pytest.raises(HomeAssistantError, match="confirm every|request failed"):
+            await entity.async_turn_on(brightness=204)
+    else:
+        await entity.async_turn_on(brightness=204)
+    assert entity.brightness == expected
+    assert entity._requested_ha_brightness == (204 if expected == 204 else None)
+
+    if use_legacy:
+        setter.assert_not_awaited()
+        assert legacy.await_args.kwargs["brightness"] == 80
+        await entity.async_turn_on(hs_color=(0, 100))
+        assert legacy.await_args.kwargs["brightness"] is None
+    else:
+        assert setter.await_args.kwargs["brightness"] == 80
+        legacy.assert_not_awaited()
+
+    account["control_endpoint_snapshot"] = (login, rows)
+    setter.return_value = True
+    setter.side_effect = None
+    for hs_color in ((0, 100), (240, 100)):
+        await entity.async_turn_on(hs_color=hs_color)
+        assert setter.await_args.kwargs["brightness"] is None
+        assert setter.await_args.kwargs["color"][2] == expected / 255
+
+    # A newer coordinator sample can supersede the accepted brightness.
+    coordinator.data = {
+        "bulb": [{**sample, "timeOfSample": datetime.now(timezone.utc).isoformat()}]
+    }
+    await entity.async_turn_on(hs_color=(0, 100))
+    assert setter.await_args.kwargs["color"][2] == 0.2
+
+    await entity.async_turn_on(brightness=153, hs_color=(0, 100))
+    assert setter.await_args.kwargs["brightness"] == 60
+    assert setter.await_args.kwargs["color"][2] == 0.6
 
 
 @pytest.mark.asyncio

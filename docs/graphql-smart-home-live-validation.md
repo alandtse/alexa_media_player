@@ -47,6 +47,11 @@ Record pass, fail or unsupported for each row. Record marketplace, device model,
 
 For zero brightness, distinguish an HA service call that becomes a power-off command from an actual GraphQL brightness payload of zero. The latter is covered by the AlexaPy mock even if the HA frontend converts zero to off.
 
+For consecutive commands, start at 20% brightness, set brightness to 80%, then
+send two colour-only commands before the next state refresh. Confirm the bulb
+stays at 80%. The regression test holds the coordinator sample at 20% and checks
+both GraphQL colour payloads.
+
 ## Abbotsford HAOS smoke test
 
 Record the exact AMP candidate SHA, HAOS/Core versions, AlexaPy 1.40.0 and the

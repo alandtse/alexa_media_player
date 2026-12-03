@@ -7,6 +7,7 @@ from aiohttp import ClientError
 from alexapy import AlexapyConnectionError, AlexapyLoginError
 from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.entity import EntityCategory
 import pytest
 
 from custom_components.alexa_media.button import (
@@ -46,6 +47,7 @@ def mock_account_dict():
     """Create a mock account dictionary."""
     return {
         "login_obj": MagicMock(email=EMAIL),
+        "config_entry": MagicMock(entry_id="test-entry"),
         "devices": {"media_player": {}},
         "entities": {"media_player": {}, "button": {}},
         "options": {"queue_delay": 3.0},
@@ -92,7 +94,10 @@ def echo(mock_account_dict):
 def button(mock_account_dict):
     """Create the button of the first routine."""
     button = AlexaRoutineButton(
-        mock_account_dict, "amzn1.alexa.automation.1", "Good morning"
+        mock_account_dict,
+        mock_account_dict["config_entry"],
+        "amzn1.alexa.automation.1",
+        "Good morning",
     )
     button.hass = MagicMock()
     return button
@@ -136,8 +141,10 @@ async def test_setup_creates_button_per_enabled_routine(
     buttons = mock_account_dict["entities"]["button"]
     assert list(buttons) == ["amzn1.alexa.automation.1"]
     button = buttons["amzn1.alexa.automation.1"]
-    assert button.unique_id == "amzn1.alexa.automation.1"
+    assert button.unique_id == "test-entry_routine_amzn1.alexa.automation.1"
     assert button.name == "Good morning"
+    assert button.device_info["identifiers"] == {("alexa_media", "account_test-entry")}
+    assert button.entity_category is EntityCategory.CONFIG
     assert mock_add_devices.call_args_list[0].args[1] == [button]
     assert mock_add_devices.call_args_list[1].args[1] == []
 
@@ -261,7 +268,9 @@ async def test_press_disabled_or_deleted_routine_raises(
     mock_account_dict, echo, mock_get_automations, automation_id
 ):
     """Pressing the button of a routine that can't run is an error."""
-    button = AlexaRoutineButton(mock_account_dict, automation_id, "Old")
+    button = AlexaRoutineButton(
+        mock_account_dict, mock_account_dict["config_entry"], automation_id, "Old"
+    )
 
     with pytest.raises(HomeAssistantError, match="not an enabled"):
         await button.async_press()

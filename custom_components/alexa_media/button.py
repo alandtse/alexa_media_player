@@ -17,10 +17,11 @@ from homeassistant.components.button import ButtonDeviceClass, ButtonEntity
 from homeassistant.const import CONF_EMAIL
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import EntityCategory
 
-from . import DATA_ALEXAMEDIA, DOMAIN
+from . import DATA_ALEXAMEDIA, DOMAIN, account_device_identifier
 from .const import CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
 from .helpers import (
     add_devices,
@@ -34,6 +35,15 @@ from .helpers import (
 _LOGGER = logging.getLogger(__name__)
 
 ROUTINES_TIMEOUT = 30
+ROUTINE_ENABLED = "ENABLED"
+
+
+def _enabled_routine_name(automation) -> str | None:
+    """Return the name of an enabled routine, or None if it can't be run."""
+    if not isinstance(automation, dict) or automation.get("status") != ROUTINE_ENABLED:
+        return None
+    name = automation.get("name")
+    return name if isinstance(name, str) else None
 
 
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
@@ -47,6 +57,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         raise ConfigEntryNotReady
 
     account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    config_entry = account_dict.get("config_entry")
     entities = account_dict.setdefault("entities", {})
     buttons = entities.setdefault("button", {})
     staged: dict[str, ButtonEntity] = {}
@@ -69,7 +80,6 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         staged[key] = AlexaRestartButton(client, device)
 
     login_obj = account_dict["login_obj"]
-    # A failed fetch must not stop the restart buttons from being added
     try:
         async with asyncio.timeout(ROUTINES_TIMEOUT):
             automations = await AlexaAPI.get_automations(login_obj)
@@ -91,15 +101,12 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         if not isinstance(automation, dict):
             continue
         automation_id = automation.get("automationId")
-        name = automation.get("name")
-        if (
-            automation.get("status") != "ENABLED"
-            or not automation_id
-            or not isinstance(name, str)
-            or automation_id in buttons
-        ):
+        name = _enabled_routine_name(automation)
+        if not automation_id or name is None or automation_id in buttons:
             continue
-        staged[automation_id] = AlexaRoutineButton(account_dict, automation_id, name)
+        staged[automation_id] = AlexaRoutineButton(
+            account_dict, config_entry, automation_id, name
+        )
 
     added = await add_devices(
         hide_email(account), list(staged.values()), add_devices_callback
@@ -196,28 +203,28 @@ class AlexaRestartButton(ButtonEntity):
 class AlexaRoutineButton(ButtonEntity):
     """A button that runs an Alexa routine."""
 
+    _attr_has_entity_name = True
     _attr_icon = "mdi:play-circle-outline"
+    _attr_entity_category = EntityCategory.CONFIG
 
-    def __init__(self, account_dict, automation_id, name):
+    def __init__(self, account_dict, config_entry, automation_id, name):
         """Initialize the Alexa routine button."""
         self._account_dict = account_dict
-        self._attr_unique_id = automation_id
+        self._automation_id = automation_id
+        self._attr_unique_id = f"{config_entry.entry_id}_routine_{automation_id}"
         self._attr_name = name
+        self._attr_device_info = dr.DeviceInfo(
+            identifiers={account_device_identifier(config_entry)},
+        )
 
     def _pick_echo(self):
-        """Return an Echo to run the routine from.
-
-        Amazon needs a device to run a routine on, which is used for any
-        action that targets the device you spoke to, so prefer the last one
-        spoken to.
-        """
+        """Return an Echo to run the routine from."""
         clients = self._account_dict["entities"]["media_player"]
         last_called = (self._account_dict.get("last_called") or {}).get("serialNumber")
         return next(
             (
                 client
                 for client in [clients.get(last_called), *clients.values()]
-                # Speaker groups can't take TTS, so can't speak a routine's replies
                 if client
                 and client.hass
                 and client.enabled
@@ -254,19 +261,16 @@ class AlexaRoutineButton(ButtonEntity):
         automations = [
             automation for automation in automations if isinstance(automation, dict)
         ]
-        # alexapy runs routines by name, so use the current one in case it was
-        # renamed in the Alexa app
+        # alexapy runs routines by name, so use the name from the Alexa app
         automation = next(
             (
                 automation
                 for automation in automations
-                if automation.get("automationId") == self.unique_id
+                if automation.get("automationId") == self._automation_id
             ),
             {},
         )
-        if automation.get("status") != "ENABLED" or not isinstance(
-            name := automation.get("name"), str
-        ):
+        if (name := _enabled_routine_name(automation)) is None:
             raise HomeAssistantError(f"{self.name} is not an enabled Alexa routine")
         # alexapy runs the first routine whose name or phrase matches
         if (

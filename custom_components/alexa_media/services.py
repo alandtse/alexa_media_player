@@ -15,7 +15,11 @@ import logging
 from typing import Any, Callable
 
 from alexapy import AlexaAPI, AlexapyLoginError, hide_email
-from alexapy.errors import AlexapyConnectionError, AlexapyTooManyRequestsError
+from alexapy.errors import (
+    AlexapyConnectionError,
+    AlexapyError,
+    AlexapyTooManyRequestsError,
+)
 from homeassistant.auth.permissions.const import POLICY_CONTROL, POLICY_READ
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, ServiceCall, SupportsResponse
@@ -848,24 +852,29 @@ class AlexaMediaServices:
             # Disabled entities get an entity_id but are never added to hass
             if entity.hass
         }
+
+        async def _repeat(entity_id: str) -> None:
+            if entity_id not in media_players:
+                raise ServiceValidationError(
+                    f"Entity {entity_id} not found or not part of {DOMAIN}"
+                )
+            await media_players[entity_id].async_repeat_last_message()
+
+        # Send together so alexapy can queue them into one sequence
+        results = await asyncio.gather(
+            *(_repeat(entity_id) for entity_id in entity_ids), return_exceptions=True
+        )
         errors = []
         validation_only = True
-        for entity_id in entity_ids:
-            if entity_id not in media_players:
-                errors.append(f"Entity {entity_id} not found or not part of {DOMAIN}")
-                continue
-            try:
-                await media_players[entity_id].async_repeat_last_message()
-            except ServiceValidationError as err:
-                errors.append(str(err))
-            except (
-                HomeAssistantError,
-                AlexapyConnectionError,
-                AlexapyLoginError,
-                AlexapyTooManyRequestsError,
-            ) as err:
+        for entity_id, result in zip(entity_ids, results):
+            if isinstance(result, ServiceValidationError):
+                errors.append(str(result))
+            elif isinstance(result, (HomeAssistantError, AlexapyError, TimeoutError)):
                 validation_only = False
-                errors.append(f"{entity_id}: {err}")
+                # alexapy often raises without a message
+                errors.append(f"{entity_id}: {str(result) or type(result).__name__}")
+            elif isinstance(result, BaseException):
+                raise result
         if errors:
             message = "; ".join(errors)
             if validation_only:
@@ -1273,7 +1282,9 @@ class AlexaMediaServices:
         if state is not None:
             new_attributes = dict(state.attributes)
             new_attributes["history_records"] = history_data_total
-            self.hass.states.async_set(entity_id, state.state, new_attributes)
+            self.hass.states.async_set(
+                entity_id, state.state, new_attributes, state_info=state.state_info
+            )
             return True
 
         _LOGGER.error("Entity %s state not found", entity_id)

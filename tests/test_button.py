@@ -18,6 +18,17 @@ SERIAL = "G090XXXXXXXXXXXX"
 DEVICE_TYPE = "A3S5BH2HU6VAYF"
 
 
+@pytest.fixture(autouse=True)
+def no_routines():
+    """Leave routine buttons out of the restart button tests."""
+    with patch(
+        "custom_components.alexa_media.button.AlexaAPI.get_automations",
+        new_callable=AsyncMock,
+        return_value=[],
+    ):
+        yield
+
+
 @pytest.fixture
 def mock_client():
     """Create a mock media player client."""
@@ -34,6 +45,7 @@ def mock_client():
 def mock_account_dict(mock_client):
     """Create a mock account dictionary with one restart-capable Echo."""
     return {
+        "login_obj": MagicMock(email=EMAIL),
         "devices": {
             "media_player": {
                 SERIAL: {

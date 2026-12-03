@@ -238,8 +238,11 @@ async def test_services_only_expose_loaded_runtime_data(hass, fake_login):
     retrying = _entry(OTHER_EMAIL)
     await _setup(hass, loaded, fake_login)
     retrying.add_to_hass(hass)
+    retrying_login = MagicMock(email=OTHER_EMAIL)
+    retrying_login.save_cookiefile = AsyncMock()
+    retrying_login.close = AsyncMock()
     retrying.runtime_data = AlexaRuntimeData(
-        login_obj=MagicMock(email=OTHER_EMAIL), config_entry=retrying
+        login_obj=retrying_login, config_entry=retrying
     )
     retrying.mock_state(hass, ConfigEntryState.SETUP_RETRY)
 

@@ -2353,7 +2353,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 )
                                 records = []
 
-                            # ðŸ”Ž DEBUG: inspect raw history result
+                            # 🔎 DEBUG: inspect raw history result
                             _LOGGER.debug(
                                 "%s: last_called probe retrieved %s history records",
                                 hide_email(email),

@@ -162,7 +162,7 @@ async def test_new_hints_survive_inflight_worker(runtime, monkeypatch, during):
     history = runtime.history
     next_hint = NOW + 1_000
     first = record(SONOS, NOW, "first")
-    second = record(SONOS, next_hint, "second")
+    second = record(ECHO, next_hint, "second")
     publish = worker.publish.side_effect
     paused = asyncio.Event()
     release = asyncio.Event()
@@ -218,6 +218,8 @@ async def test_new_hints_survive_inflight_worker(runtime, monkeypatch, during):
     assert history.await_count == (3 if during == "retry" else 2)
     assert history.await_args.kwargs["start_time"] == next_hint - 60_000
     assert [item["summary"] for item in voice(runtime)] == ["first", "second"]
+    assert [item["serial"] for item in voice(runtime)] == [SONOS, ECHO]
+    assert runtime.account["last_called"]["serialNumber"] == ECHO
 
 
 @pytest.mark.asyncio
@@ -238,6 +240,7 @@ async def test_forced_and_automatic_history_paths_with_pending_hint(
         await refresh_last_called(runtime.hass, runtime.login, EMAIL)
     worker.hint(NOW)
     await refresh_last_called(runtime.hass, runtime.login, EMAIL, force=True)
+    runtime.history.assert_not_awaited()
     assert worker.pending == NOW
     assert runtime.account["activity_floor"] == NOW
     assert runtime.account["last_called"]["serialNumber"] == SONOS

@@ -710,6 +710,23 @@ async def get_entity_data(
     }
 
 
+_POLLING_ERROR_NAMESPACE = "__alexa_media_polling_error__"
+_HARD_ERROR_CODES = (
+    "ENDPOINT_UNREACHABLE",
+    "TransientAccessTokenRetrievalException",
+    "NO_SUCH_ENDPOINT",
+    "DEVICE_DELETED",
+    "INVALID_ACCESS_TOKEN_EXCEPTION",
+    "DEVICE_OFFLINE",
+    "UNREACHABLE",
+)
+
+
+def _is_polling_error(state: AlexaCapabilityState) -> bool:
+    """Return True if a state entry is a synthesized polling error."""
+    return state.get("namespace") == _POLLING_ERROR_NAMESPACE
+
+
 def merge_entity_samples(
     entity_ids: Iterable[str],
     previous: AlexaEntityData | None,
@@ -720,8 +737,15 @@ def merge_entity_samples(
     current = current or {}
     merged = {}
     for entity_id in entity_ids:
+        current_states = current.get(entity_id, [])
+        has_usable_current = any(not _is_polling_error(s) for s in current_states)
+        prev_states = [
+            s
+            for s in previous.get(entity_id, [])
+            if not (has_usable_current and _is_polling_error(s))
+        ]
         samples = {}
-        for state in (*previous.get(entity_id, []), *current.get(entity_id, [])):
+        for state in (*prev_states, *current_states):
             instance = state.get("instance")
             key = (
                 state.get("namespace"),
@@ -755,25 +779,25 @@ async def _get_legacy_entity_data(
     login_obj: AlexaLogin, entity_ids: list[str]
 ) -> AlexaEntityData:
     """Read the legacy string-encoded capability states."""
-    entities = {}
+    entities: AlexaEntityData = {}
     if entity_ids:
         raw = await AlexaAPI.get_entity_state(login_obj, entity_ids=entity_ids)
         if isinstance(raw, dict):
-            device_states = raw.get("deviceStates", [])
+            device_states = raw.get("deviceStates") or []
             for device_state in device_states:
+                if not isinstance(device_state, dict):
+                    continue
                 entity_id = safe_get(device_state, ["entity", "entityId"])
                 if entity_id:
-                    entities[entity_id] = []
+                    entities.setdefault(entity_id, [])
                     if device_state.get("error"):
                         entities[entity_id].append(
                             {
-                                "namespace": "Alexa.EndpointHealth",
-                                "name": "connectivity",
-                                "value": {"value": "UNREACHABLE"},
+                                "namespace": _POLLING_ERROR_NAMESPACE,
                                 "error": device_state.get("error"),
                             }
                         )
-                    cap_states = device_state.get("capabilityStates", [])
+                    cap_states = device_state.get("capabilityStates") or []
                     for cap_state in cap_states:
                         try:
                             parsed = json.loads(cap_state)
@@ -782,27 +806,22 @@ async def _get_legacy_entity_data(
                         except (json.JSONDecodeError, TypeError):
                             pass
 
-            for err in raw.get("errors", []):
+            for err in raw.get("errors") or []:
+                if not isinstance(err, dict):
+                    continue
                 entity_id = safe_get(err, ["entity", "entityId"])
-                if entity_id and entity_id not in entities:
+                has_usable_caps = any(
+                    not _is_polling_error(s) for s in entities.get(entity_id, [])
+                )
+                if entity_id and not has_usable_caps:
                     code = err.get("code") or "ENDPOINT_UNREACHABLE"
-                    if code in (
-                        "ENDPOINT_UNREACHABLE",
-                        "TransientAccessTokenRetrievalException",
-                        "NO_SUCH_ENDPOINT",
-                        "DEVICE_DELETED",
-                        "INVALID_ACCESS_TOKEN_EXCEPTION",
-                        "DEVICE_OFFLINE",
-                        "UNREACHABLE",
-                    ):
-                        entities[entity_id] = [
+                    if code in _HARD_ERROR_CODES:
+                        entities.setdefault(entity_id, []).append(
                             {
-                                "namespace": "Alexa.EndpointHealth",
-                                "name": "connectivity",
-                                "value": {"value": "UNREACHABLE"},
+                                "namespace": _POLLING_ERROR_NAMESPACE,
                                 "error": code,
                             }
-                        ]
+                        )
     return entities
 
 
@@ -831,15 +850,7 @@ def parse_availability_from_coordinator(
                 val = val.get("value")
             if str(val).upper() in ("UNREACHABLE", "OFFLINE", "DOWN"):
                 return False
-        if cap_state.get("error") in (
-            "ENDPOINT_UNREACHABLE",
-            "TransientAccessTokenRetrievalException",
-            "NO_SUCH_ENDPOINT",
-            "DEVICE_DELETED",
-            "INVALID_ACCESS_TOKEN_EXCEPTION",
-            "DEVICE_OFFLINE",
-            "UNREACHABLE",
-        ):
+        if cap_state.get("error") in _HARD_ERROR_CODES:
             return False
 
     return True

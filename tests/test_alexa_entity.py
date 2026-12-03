@@ -447,13 +447,159 @@ class TestParseAvailabilityFromCoordinator:
                         {
                             "namespace": "Alexa.EndpointHealth",
                             "name": "connectivity",
-                            "value": {"value": "UNREACHABLE"},
+                            "value": {"value": "OK"},
                             "error": error_code,
                         }
                     ]
                 }
             )
             assert parse_availability_from_coordinator(coord, "dev1") is False
+
+    @pytest.mark.asyncio
+    async def test_recovery_after_device_offline_without_endpoint_health(
+        self, monkeypatch
+    ):
+        """A device that recovers with power state becomes available without EndpointHealth."""
+        login = object()
+        power_on = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+        }
+        offline_resp = {
+            "deviceStates": [],
+            "errors": [{"entity": {"entityId": "dev1"}, "code": "DEVICE_OFFLINE"}],
+        }
+        recovered_resp = {
+            "deviceStates": [
+                {
+                    "entity": {"entityId": "dev1"},
+                    "capabilityStates": [json.dumps(power_on)],
+                }
+            ],
+            "errors": [],
+        }
+        monkeypatch.setattr(
+            AlexaAPI,
+            "get_entity_state",
+            AsyncMock(side_effect=[offline_resp, recovered_resp]),
+        )
+
+        data1 = await get_entity_data(login, ["dev1"])
+        assert (
+            parse_availability_from_coordinator(self.MockCoordinator(data1), "dev1")
+            is False
+        )
+
+        data2 = await get_entity_data(login, ["dev1"], previous=data1)
+        assert data2 == {"dev1": [power_on]}
+        assert (
+            parse_availability_from_coordinator(self.MockCoordinator(data2), "dev1")
+            is True
+        )
+
+    @pytest.mark.asyncio
+    async def test_null_response_fields_do_not_fail_poll(self, monkeypatch):
+        """Null deviceStates, errors, and capabilityStates fields are tolerated."""
+        login = object()
+        monkeypatch.setattr(
+            AlexaAPI,
+            "get_entity_state",
+            AsyncMock(
+                side_effect=[
+                    {"deviceStates": None, "errors": None},
+                    {
+                        "deviceStates": [
+                            {
+                                "entity": {"entityId": "dev1"},
+                                "capabilityStates": None,
+                            }
+                        ],
+                        "errors": None,
+                    },
+                ]
+            ),
+        )
+
+        data1 = await get_entity_data(login, ["dev1"])
+        assert data1 == {}
+
+        power_on = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+        }
+        data2 = await get_entity_data(login, ["dev1"], previous={"dev1": [power_on]})
+        assert data2 == {"dev1": [power_on]}
+
+    @pytest.mark.asyncio
+    async def test_duplicate_id_valid_capabilities_suppresses_error(self, monkeypatch):
+        """Valid capability data takes precedence over a duplicate-ID error."""
+        login = object()
+        power_on = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+        }
+        monkeypatch.setattr(
+            AlexaAPI,
+            "get_entity_state",
+            AsyncMock(
+                return_value={
+                    "deviceStates": [
+                        {
+                            "entity": {"entityId": "dev1"},
+                            "capabilityStates": [json.dumps(power_on)],
+                        }
+                    ],
+                    "errors": [
+                        {"entity": {"entityId": "dev1"}, "code": "DEVICE_OFFLINE"}
+                    ],
+                }
+            ),
+        )
+
+        data = await get_entity_data(login, ["dev1"])
+        assert data == {"dev1": [power_on]}
+        assert (
+            parse_availability_from_coordinator(self.MockCoordinator(data), "dev1")
+            is True
+        )
+
+    @pytest.mark.asyncio
+    async def test_duplicate_id_empty_capabilities_keeps_offline_error(
+        self, monkeypatch
+    ):
+        """An empty state row does not suppress an explicit offline error."""
+        login = object()
+        cached_power = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+        }
+        monkeypatch.setattr(
+            AlexaAPI,
+            "get_entity_state",
+            AsyncMock(
+                return_value={
+                    "deviceStates": [
+                        {
+                            "entity": {"entityId": "dev1"},
+                            "capabilityStates": [],
+                        }
+                    ],
+                    "errors": [
+                        {"entity": {"entityId": "dev1"}, "code": "DEVICE_OFFLINE"}
+                    ],
+                }
+            ),
+        )
+
+        data = await get_entity_data(login, ["dev1"], previous={"dev1": [cached_power]})
+        assert (
+            parse_availability_from_coordinator(self.MockCoordinator(data), "dev1")
+            is False
+        )
 
 
 @pytest.mark.asyncio

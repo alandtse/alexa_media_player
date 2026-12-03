@@ -2393,6 +2393,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             await update_dnd_state(login_obj)
         return bool(winner)
 
+    if previous_activity := activity_account.get("activity_worker"):
+        previous_activity.stop()
     activity = ActivityWorker(hass, activity_account, login_obj, process_activity)
     activity_account["activity_worker"] = activity
 

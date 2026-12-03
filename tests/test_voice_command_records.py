@@ -155,7 +155,7 @@ async def test_false_hint_is_exhausted_and_next_burst_has_its_own_window(runtime
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("during", ["request", "publication", "pacing"])
+@pytest.mark.parametrize("during", ["request", "publication", "retry", "pacing"])
 async def test_new_hints_survive_inflight_worker(runtime, monkeypatch, during):
     """A later arrival is consumed by a subsequent probe without a lost wakeup."""
     worker = runtime.worker
@@ -172,6 +172,12 @@ async def test_new_hints_survive_inflight_worker(runtime, monkeypatch, during):
         if during == "request" and history.await_count == 1:
             paused.set()
             await release.wait()
+        if during == "retry":
+            if history.await_count == 1:
+                return []
+            if history.await_count == 2:
+                return [first]
+            return [first, second]
         return [first] if history.await_count == 1 else [first, second]
 
     async def publish_and_pause(records, start):
@@ -184,13 +190,16 @@ async def test_new_hints_survive_inflight_worker(runtime, monkeypatch, during):
         return result
 
     async def sleep(delay):
-        if delay > 0 and during == "pacing":
+        if delay > 0:
             paused.set()
             await release.wait()
         await real_sleep(0)
 
     if during == "pacing":
         monkeypatch.setattr(activity, "LAST_CALLED_SUCCESS_PACE_S", 4)
+    if during == "retry":
+        monkeypatch.setattr(activity, "LAST_CALLED_RETRY_DELAY_S", 4)
+    if during in ("retry", "pacing"):
         monkeypatch.setattr(
             activity, "asyncio", SimpleNamespace(sleep=sleep, Lock=asyncio.Lock)
         )
@@ -206,7 +215,7 @@ async def test_new_hints_survive_inflight_worker(runtime, monkeypatch, during):
     finally:
         release.set()
         await task
-    assert history.await_count == 2
+    assert history.await_count == (3 if during == "retry" else 2)
     assert history.await_args.kwargs["start_time"] == next_hint - 60_000
     assert [item["summary"] for item in voice(runtime)] == ["first", "second"]
 

@@ -198,6 +198,7 @@ async def publish_activity(hass, account, login, records, start, serials):
         )
     floor = account.get("activity_floor", 0)
     found = []
+    stale = duplicates = 0
     for record in records:
         if not isinstance(record, dict):
             continue
@@ -218,7 +219,11 @@ async def publish_activity(hass, account, login, records, start, serials):
             continue
         ts = timestamp_ms(record.get("creationTimestamp"))
         key = (serial, ts)
-        if ts < start or ts <= floor or key in seen:
+        if ts < start or ts <= floor:
+            stale += 1
+            continue
+        if key in seen:
+            duplicates += 1
             continue
         seen.add(key)
         found.append(
@@ -230,6 +235,14 @@ async def publish_activity(hass, account, login, records, start, serials):
             }
         )
 
+    _LOGGER.debug(
+        "%s: Activity selection: normalized=%d eligible=%d stale=%d duplicates=%d",
+        hide_email(login.email),
+        len(records),
+        len(found),
+        stale,
+        duplicates,
+    )
     if not found:
         return False
     found.sort(key=lambda record: record["timestamp"])

@@ -469,6 +469,8 @@ async def test_press_uses_default_queue_delay(
         {"startNode": "node"},
         {"startNode": {}},
         _sequence(),
+        {"startNode": {"nodesToExecute": "invalid"}},
+        {"startNode": {"nodesToExecute": None}},
         "sequence",
     ],
 )

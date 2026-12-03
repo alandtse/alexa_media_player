@@ -277,10 +277,16 @@ class AlexaRoutineButton(ButtonEntity):
         # routines again and run whichever one matches the name first
         sequence = automation.get("sequence")
         start_node = sequence.get("startNode") if isinstance(sequence, dict) else None
+        # A single-action start node has no nodesToExecute; a present one must
+        # be a non-empty list
+        nodes = start_node.get("nodesToExecute") if isinstance(start_node, dict) else []
         if not (
             isinstance(start_node, dict)
             and start_node
-            and start_node.get("nodesToExecute", True) != []
+            and (
+                "nodesToExecute" not in start_node
+                or (isinstance(nodes, list) and nodes)
+            )
         ):
             raise HomeAssistantError(f"{self.name} has no actions to run")
         start_node = _populate_current_device(deepcopy(start_node), client)

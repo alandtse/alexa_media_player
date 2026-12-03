@@ -111,6 +111,10 @@ Alexa does not accept device names with an underscore.
 Echo devices with a Zigbee hub search as well, so it can add new devices to the
 account.
 
+`alexa_media.update_last_called` waits for the refresh attempt for every selected
+account. Amazon history can still be stale or unavailable. Home Assistant may
+deliver downstream events and update entity state after the action returns.
+
 # Events
 
 - `alexa_media_voice_command`: fired for new voice-history records that pass the

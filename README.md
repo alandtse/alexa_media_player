@@ -76,6 +76,13 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.forget_smart_home_device`      | Remove a smart-home device from the Alexa account.      |
 | `alexa_media.discover_smart_home_devices`   | Start an Alexa smart-home device search.                |
 
+## Last Called event
+
+AMP fires `alexa_media_last_called_event` after writing the affected media
+player states and refreshing the legacy notify targets when available. The
+event includes the selected player's `entity_id` and its existing
+`last_called` serial, `name`, `timestamp`, `summary`, and `response` fields.
+
 ## Smart-home groups and devices
 
 The smart-home services change the Alexa account itself, so a call made by a

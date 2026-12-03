@@ -112,11 +112,16 @@ from .helpers import (
     calculate_uuid,
     config_entry_option,
     hide_email,
+    is_http2_enabled,
+    last_called_player,
     report_relogin_required,
     safe_get,
 )
 from .metrics import AlexaMetrics, get_metrics
-from .notify import async_unload_entry as notify_async_unload_entry
+from .notify import (
+    async_refresh_notify_targets,
+    async_unload_entry as notify_async_unload_entry,
+)
 from .runtime_data import AlexaRuntimeData
 from .services import AlexaMediaServices
 
@@ -646,60 +651,106 @@ async def async_setup(hass, config):
     return True
 
 
-def _store_and_dispatch_last_called(
+async def _store_and_dispatch_last_called(
     hass: HomeAssistant,
     email: str,
     last_called: dict,
     force: bool = False,
+    *,
+    account: dict,
+    login_obj,
 ) -> None:
-    """Store last_called data and dispatch change event if needed.
+    """Publish one account transition after writing its media-player states."""
 
-    Shared helper used by both the closure-based update_last_called
-    and the module-level _async_update_last_called_global.
-    """
-    accounts = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {})
-    if email not in accounts:
-        _LOGGER.debug("%s: Account removed during update, skipping", hide_email(email))
-        return
-    stored_data = accounts[email]
-    payload = dict(last_called) if isinstance(last_called, dict) else {}
+    def account_is_live():
+        accounts = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {})
+        return (
+            accounts.get(email) is account
+            and account.get("login_obj", login_obj) is login_obj
+            and not account.get("last_called_unloading")
+        )
 
-    ts_raw = payload.get("timestamp")
+    serial = last_called.get("serialNumber")
     try:
-        ts = int(ts_raw or 0)
-    except (TypeError, ValueError):
-        ts = 0
-
-    if 0 < ts < 10_000_000_000:
+        ts = int(last_called.get("timestamp") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return
+    if not isinstance(serial, str) or not serial or ts <= 0:
+        return
+    if ts < 10_000_000_000:
         ts *= 1000
-    if ts > 0:
-        payload["timestamp"] = ts
+    payload = {**last_called, "timestamp": ts}
 
-    prev = stored_data.get("last_called")
-    changed = prev != payload
+    if not account_is_live():
+        return
+    async with account.setdefault("last_called_transition_lock", asyncio.Lock()):
+        if not account_is_live():
+            return
 
-    if ts > 0:
-        stored_data["last_called_customer_history_ts"] = max(
-            int(stored_data.get("last_called_customer_history_ts") or 0),
-            ts,
+        prev = account.get("last_called") or {}
+        prev_ts = prev.get("timestamp") or 0
+        if ts < prev_ts:
+            return
+
+        account["last_called_customer_history_ts"] = max(
+            int(account.get("last_called_customer_history_ts") or 0), ts
         )
-
-    stored_data["last_called"] = payload
-
-    if (
-        force
-        or (prev is None and last_called is not None)
-        or (prev is not None and changed)
-    ):
-        _LOGGER.debug(
-            "%s: last_called changed",
-            hide_email(email),
+        players = tuple(
+            player
+            for player in account.get("entities", {}).get("media_player", {}).values()
+            if player is not None and player.last_called_ready
         )
-        async_dispatcher_send(
-            hass,
-            f"{DOMAIN}_{hide_email(email)}"[0:32],
-            {"last_called_change": payload},
+        winner = last_called_player(players, serial)
+        seen_serials = (
+            account.get("last_called_serials_at_timestamp", {prev.get("serialNumber")})
+            if ts == prev_ts
+            else set()
         )
+        signal = f"{DOMAIN}_{hide_email(email)}"[0:32]
+        if serial in seen_serials or (
+            winner is not None
+            and any(
+                last_called_player(players, seen) is winner for seen in seen_serials
+            )
+        ):
+            if force:
+                async_dispatcher_send(hass, signal, {"last_called_change": dict(prev)})
+            return
+
+        account["last_called"] = payload
+        account["last_called_serials_at_timestamp"] = seen_serials | {serial}
+        changed = [
+            player
+            for player in players
+            if player.apply_last_called(payload, player is winner)
+        ]
+        for player in changed:
+            player.async_write_ha_state()
+
+        if changed:
+            await async_refresh_notify_targets(hass)
+
+        if not account_is_live():
+            return
+        if winner is not None and winner.last_called_ready:
+            hass.bus.async_fire(
+                "alexa_media_last_called_event",
+                {
+                    "last_called": winner.device_serial_number,
+                    "name": winner.device_name,
+                    "timestamp": ts,
+                    "summary": payload.get("summary"),
+                    "response": payload.get("response"),
+                    "entity_id": winner.entity_id,
+                },
+            )
+        async_dispatcher_send(hass, signal, {"last_called_change": dict(payload)})
+
+        # The polling fallback still refreshes playback on every ready player.
+        if not is_http2_enabled(hass, email):
+            for player in players:
+                if player.last_called_ready:
+                    player.async_schedule_update_ha_state(force_refresh=True)
 
 
 async def _async_update_last_called_global(
@@ -719,6 +770,8 @@ async def _async_update_last_called_global(
 
     accounts = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {})
     account = accounts.get(email)
+    if account is None or account.get("last_called_unloading"):
+        return
 
     # If we're doing a "refresh" (no payload) and not forcing, prefer the probe worker
     # whenever it's available, regardless of http2 connection.
@@ -799,7 +852,9 @@ async def _async_update_last_called_global(
     _LOGGER.debug(
         "%s: Updated last_called: %s", hide_email(email), hide_serial(last_called)
     )
-    _store_and_dispatch_last_called(hass, email, last_called, force)
+    await _store_and_dispatch_last_called(
+        hass, email, last_called, force, account=account, login_obj=login_obj
+    )
 
 
 # @retry_async(limit=5, delay=5, catch_exceptions=True)
@@ -2460,14 +2515,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         Stores the last_called in hass.data and fires an event to notify listeners.
         Delegates storage/dispatch to the module-level _store_and_dispatch_last_called helper.
         """
+        account = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {}).get(email)
+        if account is None or account.get("last_called_unloading"):
+            return
         if not isinstance(last_called, dict) or not last_called.get("summary"):
             try:
                 # Serialize calls per account to avoid parallel rate-limited requests.
-                account = (
-                    hass.data.get(DATA_ALEXAMEDIA, {})
-                    .get("accounts", {})
-                    .get(email, {})
-                )
                 api_lock = account.get("last_called_api_lock") if account else None
 
                 if api_lock is None:
@@ -2530,7 +2583,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         _LOGGER.debug(
             "%s: Updated last_called: %s", hide_email(email), hide_serial(last_called)
         )
-        _store_and_dispatch_last_called(hass, email, last_called, force)
+        await _store_and_dispatch_last_called(
+            hass, email, last_called, force, account=account, login_obj=login_obj
+        )
 
         if _is_dnd_voice_toggle(last_called):
             _LOGGER.debug(
@@ -3556,6 +3611,7 @@ async def async_unload_entry(hass, entry) -> bool:
             )
             return False
         account.pop("todo_forwarded", None)
+    account["last_called_unloading"] = True
     _pop_relogin_listeners(hass, email)
     # Cancel the display retry before the first await so it cannot queue a
     # second reload while this unload is waiting on other tasks.
@@ -3624,6 +3680,11 @@ async def async_unload_entry(hass, entry) -> bool:
         hass.data[DATA_ALEXAMEDIA]["accounts"][email]["amazon_kids"] = None
 
     account.pop("connectivity_discovery_unsub", lambda: None)()
+
+    if transition_lock := account.get("last_called_transition_lock"):
+        # Drain any transition already refreshing notify before removing entities.
+        async with transition_lock:
+            pass
 
     for component in ALEXA_COMPONENTS + DEPENDENT_ALEXA_COMPONENTS:
         try:

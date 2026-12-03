@@ -15,6 +15,7 @@ import subprocess
 from typing import Any, Optional
 import urllib.request
 
+from alexapy import AlexapyLoginError
 from homeassistant import util
 from homeassistant.components import media_source
 from homeassistant.components.media_player import MediaPlayerEntity as MediaPlayerDevice
@@ -68,6 +69,7 @@ from .helpers import (
     add_devices,
     config_entry_config,
     is_http2_enabled,
+    report_relogin_required,
     safe_get,
 )
 
@@ -1951,16 +1953,36 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             raise ServiceValidationError(f"No account found for {self.entity_id}")
         queue_delay = account["options"].get(CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY)
         message = self._last_message["message"]
+        # The async_send_* methods don't wait for the request, so call alexapy
+        self.check_login_changes()
         if self._last_message["type"] == "announce":
-            await self.async_send_announcement(
+            send = self.alexa_api.send_announcement(
                 message,
+                customer_id=self._customer_id,
                 targets=[self.device_serial_number],
                 title=self._last_message["title"],
                 method=self._last_message["method"],
                 queue_delay=queue_delay,
             )
         else:
-            await self.async_send_tts(message, queue_delay=queue_delay)
+            send = self.alexa_api.send_tts(
+                message, customer_id=self._customer_id, queue_delay=queue_delay
+            )
+
+        async def _send() -> None:
+            """Report a login error even when the caller is cancelled."""
+            nonlocal login_error
+            try:
+                await send
+            except AlexapyLoginError as err:
+                report_relogin_required(self.hass, self._login, self.email)
+                login_error = err
+
+        login_error: AlexapyLoginError | None = None
+        # Cancelling alexapy mid-queue would send the message with a later one
+        await asyncio.shield(self.hass.async_create_task(_send()))
+        if login_error is not None:
+            raise login_error
 
     @_catch_login_errors
     async def async_play_tts_cloud_say(self, public_url, media_id, **kwargs):

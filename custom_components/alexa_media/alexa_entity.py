@@ -9,22 +9,32 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
 from typing import Any, Optional, TypedDict
 
-from alexapy import AlexaAPI, AlexaLogin
+from alexapy import AlexaAPI, AlexaLogin, hide_email
+from alexapy.errors import AlexapyConnectionError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .helpers import safe_get
 
 _LOGGER = logging.getLogger(__name__)
+_LEGACY_MIXED_POLL_TIMEOUT = 8.0
 
 # How long we keep "requested state" protected from stale coordinator values
 # when capabilityStates do not include a usable timeOfSample.
 _REQUESTED_STATE_TTL = timedelta(seconds=15)
+
+# How long a retained sample may go unobserved before it is treated as unknown.
+# A sample's own timeOfSample cannot be used for this: Alexa leaves the timestamp
+# untouched while a reading does not change, so a stable 21 C room would be
+# expired mid-afternoon. Age is measured from when we last saw it in a response.
+_RETAINED_SAMPLE_TTL = timedelta(seconds=390)
 
 
 def has_capability(
@@ -257,6 +267,11 @@ def get_device_bridge(
 
 
 AlexaEntityData = dict[str, list["AlexaCapabilityState"]]
+
+# namespace, name, and the capability instance (None when the sample has none).
+SampleKey = tuple[str | None, str | None, str | None]
+# When a sample was last observed: monotonic seconds, then the poll that saw it.
+SampleObservation = tuple[float, int]
 
 
 class AlexaEntity(TypedDict):
@@ -606,11 +621,216 @@ def parse_alexa_entities(
     }
 
 
+def _log_backend_poll_failure(login: AlexaLogin, backend: str, err: Exception) -> None:
+    """Log structured failure details without exception text or traceback."""
+    local, separator, domain = login.email.partition("@")
+    account = (
+        hide_email(login.email)
+        if separator and len(local) > 2 and len(domain) > 2
+        else "<redacted>"
+    )
+    if isinstance(err, TimeoutError):
+        detail = f"read exceeded the {_LEGACY_MIXED_POLL_TIMEOUT:g}s polling budget"
+    elif err.__cause__ is not None:
+        detail = f"connection failed ({type(err.__cause__).__name__})"
+    else:
+        detail = "connection failed"
+    _LOGGER.debug(
+        "%s state poll failed for %s: %s (%s)",
+        backend,
+        account,
+        type(err).__name__,
+        detail,
+    )
+
+
 async def get_entity_data(
-    login_obj: AlexaLogin, entity_ids: list[str]
+    login_obj: AlexaLogin,
+    entity_ids: list[str],
+    *,
+    endpoints: list[dict[str, Any]] | None = None,
+    previous: AlexaEntityData | None = None,
 ) -> AlexaEntityData:
     """Get and process the entity data into a more usable format."""
+    state_gql = getattr(AlexaAPI, "get_entity_state_gql", None)
+    mapped_ids = {row["legacyAppliance"]["entityId"] for row in (endpoints or [])}
+    graphql_ids = [entity_id for entity_id in entity_ids if entity_id in mapped_ids]
+    if not graphql_ids or not callable(state_gql):
+        legacy = await _get_legacy_entity_data(login_obj, entity_ids)
+        return merge_entity_samples(entity_ids, previous, legacy)
 
+    legacy_ids = [entity_id for entity_id in entity_ids if entity_id not in mapped_ids]
+
+    async def poll_graphql() -> AlexaEntityData | None:
+        try:
+            return await state_gql(login_obj, graphql_ids, endpoints=endpoints)
+        except AlexapyConnectionError as err:
+            _log_backend_poll_failure(login_obj, "GraphQL", err)
+            return None
+
+    async def poll_legacy() -> AlexaEntityData | None:
+        try:
+            # Match the GraphQL budget so a blocked Phoenix read cannot hold up
+            # the first-refresh deadline or discard its GraphQL results.
+            async with asyncio.timeout(_LEGACY_MIXED_POLL_TIMEOUT):
+                return await _get_legacy_entity_data(login_obj, legacy_ids)
+        except (TimeoutError, AlexapyConnectionError) as err:
+            _log_backend_poll_failure(login_obj, "Phoenix", err)
+            return None
+
+    graphql, legacy = await asyncio.gather(poll_graphql(), poll_legacy())
+    return {
+        **merge_entity_samples(graphql_ids, previous, graphql),
+        **merge_entity_samples(legacy_ids, previous, legacy),
+    }
+
+
+def merge_entity_samples(
+    entity_ids: Iterable[str],
+    previous: AlexaEntityData | None,
+    current: AlexaEntityData | None,
+) -> AlexaEntityData:
+    """Keep omitted samples and prefer the newest known sample per capability."""
+    merged, _observed = retain_entity_samples(
+        entity_ids,
+        previous,
+        None,
+        current,
+        poll_sequence=1,
+        now=0.0,
+        ttl=None,
+    )
+    return merged
+
+
+def _sample_key(state: AlexaCapabilityState) -> SampleKey:
+    """Identify one capability property, keeping the instance for multi-metric."""
+    instance = state.get("instance")
+    return (
+        state.get("namespace"),
+        state.get("name"),
+        str(instance) if instance is not None else None,
+    )
+
+
+def _sample_rival(
+    retained: dict[SampleKey, AlexaCapabilityState], key: SampleKey
+) -> SampleKey | None:
+    """Find the same property recorded under the other instance form.
+
+    A capability that gains or loses its instance between polls would otherwise
+    be retained twice, and a reader that passes no instance would keep returning
+    the first (older) entry. Only an untagged sample is a rival, so the distinct
+    instances of a multi-metric sensor are left alone.
+    """
+    namespace, name, instance = key
+    if instance is None:
+        for candidate in retained:
+            if candidate[0] == namespace and candidate[1] == name:
+                return candidate
+        return None
+    untagged = (namespace, name, None)
+    return untagged if untagged in retained else None
+
+
+def _newest_sample(
+    previous_state: AlexaCapabilityState,
+    previous_seen: SampleObservation,
+    current_state: AlexaCapabilityState,
+    current_seen: SampleObservation,
+) -> AlexaCapabilityState:
+    """Pick the sample that describes the most recent observation.
+
+    The sample's own timeOfSample is authoritative when both sides carry one,
+    because a capability can report an older reading with a newer fetch. Without
+    a comparable timestamp the poll sequence decides, so a slow response cannot
+    overwrite a capability a later poll already published.
+    """
+    previous_time = _sample_time(previous_state)
+    current_time = _sample_time(current_state)
+    if previous_time and current_time and previous_time != current_time:
+        return previous_state if previous_time > current_time else current_state
+    if previous_seen[1] > current_seen[1]:
+        return previous_state
+    return current_state
+
+
+def retain_entity_samples(
+    entity_ids: Iterable[str],
+    previous: AlexaEntityData | None,
+    previously_seen: dict[tuple[str, SampleKey], SampleObservation] | None,
+    current: AlexaEntityData | None,
+    *,
+    poll_sequence: int,
+    now: float,
+    ttl: timedelta | None,
+) -> tuple[AlexaEntityData, dict[tuple[str, SampleKey], SampleObservation]]:
+    """Merge retained and current samples, expiring stale retention when asked.
+
+    A poll that omits a capability must not blank a sensor, and a failed poll
+    must keep the last reading, so omitted samples are retained. Retention is
+    bounded by how long the sample has gone unobserved: timeOfSample does not
+    move while a reading is unchanged, so it cannot tell a stable room from a
+    device that stopped reporting. ``ttl`` of None keeps everything, which is
+    what the callers without observation history need.
+    """
+    previous = previous or {}
+    current = current or {}
+    previously_seen = previously_seen or {}
+    previous_seen = seen_now = (now, poll_sequence)
+    merged = {}
+    observed: dict[tuple[str, SampleKey], SampleObservation] = {}
+    for entity_id in entity_ids:
+        retained = {}
+        for state in previous.get(entity_id, []):
+            key = _sample_key(state)
+            seen = previously_seen.get((entity_id, key))
+            if seen is None:
+                if ttl is not None:
+                    continue
+                seen = previous_seen
+            elif ttl is not None and seen_now[0] - seen[0] > ttl.total_seconds():
+                continue
+            retained[key] = state
+            observed[(entity_id, key)] = seen
+
+        for state in current.get(entity_id, []):
+            key = _sample_key(state)
+            existing = key if key in retained else _sample_rival(retained, key)
+            if existing is not None and (
+                _newest_sample(
+                    retained[existing], observed[(entity_id, existing)], state, seen_now
+                )
+                is not state
+            ):
+                continue
+            if existing is not None and existing != key:
+                del retained[existing]
+                observed.pop((entity_id, existing), None)
+            retained[key] = state
+            observed[(entity_id, key)] = seen_now
+
+        if retained:
+            merged[entity_id] = list(retained.values())
+    return merged, observed
+
+
+def _sample_time(state: AlexaCapabilityState) -> datetime | None:
+    """Parse a comparable timestamp without changing the original sample."""
+    value = state.get("timeOfSample")
+    if not isinstance(value, str):
+        return None
+    try:
+        sample_time = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return sample_time if sample_time.tzinfo is not None else None
+
+
+async def _get_legacy_entity_data(
+    login_obj: AlexaLogin, entity_ids: list[str]
+) -> AlexaEntityData:
+    """Read the legacy string-encoded capability states."""
     entities = {}
     if entity_ids:
         raw = await AlexaAPI.get_entity_state(login_obj, entity_ids=entity_ids)
@@ -624,6 +844,30 @@ async def get_entity_data(
                     for cap_state in cap_states:
                         entities[entity_id].append(json.loads(cap_state))
     return entities
+
+
+def sensor_polling_endpoints(
+    rows: list[dict[str, Any]], alexa_entities: dict
+) -> list[dict[str, Any]]:
+    """Keep explicit mappings for temperature and air-quality-only entities."""
+    sensor_ids = set()
+    other_ids = set()
+    for kind, entities in alexa_entities.items():
+        ids = (
+            sensor_ids if kind in {"temperature", "air_quality", "aiaqm"} else other_ids
+        )
+        ids.update(entity.get("id") for entity in entities)
+    sensor_ids.difference_update(other_ids)
+    return [
+        {"id": row["id"], "legacyAppliance": {"entityId": legacy["entityId"]}}
+        for row in rows
+        if isinstance(row, dict)
+        and isinstance(row.get("id"), str)
+        and row["id"]
+        and isinstance(legacy := row.get("legacyAppliance"), dict)
+        and isinstance(legacy.get("entityId"), str)
+        and legacy["entityId"] in sensor_ids
+    ]
 
 
 def parse_temperature_from_coordinator(

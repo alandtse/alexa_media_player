@@ -11,6 +11,7 @@ import pytest
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.display import (
     DISPLAY_FAILURE_LIMIT,
+    DISPLAY_PROBE_ATTEMPTS,
     DISPLAY_PROBE_CONCURRENCY,
     DISPLAY_SETTINGS,
     SETTING_ADAPTIVE_BRIGHTNESS,
@@ -69,6 +70,23 @@ def _state() -> DisplayState:
     state = DisplayState(MagicMock(), MagicMock(), _device())
     state.client = MagicMock(unique_id=SERIAL)
     return state
+
+
+async def _drain_display_registration(account_dict) -> None:
+    """Wait for the tracked display registration tasks to finish.
+
+    Exceptions propagate intentionally: a failed registration task must fail the
+    test instead of letting a negative assertion pass for the wrong reason. The
+    current registration task is included even after it leaves
+    ``display_setup_tasks``, so a finished task cannot hide its exception.
+    """
+    tasks = set(account_dict.get("display_setup_tasks", ()))
+    for key in ("display_registration_number", "display_registration_switch"):
+        task = account_dict.get(key)
+        if isinstance(task, asyncio.Task):
+            tasks.add(task)
+    if tasks:
+        await asyncio.gather(*tasks)
 
 
 def test_can_probe_display_requires_identity():
@@ -1139,6 +1157,7 @@ async def test_switch_setup_creates_display_entities():
         ),
     ) as probe:
         await async_setup_platform(hass, {"email": EMAIL}, add)
+        await _drain_display_registration(account_dict)
 
     probe.assert_awaited_once()
     switches = account_dict["entities"]["switch"][SERIAL]
@@ -1201,6 +1220,7 @@ async def test_switch_setup_skips_unsupported_display(device_type):
         ),
     ):
         await async_setup_platform(hass, {"email": EMAIL}, MagicMock())
+        await _drain_display_registration(account_dict)
 
     probe.assert_awaited_once()
     switches = account_dict["entities"]["switch"][SERIAL]
@@ -1259,6 +1279,7 @@ async def test_number_setup_creates_display_brightness():
         ),
     ):
         await async_setup_platform(hass, {"email": EMAIL}, callback)
+        await _drain_display_registration(account_dict)
 
     probe.assert_awaited_once()
     assert f"{SERIAL}_display_brightness" in account_dict["entities"]["number"]
@@ -1312,6 +1333,7 @@ async def test_number_setup_skips_unsupported_display():
         ),
     ):
         await async_setup_platform(hass, {"email": EMAIL}, MagicMock())
+        await _drain_display_registration(account_dict)
 
     probe.assert_awaited_once()
     assert f"{SERIAL}_display_brightness" not in account_dict["entities"]["number"]
@@ -1374,6 +1396,7 @@ async def test_number_setup_skips_missing_client_without_blocking_volumes():
         ),
     ):
         assert await async_setup_platform(hass, {"email": EMAIL}, MagicMock())
+        await _drain_display_registration(account_dict)
 
     assert any(isinstance(entity, AlexaNotificationVolume) for entity in submitted)
     assert any(isinstance(entity, AlexaDisplayBrightness) for entity in submitted)
@@ -1429,8 +1452,84 @@ async def test_number_setup_ignores_retired_display_state():
         ),
     ):
         await async_setup_platform(hass, {"email": EMAIL}, MagicMock())
+        await _drain_display_registration(account_dict)
 
     assert f"{SERIAL}_display_brightness" not in account_dict["entities"]["number"]
+
+
+@pytest.mark.asyncio
+async def test_display_retry_stops_when_entry_is_unloaded(monkeypatch):
+    """Unload cancels a display retry while it waits in the backoff."""
+    from custom_components.alexa_media import _stop_display_recovery
+    from custom_components.alexa_media.switch import async_setup_entry
+
+    client = MagicMock()
+    client.unique_id = SERIAL
+    client._login = MagicMock(email=EMAIL)
+    account_dict = {
+        "devices": {
+            "media_player": {
+                SERIAL: {
+                    "serialNumber": SERIAL,
+                    "deviceType": SHOW_TYPE,
+                    "deviceFamily": "ECHO_SHOW",
+                    "deviceAccountId": "account-id",
+                    "capabilities": [],
+                }
+            },
+            "number": {},
+            "smart_switch": [],
+        },
+        "entities": {
+            "media_player": {SERIAL: client},
+            "switch": {},
+            "smart_switch": [],
+            "amazon_kids_switch": [],
+        },
+        "options": {},
+        "coordinator": MagicMock(),
+        "login_obj": MagicMock(),
+    }
+    entry = SimpleNamespace(
+        data={"email": EMAIL}, options={}, async_on_unload=MagicMock()
+    )
+    account_dict["config_entry"] = entry
+    hass = MagicMock()
+    hass.config.as_dict.return_value = {"components": set()}
+    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
+
+    rejected = asyncio.Event()
+    attempts = 0
+
+    def add(entities, _):
+        nonlocal attempts
+        if any(entity.unique_id == f"{SERIAL}_display_power" for entity in entities):
+            attempts += 1
+            rejected.set()
+            raise RuntimeError("display add failed")
+
+    with (
+        patch(
+            "custom_components.alexa_media.display.async_probe_display_settings",
+            new_callable=AsyncMock,
+            return_value=({SETTING_DISPLAY_POWER: "ON"}, False),
+        ),
+        patch(
+            "custom_components.alexa_media.switch.DISPLAY_REGISTRATION_RETRY_DELAY", 60
+        ),
+    ):
+        assert await async_setup_entry(hass, entry, add)
+        task = account_dict["display_registration_switch"]
+        await asyncio.wait_for(rejected.wait(), timeout=1)
+        assert not task.done()
+
+        _stop_display_recovery(hass, EMAIL, entry)
+
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert attempts == 1
+    assert "display_power" not in account_dict["entities"]["switch"].get(SERIAL, {})
 
 
 @pytest.mark.asyncio
@@ -2117,13 +2216,15 @@ def test_schedule_display_reload_requires_entry_id():
 
 @pytest.mark.asyncio
 async def test_probe_captures_concurrent_throttle_per_request():
-    """A concurrent throttled 400 stays temporary, not unsupported."""
+    """A 400 that overlapped a retry is reported as temporary, not unsupported."""
     login = MagicMock()
     login._rate_retry_inflight = False
     power_started = asyncio.Event()
     brightness_done = asyncio.Event()
+    brightness_attempts = 0
 
     async def fake_get_setting(_login, _account_id, setting):
+        nonlocal brightness_attempts
         if setting == SETTING_DISPLAY_POWER:
             login._rate_retry_inflight = True
             power_started.set()
@@ -2131,12 +2232,19 @@ async def test_probe_captures_concurrent_throttle_per_request():
             login._rate_retry_inflight = False
             return 200, "ON"
         if setting == SETTING_BRIGHTNESS:
+            brightness_attempts += 1
             await power_started.wait()
-            assert login._rate_retry_inflight is True
-            # Keep the throttle window open long enough for the watcher to
-            # sample it; a real retry holds this for 10-63 seconds.
-            await asyncio.sleep(0.1)
-            brightness_done.set()
+            if brightness_attempts == 1:
+                # The first attempt overlaps the power request's retry, so the
+                # probe sees a throttled 400 and asks again once it clears.
+                await asyncio.sleep(0.05)
+                brightness_done.set()
+                return 400, None
+            # The last attempt is throttled on its own: the probe must report a
+            # temporary failure instead of caching the setting as unsupported.
+            login._rate_retry_inflight = True
+            await asyncio.sleep(0.05)
+            login._rate_retry_inflight = False
             return 400, None
         return 200, "OFF"
 
@@ -2146,6 +2254,7 @@ async def test_probe_captures_concurrent_throttle_per_request():
             new_callable=AsyncMock,
             side_effect=fake_get_setting,
         ),
+        patch("custom_components.alexa_media.display.DISPLAY_PROBE_RETRY_DELAY", 0),
         patch(
             "custom_components.alexa_media.display.DISPLAY_THROTTLE_WATCH_INTERVAL",
             0.001,
@@ -2155,6 +2264,8 @@ async def test_probe_captures_concurrent_throttle_per_request():
             MagicMock(), login, _device()
         )
 
+    assert brightness_attempts == DISPLAY_PROBE_ATTEMPTS
+    assert SETTING_BRIGHTNESS not in supported
     assert supported == {
         SETTING_DISPLAY_POWER: "ON",
         SETTING_ADAPTIVE_BRIGHTNESS: "OFF",

@@ -24,9 +24,9 @@ from . import (
     CONF_EXCLUDE_DEVICES,
     CONF_INCLUDE_DEVICES,
     DATA_ALEXAMEDIA,
-    _network_allowed,
     hide_email,
 )
+from .activity import network_allowed
 from .alexa_entity import parse_detection_state_from_coordinator
 from .amazon_kids import KIDS_CAPABLE_FAMILIES, async_get_state
 from .connectivity import connectivity_state
@@ -302,7 +302,7 @@ class EchoConnectivitySensor(BinarySensorEntity):
             self._connectivity.account_available
             and self.coordinator.last_update_success
             and login
-            and _network_allowed(login)
+            and network_allowed(login)
         )
 
     async def async_added_to_hass(self):

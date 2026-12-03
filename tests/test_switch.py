@@ -289,7 +289,9 @@ def switch_setup(monkeypatch, mock_hass, mock_account_dict):
     client = SimpleNamespace(device_serial_number="echo")
     account["entities"]["media_player"] = {"echo": client}
     mock_hass.data = {DATA_ALEXAMEDIA: {"accounts": {"test@example.com": account}}}
-    entry = SimpleNamespace(data={"email": "test@example.com"}, options={})
+    entry = SimpleNamespace(
+        data={"email": "test@example.com"}, options={}, async_on_unload=MagicMock()
+    )
     kids = SimpleNamespace(
         track=MagicMock(), async_add_when_dashboard=AsyncMock(), async_start=AsyncMock()
     )

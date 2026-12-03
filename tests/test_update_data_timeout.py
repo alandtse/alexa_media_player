@@ -577,3 +577,46 @@ async def test_setup_forwards_the_lists_once(hass, amazon_api):
     assert entry.state is ConfigEntryState.LOADED
     assert [call.args[1] for call in forward.await_args_list].count(["todo"]) == 1
     assert hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["todo_forwarded"] is True
+
+
+async def test_failed_notifications_fetch_keeps_snapshot(hass, amazon_api):
+    """A notifications fetch that returns nothing must not look like no alarms."""
+    devices, _ = amazon_api
+    devices.return_value = [_sample_echo_device()]
+    entry, _ = _entry_with_registered_device(hass)
+    alarm = {
+        "deviceSerialNumber": DEVICE_SERIAL,
+        "type": "Alarm",
+        "notificationIndex": "idx-1",
+        "originalDate": "2026-11-02",
+        "originalTime": "07:00:00.000",
+        "status": "ON",
+    }
+
+    with (
+        patch(
+            "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+            AsyncMock(return_value=None),
+        ),
+        patch.object(
+            AlexaAPI,
+            "get_notifications",
+            AsyncMock(side_effect=[[alarm], None, [{**alarm, "status": "OFF"}]]),
+        ) as notifications,
+        patch("custom_components.alexa_media.asyncio.sleep", AsyncMock()),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+
+        def status():
+            return account["notifications"][DEVICE_SERIAL]["Alarm"]["idx-1"]["status"]
+
+        assert status() == "ON"
+        for expected in ("ON", "OFF"):
+            account["last_notif_poll"] = 0.0
+            await account["coordinator"].async_refresh()
+            await hass.async_block_till_done()
+            assert status() == expected
+
+    assert notifications.await_count == 3

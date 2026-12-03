@@ -377,7 +377,7 @@ async def test_graphql_snapshot_survives_failed_rediscovery(
 
 
 @pytest.mark.parametrize("first_to_finish", [0, 1])
-@pytest.mark.parametrize("conflicting_sample", [False, True])
+@pytest.mark.parametrize("conflicting_sample", ["none", "older", "equal", "missing"])
 async def test_overlapping_graphql_polls_keep_newest_samples(
     hass, amazon_api, aqm_endpoint, first_to_finish, conflicting_sample
 ):
@@ -400,10 +400,16 @@ async def test_overlapping_graphql_polls_keep_newest_samples(
     old_voc = sample("3", 20, "2026-11-27T12:00:00Z")
     new_pm = sample("9", 30, "2026-11-27T12:02:00Z")
     new_voc = sample("3", 40, "2026-11-27T12:03:00Z")
+    if conflicting_sample == "missing":
+        del new_pm["timeOfSample"]
     replies = [[new_pm], [new_voc]]
-    if conflicting_sample:
+    if conflicting_sample == "older":
         # This arrives from a fresh request, but Amazon sampled it earlier.
         replies[1].append(sample(9, 15, "2026-11-27T13:01:00+01:00"))
+    elif conflicting_sample in {"equal", "missing"}:
+        # Put the stale sample in the first request, regardless of finish order.
+        replies[0] = [{**new_pm, "value": 15}]
+        replies[1].append(new_pm)
 
     started = [asyncio.Event(), asyncio.Event()]
     release = [asyncio.Event(), asyncio.Event()]

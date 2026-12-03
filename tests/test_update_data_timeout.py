@@ -73,6 +73,7 @@ def amazon_api():
             AlexaAPI, "get_ascending_alarm_states", AsyncMock(return_value=[])
         ),
         patch.object(AlexaAPI, "get_authentication", AsyncMock(return_value={})),
+        patch.object(AlexaAPI, "get_last_device_serial", AsyncMock(return_value=None)),
         patch.object(AlexaAPI, "get_entity_state_gql", None, create=True),
         patch.object(
             AlexaAPI, "get_network_details", AsyncMock(return_value={})

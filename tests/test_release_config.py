@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import tomllib
 
 import pytest
@@ -81,7 +82,7 @@ def test_release_branch_is_declared():
     config = semantic_release_config()
     matches = [group.get("match", "") for group in config.get("branches", {}).values()]
 
-    assert any("master" in match for match in matches)
+    assert any(re.match(pattern, "master") for pattern in matches)
 
 
 def test_no_dead_keys_remain():

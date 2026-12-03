@@ -285,3 +285,78 @@ async def test_setup_forwards_the_lists_once(hass, amazon_api):
     assert entry.state is ConfigEntryState.LOADED
     assert [call.args[1] for call in forward.await_args_list].count(["todo"]) == 1
     assert hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["todo_forwarded"] is True
+
+
+@pytest.mark.parametrize("push_during_final_request", [False, True])
+async def test_exhausted_push_does_not_hold_later_refresh(
+    hass, amazon_api, monkeypatch, push_during_final_request
+):
+    """A poll bypasses exhausted pushes and a concurrent same-key push survives."""
+    from custom_components import alexa_media
+
+    entry, _ = _entry_with_registered_device(hass)
+    monkeypatch.setattr(alexa_media, "LAST_CALLED_DEBOUNCE_S", 0)
+    monkeypatch.setattr(alexa_media, "LAST_CALLED_RETRY_DELAY_S", 0)
+    command = "PUSH_VOLUME_CHANGE"
+    final_request = asyncio.Event()
+    release = asyncio.Event()
+    polled = asyncio.Event()
+    attempts = 0
+
+    def enqueue(ts):
+        alexa_media._queue_last_called_activity(
+            account,
+            device_serial=DEVICE_SERIAL,
+            customer_id="customer",
+            activity_ts=ts,
+            command=command,
+        )
+        trigger(command, ts)
+
+    async def history(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == alexa_media.LAST_CALLED_RETRY_LIMIT + 1:
+            final_request.set()
+            await release.wait()
+        return []
+
+    async def direct_refresh(*args, **kwargs):
+        polled.set()
+        return None
+
+    with (
+        patch.object(AlexaAPI, "get_last_device_serial", side_effect=direct_refresh),
+        patch.object(AlexaAPI, "get_customer_history_records", side_effect=history),
+        patch.object(AlexaAPI, "get_lists", AsyncMock(return_value=[])),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        await account["last_called_init_task"]
+        await asyncio.wait_for(polled.wait(), timeout=2)
+        polled.clear()
+        trigger = account["last_called_probe_trigger"]
+        enqueue(1_796_162_101_524)
+        try:
+            await asyncio.wait_for(final_request.wait(), timeout=2)
+            if push_during_final_request:
+                enqueue(1_796_162_101_525)
+            release.set()
+            if push_during_final_request:
+                # The pending push should get its own complete probe burst.
+                expected = 2 * (alexa_media.LAST_CALLED_RETRY_LIMIT + 1)
+                async with asyncio.timeout(2):
+                    while attempts < expected:
+                        await asyncio.sleep(0.01)
+            else:
+                expected = alexa_media.LAST_CALLED_RETRY_LIMIT + 1
+                await asyncio.sleep(0)
+
+            trigger("POLL_REFRESH", None)
+            await asyncio.wait_for(polled.wait(), timeout=2)
+            assert attempts == expected
+        finally:
+            release.set()
+            task = account["last_called_probe_task"]
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

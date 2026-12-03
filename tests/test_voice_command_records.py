@@ -127,6 +127,44 @@ async def test_delayed_activity_duplicates_and_successive_same_device(runtime):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("next_device", [None, ECHO, SONOS])
+async def test_post_publication_hint_can_precede_delayed_activity(runtime, next_device):
+    """A duplicate-only page cannot distinguish a trailing hint from a new command."""
+    worker = runtime.worker
+    first = record(ECHO, NOW, "first")
+    followup = NOW + 5_800
+    arbitration = record(ECHO, followup, "nearby device", "DEVICE_ARBITRATION")
+    last_page = [first, arbitration]
+    if next_device is not None:
+        last_page.append(record(next_device, followup + 80, "second"))
+    runtime.history.side_effect = [[first], [first], [first, arbitration], last_page]
+
+    worker.observe_equalizer(ECHO, EQ, NOW - 30)
+    worker.observe_volume(ECHO, NOW - 20)
+    worker.observe_equalizer(ECHO, EQ, NOW + 10)
+    await worker.task
+    assert runtime.history.await_count == 1
+    assert runtime.account["last_called"]["timestamp"] == NOW
+
+    worker.observe_equalizer(ECHO, EQ, followup)
+    await worker.task
+
+    assert runtime.history.await_count == 4
+    assert worker.pending is None
+    assert [
+        call.kwargs["start_time"] for call in runtime.history.await_args_list[1:]
+    ] == [followup - 60_000] * 3
+    assert [(event["serial"], event["summary"]) for event in voice(runtime)] == (
+        [(ECHO, "first")]
+        if next_device is None
+        else [(ECHO, "first"), (next_device, "second")]
+    )
+    assert runtime.account["last_called"]["timestamp"] == (
+        NOW if next_device is None else followup + 80
+    )
+
+
+@pytest.mark.asyncio
 async def test_false_hint_is_exhausted_and_next_burst_has_its_own_window(runtime):
     """Malformed, stale and non-command records cannot satisfy a burst."""
     worker = runtime.worker

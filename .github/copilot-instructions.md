@@ -93,8 +93,9 @@ cat custom_components/alexa_media/manifest.json  # HA integration manifest
 
 - Version is managed in multiple places via semantic-release:
   - `pyproject.toml:tool.poetry.version`
-  - `custom_components/alexa_media/const.py:VERSION`
   - `custom_components/alexa_media/manifest.json:version`
+- The version shown at startup and in the Home Assistant UI comes from the
+  integration manifest, not from `const.py`
 - **NEVER** manually update versions - let semantic-release handle this
 
 ### Common File Locations

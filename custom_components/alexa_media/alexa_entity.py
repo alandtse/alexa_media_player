@@ -30,6 +30,12 @@ _LEGACY_MIXED_POLL_TIMEOUT = 8.0
 # when capabilityStates do not include a usable timeOfSample.
 _REQUESTED_STATE_TTL = timedelta(seconds=15)
 
+# How long a retained sample may go unobserved before it is treated as unknown.
+# A sample's own timeOfSample cannot be used for this: Alexa leaves the timestamp
+# untouched while a reading does not change, so a stable 21 C room would be
+# expired mid-afternoon. Age is measured from when we last saw it in a response.
+_RETAINED_SAMPLE_TTL = timedelta(seconds=390)
+
 
 def has_capability(
     appliance: dict[str, Any], interface_name: str, property_name: str
@@ -261,6 +267,11 @@ def get_device_bridge(
 
 
 AlexaEntityData = dict[str, list["AlexaCapabilityState"]]
+
+# namespace, name, and the capability instance (None when the sample has none).
+SampleKey = tuple[str | None, str | None, str | None]
+# When a sample was last observed: monotonic seconds, then the poll that saw it.
+SampleObservation = tuple[float, int]
 
 
 class AlexaEntity(TypedDict):
@@ -680,27 +691,128 @@ def merge_entity_samples(
     current: AlexaEntityData | None,
 ) -> AlexaEntityData:
     """Keep omitted samples and prefer the newest known sample per capability."""
+    merged, _observed = retain_entity_samples(
+        entity_ids,
+        previous,
+        None,
+        current,
+        poll_sequence=1,
+        now=0.0,
+        ttl=None,
+    )
+    return merged
+
+
+def _sample_key(state: AlexaCapabilityState) -> SampleKey:
+    """Identify one capability property, keeping the instance for multi-metric."""
+    instance = state.get("instance")
+    return (
+        state.get("namespace"),
+        state.get("name"),
+        str(instance) if instance is not None else None,
+    )
+
+
+def _sample_rival(
+    retained: dict[SampleKey, AlexaCapabilityState], key: SampleKey
+) -> SampleKey | None:
+    """Find the same property recorded under the other instance form.
+
+    A capability that gains or loses its instance between polls would otherwise
+    be retained twice, and a reader that passes no instance would keep returning
+    the first (older) entry. Only an untagged sample is a rival, so the distinct
+    instances of a multi-metric sensor are left alone.
+    """
+    namespace, name, instance = key
+    if instance is None:
+        for candidate in retained:
+            if candidate[0] == namespace and candidate[1] == name:
+                return candidate
+        return None
+    untagged = (namespace, name, None)
+    return untagged if untagged in retained else None
+
+
+def _newest_sample(
+    previous_state: AlexaCapabilityState,
+    previous_seen: SampleObservation,
+    current_state: AlexaCapabilityState,
+    current_seen: SampleObservation,
+) -> AlexaCapabilityState:
+    """Pick the sample that describes the most recent observation.
+
+    The sample's own timeOfSample is authoritative when both sides carry one,
+    because a capability can report an older reading with a newer fetch. Without
+    a comparable timestamp the poll sequence decides, so a slow response cannot
+    overwrite a capability a later poll already published.
+    """
+    previous_time = _sample_time(previous_state)
+    current_time = _sample_time(current_state)
+    if previous_time and current_time and previous_time != current_time:
+        return previous_state if previous_time > current_time else current_state
+    if previous_seen[1] > current_seen[1]:
+        return previous_state
+    return current_state
+
+
+def retain_entity_samples(
+    entity_ids: Iterable[str],
+    previous: AlexaEntityData | None,
+    previously_seen: dict[tuple[str, SampleKey], SampleObservation] | None,
+    current: AlexaEntityData | None,
+    *,
+    poll_sequence: int,
+    now: float,
+    ttl: timedelta | None,
+) -> tuple[AlexaEntityData, dict[tuple[str, SampleKey], SampleObservation]]:
+    """Merge retained and current samples, expiring stale retention when asked.
+
+    A poll that omits a capability must not blank a sensor, and a failed poll
+    must keep the last reading, so omitted samples are retained. Retention is
+    bounded by how long the sample has gone unobserved: timeOfSample does not
+    move while a reading is unchanged, so it cannot tell a stable room from a
+    device that stopped reporting. ``ttl`` of None keeps everything, which is
+    what the callers without observation history need.
+    """
     previous = previous or {}
     current = current or {}
+    previously_seen = previously_seen or {}
+    previous_seen = seen_now = (now, poll_sequence)
     merged = {}
+    observed: dict[tuple[str, SampleKey], SampleObservation] = {}
     for entity_id in entity_ids:
-        samples = {}
-        for state in (*previous.get(entity_id, []), *current.get(entity_id, [])):
-            instance = state.get("instance")
-            key = (
-                state.get("namespace"),
-                state.get("name"),
-                str(instance) if instance is not None else None,
-            )
-            if key in samples:
-                previous_time = _sample_time(samples[key])
-                sample_time = _sample_time(state)
-                if previous_time and sample_time and sample_time < previous_time:
+        retained = {}
+        for state in previous.get(entity_id, []):
+            key = _sample_key(state)
+            seen = previously_seen.get((entity_id, key))
+            if seen is None:
+                if ttl is not None:
                     continue
-            samples[key] = state
-        if samples:
-            merged[entity_id] = list(samples.values())
-    return merged
+                seen = previous_seen
+            elif ttl is not None and seen_now[0] - seen[0] > ttl.total_seconds():
+                continue
+            retained[key] = state
+            observed[(entity_id, key)] = seen
+
+        for state in current.get(entity_id, []):
+            key = _sample_key(state)
+            existing = key if key in retained else _sample_rival(retained, key)
+            if existing is not None and (
+                _newest_sample(
+                    retained[existing], observed[(entity_id, existing)], state, seen_now
+                )
+                is not state
+            ):
+                continue
+            if existing is not None and existing != key:
+                del retained[existing]
+                observed.pop((entity_id, existing), None)
+            retained[key] = state
+            observed[(entity_id, key)] = seen_now
+
+        if retained:
+            merged[entity_id] = list(retained.values())
+    return merged, observed
 
 
 def _sample_time(state: AlexaCapabilityState) -> datetime | None:

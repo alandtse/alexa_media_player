@@ -11,12 +11,14 @@ from alexapy.errors import AlexapyConnectionError
 import pytest
 
 from custom_components.alexa_media.alexa_entity import (
+    _RETAINED_SAMPLE_TTL,
     get_entity_data,
     has_capability,
     is_hue_v1,
     is_known_ha_bridge,
     is_local,
     is_skill,
+    retain_entity_samples,
     sensor_polling_endpoints,
 )
 
@@ -555,3 +557,137 @@ async def test_mixed_poll_diagnostics_preserve_samples(
     assert "SECRET_COOKIE" not in caplog.text
     graph.assert_awaited_once_with(login, ["temperature"], endpoints=snapshot)
     phoenix.assert_awaited_once_with(login, entity_ids=["guard"])
+
+
+class TestRetainedSampleExpiry:
+    """A retained sample must expire once it stops being reported."""
+
+    entity_id = "sensor.room_temperature"
+
+    @staticmethod
+    def _reading(value: int, time_of_sample: str | None = None):
+        sample = {
+            "namespace": "Alexa.TemperatureSensor",
+            "name": "temperature",
+            "value": value,
+        }
+        if time_of_sample is not None:
+            sample["timeOfSample"] = time_of_sample
+        return sample
+
+    def test_retained_sample_expires_after_the_ttl(self):
+        """A device that stops answering goes unknown instead of republishing.
+
+        timeOfSample is deliberately years old: Alexa leaves it untouched while
+        a reading is stable, so expiry has to follow observation recency.
+        """
+        stale = self._reading(21, "2020-01-01T00:00:00+00:00")
+        merged, seen = retain_entity_samples(
+            [self.entity_id],
+            {self.entity_id: [stale]},
+            None,
+            {self.entity_id: [stale]},
+            poll_sequence=1,
+            now=100.0,
+            ttl=_RETAINED_SAMPLE_TTL,
+        )
+        assert merged[self.entity_id] == [stale]
+
+        merged, seen = retain_entity_samples(
+            [self.entity_id],
+            merged,
+            seen,
+            {},
+            poll_sequence=2,
+            now=100.0 + _RETAINED_SAMPLE_TTL.total_seconds() + 1,
+            ttl=_RETAINED_SAMPLE_TTL,
+        )
+        assert merged.get(self.entity_id, []) == []
+
+    def test_retained_sample_survives_an_omitted_poll(self):
+        """Omission inside the window still keeps the last reading (#3705)."""
+        reading = self._reading(21, "2026-11-27T12:00:00Z")
+        merged, seen = retain_entity_samples(
+            [self.entity_id],
+            {},
+            None,
+            {self.entity_id: [reading]},
+            poll_sequence=1,
+            now=100.0,
+            ttl=_RETAINED_SAMPLE_TTL,
+        )
+        merged, _seen = retain_entity_samples(
+            [self.entity_id],
+            merged,
+            seen,
+            {},
+            poll_sequence=2,
+            now=100.0 + _RETAINED_SAMPLE_TTL.total_seconds() - 1,
+            ttl=_RETAINED_SAMPLE_TTL,
+        )
+        assert merged[self.entity_id] == [reading]
+
+    def test_instance_change_replaces_instead_of_duplicating(self):
+        """A capability gaining an instance must not leave two rival samples."""
+        untagged = self._reading(21, "2026-11-27T12:00:00Z")
+        tagged = {
+            **self._reading(25, "2026-11-27T12:05:00Z"),
+            "instance": "TemperatureSensor-1",
+        }
+        merged, _seen = retain_entity_samples(
+            [self.entity_id],
+            {self.entity_id: [untagged]},
+            None,
+            {self.entity_id: [tagged]},
+            poll_sequence=2,
+            now=100.0,
+            ttl=_RETAINED_SAMPLE_TTL,
+        )
+        assert merged[self.entity_id] == [tagged]
+
+    def test_late_response_does_not_overwrite_a_newer_poll(self):
+        """An older overlapping refresh must not win on arrival order."""
+        newer = self._reading(25)
+        older = self._reading(20)
+        merged, seen = retain_entity_samples(
+            [self.entity_id],
+            {},
+            None,
+            {self.entity_id: [newer]},
+            poll_sequence=2,
+            now=1.0,
+            ttl=_RETAINED_SAMPLE_TTL,
+        )
+        merged, _seen = retain_entity_samples(
+            [self.entity_id],
+            merged,
+            seen,
+            {self.entity_id: [older]},
+            poll_sequence=1,
+            now=0.0,
+            ttl=_RETAINED_SAMPLE_TTL,
+        )
+        assert merged[self.entity_id] == [newer]
+
+    def test_later_poll_wins_when_no_timestamp_is_available(self):
+        """Without timestamps the poll that started later is authoritative."""
+        newer = self._reading(19)
+        merged, seen = retain_entity_samples(
+            [self.entity_id],
+            {},
+            None,
+            {self.entity_id: [self._reading(25)]},
+            poll_sequence=2,
+            now=1.0,
+            ttl=_RETAINED_SAMPLE_TTL,
+        )
+        merged, _seen = retain_entity_samples(
+            [self.entity_id],
+            merged,
+            seen,
+            {self.entity_id: [newer]},
+            poll_sequence=3,
+            now=5.0,
+            ttl=_RETAINED_SAMPLE_TTL,
+        )
+        assert merged[self.entity_id] == [newer]

@@ -30,13 +30,15 @@ Only state that is not owned by a config entry remains under
 - `notify_service`: the domain notification service.
 - `metrics`: the per-run boot/API collector.
 
-## The display reload budget
+## Cross-reload display state
 
 Home Assistant deletes `ConfigEntry.runtime_data` on every successful unload,
-including the unload half of a reload. The automatic display-reload budget has
-to outlive a reload to stop a failing probe from reloading the entry forever, so
-`display._DISPLAY_RELOAD_BUDGET` keeps it keyed by entry id. It is cleared when
-the entry unloads through a timer or is removed.
+including the unload half of a reload. The automatic display-reload budget and
+the serials whose probe is still unresolved have to outlive a reload to stop a
+failing probe from reloading the entry forever, so
+`display._DISPLAY_RELOAD_BUDGET` and `display._DISPLAY_PENDING` keep them keyed
+by entry id. Both are cleared when the entry is removed; the budget is also
+released when its timer never dispatched.
 
 ## Lifecycle
 

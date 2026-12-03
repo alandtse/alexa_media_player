@@ -29,7 +29,11 @@ class AlexaMedia:
     def check_login_changes(self):
         """Update Login object if it has changed."""
         try:
-            login = get_account(self.hass, self.email)["login_obj"]
+            login = get_account(
+                self.hass,
+                self.email,
+                getattr(getattr(self, "_login", None), "url", None),
+            )["login_obj"]
         except (AttributeError, KeyError):
             return
         if self.alexa_api.update_login(login):

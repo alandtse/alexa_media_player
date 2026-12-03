@@ -14,7 +14,7 @@ from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
-from homeassistant.const import EntityCategory
+from homeassistant.const import CONF_URL, EntityCategory
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import slugify
@@ -23,19 +23,18 @@ from . import (
     CONF_EMAIL,
     CONF_EXCLUDE_DEVICES,
     CONF_INCLUDE_DEVICES,
-    DATA_ALEXAMEDIA,
     _network_allowed,
     hide_email,
 )
 from .alexa_entity import parse_detection_state_from_coordinator
 from .amazon_kids import KIDS_CAPABLE_FAMILIES, async_get_state
 from .connectivity import connectivity_state
-from .const import CONF_EXTENDED_ENTITY_DISCOVERY
+from .const import CONF_EXTENDED_ENTITY_DISCOVERY, DATA_ALEXAMEDIA
 from .helpers import (
     add_devices,
     config_entry_config,
     get_account,
-    get_account_or_none,
+    get_account_for_entry_or_email,
     safe_get,
 )
 
@@ -67,7 +66,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account = safe_get(discovery_info, ["config", CONF_EMAIL])
     if account is None:
         raise ConfigEntryNotReady
-    account_dict = get_account(hass, account)
+    account_dict = get_account(hass, account, (config or {}).get(CONF_URL))
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
     coordinator = account_dict["coordinator"]
@@ -154,8 +153,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
 
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
-    account = entry.data[CONF_EMAIL]
-    account_dict = get_account(hass, account)
+    account_dict = get_account_for_entry_or_email(hass, entry)
     account_dict.pop("connectivity_discovery_unsub", lambda: None)()
     _LOGGER.debug("Attempting to unload binary sensors")
     for binary_sensor in tuple(account_dict["entities"]["binary_sensor"]):

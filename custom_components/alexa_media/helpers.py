@@ -41,22 +41,28 @@ def entry_runtime_data(config_entry) -> Any | None:
     return getattr(config_entry, "runtime_data", None)
 
 
-def iter_accounts(hass: HomeAssistant) -> list[tuple[str, Any]]:
-    """Yield ``(email, runtime_data)`` for every loaded config entry."""
-    accounts: list[tuple[str, Any]] = []
+def iter_account_records(hass: HomeAssistant) -> list[tuple[Any, str, Any]]:
+    """Return ``(config_entry, email, runtime_data)`` for every loaded entry."""
+    records: list[tuple[Any, str, Any]] = []
     config_entries = getattr(hass, "config_entries", None)
     if config_entries is None:
-        return accounts
+        return records
     for entry in config_entries.async_entries(DATA_ALEXAMEDIA):
         runtime_data = entry_runtime_data(entry)
         if runtime_data is None:
             continue
-        email = getattr(runtime_data, "email", None)
-        if email is None:
-            email = entry.data.get(CONF_EMAIL)
+        email = getattr(runtime_data, "email", None) or entry.data.get(CONF_EMAIL)
         if email:
-            accounts.append((email, runtime_data))
-    return accounts
+            records.append((entry, email, runtime_data))
+    return records
+
+
+def iter_accounts(hass: HomeAssistant) -> list[tuple[str, Any]]:
+    """Yield ``(email, runtime_data)`` for every loaded config entry."""
+    return [
+        (email, runtime_data)
+        for _entry, email, runtime_data in iter_account_records(hass)
+    ]
 
 
 def iter_account_runtime_data(hass: HomeAssistant) -> list[Any]:
@@ -64,22 +70,70 @@ def iter_account_runtime_data(hass: HomeAssistant) -> list[Any]:
     return [runtime_data for _, runtime_data in iter_accounts(hass)]
 
 
-def get_account(hass: HomeAssistant, email: str) -> Any:
-    """Return the runtime data for an account email.
+def get_account_for_entry(config_entry) -> Any:
+    """Return the runtime data owned by a config entry."""
+    runtime_data = entry_runtime_data(config_entry)
+    if runtime_data is None:
+        raise KeyError(config_entry.entry_id)
+    return runtime_data
 
-    Raises ``KeyError`` when the account is not loaded, matching the legacy
-    ``hass.data[...]["accounts"][email]`` behaviour callers relied on.
+
+def get_account_for_entry_or_email(
+    hass: HomeAssistant,
+    config_entry,
+    email: str | None = None,
+    url: str | None = None,
+) -> Any:
+    """Return an entry's runtime data, falling back to its email/URL."""
+    runtime_data = entry_runtime_data(config_entry)
+    if runtime_data is not None and (
+        runtime_data.get("config_entry") is config_entry
+        if isinstance(runtime_data, dict)
+        else getattr(runtime_data, "config_entry", None) is config_entry
+    ):
+        return runtime_data
+    email = email or config_entry.data.get(CONF_EMAIL)
+    url = url or config_entry.data.get(CONF_URL)
+    return get_account(hass, email, url)
+
+
+def _account_url(runtime_data: Any, entry) -> str:
+    """Return the Amazon URL a runtime record belongs to."""
+    return str(getattr(runtime_data, "url", "") or entry.data.get(CONF_URL, ""))
+
+
+def get_account(hass: HomeAssistant, email: str, url: str | None = None) -> Any:
+    """Return the runtime data for an account email and optional URL.
+
+    An email alone can match entries for several Amazon marketplaces. Callers
+    that hold a login or a config entry should pass the URL so the lookup is
+    unambiguous. Raises ``KeyError`` when the account is not loaded or the
+    email is ambiguous.
     """
-    for account_email, runtime_data in iter_accounts(hass):
-        if account_email == email:
-            return runtime_data
+    matches = [
+        (entry, runtime_data)
+        for entry, account_email, runtime_data in iter_account_records(hass)
+        if account_email == email
+    ]
+    if isinstance(url, str) and url:
+        matches = [
+            (entry, runtime_data)
+            for entry, runtime_data in matches
+            if _account_url(runtime_data, entry) == url
+        ]
+    if len(matches) == 1:
+        return matches[0][1]
+    if len(matches) > 1:
+        raise KeyError(f"{email} is ambiguous; pass the account URL")
     raise KeyError(email)
 
 
-def get_account_or_none(hass: HomeAssistant, email: str) -> Any | None:
+def get_account_or_none(
+    hass: HomeAssistant, email: str, url: str | None = None
+) -> Any | None:
     """Return the runtime data for an account email, or ``None``."""
     try:
-        return get_account(hass, email)
+        return get_account(hass, email, url)
     except KeyError:
         return None
 

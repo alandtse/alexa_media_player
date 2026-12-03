@@ -336,6 +336,7 @@ async def test_services_survive_unloading_last_account():
         first.state = ConfigEntryState.NOT_LOADED
         assert second.runtime_data is not None
         assert await async_unload_entry(hass, second)
+        second.state = ConfigEntryState.NOT_LOADED
     assert hass.data[DATA_ALEXAMEDIA]["services"] is services
     assert "metrics" not in hass.data[DATA_ALEXAMEDIA]
     assert "notify_service" not in hass.data[DATA_ALEXAMEDIA]

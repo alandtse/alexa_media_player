@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from alexapy import AlexapyConnectionError
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_URL
+from homeassistant.exceptions import ServiceValidationError
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
@@ -18,7 +19,11 @@ from custom_components.alexa_media.const import (
     DATA_ALEXAMEDIA,
     DOMAIN,
 )
-from custom_components.alexa_media.helpers import get_account, get_account_or_none
+from custom_components.alexa_media.helpers import (
+    get_account,
+    get_account_for_entry,
+    get_account_or_none,
+)
 from custom_components.alexa_media.runtime_data import AlexaRuntimeData
 from custom_components.alexa_media.services import AlexaMediaServices
 
@@ -107,6 +112,27 @@ async def test_setup_stores_runtime_data_on_the_entry(hass, fake_login):
     assert get_account_or_none(hass, "missing@example.com") is None
 
 
+async def test_same_email_accounts_resolve_by_url(hass):
+    """Two marketplaces for one email keep separate runtime records."""
+    first = _entry(EMAIL, "amazon.com")
+    second = _entry(EMAIL, "amazon.co.uk")
+    first.runtime_data = AlexaRuntimeData(
+        login_obj=MagicMock(email=EMAIL, url="amazon.com"), config_entry=first
+    )
+    second.runtime_data = AlexaRuntimeData(
+        login_obj=MagicMock(email=EMAIL, url="amazon.co.uk"), config_entry=second
+    )
+    first.add_to_hass(hass)
+    second.add_to_hass(hass)
+
+    assert get_account(hass, EMAIL, "amazon.com") is first.runtime_data
+    assert get_account(hass, EMAIL, "amazon.co.uk") is second.runtime_data
+    with pytest.raises(KeyError):
+        get_account(hass, EMAIL)
+    assert get_account_for_entry(first) is first.runtime_data
+    assert get_account_for_entry(second) is second.runtime_data
+
+
 async def test_two_entries_do_not_share_runtime_state(hass, fake_login):
     """Each config entry owns an independent runtime record."""
     first = _entry(EMAIL)
@@ -190,6 +216,72 @@ async def test_unload_cancels_every_owned_resource(hass, fake_login):
     assert runtime.get("notifications_refresh_task") is None
 
 
+async def test_unload_uses_the_runtime_record_when_the_email_changed(hass):
+    """A reauth that edited the entry email must still drop old listeners."""
+    entry = _entry("new@example.com")
+    login = MagicMock(email="old@example.com")
+    login.session = MagicMock(closed=False)
+    login.save_cookiefile = AsyncMock()
+    login.close = AsyncMock()
+    runtime = AlexaRuntimeData(login_obj=login, config_entry=entry)
+    unsub = MagicMock()
+    runtime["relogin_unsubs"] = (unsub,)
+    entry.runtime_data = runtime
+    entry.add_to_hass(hass)
+
+    with patch("custom_components.alexa_media.ALEXA_COMPONENTS", []):
+        assert await alexa_media.async_unload_entry(hass, entry)
+
+    unsub.assert_called_once()
+    login.close.assert_awaited_once()
+
+
+def test_removal_clears_display_caches_without_runtime_data():
+    """Permanent removal releases cross-reload display state after unload."""
+    from custom_components.alexa_media.display import (
+        _DISPLAY_PENDING,
+        _DISPLAY_RELOAD_BUDGET,
+    )
+
+    entry = _entry()
+    _DISPLAY_PENDING[entry.entry_id] = {"SERIAL"}
+    _DISPLAY_RELOAD_BUDGET[entry.entry_id] = 1
+
+    alexa_media._stop_display_recovery(MagicMock(), EMAIL, entry, clear_caches=True)
+
+    assert entry.entry_id not in _DISPLAY_PENDING
+    assert entry.entry_id not in _DISPLAY_RELOAD_BUDGET
+
+
+async def test_unload_keeps_metrics_while_another_entry_sets_up(hass):
+    """A second account still setting up keeps the per-run collector alive."""
+    first = _entry()
+    second = _entry(OTHER_EMAIL)
+    first.runtime_data = AlexaRuntimeData(config_entry=first)
+    second.runtime_data = AlexaRuntimeData(config_entry=second)
+    first.add_to_hass(hass)
+    second.add_to_hass(hass)
+    second.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)
+    hass.data = {
+        DATA_ALEXAMEDIA: {
+            "metrics": MagicMock(),
+            "notify_service": MagicMock(),
+        }
+    }
+
+    with (
+        patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
+        patch(
+            "custom_components.alexa_media.close_connections",
+            new_callable=AsyncMock,
+        ),
+    ):
+        assert await alexa_media.async_unload_entry(hass, first)
+
+    assert "metrics" in hass.data[DATA_ALEXAMEDIA]
+    assert "notify_service" in hass.data[DATA_ALEXAMEDIA]
+
+
 async def test_remove_entry_clears_runtime_data(hass, fake_login):
     """Removing an entry detaches and closes its runtime record."""
     entry = _entry()
@@ -232,6 +324,23 @@ async def test_setup_retry_reuses_runtime_data_and_refreshes_options(hass, fake_
     assert runtime["options"][CONF_QUEUE_DELAY] == 3.0
 
 
+async def test_services_reject_ambiguous_email(hass):
+    """Services never guess between two entries that share an email."""
+    first = _entry(EMAIL, "amazon.com")
+    second = _entry(EMAIL, "amazon.co.uk")
+    first.runtime_data = AlexaRuntimeData(
+        login_obj=MagicMock(email=EMAIL, url="amazon.com"), config_entry=first
+    )
+    second.runtime_data = AlexaRuntimeData(
+        login_obj=MagicMock(email=EMAIL, url="amazon.co.uk"), config_entry=second
+    )
+    first.add_to_hass(hass)
+    second.add_to_hass(hass)
+
+    with pytest.raises(ServiceValidationError):
+        AlexaMediaServices(hass)._get_accounts()
+
+
 async def test_services_only_expose_loaded_runtime_data(hass, fake_login):
     """Services read the per-entry runtime records and their entry state."""
     loaded = _entry()
@@ -257,7 +366,7 @@ async def test_services_only_expose_loaded_runtime_data(hass, fake_login):
 
 
 async def test_config_flow_reuses_runtime_login_before_an_entry_loads(hass):
-    """The config flow can reuse a login owned by an existing runtime record."""
+    """The reauth step reuses a login owned by an existing runtime record."""
     from custom_components.alexa_media.config_flow import AlexaMediaFlowHandler
 
     entry = _entry()
@@ -265,11 +374,13 @@ async def test_config_flow_reuses_runtime_login_before_an_entry_loads(hass):
     login.session.closed = False
     login.save_cookiefile = AsyncMock()
     login.close = AsyncMock()
+    login.stats = {"login_timestamp": datetime.now()}
     entry.runtime_data = AlexaRuntimeData(login_obj=login, config_entry=entry)
     entry.add_to_hass(hass)
 
     flow = AlexaMediaFlowHandler()
     flow.hass = hass
+    flow.context = {"entry_id": entry.entry_id}
     flow.config = {
         CONF_EMAIL: EMAIL,
         CONF_PASSWORD: "password",
@@ -278,7 +389,11 @@ async def test_config_flow_reuses_runtime_login_before_an_entry_loads(hass):
     flow._reuse_loaded_login = True
     flow.login = None
 
-    assert get_account(flow.hass, EMAIL).get("login_obj") is login
+    result = await flow.async_step_reauth(None)
+
+    assert result["type"] == "form"
+    assert flow.login is login
+    assert flow._loaded_login is login
 
 
 def test_runtime_mapping_rejects_unknown_keys():

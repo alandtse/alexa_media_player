@@ -113,7 +113,7 @@ from .const import (
     STARTUP_MESSAGE,
 )
 from .coordinator import AlexaMediaCoordinator
-from .display import _DISPLAY_RELOAD_BUDGET
+from .display import _DISPLAY_PENDING, _DISPLAY_RELOAD_BUDGET
 from .exceptions import TimeoutException
 from .helpers import (
     _catch_login_errors,
@@ -121,7 +121,7 @@ from .helpers import (
     alarm_just_dismissed,
     calculate_uuid,
     config_entry_option,
-    get_account,
+    get_account_for_entry_or_email,
     get_account_or_none,
     hide_email,
     iter_accounts,
@@ -349,16 +349,23 @@ def _async_on_state_change_if_supported(config_entry, callback):
     return register(callback)
 
 
-def _clear_display_relogin_marker(hass, email: str) -> None:
+def _clear_display_relogin_marker(hass, email: str, account=None) -> None:
     """Allow a later display failure to report after account auth recovers."""
-    account = get_account_or_none(hass, email)
+    if account is None:
+        account = get_account_or_none(hass, email)
     if account is not None:
         account["display_relogin_reported"] = False
 
 
-def _pop_relogin_listeners(hass, email: str) -> None:
-    """Unsubscribe the relogin listeners kept for an account, if any."""
-    account = get_account_or_none(hass, email)
+def _pop_relogin_listeners(hass, email: str, account=None) -> None:
+    """Unsubscribe the relogin listeners kept for an account, if any.
+
+    The entry's runtime record is preferred: during reauth the login email can
+    differ from the email stored in the entry, and a lookup by email would then
+    miss the listeners that have to be dropped.
+    """
+    if account is None:
+        account = get_account_or_none(hass, email)
     if account is not None:
         unsub = account.pop("relogin_state_unsub", None)
         if callable(unsub):
@@ -817,13 +824,14 @@ def _store_and_dispatch_last_called(
     email: str,
     last_called: dict,
     force: bool = False,
+    account=None,
 ) -> None:
     """Store last_called data and dispatch change event if needed.
 
     Shared helper used by both the closure-based update_last_called
     and the module-level _async_update_last_called_global.
     """
-    stored_data = get_account_or_none(hass, email)
+    stored_data = account if account is not None else get_account_or_none(hass, email)
     if stored_data is None:
         _LOGGER.debug("%s: Account removed during update, skipping", hide_email(email))
         return
@@ -882,7 +890,7 @@ async def _async_update_last_called_global(
     if not _network_allowed(login_obj):
         return
 
-    account = get_account_or_none(hass, email)
+    account = get_account_or_none(hass, email, getattr(login_obj, "url", None))
 
     # If we're doing a "refresh" (no payload) and not forcing, prefer the probe worker
     # whenever it's available, regardless of http2 connection.
@@ -963,7 +971,7 @@ async def _async_update_last_called_global(
     _LOGGER.debug(
         "%s: Updated last_called: %s", hide_email(email), hide_serial(last_called)
     )
-    _store_and_dispatch_last_called(hass, email, last_called, force)
+    _store_and_dispatch_last_called(hass, email, last_called, force, account)
 
 
 # @retry_async(limit=5, delay=5, catch_exceptions=True)
@@ -980,8 +988,8 @@ async def async_setup_entry(hass, config_entry):
     async def close_alexa_media(event=None) -> None:
         """Clean up Alexa connections."""
         _LOGGER.debug("Received shutdown request: %s", event)
-        for email, _ in iter_accounts(hass):
-            await close_connections(hass, email)
+        for email, runtime in iter_accounts(hass):
+            await close_connections(hass, email, runtime)
 
     async def complete_startup(event=None) -> None:
         # pylint: disable=unused-argument
@@ -1007,7 +1015,7 @@ async def async_setup_entry(hass, config_entry):
     async def relogin(event=None) -> None:
         """Relogin to Alexa."""
         if hide_email(email) == event.data.get("email"):
-            account_data = get_account(hass, email)
+            account_data = get_account_for_entry_or_email(hass, config_entry)
             if _defer_relogin(account_data):
                 return
             uuid = (await calculate_uuid(hass, email, url))["uuid"]
@@ -1060,9 +1068,9 @@ async def async_setup_entry(hass, config_entry):
         """Relogin to Alexa."""
         if hide_email(email) == event.data.get("email"):
             _LOGGER.debug("Received Login success: %s", event)
-            account_data = get_account(hass, email)
+            account_data = get_account_for_entry_or_email(hass, config_entry)
             login_obj: AlexaLogin = account_data.get("login_obj")
-            _clear_display_relogin_marker(hass, email)
+            _clear_display_relogin_marker(hass, email, account_data)
             publish_authentication(account_data)
             await setup_alexa(hass, config_entry, login_obj)
 
@@ -1123,7 +1131,9 @@ async def async_setup_entry(hass, config_entry):
         if config_entry.state is not ConfigEntryState.NOT_LOADED:
             return
         _stop_display_recovery(hass, email, config_entry)
-        account = get_account_or_none(hass, email)
+        account = getattr(config_entry, "runtime_data", None)
+        if account is None:
+            account = get_account_or_none(hass, email)
         if account is not None:
             _drop_listeners(account.pop("relogin_unsubs", ()))
             account.pop("relogin_pending", None)
@@ -1246,7 +1256,7 @@ async def async_setup_entry(hass, config_entry):
         # reaching a handler while the account is retrying or reauthorizing.
         account_data["relogin_unsubs"] = (relogin_unsub, login_success_unsub)
         if await test_login_status(hass, config_entry, login):
-            _clear_display_relogin_marker(hass, email)
+            _clear_display_relogin_marker(hass, email, account_data)
             publish_authentication(account_data)
             _LOGGER.debug("[BOOT] test_login_status in %.2fs", time.monotonic() - _t)
             _t = time.monotonic()
@@ -1302,7 +1312,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # Record metrics
     metrics = get_metrics(hass)
     email = login_obj.email
-    account_data = get_account(hass, email)
+    account_data = get_account_for_entry_or_email(hass, config_entry)
     _register_account_device(hass, config_entry)
     if metrics:
         metrics.record_boot_stage(f"setup_alexa_start_{hide_email(email)}")
@@ -2660,7 +2670,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         _LOGGER.debug(
             "%s: Updated last_called: %s", hide_email(email), hide_serial(last_called)
         )
-        _store_and_dispatch_last_called(hass, email, last_called, force)
+        _store_and_dispatch_last_called(hass, email, last_called, force, account_data)
 
         if _is_dnd_voice_toggle(last_called):
             _LOGGER.debug(
@@ -3584,7 +3594,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     _LOGGER.debug("[BOOT] first_refresh in %.2fs", time.monotonic() - _t)
 
     # Sensor forwarding is independent of the presence of Echo devices.
-    account_data = get_account(hass, email)
     if not account_data.get("account_sensor_forwarded"):
         await hass.config_entries.async_forward_entry_setups(config_entry, ["sensor"])
     # The Alexa lists belong to the account as well, not to an Echo.
@@ -3656,7 +3665,7 @@ async def async_unload_entry(hass, entry) -> bool:
             )
             return False
         account.pop("todo_forwarded", None)
-    _pop_relogin_listeners(hass, email)
+    _pop_relogin_listeners(hass, email, account)
     # Cancel the display retry before the first await so it cannot queue a
     # second reload while this unload is waiting on other tasks.
     for display_state in account.get("display_states", {}).values():
@@ -3726,7 +3735,7 @@ async def async_unload_entry(hass, entry) -> bool:
                 await hass.config_entries.async_forward_entry_unload(entry, component)
         except Exception:
             _LOGGER.error("Error unloading: %s", component)
-    await close_connections(hass, email)
+    await close_connections(hass, email, account)
     # Clean up config flows in progress
     integration_data = hass.data.get(DATA_ALEXAMEDIA, {})
     flows_to_remove = []
@@ -3749,7 +3758,8 @@ async def async_unload_entry(hass, entry) -> bool:
         for other in hass.config_entries.async_entries(DATA_ALEXAMEDIA)
         if other is not entry
         and getattr(other, "runtime_data", None) is not None
-        and getattr(other, "state", ConfigEntryState.LOADED) is ConfigEntryState.LOADED
+        and getattr(other, "state", ConfigEntryState.LOADED)
+        in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_IN_PROGRESS)
     ]
     if not other_accounts:
         _LOGGER.debug("Removing per-run domain data")
@@ -3800,13 +3810,19 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
             )
 
 
-def _stop_display_recovery(hass, email: str, entry) -> None:
+def _stop_display_recovery(hass, email: str, entry, *, clear_caches=False) -> None:
     """Stop display polling and pending retries owned by a removed entry.
 
     Home Assistant skips async_unload_entry for entries in SETUP_RETRY or
     SETUP_ERROR, so removal is the only chance to stop a display state or probe
     that an earlier partial setup created.
     """
+    entry_id = getattr(entry, "entry_id", None)
+    if clear_caches and entry_id:
+        # A successful unload already deleted runtime_data; permanent removal
+        # must still release the cross-reload display records.
+        _DISPLAY_RELOAD_BUDGET.pop(entry_id, None)
+        _DISPLAY_PENDING.pop(entry_id, None)
     account = getattr(entry, "runtime_data", None)
     if account is None:
         return
@@ -3824,17 +3840,15 @@ def _stop_display_recovery(hass, email: str, entry) -> None:
     unsub = account.pop("display_reload_unsub", None)
     if unsub:
         unsub()
-    entry_id = getattr(entry, "entry_id", None)
-    if entry_id:
-        _DISPLAY_RELOAD_BUDGET.pop(entry_id, None)
 
 
 async def async_remove_entry(hass, entry) -> bool:
     """Handle removal of an entry."""
     email = entry.data["email"]
     obfuscated_email = hide_email(email)
-    _pop_relogin_listeners(hass, email)
-    _stop_display_recovery(hass, email, entry)
+    account = getattr(entry, "runtime_data", None)
+    _pop_relogin_listeners(hass, email, account)
+    _stop_display_recovery(hass, email, entry, clear_caches=True)
     await _retire_runtime_account(hass, email, entry)
     _LOGGER.debug("Removing config entry: %s", hide_email(email))
     login_obj = AlexaLogin(
@@ -3886,9 +3900,9 @@ async def async_remove_entry(hass, entry) -> bool:
     return True
 
 
-async def close_connections(hass, email: str) -> None:
+async def close_connections(hass, email: str, account=None) -> None:
     """Clear open aiohttp connections for email."""
-    account_dict = get_account_or_none(hass, email)
+    account_dict = account if account is not None else get_account_or_none(hass, email)
     if account_dict is None or account_dict.get("login_obj") is None:
         return
     login_obj = account_dict["login_obj"]
@@ -3901,8 +3915,6 @@ async def close_connections(hass, email: str) -> None:
 
 async def update_listener(hass, config_entry):
     """Update when config_entry options update."""
-    account = config_entry.data
-    email = account.get(CONF_EMAIL)
     runtime_data = getattr(config_entry, "runtime_data", None)
     if runtime_data is None:
         return
@@ -3922,7 +3934,7 @@ async def update_listener(hass, config_entry):
         await hass.config_entries.async_reload(config_entry.entry_id)
         _LOGGER.debug(
             "%s options reloaded",
-            get_account(hass, email),
+            runtime_data,
         )
 
 

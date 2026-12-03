@@ -226,6 +226,7 @@ async def test_unload_removes_every_switch(mock_hass):
     }
     entry = MagicMock()
     entry.data = {"email": email}
+    entry.runtime_data = None
 
     from custom_components.alexa_media.switch import async_unload_entry
 

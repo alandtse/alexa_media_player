@@ -46,7 +46,6 @@ from .const import (
     ATTR_NAME,
     ATTR_NUM_ENTRIES,
     ATTR_TIME,
-    DATA_ALEXAMEDIA,
     DOMAIN,
     RECURRING_PATTERN_ISO_SET,
     SERVICE_AMAZON_KIDS_DISABLE,
@@ -521,7 +520,14 @@ class AlexaMediaServices:
 
     def _get_accounts(self, *, require_loaded: bool = True) -> dict[str, Any]:
         """Return usable accounts, allowing recovery during setup when requested."""
-        accounts = dict(iter_accounts(self.hass))
+        accounts: dict[str, Any] = {}
+        for email, runtime_data in iter_accounts(self.hass):
+            if email in accounts:
+                raise ServiceValidationError(
+                    f"Multiple Alexa accounts use {email}; the service cannot "
+                    "choose one by email"
+                )
+            accounts[email] = runtime_data
         # Recovery needs a live relogin handler and an entry that can still
         # recover: a login object alone can be a setup or unload window where
         # the event would be lost.

@@ -23,7 +23,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 
-from .const import DATA_ALEXAMEDIA, DOMAIN
+from .const import DOMAIN
 from .helpers import get_account_or_none, report_relogin_required
 
 _LOGGER = logging.getLogger(__name__)
@@ -78,6 +78,11 @@ def display_registration_is_current(
     ``DisplayState`` and the registration loop skips stopped states; this check
     covers a result that arrives after the account record is gone.
     """
+    entry = account_dict.get("config_entry")
+    runtime_data = getattr(entry, "runtime_data", None)
+    if runtime_data is not None:
+        return runtime_data is account_dict
+    # Legacy unit fixtures keep the account in hass.data only.
     return get_account_or_none(hass, account) is account_dict
 
 
@@ -170,7 +175,7 @@ def _report_display_relogin(hass: HomeAssistant, login: AlexaLogin) -> None:
     email = getattr(login, "email", None)
     if not email:
         return
-    account = get_account_or_none(hass, email)
+    account = get_account_or_none(hass, email, getattr(login, "url", None))
     if account is None or account.get("display_relogin_reported"):
         return
     if report_relogin_required(hass, login, email, require_status=False):
@@ -180,7 +185,9 @@ def _report_display_relogin(hass: HomeAssistant, login: AlexaLogin) -> None:
 def _clear_display_relogin(hass: HomeAssistant, login: AlexaLogin) -> None:
     """Allow a future failure to report once authentication recovers."""
     email = getattr(login, "email", None)
-    account = get_account_or_none(hass, email) if email else None
+    account = (
+        get_account_or_none(hass, email, getattr(login, "url", None)) if email else None
+    )
     if account is not None:
         account["display_relogin_reported"] = False
 
@@ -526,7 +533,20 @@ class DisplayState:
 
 def _display_pending(hass: HomeAssistant, account_dict: dict[str, Any]) -> set:
     """Return the serials whose display probe still needs recovery."""
-    pending = account_dict.setdefault("display_probe_pending", set())
+    entry = account_dict.get("config_entry")
+    entry_id = getattr(entry, "entry_id", None)
+    if entry_id is None:
+        pending = account_dict.setdefault("display_probe_pending", set())
+    else:
+        # Home Assistant deletes runtime_data on unload, so the unresolved
+        # serials have to outlive the runtime record just like the budget.
+        # Keep the runtime field pointing at the shared set so both views stay
+        # in sync after a reload.
+        pending = _DISPLAY_PENDING.setdefault(entry_id, set())
+        runtime_pending = account_dict.get("display_probe_pending")
+        if isinstance(runtime_pending, set):
+            pending.update(runtime_pending)
+        account_dict["display_probe_pending"] = pending
     # Drop serials for devices that no longer exist so a stale entry cannot
     # keep the reload budget consumed forever. Only prune against a real
     # inventory; partial test or setup dicts have no device map.
@@ -551,9 +571,11 @@ def _display_pending(hass: HomeAssistant, account_dict: dict[str, Any]) -> set:
 
 
 # Home Assistant deletes ``ConfigEntry.runtime_data`` on every successful
-# unload, so the automatic display-reload budget has to survive a reload on its
-# own. It is keyed by entry id and cleared when the entry is removed.
+# unload, so the automatic display-reload budget and the unresolved probe
+# serials have to survive a reload on their own. They are keyed by entry id and
+# cleared when the entry is removed.
 _DISPLAY_RELOAD_BUDGET: dict[str, int] = {}
+_DISPLAY_PENDING: dict[str, set[str]] = {}
 
 
 def _display_reload_budget(hass: HomeAssistant, account_dict: dict[str, Any]) -> dict:

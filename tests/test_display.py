@@ -48,6 +48,21 @@ DOT_TYPE = "A3S5BH2HU6VAYF"  # Echo Dot (Gen2)
 UNKNOWN_TYPE = "A0UNKNOWNMODEL"  # Any model not in MODEL_IDS
 
 
+@pytest.fixture(autouse=True)
+def _clear_display_recovery_caches():
+    """Keep the cross-reload display caches isolated between tests."""
+    from custom_components.alexa_media.display import (
+        _DISPLAY_PENDING,
+        _DISPLAY_RELOAD_BUDGET,
+    )
+
+    _DISPLAY_PENDING.clear()
+    _DISPLAY_RELOAD_BUDGET.clear()
+    yield
+    _DISPLAY_PENDING.clear()
+    _DISPLAY_RELOAD_BUDGET.clear()
+
+
 class _TrackingLock(asyncio.Lock):
     """Lock that signals when a waiter starts acquiring it."""
 
@@ -2152,13 +2167,38 @@ def test_display_reload_budget_survives_account_recreation():
         "display_probe_pending": {"serial"},
     }
 
-    with patch("custom_components.alexa_media.display.async_call_later"):
+    with patch("custom_components.alexa_media.display.async_call_later") as later:
         _schedule_display_reload(hass, first)
         # The budget is global across reloads, so a recreated record is blocked.
         _schedule_display_reload(hass, second)
 
+    later.assert_called_once()
     assert _DISPLAY_RELOAD_BUDGET["entry"] == 1
-    _DISPLAY_RELOAD_BUDGET.clear()
+
+
+def test_pending_serials_survive_runtime_recreation():
+    """Unresolved serials keep the budget until the device recovers."""
+    from custom_components.alexa_media.display import (
+        _DISPLAY_PENDING,
+        _DISPLAY_RELOAD_BUDGET,
+    )
+
+    _DISPLAY_RELOAD_BUDGET["entry"] = 1
+    hass = MagicMock()
+    first = {
+        "config_entry": MagicMock(entry_id="entry"),
+        "display_probe_pending": {"SERIAL"},
+    }
+    assert _display_pending(hass, first) == {"SERIAL"}
+
+    # A reload builds a fresh runtime record with no pending serials.
+    second = {
+        "config_entry": MagicMock(entry_id="entry"),
+        "display_probe_pending": set(),
+    }
+    assert _display_pending(hass, second) == {"SERIAL"}
+    assert _DISPLAY_PENDING["entry"] == {"SERIAL"}
+    assert _DISPLAY_RELOAD_BUDGET["entry"] == 1
 
 
 def test_schedule_display_reload_skips_without_pending_probe():

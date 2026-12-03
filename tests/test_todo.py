@@ -31,12 +31,14 @@ from custom_components.alexa_media import (
     account_device_identifier,
 )
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
+from custom_components.alexa_media.runtime_data import AlexaRuntimeData
 from custom_components.alexa_media.todo import (
     ACCOUNT_KEY,
     LISTS_DISCOVERY_RETRY_DELAYS,
     LISTS_REFRESH_COOLDOWN,
     LISTS_SCAN_INTERVAL,
     LISTS_SCAN_INTERVAL_WITHOUT_PUSH,
+    AlexaListsCoordinator,
 )
 
 EMAIL = "test@example.com"
@@ -634,6 +636,20 @@ async def test_relogin_uses_the_new_login(hass, api, entry, account):
     await account[ACCOUNT_KEY].async_refresh()
 
     assert api.get_lists.await_args.args[0] is new_login
+
+
+async def test_lists_login_reads_runtime_data(hass):
+    """The list coordinator reads the login from entry.runtime_data."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data={CONF_EMAIL: EMAIL})
+    config_entry.add_to_hass(hass)
+    login = MagicMock(email=EMAIL)
+    config_entry.runtime_data = AlexaRuntimeData(
+        login_obj=login, config_entry=config_entry
+    )
+
+    coordinator = AlexaListsCoordinator(hass, config_entry)
+
+    assert coordinator.login is login
 
 
 @pytest.mark.parametrize("forwarded", [True, False])

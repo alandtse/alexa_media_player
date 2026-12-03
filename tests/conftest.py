@@ -63,9 +63,9 @@ def _install_legacy_bridge() -> None:
 
         if original_get_account is not None:
 
-            def get_account(hass, email, _original=original_get_account):
+            def get_account(hass, email, url=None, _original=original_get_account):
                 try:
-                    return _original(hass, email)
+                    return _original(hass, email, url)
                 except KeyError:
                     accounts = _legacy_accounts(hass)
                     if email in accounts:
@@ -77,9 +77,9 @@ def _install_legacy_bridge() -> None:
         if original_get_account_or_none is not None:
 
             def get_account_or_none(
-                hass, email, _original=original_get_account_or_none
+                hass, email, url=None, _original=original_get_account_or_none
             ):
-                account = _original(hass, email)
+                account = _original(hass, email, url)
                 if account is not None:
                     return account
                 return _legacy_accounts(hass).get(email)

@@ -18,14 +18,17 @@ def install_account(
     Returns the mutable runtime dictionary so a test can assert on the values
     the integration wrote.
     """
+    runtime_data = dict(values or {})
     entry = SimpleNamespace(
         entry_id=f"entry_{email}",
         data={"email": email},
         options={},
         unique_id=email,
         state=ConfigEntryState.LOADED,
-        runtime_data=dict(values or {}),
+        runtime_data=runtime_data,
     )
+    # Services resolve the owning entry from the runtime record.
+    runtime_data.setdefault("config_entry", entry)
     entries = list(getattr(hass, "_runtime_test_entries", []))
     entries = [other for other in entries if other.data.get("email") != email]
     entries.append(entry)

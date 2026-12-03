@@ -245,27 +245,56 @@ def _summarize_coordinator(coordinator: DataUpdateCoordinator) -> dict:
 # --------------------
 # AMP-specific (non-coordinator) runtime summaries
 # --------------------
+def _runtime_has(entry_runtime: Any, key: str) -> bool:
+    """Return whether a mapping or dataclass runtime record has a key."""
+    if isinstance(entry_runtime, Mapping):
+        return key in entry_runtime
+    return hasattr(entry_runtime, key)
+
+
+def _runtime_get(entry_runtime: Any, key: str) -> Any:
+    """Read a key from a mapping or a dataclass runtime record."""
+    if isinstance(entry_runtime, Mapping):
+        return entry_runtime.get(key)
+    return getattr(entry_runtime, key, None)
+
+
+def _runtime_keys(entry_runtime: Any) -> list[str] | None:
+    """List the non-private keys of a runtime record."""
+    if isinstance(entry_runtime, Mapping):
+        return _maybe_keys(entry_runtime)
+    fields = getattr(entry_runtime, "__dataclass_fields__", None)
+    if fields is None:
+        return None
+    return sorted(key for key in fields if not key.startswith("_"))[:50]
+
+
 def _summarize_amp_entry_runtime(entry_runtime: Any) -> dict:
     """Best-effort summary of the config entry's ``runtime_data``."""
     out: dict[str, Any] = {"present": entry_runtime is not None}
 
-    if isinstance(entry_runtime, Mapping):
-        out["runtime_type"] = "mapping"
-        out["runtime_keys"] = _maybe_keys(entry_runtime)
-        # Common “bucket” counts if they happen to exist.
-        for key in COMMON_BUCKET_COUNTS:
-            if key in entry_runtime:
-                out[f"{key}_count"] = _maybe_len(entry_runtime.get(key))
-        # Small sample of names
-        for key in DEVICE_PLAYER_BUCKETS:
-            if key in entry_runtime:
-                sample = _sample_names(entry_runtime.get(key))
-                if sample:
-                    out[f"{key}_sample_names"] = sample
-                break
-    else:
-        if entry_runtime is not None:
-            out["runtime_type"] = type(entry_runtime).__name__
+    if entry_runtime is None:
+        return out
+
+    out["runtime_type"] = (
+        "mapping"
+        if isinstance(entry_runtime, Mapping)
+        else type(entry_runtime).__name__
+    )
+    keys = _runtime_keys(entry_runtime)
+    if keys is not None:
+        out["runtime_keys"] = keys
+    # Common “bucket” counts if they happen to exist.
+    for key in COMMON_BUCKET_COUNTS:
+        if _runtime_has(entry_runtime, key):
+            out[f"{key}_count"] = _maybe_len(_runtime_get(entry_runtime, key))
+    # Small sample of names
+    for key in DEVICE_PLAYER_BUCKETS:
+        if _runtime_has(entry_runtime, key):
+            sample = _sample_names(_runtime_get(entry_runtime, key))
+            if sample:
+                out[f"{key}_sample_names"] = sample
+            break
 
     return out
 

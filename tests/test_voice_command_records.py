@@ -282,6 +282,8 @@ async def test_forced_and_automatic_history_paths_with_pending_hint(
     assert worker.pending == NOW
     assert runtime.account["activity_floor"] == NOW
     assert runtime.account["last_called"]["serialNumber"] == SONOS
+    assert runtime.account["last_called"]["timestamp"] == NOW + 20
+    assert runtime.account["last_called"]["summary"] == "latest"
     assert not voice(runtime)
     runtime.history.return_value = [
         record(ECHO, NOW, "polled"),
@@ -295,6 +297,29 @@ async def test_forced_and_automatic_history_paths_with_pending_hint(
         for call in direct.await_args_list
     )
     assert [item["summary"] for item in voice(runtime)] == ["still eligible", "latest"]
+
+
+@pytest.mark.asyncio
+async def test_late_near_timestamp_on_same_device_does_not_roll_back_last_called(
+    runtime,
+):
+    """Keep distinct RVH records without letting a delayed one replace Last Called."""
+    worker = runtime.worker
+    newer = record(ECHO, NOW, "what time is it", response="The time is 5:00 a.m.")
+    older = record(ECHO, NOW - 116, "what time is it", response="It's 05:00 AM")
+    runtime.history.side_effect = [[newer], [older, newer]]
+
+    worker.hint(NOW)
+    await worker.task
+    worker.hint(NOW + 37_000)
+    await worker.task
+
+    assert [(event["timestamp"], event["response"]) for event in voice(runtime)] == [
+        (NOW, "The time is 5:00 a.m."),
+        (NOW - 116, "It's 05:00 AM"),
+    ]
+    assert runtime.account["last_called"]["timestamp"] == NOW
+    assert runtime.account["last_called"]["response"] == "The time is 5:00 a.m."
 
 
 @pytest.mark.asyncio

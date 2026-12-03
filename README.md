@@ -110,6 +110,19 @@ lookup and do not emit historical voice-command events. With push working, a
 command that produces no qualifying push anywhere on the account may require
 an explicit refresh. A busy history window can exceed the single-page limit.
 
+### Troubleshooting missing voice activity
+
+An audible Alexa response can occur without a matching record in Review Alexa
+History. Check Amazon's history across all devices and profiles, then compare
+the command time with AMP's push, probe, and activity-selection logs. If AMP
+accepts hints and finishes its retries, an empty page or a page with no eligible
+activity can explain why no event was emitted. In an Echo Dot validation trial,
+both AMP and an independent client missed the same interaction. A later command
+appeared in Amazon history and both clients detected it without an AMP reload.
+
+An eligible record arriving late can still emit a Voice Command event. An
+older activity cannot replace the current Last Called timestamp or response.
+
 ## Smart-home groups and devices
 
 The smart-home services change the Alexa account itself, so a call made by a

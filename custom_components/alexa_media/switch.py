@@ -163,7 +163,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
             (
                 "ascending_alarm",
                 AscendingAlarmSwitch,
-                safe_get(account_dict, ["devices", "switch", key, "ascending_alarm"]),
+                "ASCENDING_ALARM_VOLUME" in device.get("capabilities", []),
             ),
         )
         for kind, switch_class, supported in switch_types:

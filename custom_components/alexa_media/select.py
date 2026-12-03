@@ -209,7 +209,7 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
     @property
     def options(self) -> list[str]:
         """Return the names of the sounds."""
-        return list(self._sounds.values())
+        return list(dict.fromkeys(self._sounds.values()))
 
     @property
     def current_option(self) -> str | None:
@@ -238,7 +238,7 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
             )
             for sound in sounds or []:
                 name = sound.get("displayName")
-                if sound.get("id") and name and name not in self._sounds.values():
+                if sound.get("id") and name:
                     self._sounds[sound["id"]] = name
         sound = await AlexaAPI.get_default_notification_sound(
             self._login, self._client.device_serial_number, device["deviceType"]

@@ -95,9 +95,13 @@ def select(mock_hass, mock_client):
 
 
 @pytest.mark.asyncio
-async def test_setup_creates_switch_for_echo_with_state(mock_hass, mock_client):
-    """Only the Echo that reported an ascending alarm state gets the switch."""
+async def test_setup_creates_switch_for_echo_that_supports_it(
+    mock_hass, mock_client, mock_account_dict
+):
+    """An Echo that advertises ascending alarm gets the switch before a state is read."""
     from custom_components.alexa_media.switch import async_setup_platform
+
+    del mock_account_dict["devices"]["media_player"][SERIAL]["ascending_alarm"]
 
     with patch(
         "custom_components.alexa_media.switch.add_devices",
@@ -108,6 +112,8 @@ async def test_setup_creates_switch_for_echo_with_state(mock_hass, mock_client):
 
     added = mock_add_devices.call_args.args[1]
     assert [entity.unique_id for entity in added] == [f"{SERIAL}_ascending_alarm"]
+    added[0].hass = mock_hass
+    assert not added[0].available
 
 
 def test_switch_follows_the_device(switch, mock_client, mock_account_dict):
@@ -195,7 +201,7 @@ async def test_select_update_reads_sounds_once(select, mock_client):
         patch(
             "custom_components.alexa_media.select.AlexaAPI.get_default_notification_sound",
             new_callable=AsyncMock,
-            side_effect=[SOUNDS[0], SOUNDS[1]],
+            side_effect=[SOUNDS[0], {"id": "other", "displayName": "Simple Alarm"}],
         ) as mock_default,
     ):
         assert not select.available
@@ -204,7 +210,7 @@ async def test_select_update_reads_sounds_once(select, mock_client):
         assert select.current_option == "Simple Alarm"
         assert select.available
         await select.async_update()
-        assert select.current_option == "Morning Bird"
+        assert select.current_option == "Simple Alarm"
 
     mock_sounds.assert_awaited_once_with(
         mock_client._login, SERIAL, "A3S5BH2HU6VAYF", "123456"

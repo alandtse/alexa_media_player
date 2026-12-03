@@ -1879,9 +1879,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             and "ascendingAlarmEnabled" in dev
                         ):
                             device["ascending_alarm"] = dev["ascendingAlarmEnabled"]
-                            hass.data[DATA_ALEXAMEDIA]["accounts"][email]["devices"][
-                                "switch"
-                            ].setdefault(serial, {})["ascending_alarm"] = True
                             break
 
             # Cached devices keep the last volume, so drop it if this refresh has none

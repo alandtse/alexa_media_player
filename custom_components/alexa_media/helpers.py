@@ -170,6 +170,13 @@ async def add_devices(
         suffix = f" …(+{len(devs) - max_items} more)" if len(devs) > max_items else ""
         return ", ".join(labels) + suffix
 
+    def _parent_echo_name(dev: Entity) -> str | None:
+        """Return the normalized name of the Echo a child switch belongs to."""
+        name = getattr(getattr(dev, "_client", None), "_device_name", None)
+        if not isinstance(name, str):
+            return None
+        return _norm_filter_token(name)
+
     def _filter_devices(
         devs: list[Entity],
         include_set: set[str],
@@ -189,7 +196,10 @@ async def add_devices(
 
             # INCLUDE MODE: only include explicitly listed names
             if include_mode:
-                if dev_name and dev_name in include_set:
+                parent_name = _parent_echo_name(dev)
+                if (dev_name and dev_name in include_set) or (
+                    parent_name and parent_name in include_set
+                ):
                     selected.append(dev)
                 else:
                     if not dev_name:

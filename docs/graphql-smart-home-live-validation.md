@@ -54,8 +54,9 @@ can still retain the previous brightness sample. Count the live result as
 evidence of stale-sample handling only if the coordinator demonstrably still
 holds the 20% sample when each colour command is sent. The
 [automated regression tests](../tests/test_graphql_smart_home_control.py)
-deterministically hold the sample at 20% and check that both GraphQL colour
-payloads carry 80%, including when the confirmation refresh raises.
+deterministically hold the sample at 20% and verify that the colour arguments
+passed to `set_light_state_gql` specify 80% brightness for both commands,
+including when the confirmation refresh raises.
 
 ## Abbotsford HAOS smoke test
 

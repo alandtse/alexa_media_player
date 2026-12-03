@@ -276,9 +276,11 @@ class AlexaRoutineButton(ButtonEntity):
         # Run the validated routine itself: alexapy's run_routine would fetch the
         # routines again and run whichever one matches the name first
         sequence = automation.get("sequence")
+        start_node = sequence.get("startNode") if isinstance(sequence, dict) else None
         if not (
-            isinstance(sequence, dict)
-            and isinstance(start_node := sequence.get("startNode"), dict)
+            isinstance(start_node, dict)
+            and start_node
+            and start_node.get("nodesToExecute", True) != []
         ):
             raise HomeAssistantError(f"{self.name} has no actions to run")
         start_node = _populate_current_device(deepcopy(start_node), client)

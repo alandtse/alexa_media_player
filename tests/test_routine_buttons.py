@@ -258,7 +258,9 @@ async def test_press_skips_unusable_echo(
 
     await button.async_press()
 
-    echo.alexa_api.run_behavior.assert_awaited_once()
+    echo.alexa_api.run_behavior.assert_awaited_once_with(
+        [MORNING_NODE], queue_delay=3.0
+    )
     unusable.alexa_api.run_behavior.assert_not_awaited()
 
 
@@ -316,7 +318,9 @@ async def test_press_prefers_last_called_echo(
 
     await button.async_press()
 
-    last.alexa_api.run_behavior.assert_awaited_once()
+    last.alexa_api.run_behavior.assert_awaited_once_with(
+        [MORNING_NODE], queue_delay=3.0
+    )
     echo.alexa_api.run_behavior.assert_not_awaited()
 
 
@@ -457,7 +461,16 @@ async def test_press_uses_default_queue_delay(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "sequence", [None, {}, {"startNode": None}, {"startNode": "node"}, "sequence"]
+    "sequence",
+    [
+        None,
+        {},
+        {"startNode": None},
+        {"startNode": "node"},
+        {"startNode": {}},
+        _sequence(),
+        "sequence",
+    ],
 )
 async def test_press_routine_without_actions_raises(
     button, echo, automations, mock_get_automations, sequence
@@ -517,6 +530,9 @@ async def test_press_when_routine_fails_to_run_raises(
     with pytest.raises(HomeAssistantError, match="Unable to run Good morning"):
         await button.async_press()
 
+    echo.alexa_api.run_behavior.assert_awaited_once_with(
+        [MORNING_NODE], queue_delay=3.0
+    )
     relogin = call(button.hass, echo._login, echo._login.email)
     assert mock_relogin.call_args_list == (
         [relogin] if error is AlexapyLoginError else []
@@ -544,3 +560,7 @@ async def test_press_cancelled_during_send_still_runs_routine(
             await press
         release.set()
         await sent.wait()
+
+    echo.alexa_api.run_behavior.assert_awaited_once_with(
+        [MORNING_NODE], queue_delay=3.0
+    )

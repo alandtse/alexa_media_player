@@ -80,6 +80,20 @@ latest coordinator poll determines which value the colour-only command uses.
 If dispatch and confirmation both fail, Home Assistant should surface the
 dispatch error and log the confirmation failure.
 
+GraphQL colour and outgoing brightness use device timestamps when available.
+An untimestamped reading can supersede an accepted write only when its
+original poll started after dispatch and it was absent from the pre-write
+snapshot. The display TTL does not establish freshness. Nested brightness
+keeps the original colour property's observation and retention lifetime even
+when temperature wins colour-mode selection.
+
+For outgoing brightness, compare each current reading against the confirmed
+cache before comparing current readings with each other. Use device
+timestamps when both are usable and poll sequence otherwise. Prefer dedicated
+brightness on ties and preserve the last confirmed timestamp across
+untimestamped readings so a known older timestamp cannot regain priority.
+Explicit brightness always takes precedence.
+
 ## Abbotsford HAOS smoke test
 
 Record the exact AMP candidate SHA, HAOS/Core versions, AlexaPy 1.40.0 and the

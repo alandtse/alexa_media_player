@@ -1359,6 +1359,20 @@ async def async_setup_entry(hass, config_entry):
             _schedule_pending_relogin()
 
 
+def _publish_graphql_discovery(
+    account, login, endpoint_rows, entities, *, include_controls
+):
+    """Publish one account's endpoint snapshot and return its polling membership."""
+    endpoints = sensor_polling_endpoints(
+        endpoint_rows, entities, include_controls=include_controls
+    )
+    light_ids = {row["legacyAppliance"]["entityId"] for row in endpoints}.intersection(
+        light["id"] for light in entities["light"]
+    )
+    account["control_endpoint_snapshot"] = (login, endpoints)
+    return endpoints, light_ids
+
+
 async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # pylint: disable=too-many-statements,too-many-locals
     """Set up a alexa api based on host parameter."""
@@ -1658,26 +1672,22 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     "devices"
                                 ].update(alexa_entities)
                                 if use_graphql:
-                                    polling_endpoints = sensor_polling_endpoints(
-                                        endpoint_rows,
-                                        alexa_entities,
-                                        include_controls=callable(
-                                            getattr(
-                                                AlexaAPI, "set_light_state_gql", None
-                                            )
-                                        ),
-                                    )
-                                    graphql_light_ids = {
-                                        row["legacyAppliance"]["entityId"]
-                                        for row in polling_endpoints
-                                    }.intersection(
-                                        light["id"] for light in alexa_entities["light"]
+                                    polling_endpoints, graphql_light_ids = (
+                                        _publish_graphql_discovery(
+                                            account,
+                                            login_obj,
+                                            endpoint_rows,
+                                            alexa_entities,
+                                            include_controls=callable(
+                                                getattr(
+                                                    AlexaAPI,
+                                                    "set_light_state_gql",
+                                                    None,
+                                                )
+                                            ),
+                                        )
                                     )
                                     discovery_login = login_obj
-                                    account["control_endpoint_snapshot"] = (
-                                        login_obj,
-                                        polling_endpoints,
-                                    )
 
                                 _entities_to_monitor = set()
                                 for type_of_entity, entities in alexa_entities.items():
@@ -2089,6 +2099,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             now=entity_poll_started,
             ttl=_RETAINED_SAMPLE_TTL,
             graphql_light_ids=graphql_light_ids,
+            nested_light_brightness=coordinator.nested_light_brightness,
         )
         coordinator.entity_sample_observations = last_entity_state_seen
         return last_good_entity_state

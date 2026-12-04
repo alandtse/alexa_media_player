@@ -272,6 +272,7 @@ AlexaEntityData = dict[str, list["AlexaCapabilityState"]]
 SampleKey = tuple[str | None, str | None, str | None]
 # When a sample was last observed: monotonic seconds, then the poll that saw it.
 SampleObservation = tuple[float, int]
+ObservedSample = tuple["AlexaCapabilityState", SampleObservation]
 
 
 class AlexaEntity(TypedDict):
@@ -765,6 +766,7 @@ def retain_entity_samples(
     now: float,
     ttl: timedelta | None,
     graphql_light_ids: Collection[str] = (),
+    nested_light_brightness: dict[str, ObservedSample] | None = None,
 ) -> tuple[AlexaEntityData, dict[tuple[str, SampleKey], SampleObservation]]:
     """Merge retained and current samples, expiring stale retention when asked.
 
@@ -781,6 +783,7 @@ def retain_entity_samples(
     previous_seen = seen_now = (now, poll_sequence)
     merged = {}
     observed: dict[tuple[str, SampleKey], SampleObservation] = {}
+    nested_observations = {}
     for entity_id in entity_ids:
         retained = {}
         for state in previous.get(entity_id, []):
@@ -812,6 +815,29 @@ def retain_entity_samples(
             observed[(entity_id, key)] = seen_now
 
         if entity_id in graphql_light_ids:
+            if nested_light_brightness is not None:
+                # Track brightness from the original color property independently
+                # of whether that property survives color-mode selection.
+                nested = nested_light_brightness.get(entity_id)
+                if (
+                    nested is not None
+                    and ttl is not None
+                    and now - nested[1][0] > ttl.total_seconds()
+                ):
+                    nested = None
+                for state in current.get(entity_id, []):
+                    if (
+                        state.get("namespace") == "Alexa.ColorController"
+                        and state.get("name") == "color"
+                        and nested_color_brightness(state) is not None
+                        and (
+                            nested is None
+                            or newest_sample(*nested, state, seen_now) is state
+                        )
+                    ):
+                        nested = (state, seen_now)
+                if nested is not None:
+                    nested_observations[entity_id] = nested
             # A retained sample from the previous mode must not win mode selection.
             color = ("Alexa.ColorController", "color", None)
             temperature = (
@@ -842,7 +868,17 @@ def retain_entity_samples(
                     del observed[(entity_id, stale)]
         if retained:
             merged[entity_id] = list(retained.values())
+    if nested_light_brightness is not None:
+        nested_light_brightness.clear()
+        nested_light_brightness.update(nested_observations)
     return merged, observed
+
+
+def nested_color_brightness(state: AlexaCapabilityState) -> float | None:
+    """Read the original unit-range brightness carried by a color property."""
+    color = state.get("value")
+    value = color.get("brightness") if isinstance(color, dict) else None
+    return value if type(value) in (int, float) and 0 <= value <= 1 else None
 
 
 def capability_sample_time(state: AlexaCapabilityState) -> datetime | None:

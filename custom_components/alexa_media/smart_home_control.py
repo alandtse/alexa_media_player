@@ -59,12 +59,13 @@ async def async_control_gql(
                 await debouncer.async_call()
             else:
                 await entity.coordinator.async_request_refresh()
-        except Exception:
+        except Exception as confirmation_error:
             if dispatch_error is None:
                 raise
             _LOGGER.warning(
-                "Alexa smart-home confirmation also failed after a command error",
-                exc_info=True,
+                "Alexa smart-home confirmation also failed after a command error for %s (%s)",
+                getattr(entity, "entity_id", None) or "an unregistered entity",
+                type(confirmation_error).__name__,
             )
 
     async with AsyncExitStack() as local_confirmation:

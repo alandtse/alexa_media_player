@@ -653,6 +653,7 @@ async def get_entity_data(
     *,
     endpoints: list[dict[str, Any]] | None = None,
     previous: AlexaEntityData | None = None,
+    graphql_light_ids: set[str] | None = None,
 ) -> AlexaEntityData:
     """Get and process the entity data into a more usable format."""
     state_gql = getattr(AlexaAPI, "get_entity_state_gql", None)
@@ -682,8 +683,19 @@ async def get_entity_data(
             return None
 
     graphql, legacy = await asyncio.gather(poll_graphql(), poll_legacy())
+    # Light retention validates each raw reading before choosing between duplicates.
+    light_ids = mapped_ids.intersection(graphql_light_ids or ())
     return {
-        **merge_entity_samples(graphql_ids, previous, graphql),
+        **merge_entity_samples(
+            (entity_id for entity_id in graphql_ids if entity_id not in light_ids),
+            previous,
+            graphql,
+        ),
+        **{
+            entity_id: graphql[entity_id]
+            for entity_id in graphql_ids
+            if entity_id in light_ids and graphql and entity_id in graphql
+        },
         **merge_entity_samples(legacy_ids, previous, legacy),
     }
 

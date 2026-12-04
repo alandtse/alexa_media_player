@@ -1,6 +1,7 @@
 """Tests that a get_devices timeout never prunes the device registry."""
 
 import asyncio
+from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime
 from types import SimpleNamespace
@@ -14,6 +15,8 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.alexa_media import _get_inventory
+from custom_components.alexa_media.connectivity import connectivity_state
 from custom_components.alexa_media.const import (
     CONF_EXCLUDE_DEVICES,
     CONF_EXTENDED_ENTITY_DISCOVERY,
@@ -392,6 +395,7 @@ async def test_graphql_snapshot_survives_failed_rediscovery(
         "newer_failure",
         "login_replaced",
         "same_login_reset",
+        "same_login_reset_cleanup",
         "unloaded",
     ],
 )
@@ -475,29 +479,52 @@ async def test_overlapping_discovery_publishes_only_current_success(
         assert routing.read_inventory(cache, cache_key) == [_sample_echo_device()]
         account["options"][CONF_EXTENDED_ENTITY_DISCOVERY] = True
         account["should_get_network"] = True
+        reset_mocks = ExitStack()
+        release_reset = asyncio.Event()
+        check_login = None
+        exercise_cleanup = outcome == "same_login_reset_cleanup"
+
+        class EarlyAssertion(AssertionError):
+            pass
+
         try:
             async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
                 stale = tasks.create_task(coordinator._async_refresh())
                 await older_started.wait()
-                if outcome in {"login_replaced", "same_login_reset"}:
+                if outcome in {
+                    "login_replaced",
+                    "same_login_reset",
+                    "same_login_reset_cleanup",
+                }:
                     if outcome == "login_replaced":
                         login = FakeAlexaLogin("amazon.com", EMAIL)
                         await login.login()
                         account["login_obj"] = login
                     else:
                         reset_started = asyncio.Event()
-                        release_reset = asyncio.Event()
 
                         async def reset():
                             old_login.status.clear()
                             reset_started.set()
                             await release_reset.wait()
 
-                        old_login.reset.side_effect = reset
+                        reset_mocks.enter_context(
+                            patch.object(old_login.reset, "side_effect", reset)
+                        )
+                        check_login = reset_mocks.enter_context(
+                            patch(
+                                "custom_components.alexa_media.test_login_status",
+                                AsyncMock(return_value=False),
+                            )
+                        )
                         hass.bus.async_fire(
                             "alexa_media_relogin_required", {"email": hide_email(EMAIL)}
                         )
                         await reset_started.wait()
+                        if exercise_cleanup:
+                            raise EarlyAssertion(
+                                "test interrupted before reset release"
+                            )
                     release_older.set()
                     await stale
                     assert requests == 2
@@ -519,13 +546,9 @@ async def test_overlapping_discovery_publishes_only_current_success(
                         await async_control_gql(entity, True)
                     setter.assert_not_awaited()
                     if outcome == "same_login_reset":
-                        with patch(
-                            "custom_components.alexa_media.test_login_status",
-                            AsyncMock(return_value=False),
-                        ) as check_login:
-                            release_reset.set()
-                            await hass.async_block_till_done()
-                            check_login.assert_awaited_once_with(hass, entry, old_login)
+                        release_reset.set()
+                        await hass.async_block_till_done()
+                        check_login.assert_awaited_once_with(hass, entry, old_login)
                         await coordinator._async_refresh()
                         assert requests == 2
                         assert "control_endpoint_snapshot" not in account
@@ -568,9 +591,18 @@ async def test_overlapping_discovery_publishes_only_current_success(
             )
             assert await async_control_gql(entity, True)
             setter.assert_awaited_once_with(login, "bulb", True, endpoints=endpoints)
+        except* EarlyAssertion:
+            assert exercise_cleanup
         finally:
-            accounts.pop("other@example.com")
-            accounts[EMAIL] = account
+            release_reset.set()
+            try:
+                if check_login is not None:
+                    await hass.async_block_till_done()
+                    check_login.assert_awaited_once_with(hass, entry, old_login)
+            finally:
+                reset_mocks.close()
+                accounts.pop("other@example.com")
+                accounts[EMAIL] = account
 
 
 async def test_inventory_cache_newer_refresh_wins_after_reversed_completion(
@@ -1089,3 +1121,80 @@ async def test_alarm_settings_follow_the_echo(hass, amazon_api):
             "ascending_alarm" not in account["devices"]["media_player"][DEVICE_SERIAL]
         )
         assert devices.await_count == 4
+
+
+async def test_inventory_fallback_observes_shared_cache_inside_per_account_lock(
+    monkeypatch,
+):
+    login = SimpleNamespace(email=EMAIL)
+    other = SimpleNamespace(email="other@example.com")
+    previous = [{"serialNumber": "echo", "online": False}]
+    fresh = [{"serialNumber": "echo", "online": True}]
+    monkeypatch.setattr(AlexaAPI, "devices", {EMAIL: previous})
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def get_response(_method, current_login, _uri, **kwargs):
+        calls.append(current_login.email)
+        if current_login is other:
+            return [{"serialNumber": "other"}]
+        if calls.count(EMAIL) == 1:
+            started.set()
+            await release.wait()
+            return fresh
+        return None
+
+    async def decode(response, *_args):
+        return (response,)
+
+    monkeypatch.setattr(AlexaAPI, "_static_request", get_response)
+    monkeypatch.setattr("alexapy.alexaapi.get_json_value", decode)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(_get_inventory(login))
+        await started.wait()
+        second = asyncio.Task(
+            _get_inventory(login), loop=asyncio.get_running_loop(), eager_start=True
+        )
+        try:
+            assert calls == [EMAIL]
+            assert await _get_inventory(other) == ([{"serialNumber": "other"}], False)
+        finally:
+            release.set()
+            fallback, cached = await second
+    result, fresh_is_cached = first.result()
+    assert not fresh_is_cached
+    assert cached
+    assert result == fallback == fresh
+    assert result is not fallback
+    assert result[0] is not fresh[0]
+
+
+async def test_alexapy_fallback_does_not_publish_inventory_or_connectivity(
+    hass, amazon_api, monkeypatch
+):
+    devices, _ = amazon_api
+    devices.return_value = [_sample_echo_device()]
+    entry, _ = _entry_with_registered_device(hass)
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+        AsyncMock(),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        routing = discovery_routing(account)
+        connectivity = connectivity_state(account)
+        cache = hass.data[DATA_ALEXAMEDIA]["metrics"].api_cache
+        key = f"{EMAIL}_{entry.entry_id}_devices"
+        cache.invalidate(key)
+        published = routing.inventory_sequence
+        fallback = [_sample_echo_device()]
+        monkeypatch.setattr(AlexaAPI, "devices", {EMAIL: fallback})
+        devices.return_value = fallback
+        connectivity.push(DEVICE_SERIAL, {"dopplerConnectionState": "OFFLINE"})
+        await account["coordinator"]._async_refresh()
+        assert routing.inventory_sequence == published
+        assert routing.read_inventory(cache, key) is None
+        assert connectivity.values[DEVICE_SERIAL] is False
+        assert "bluetooth_state" not in fallback[0]

@@ -30,8 +30,17 @@ async def async_control_gql(
     setter = getattr(AlexaAPI, "set_light_state_gql", None)
     if not callable(setter):
         return False
-    account = entity.hass.data[DATA_ALEXAMEDIA]["accounts"].get(entity._login.email)
-    if not account or account.get("login_obj") is not entity._login:
+    login = entity._login
+
+    def current_account():
+        return (
+            entity.hass.data.get(DATA_ALEXAMEDIA, {})
+            .get("accounts", {})
+            .get(login.email)
+        )
+
+    account = current_account()
+    if not account or account.get("login_obj") is not login:
         raise HomeAssistantError("Alexa smart-home control requires the current login")
     routing = discovery_routing(account)
     owner = routing.owner
@@ -41,7 +50,7 @@ async def async_control_gql(
     if snapshot is None:
         return False
     snapshot_login, endpoints = snapshot
-    if snapshot_login is not entity._login:
+    if snapshot_login is not login:
         raise HomeAssistantError("Alexa GraphQL endpoint discovery is unavailable")
 
     # Discovery stores explicit, validated legacy ID to endpoint ID pairs.
@@ -77,7 +86,7 @@ async def async_control_gql(
         stack = confirmation if confirmation is not None else local_confirmation
         stack.push_async_exit(refresh)
         accepted = await setter(
-            entity._login,
+            login,
             entity.alexa_entity_id,
             power_on,
             endpoints=endpoints,
@@ -86,8 +95,7 @@ async def async_control_gql(
         if accepted is not True:
             raise HomeAssistantError("Alexa did not confirm every smart-home operation")
         if (
-            entity.hass.data[DATA_ALEXAMEDIA]["accounts"].get(entity._login.email)
-            is not account
+            current_account() is not account
             or discovery_routing(account).owner is not owner
         ):
             raise HomeAssistantError("Alexa login changed during smart-home control")

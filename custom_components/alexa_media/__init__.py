@@ -18,6 +18,7 @@ import random
 import time
 from typing import Optional
 from urllib.parse import urlparse
+from weakref import WeakValueDictionary
 
 from alexapy import (
     AlexaAPI,
@@ -132,6 +133,7 @@ from .runtime_data import AlexaRuntimeData
 from .services import AlexaMediaServices
 
 _LOGGER = logging.getLogger(__name__)
+_INVENTORY_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 ACCOUNT_CONFIG_SCHEMA = vol.Schema(
@@ -321,6 +323,18 @@ def _push_healthy(account: dict) -> bool:
 
     # Unknown state: object exists and client isn't closed -> assume usable.
     return True
+
+
+async def _get_inventory(login):
+    """Read inventory and identify fallback from the pinned AlexaPy version."""
+    # AlexaPy 1.40.0 returns the shared list when the response lacks inventory. Scope the
+    # comparison to one inventory request at a time for the same cache key.
+    lock = _INVENTORY_LOCKS.setdefault(login.email, asyncio.Lock())
+    async with lock:
+        previous = AlexaAPI.devices.get(login.email)
+        devices = await AlexaAPI.get_devices(login)
+        cached = devices is None or devices is previous
+        return deepcopy(devices), cached
 
 
 def _network_allowed(login_obj) -> bool:
@@ -1486,8 +1500,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             return account_owns_login() and _network_allowed(login_obj)
 
         routing_sequence = routing.sequence
-        # AlexaPy returns this same list on its no-data cache fallback.
-        previous_api_devices = AlexaAPI.devices.get(email)
         account = hass.data[DATA_ALEXAMEDIA]["accounts"][email]
         existing_serials = set(_existing_serials(hass, login_obj))
         existing_serials |= _entity_backed_serials(account)
@@ -1571,7 +1583,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             ]
         else:
             tasks = [
-                AlexaAPI.get_devices(login_obj),
+                _get_inventory(login_obj),
                 _timed(AlexaAPI.get_bluetooth(login_obj), {}, "get_bluetooth"),
                 _timed(
                     AlexaAPI.get_device_preferences(login_obj),
@@ -1601,7 +1613,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if entities_to_monitor:
             tasks.append(
                 get_entity_data(
-                    login_obj, list(entities_to_monitor), endpoints=routing.endpoints
+                    login_obj,
+                    list(entities_to_monitor),
+                    endpoints=routing.endpoints,
+                    graphql_light_ids=routing.light_ids,
                 )
             )
 
@@ -1628,7 +1643,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         ) = await asyncio.gather(*tasks)
                     else:
                         (
-                            devices,
+                            (devices, alexapy_cached_inventory),
                             bluetooth,
                             preferences,
                             dnd,
@@ -1652,12 +1667,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         return coordinator.data
                     if should_get_network and poll_sequence <= routing.sequence:
                         return coordinator.data
-                    if not _used_cached_devices and devices:
-                        alexapy_cached_inventory = devices is previous_api_devices
-                        if metrics and not alexapy_cached_inventory:
-                            inventory_for_cache = deepcopy(devices)
-                        # AlexaPy may return shared inventory dictionaries.
-                        devices = deepcopy(devices)
+                    if (
+                        metrics
+                        and not (_used_cached_devices or alexapy_cached_inventory)
+                        and devices
+                    ):
+                        inventory_for_cache = deepcopy(devices)
                     if should_get_network:
                         if not optional_task_results:
                             network_discovery_failed = True
@@ -1783,6 +1798,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                             login_obj,
                                             list(_entities_to_monitor),
                                             endpoints=routing.endpoints,
+                                            graphql_light_ids=routing.light_ids,
                                         ),
                                         timeout=10.0,
                                     )
@@ -2032,7 +2048,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             devices,
             connectivity_generation,
             cached=_used_cached_devices or alexapy_cached_inventory,
-            previous_inventory=previous_api_devices,
         )
         async_dispatcher_send(
             hass,

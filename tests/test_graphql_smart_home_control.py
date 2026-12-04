@@ -21,6 +21,9 @@ from custom_components.alexa_media.alexa_entity import (
     retain_entity_samples,
     sensor_polling_endpoints,
 )
+from custom_components.alexa_media.discovery_routing import (
+    invalidate_discovery_authentication,
+)
 from custom_components.alexa_media.light import AlexaLight, alexa_brightness_to_ha
 from custom_components.alexa_media.smart_home_control import (
     DATA_ALEXAMEDIA,
@@ -1897,4 +1900,108 @@ async def test_invalid_hs_preserves_temperature_and_nested_brightness(
         assert light.color_mode == ColorMode.COLOR_TEMP
         assert light.color_temp_kelvin == 4000
         await light.async_turn_on(hs_color=(120, 100))
+        assert setter.await_args.kwargs["color"][2] == level
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "loss", ["last_account", "another_account", "replace", "reset", "before"]
+)
+async def test_graphql_loses_account_ownership_without_acceptance(graph_ql_light, loss):
+    light, setter = graph_ql_light
+    registry = light.hass.data[DATA_ALEXAMEDIA]["accounts"]
+    account = registry["test"]
+    started = asyncio.Event()
+    release = asyncio.Event()
+    on_accepted = MagicMock()
+
+    async def dispatch(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return True
+
+    setter.side_effect = dispatch
+    if loss == "before":
+        light.hass.data.clear()
+        with pytest.raises(HomeAssistantError, match="requires the current login"):
+            await async_control_gql(light, True, on_accepted=on_accepted)
+        setter.assert_not_awaited()
+    else:
+        async with asyncio.timeout(5):
+            command = asyncio.create_task(
+                async_control_gql(light, True, on_accepted=on_accepted)
+            )
+            try:
+                await started.wait()
+                if loss == "replace":
+                    account["login_obj"] = SimpleNamespace(email="test")
+                elif loss == "reset":
+                    invalidate_discovery_authentication(account)
+                elif loss == "another_account":
+                    registry["other"] = {}
+                    registry.pop("test")
+                else:
+                    light.hass.data.clear()
+            finally:
+                release.set()
+                with pytest.raises(HomeAssistantError, match="login changed"):
+                    await command
+        light.coordinator.async_request_refresh.assert_awaited_once()
+    on_accepted.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("different_instance", [False, True])
+@pytest.mark.parametrize("zero", [False, True])
+async def test_graphql_poll_keeps_valid_light_candidates(
+    graph_ql_light, monkeypatch, reverse, different_instance, zero
+):
+    light, setter = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        level = 0 if zero else 0.2
+        hs = _light_sample(
+            "Color", "color", {"hue": 120, "saturation": 1, "brightness": level}
+        )
+        hs["instance"] = "first"
+        dedicated = _light_sample("Brightness", "brightness", 60)
+        clock.tick(timedelta(seconds=1))
+        empty = _light_sample("Color", "color", {})
+        empty["instance"] = "second" if different_instance else "first"
+        invalid = _light_sample("Brightness", "brightness", 120)
+        untimestamped = {**hs}
+        untimestamped.pop("timeOfSample")
+        samples = [hs, empty, dedicated, invalid, untimestamped]
+        if reverse:
+            samples.reverse()
+        state = AsyncMock(return_value={"bulb": samples})
+        monkeypatch.setattr(AlexaAPI, "get_entity_state_gql", state)
+        endpoints = [{"id": "endpoint", "legacyAppliance": {"entityId": "bulb"}}]
+        raw = await get_entity_data(
+            light._login, ["bulb"], endpoints=endpoints, graphql_light_ids={"bulb"}
+        )
+        assert raw == {"bulb": samples}
+        _publish_brightness_poll(light, raw["bulb"], 1, light_module.monotonic())
+        assert hs in light.coordinator.data["bulb"]
+        assert dedicated in light.coordinator.data["bulb"]
+        assert len(light.coordinator.light_brightness_observations["bulb"]) == 3
+        assert light.hs_color == (120, 100)
+        await light.async_turn_on(hs_color=(240, 100))
+        # Dedicated brightness wins the same-poll tie against untimestamped HS.
+        assert setter.await_args.kwargs["color"][2] == 0.6
+
+        light.coordinator.data.clear()
+        light.coordinator.entity_sample_observations.clear()
+        light.coordinator.light_brightness_observations.clear()
+        light.coordinator.light_color_observations.clear()
+        state.return_value = {
+            "bulb": [
+                sample for sample in samples if sample not in (dedicated, untimestamped)
+            ]
+        }
+        raw = await get_entity_data(
+            light._login, ["bulb"], endpoints=endpoints, graphql_light_ids={"bulb"}
+        )
+        _publish_brightness_poll(light, raw["bulb"], 2, light_module.monotonic())
+        await light.async_turn_on(hs_color=(0, 100))
         assert setter.await_args.kwargs["color"][2] == level

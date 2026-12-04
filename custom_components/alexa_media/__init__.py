@@ -66,6 +66,7 @@ from .const import (
     CONF_EXCLUDE_DEVICES,
     CONF_EXTENDED_ENTITY_DISCOVERY,
     CONF_INCLUDE_DEVICES,
+    CONF_LEGACY_TTS_WWW,
     CONF_OAUTH,
     CONF_OTPSECRET,
     CONF_PUBLIC_URL,
@@ -74,6 +75,7 @@ from .const import (
     DATA_ALEXAMEDIA,
     DEFAULT_DEBUG,
     DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+    DEFAULT_LEGACY_TTS_WWW,
     DEFAULT_PUBLIC_URL,
     DEFAULT_QUEUE_DELAY,
     DEFAULT_SCAN_INTERVAL,
@@ -1031,6 +1033,9 @@ async def async_setup_entry(hass, config_entry):
         ),
         CONF_PUBLIC_URL: config_entry_option(
             config_entry, CONF_PUBLIC_URL, DEFAULT_PUBLIC_URL
+        ),
+        CONF_LEGACY_TTS_WWW: config_entry_option(
+            config_entry, CONF_LEGACY_TTS_WWW, DEFAULT_LEGACY_TTS_WWW
         ),
         CONF_EXTENDED_ENTITY_DISCOVERY: config_entry_option(
             config_entry,

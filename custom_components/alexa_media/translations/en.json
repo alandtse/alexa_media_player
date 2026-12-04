@@ -147,11 +147,13 @@
           "public_url": "Public URL shared with external hosted services",
           "queue_delay": "Delay to queue multiple commands together (seconds)",
           "scan_interval": "Scheduled polling interval (seconds)",
-          "should_get_network": "Discover Alexa network"
+          "should_get_network": "Discover Alexa network",
+          "legacy_tts_www": "Keep TTS audio in www/alexa_tts (deprecated)"
         },
         "data_description": {
           "debug": "Enables very verbose, trace-level logging for advanced troubleshooting.\nNot recommended for normal operation due to increased log volume.\nEnsure logger levels are set to DEBUG for full output.",
-          "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA"
+          "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
+          "legacy_tts_www": "Announcements are now cached in the media folder and sent to Amazon as a link that expires after 5 minutes. Turn this on only if your reverse proxy exposes just /local/alexa_tts to the internet. The old folder is served without login, and this option will be removed in a future release."
         },
         "description": "* Required entry",
         "title": "Alexa Media Player - Reconfiguration"

@@ -112,9 +112,11 @@ class AlexaRuntimeData:
                 CONF_EXCLUDE_DEVICES,
                 CONF_EXTENDED_ENTITY_DISCOVERY,
                 CONF_INCLUDE_DEVICES,
+                CONF_LEGACY_TTS_WWW,
                 CONF_PUBLIC_URL,
                 CONF_QUEUE_DELAY,
                 CONF_SCAN_INTERVAL,
+                DEFAULT_LEGACY_TTS_WWW,
                 DEFAULT_SCAN_INTERVAL,
             )
             from .helpers import config_entry_option
@@ -134,6 +136,9 @@ class AlexaRuntimeData:
                 ),
                 CONF_PUBLIC_URL: config_entry_option(
                     self.config_entry, CONF_PUBLIC_URL, DEFAULT_PUBLIC_URL
+                ),
+                CONF_LEGACY_TTS_WWW: config_entry_option(
+                    self.config_entry, CONF_LEGACY_TTS_WWW, DEFAULT_LEGACY_TTS_WWW
                 ),
                 CONF_EXTENDED_ENTITY_DISCOVERY: config_entry_option(
                     self.config_entry,

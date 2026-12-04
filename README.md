@@ -161,6 +161,27 @@ accounts for reauthentication; it does not delete their cookie files. Cookie
 files contain authentication credentials and should not be shared or attached to
 issues.
 
+## TTS audio cache (announcements through `public_url`)
+
+When a TTS engine such as Piper or Google Translate plays an announcement
+through `media_player.play_media`, the integration converts the audio with
+ffmpeg and gives Amazon a link to download it. Amazon fetches that link itself,
+so `public_url` must still be reachable from the internet.
+
+The converted audio is cached in the local media folder
+(`<media>/alexa_tts`, which is `/media/alexa_tts` on Home Assistant OS). Amazon
+gets a signed link, `<public_url>media/local/alexa_tts/<file>?authSig=...`,
+which expires after 5 minutes. Earlier versions cached the audio in
+`<config>/www/alexa_tts`, which Home Assistant serves at `/local/` without login.
+Those cached files are deleted on startup.
+
+If a reverse proxy exposes only `/local/alexa_tts` to the internet, allow
+`/media/local/alexa_tts` instead. Or turn on **Keep TTS audio in www/alexa_tts
+(deprecated)** in the integration options to keep the old behaviour for now.
+That option will be removed in a future release. If the `media_source`
+integration (part of `default_config`) isn't loaded, the integration falls back
+to the old folder and logs a warning.
+
 # Further Documentation
 
 Please see the [wiki](https://github.com/alandtse/alexa_media_player/wiki)

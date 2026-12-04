@@ -337,7 +337,12 @@ async def test_options_form_uses_precedence_and_returns_normalized_settings():
 
     form = await flow.async_step_init()
     defaults = form["data_schema"]({})
-    assert defaults == {**SETTINGS, "include_devices": "Office"}
+    # legacy_tts_www lives only in options (it is not a setup-form setting).
+    assert defaults == {
+        **SETTINGS,
+        "include_devices": "Office",
+        "legacy_tts_www": False,
+    }
     result = await flow.async_step_init(
         {
             **defaults,
@@ -349,6 +354,7 @@ async def test_options_form_uses_precedence_and_returns_normalized_settings():
         **SETTINGS,
         "include_devices": "Kitchen",
         "public_url": "https://new.example/",
+        "legacy_tts_www": False,
     }
     flow.hass.config_entries.async_update_entry.assert_not_called()
     assert entry.data["email"] == EMAIL

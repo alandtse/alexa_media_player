@@ -61,6 +61,7 @@ from .const import (
     CONF_EXTENDED_ENTITY_DISCOVERY,
     CONF_HASS_URL,
     CONF_INCLUDE_DEVICES,
+    CONF_LEGACY_TTS_WWW,
     CONF_OAUTH,
     CONF_OTPSECRET,
     CONF_PROXY_WARNING,
@@ -74,6 +75,7 @@ from .const import (
     DEFAULT_DEBUG,
     DEFAULT_EXTENDED_ENTITY_DISCOVERY,
     DEFAULT_HASS_URL,
+    DEFAULT_LEGACY_TTS_WWW,
     DEFAULT_PUBLIC_URL,
     DEFAULT_QUEUE_DELAY,
     DEFAULT_SCAN_INTERVAL,
@@ -1150,6 +1152,17 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                         CONF_DEBUG,
                         default=config_entry_option(
                             self.config_entry, CONF_DEBUG, DEFAULT_DEBUG
+                        ),
+                    ),
+                    bool,
+                ),
+                (
+                    vol.Optional(
+                        CONF_LEGACY_TTS_WWW,
+                        default=config_entry_option(
+                            self.config_entry,
+                            CONF_LEGACY_TTS_WWW,
+                            DEFAULT_LEGACY_TTS_WWW,
                         ),
                     ),
                     bool,

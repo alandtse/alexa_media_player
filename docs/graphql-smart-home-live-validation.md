@@ -65,6 +65,12 @@ sample. An accepted colour-temperature write should switch HA to
 sample. An unrelated power or colour command should preserve brightness and
 allow a newer brightness sample to take precedence.
 
+Repeat the rapid-command test after the 15-second requested-state window while
+the coordinator still holds the pre-write brightness sample. A colour-only
+GraphQL command should keep the accepted brightness until a newer reading
+supersedes it. On a dual-mode bulb, also switch from RGB to white and back
+using the Alexa app and check that HA follows each external mode change.
+
 ## Abbotsford HAOS smoke test
 
 Record the exact AMP candidate SHA, HAOS/Core versions, AlexaPy 1.40.0 and the

@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from freezegun import freeze_time
 from homeassistant.components.light import ColorMode
 from homeassistant.exceptions import HomeAssistantError
 import pytest
@@ -134,6 +135,7 @@ async def test_published_graphql_control_and_state_feedback(
         assert (method, request_login, path) == ("post", login, "/nexus/v1/graphql")
         if data["operationName"] == "getEndpointFeatures":
             assert data["variables"]["endpointIds"] == ["endpoint"]
+            confirming_temp = "setColorTemperature" in commands
             return reply(
                 {
                     "listEndpoints": {
@@ -167,7 +169,19 @@ async def test_published_graphql_control_and_state_feedback(
                                             },
                                             {
                                                 "__typename": "ColorTemperature",
-                                                "colorTemperatureInKelvinStateValue": 2700,
+                                                "colorTemperatureInKelvinStateValue": (
+                                                    4000 if confirming_temp else 2700
+                                                ),
+                                                **(
+                                                    {
+                                                        "timeOfSample": (
+                                                            datetime.now(timezone.utc)
+                                                            + timedelta(seconds=1)
+                                                        ).isoformat()
+                                                    }
+                                                    if confirming_temp
+                                                    else {}
+                                                ),
                                             },
                                         ]
                                     }
@@ -220,9 +234,10 @@ async def test_published_graphql_control_and_state_feedback(
         if "color_temp_kelvin" in kwargs:
             assert entity.hs_color is None
             assert entity.color_mode == ColorMode.COLOR_TEMP
+            assert entity.color_temp_kelvin == 4000
         else:
             assert entity.hs_color == (0, 100)
-        assert entity.color_temp_kelvin == 2700
+            assert entity.color_temp_kelvin == 2700
 
 
 @pytest.mark.asyncio
@@ -441,6 +456,7 @@ async def test_light_requested_state_after_write(
     )
     old_request = datetime.now(timezone.utc) - timedelta(seconds=2)
     entity._requested_state_at = old_request
+    entity._requested_color_at = old_request
     entity._requested_power = not power_on
     entity._requested_hs = (0, 100)
     entity._requested_kelvin = 2700
@@ -557,6 +573,213 @@ async def test_light_requested_state_after_write(
     assert entity.hs_color == (120, 100)
     assert entity.color_temp_kelvin == 6500
     assert entity.brightness == 153
+
+
+@pytest.fixture
+def graph_ql_light(monkeypatch):
+    """Provide a mapped light with successful control and manual readback."""
+    login = SimpleNamespace(email="test")
+    coordinator = MagicMock(data={}, async_request_refresh=AsyncMock())
+    light = AlexaLight(
+        coordinator,
+        login,
+        {
+            "id": "bulb",
+            "name": "Bulb",
+            "brightness": True,
+            "color": True,
+            "color_temperature": True,
+        },
+    )
+    account = {
+        "login_obj": login,
+        "control_endpoint_snapshot": (
+            login,
+            [{"id": "endpoint", "legacyAppliance": {"entityId": "bulb"}}],
+        ),
+    }
+    light.hass = SimpleNamespace(
+        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
+    )
+    setter = AsyncMock(return_value=True)
+    monkeypatch.setattr(AlexaAPI, "set_light_state_gql", setter)
+    monkeypatch.setattr(light, "schedule_update_ha_state", MagicMock())
+    monkeypatch.setattr(light, "async_write_ha_state", MagicMock())
+    return light, setter
+
+
+def _light_sample(namespace, name, value, *, timestamped=True):
+    sample = {"namespace": f"Alexa.{namespace}Controller", "name": name, "value": value}
+    if timestamped:
+        sample["timeOfSample"] = datetime.now(timezone.utc).isoformat()
+    return sample
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timestamped", [True, False])
+async def test_color_command_brightness_outlives_display_ttl(
+    graph_ql_light, timestamped
+):
+    """Keep known old readback out of writes and remember newer readback."""
+    light, setter = graph_ql_light
+
+    async def assert_color_level(level, **kwargs):
+        await light.async_turn_on(hs_color=(0, 100), **kwargs)
+        assert setter.await_args.kwargs["color"][2] == level
+
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        stale = _light_sample("Brightness", "brightness", 20, timestamped=timestamped)
+        light.coordinator.data = {"bulb": [stale]}
+        clock.tick(timedelta(seconds=1))
+        await light.async_turn_on(brightness=204)
+        await assert_color_level(0.8)
+        clock.tick(timedelta(seconds=16))
+        assert light.brightness == 51
+        await assert_color_level(0.8)
+        await assert_color_level(0.8)
+        light.coordinator.data = {}
+        await assert_color_level(0.8)
+
+        newer = _light_sample("Brightness", "brightness", 60, timestamped=timestamped)
+        light.coordinator.data = {"bulb": [newer]}
+        light._handle_coordinator_update()
+        light.coordinator.data = {}
+        await assert_color_level(0.6)
+        light.coordinator.data = {"bulb": [stale]}
+        await assert_color_level(0.6)
+        await assert_color_level(0.4, brightness=102)
+        assert setter.await_args.kwargs["brightness"] == 40
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timestamped", [True, False])
+@pytest.mark.parametrize("request_hs", [True, False])
+async def test_external_color_mode_supersedes_requested_mode(
+    graph_ql_light, request_hs, timestamped
+):
+    """An external mode change survives omitted and provably older samples."""
+    light, _ = graph_ql_light
+    requested_mode = ColorMode.HS if request_hs else ColorMode.COLOR_TEMP
+    external_mode = ColorMode.COLOR_TEMP if request_hs else ColorMode.HS
+
+    def sample(mode, *, timestamped=True):
+        if mode == ColorMode.HS:
+            return _light_sample(
+                "Color", "color", {"hue": 120, "saturation": 1}, timestamped=timestamped
+            )
+        return _light_sample(
+            "ColorTemperature",
+            "colorTemperatureInKelvin",
+            4000,
+            timestamped=timestamped,
+        )
+
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        stale = sample(external_mode, timestamped=timestamped)
+        light.coordinator.data = {"bulb": [stale]}
+        clock.tick(timedelta(seconds=1))
+        if request_hs:
+            await light.async_turn_on(hs_color=(0, 100))
+        else:
+            await light.async_turn_on(color_temp_kelvin=2700)
+        requested_at = light._requested_color_at
+        clock.tick(timedelta(seconds=1))
+        assert light.color_mode == requested_mode
+        light.coordinator.data = {}
+        assert light.color_mode == requested_mode
+        light.coordinator.data = {"bulb": [stale]}
+        clock.tick(timedelta(seconds=16))
+        assert light.color_mode == requested_mode
+
+        seen = sample(requested_mode, timestamped=timestamped)
+        previous, observed = retain_entity_samples(
+            ["bulb"],
+            None,
+            None,
+            {"bulb": [seen]},
+            poll_sequence=1,
+            now=1,
+            ttl=None,
+            graphql_light_ids={"bulb"},
+        )
+        clock.tick(timedelta(seconds=1))
+        external = sample(external_mode, timestamped=timestamped)
+        merged, _ = retain_entity_samples(
+            ["bulb"],
+            previous,
+            observed,
+            {"bulb": [external]},
+            poll_sequence=2,
+            now=2,
+            ttl=None,
+            graphql_light_ids={"bulb"},
+        )
+        assert merged == {"bulb": [external]}
+        light.coordinator.data = merged
+        clock.tick(timedelta(seconds=1))
+        await light.async_turn_off()
+        await light.async_turn_on(brightness=102)
+        assert light._requested_color_at == requested_at
+        assert light.color_mode == external_mode
+        light._handle_coordinator_update()
+        light.coordinator.data = {}
+        assert light.color_mode == external_mode
+        if timestamped:
+            light.coordinator.data = {"bulb": [seen]}
+            light._handle_coordinator_update()
+            assert light.color_mode == external_mode
+        light.coordinator.data = {"bulb": [stale]}
+        assert light.color_mode == external_mode
+        if request_hs:
+            assert light.hs_color is None
+            assert light.color_temp_kelvin == 4000
+        else:
+            assert light.hs_color == (120, 100)
+            assert light.color_temp_kelvin is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supports_hs", [True, False])
+async def test_single_color_mode_ignores_unsupported_sample(
+    graph_ql_light, supports_hs
+):
+    """Readback for an unsupported capability cannot override accepted color."""
+    light, _ = graph_ql_light
+    mode = ColorMode.HS if supports_hs else ColorMode.COLOR_TEMP
+    light._attr_supported_color_modes = [mode]
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        if supports_hs:
+            await light.async_turn_on(hs_color=(0, 100))
+        else:
+            await light.async_turn_on(color_temp_kelvin=2700)
+        clock.tick(timedelta(seconds=1))
+        if supports_hs:
+            sample = _light_sample("ColorTemperature", "colorTemperatureInKelvin", 4000)
+        else:
+            sample = _light_sample("Color", "color", {"hue": 120, "saturation": 1})
+        light.coordinator.data = {"bulb": [sample]}
+        light._handle_coordinator_update()
+        assert light.color_mode == mode
+        if supports_hs:
+            assert light.hs_color == (0, 100)
+        else:
+            assert light.color_temp_kelvin == 2700
+
+
+@pytest.mark.asyncio
+async def test_white_readback_preserves_temperature_mode(graph_ql_light):
+    """A white HS readback retains the previous temperature for a dual-mode light."""
+    light, _ = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        await light.async_turn_on(color_temp_kelvin=2700)
+        clock.tick(timedelta(seconds=1))
+        light.coordinator.data = {
+            "bulb": [_light_sample("Color", "color", {"hue": 0, "saturation": 0})]
+        }
+        light._handle_coordinator_update()
+        assert light.hs_color == (0, 0)
+        assert light.color_mode == ColorMode.COLOR_TEMP
+        assert light.color_temp_kelvin == 2700
 
 
 @pytest.mark.asyncio

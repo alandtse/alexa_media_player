@@ -746,8 +746,8 @@ def _newest_sample(
     a comparable timestamp the poll sequence decides, so a slow response cannot
     overwrite a capability a later poll already published.
     """
-    previous_time = _sample_time(previous_state)
-    current_time = _sample_time(current_state)
+    previous_time = capability_sample_time(previous_state)
+    current_time = capability_sample_time(current_state)
     if previous_time and current_time and previous_time != current_time:
         return previous_state if previous_time > current_time else current_state
     if previous_seen[1] > current_seen[1]:
@@ -829,9 +829,8 @@ def retain_entity_samples(
                 color_seen = observed[(entity_id, color_key)]
                 temp_seen = observed[(entity_id, temp_key)]
                 color_state, temp_state = retained[color_key], retained[temp_key]
-                color_time, temp_time = _sample_time(color_state), _sample_time(
-                    temp_state
-                )
+                color_time = capability_sample_time(color_state)
+                temp_time = capability_sample_time(temp_state)
                 if color_seen != temp_seen or (
                     color_time and temp_time and color_time != temp_time
                 ):
@@ -846,7 +845,7 @@ def retain_entity_samples(
     return merged, observed
 
 
-def _sample_time(state: AlexaCapabilityState) -> datetime | None:
+def capability_sample_time(state: AlexaCapabilityState) -> datetime | None:
     """Parse a comparable timestamp without changing the original sample."""
     value = state.get("timeOfSample")
     if not isinstance(value, str):
@@ -1083,15 +1082,5 @@ def is_cap_state_still_acceptable(
     if datetime.now(timezone.utc) - since > _REQUESTED_STATE_TTL:
         return True
 
-    formatted_time_of_sample = cap_state.get("timeOfSample")
-    if not formatted_time_of_sample:
-        # If we can't prove the sample is newer than the requested state,
-        # do not allow it to override optimistic/requested values.
-        return False
-
-    try:
-        time_of_sample = datetime.fromisoformat(formatted_time_of_sample)
-    except ValueError:
-        return False
-
-    return time_of_sample >= since
+    sample_time = capability_sample_time(cap_state)
+    return sample_time is not None and sample_time >= since

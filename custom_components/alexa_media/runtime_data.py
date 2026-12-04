@@ -197,8 +197,11 @@ class AlexaRuntimeData:
         return _MISSING
 
     def __setattr__(self, name: str, value: Any) -> None:
-        """Clear a removed marker when a field is assigned directly."""
+        """Keep the mapping view in sync with a direct field assignment."""
         object.__setattr__(self, name, value)
+        extra = self.__dict__.get("extra")
+        if extra is not None and name in extra:
+            extra[name] = value
         removed = self.__dict__.get("_removed")
         if removed is not None:
             removed.discard(name)

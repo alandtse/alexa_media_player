@@ -86,8 +86,10 @@ def install_account(
         hass.config_entries.async_entries.return_value = entries
         hass.config_entries.async_get_entry.return_value = entry
 
-    # Services resolve the owning entry from the runtime record.
-    runtime_data.config_entry = entry
+    # Services resolve the owning entry from the runtime record. A test that
+    # supplied its own entry (for example with a non-loaded state) keeps it.
+    if runtime_data.config_entry is None:
+        runtime_data.config_entry = entry
     return runtime_data
 
 

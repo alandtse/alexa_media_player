@@ -68,7 +68,7 @@ def can_probe_display(device: dict[str, Any]) -> bool:
 
 def display_registration_is_current(
     hass: HomeAssistant,
-    account: str,
+    _account: str,
     account_dict: dict[str, Any],
 ) -> bool:
     """Return whether a background display registration still owns its account.
@@ -79,13 +79,9 @@ def display_registration_is_current(
     covers a result that arrives after the account record is gone.
     """
     entry = account_dict.get("config_entry")
-    runtime_data = getattr(entry, "runtime_data", None)
-    if runtime_data is not None:
-        if runtime_data is not account_dict:
-            return False
-        return entry in hass.config_entries.async_entries(DOMAIN)
-    # Legacy unit fixtures keep the account in hass.data only.
-    return get_account_or_none(hass, account) is account_dict
+    if entry is None or getattr(entry, "runtime_data", None) is not account_dict:
+        return False
+    return entry in hass.config_entries.async_entries(DOMAIN)
 
 
 def _normalize_setting_value(setting: str, value: Any) -> Any | None:

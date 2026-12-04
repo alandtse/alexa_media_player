@@ -597,6 +597,18 @@ def test_runtime_mapping_keys_are_unique():
     assert len(list(runtime)) == len(keys)
 
 
+def test_runtime_mapping_stays_synced_with_direct_assignment():
+    """A direct field assignment wins over a mirrored mapping value."""
+    first, second = MagicMock(), MagicMock()
+    runtime = AlexaRuntimeData()
+    runtime["login_obj"] = first
+    runtime.login_obj = second
+
+    assert runtime["login_obj"] is second
+    assert runtime.get("login_obj") is second
+    assert dict(runtime)["login_obj"] is second
+
+
 def test_runtime_mapping_removal_is_consistent():
     """Deleting or popping a field removes it from every mapping view."""
     runtime = AlexaRuntimeData()

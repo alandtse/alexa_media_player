@@ -8,8 +8,10 @@ import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from aiohttp import ClientError
 from alexapy.errors import (
     AlexapyConnectionError,
+    AlexapyError,
     AlexapyLoginError,
     AlexapyTooManyRequestsError,
 )
@@ -107,7 +109,11 @@ def account():
     """Return the account record that the integration keeps for one login."""
     return {
         "login_obj": MagicMock(
-            email=EMAIL, url="amazon.com", status={"login_successful": True}
+            email=EMAIL,
+            url="amazon.com",
+            status={"login_successful": True},
+            # A login whose token cannot be renewed; see the test below.
+            test_loggedin=AsyncMock(return_value=False),
         )
     }
 
@@ -815,6 +821,60 @@ async def test_login_errors_report_relogin_once_per_episode(hass, api, entry, ac
         await coordinator.async_refresh()
         assert report.call_count == 2
         assert hass.states.get(shop).state == "1"
+
+
+async def test_an_expired_token_is_renewed_without_a_relogin(hass, api, entry, account):
+    """A list API login error after a restart renews the token, no relogin.
+
+    The OAuth access token runs out while Home Assistant is stopped; AlexaPy
+    then refuses the list API with "requires an active OAuth session" until
+    test_loggedin() has renewed it.
+    """
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    shop = _entity_id(hass, entry, "shop-1")
+    login = account["login_obj"]
+    login.test_loggedin = AsyncMock(return_value=True)
+
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        api.get_lists.side_effect = [
+            AlexapyLoginError("List API requires an active OAuth session"),
+            deepcopy(LISTS),
+        ]
+        await coordinator.async_refresh()
+        login.test_loggedin.assert_awaited_once()
+        assert hass.states.get(shop).state == "1"
+        # The next read uses the renewed token.
+        await coordinator.async_refresh()
+        assert coordinator.last_update_success
+        report.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "outcome", [False, AlexapyError("network"), ClientError("network")]
+)
+async def test_a_login_that_cannot_be_renewed_reports_a_relogin(
+    hass, api, entry, account, outcome
+):
+    """A relogin is reported when the login test fails or cannot be made."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = account["login_obj"]
+    login.test_loggedin = AsyncMock(
+        side_effect=outcome if isinstance(outcome, Exception) else None,
+        return_value=outcome,
+    )
+
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        api.get_lists.side_effect = AlexapyLoginError("401")
+        await coordinator.async_refresh()
+        report.assert_called_once_with(hass, login, EMAIL, require_status=False)
 
 
 async def test_a_readback_keeps_a_pending_push_refresh(hass, api, entry, account):

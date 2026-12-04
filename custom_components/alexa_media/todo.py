@@ -187,7 +187,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             try:
                 records = await AlexaAPI.get_lists(login)
             except AlexapyLoginError as err:
-                self.report_login_error(login)
+                await self.async_report_login_error(login)
                 return self._keep_or_fail(f"Unable to read the Alexa lists: {err}")
             except (AlexapyError, ClientError, ValueError) as err:
                 # ValueError: AlexaPy rejected the account's retail endpoints.
@@ -254,7 +254,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             login = self.login
             result = await self._read_item_pages(login, list_id)
         except AlexapyLoginError as err:
-            self.report_login_error(login)
+            await self.async_report_login_error(login)
             _LOGGER.debug(
                 "%s: Unable to read the items of Alexa list %s: %s",
                 hide_email(self.email),
@@ -312,13 +312,33 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 return items, True
             seen.add(token)
 
-    def report_login_error(self, login) -> None:
+    async def async_report_login_error(self, login) -> None:
         """Report an authentication failure of the list API once per episode.
 
         The episode ends with the next successful read of the lists.
+
+        The list API needs a valid OAuth access token, which runs out while
+        Home Assistant is stopped. Like the rest of the integration, test the
+        login first, which renews the token: when that works, the next read
+        uses the new token and no relogin is reported.
         """
         if self._relogin_reported:
             return
+        if login is not None:
+            try:
+                logged_in = await login.test_loggedin()
+            except (AlexapyError, ClientError) as err:
+                _LOGGER.debug(
+                    "%s: Unable to test the login: %s", hide_email(self.email), err
+                )
+                logged_in = False
+            if logged_in:
+                _LOGGER.debug(
+                    "%s: The list API refused the login, which is still valid; "
+                    "reading again with the renewed token",
+                    hide_email(self.email),
+                )
+                return
         if report_relogin_required(self.hass, login, self.email, require_status=False):
             self._relogin_reported = True
 
@@ -525,7 +545,7 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
         try:
             result = await request(login)
         except AlexapyLoginError as err:
-            self.coordinator.report_login_error(login)
+            await self.coordinator.async_report_login_error(login)
             raise HomeAssistantError(f"Unable to {action}: {err}") from err
         except (AlexapyError, ClientError, ValueError) as err:
             raise HomeAssistantError(f"Unable to {action}: {err}") from err

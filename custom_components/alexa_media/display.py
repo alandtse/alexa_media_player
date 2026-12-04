@@ -172,16 +172,29 @@ async def _await_with_throttle_watch(login: AlexaLogin, awaitable) -> tuple[Any,
     return result, throttled
 
 
+def _display_entry_id(account: dict[str, Any]) -> str | None:
+    """Return the entry id that owns a runtime record."""
+    entry = account.get("config_entry")
+    return getattr(entry, "entry_id", None)
+
+
 def _report_display_relogin(hass: HomeAssistant, login: AlexaLogin) -> None:
     """Report a display authentication failure once per account episode."""
     email = getattr(login, "email", None)
     if not email:
         return
     account = get_account_or_none(hass, email, getattr(login, "url", None))
-    if account is None or account.get("display_relogin_reported"):
+    if account is None:
+        return
+    entry_id = _display_entry_id(account)
+    if entry_id and _DISPLAY_RELOGIN_REPORTED.get(entry_id):
+        return
+    if account.get("display_relogin_reported"):
         return
     if report_relogin_required(hass, login, email, require_status=False):
         account["display_relogin_reported"] = True
+        if entry_id:
+            _DISPLAY_RELOGIN_REPORTED[entry_id] = True
 
 
 def _clear_display_relogin(hass: HomeAssistant, login: AlexaLogin) -> None:
@@ -192,6 +205,9 @@ def _clear_display_relogin(hass: HomeAssistant, login: AlexaLogin) -> None:
     )
     if account is not None:
         account["display_relogin_reported"] = False
+        entry_id = _display_entry_id(account)
+        if entry_id:
+            _DISPLAY_RELOGIN_REPORTED.pop(entry_id, None)
 
 
 def _auth_recovered(login: AlexaLogin) -> bool:
@@ -578,6 +594,7 @@ def _display_pending(hass: HomeAssistant, account_dict: dict[str, Any]) -> set:
 # cleared when the entry is removed.
 _DISPLAY_RELOAD_BUDGET: dict[str, int] = {}
 _DISPLAY_PENDING: dict[str, set[str]] = {}
+_DISPLAY_RELOGIN_REPORTED: dict[str, bool] = {}
 
 
 def _display_reload_budget(hass: HomeAssistant, account_dict: dict[str, Any]) -> dict:

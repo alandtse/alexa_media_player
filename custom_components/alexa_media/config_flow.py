@@ -133,10 +133,15 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         """Return a loaded login only when it belongs to this email and entry."""
         if not email:
             return None
-        account = get_account_or_none(self.hass, email)
+        reauth_entry = getattr(self, "reauth_entry", None)
+        url = None
+        if reauth_entry is not None:
+            url = reauth_entry.data.get(CONF_URL)
+        if not url:
+            url = self.config.get(CONF_URL)
+        account = get_account_or_none(self.hass, email, url)
         if account is None:
             return None
-        reauth_entry = getattr(self, "reauth_entry", None)
         if reauth_entry is not None and account.get("config_entry") is not reauth_entry:
             return None
         login = account.get("login_obj")

@@ -337,8 +337,9 @@ async def test_services_reject_ambiguous_email(hass):
     first.add_to_hass(hass)
     second.add_to_hass(hass)
 
+    services = AlexaMediaServices(hass)
     with pytest.raises(ServiceValidationError):
-        AlexaMediaServices(hass)._get_accounts()
+        services._validate_requested_emails([EMAIL], services._get_accounts())
 
 
 async def test_services_only_expose_loaded_runtime_data(hass, fake_login):
@@ -357,12 +358,12 @@ async def test_services_only_expose_loaded_runtime_data(hass, fake_login):
 
     services = AlexaMediaServices(hass)
     accounts = services._get_accounts()
-    assert EMAIL in accounts
-    assert OTHER_EMAIL not in accounts
+    assert {account.email for account in accounts.values()} == {EMAIL}
+    assert OTHER_EMAIL not in {account.email for account in accounts.values()}
 
     retrying.runtime_data["relogin_unsubs"] = (MagicMock(),)
     recovery = services._get_accounts(require_loaded=False)
-    assert OTHER_EMAIL in recovery
+    assert OTHER_EMAIL in {account.email for account in recovery.values()}
 
 
 async def test_abandoned_reauth_keeps_stored_email_and_listener_cleanup(hass):

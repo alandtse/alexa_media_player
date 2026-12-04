@@ -356,7 +356,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         )
         # Register to coordinator:
         email = self._login.email
-        coordinator = get_account(self.hass, email).get("coordinator")
+        coordinator = get_account(
+            self.hass, email, getattr(self._login, "url", None)
+        ).get("coordinator")
         if coordinator:
             coordinator.async_add_listener(self.update)
 
@@ -365,7 +367,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         # Register event handler on bus
         self._listener()
         email = self._login.email
-        coordinator = get_account(self.hass, email).get("coordinator")
+        coordinator = get_account(
+            self.hass, email, getattr(self._login, "url", None)
+        ).get("coordinator")
         if coordinator:
             try:
                 coordinator.async_remove_listener(self.update)
@@ -393,8 +397,17 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         async def _refresh_if_no_audiopush(already_refreshed=False):
             email = self._login.email
             seen_commands = (
-                get_account(self.hass, email)["websocket_commands"].keys()
-                if "websocket_commands" in (get_account(self.hass, email))
+                get_account(self.hass, email, getattr(self._login, "url", None))[
+                    "websocket_commands"
+                ].keys()
+                if "websocket_commands"
+                in (
+                    get_account(
+                        self.hass,
+                        email,
+                        getattr(self._login, "url", None),
+                    )
+                )
                 else None
             )
             if (
@@ -558,11 +571,15 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             else:
                 self._last_called = False
             if self.hass and self.async_schedule_update_ha_state:
-                force_refresh = not is_http2_enabled(self.hass, self._login.email)
+                force_refresh = not is_http2_enabled(
+                    self.hass, self._login.email, getattr(self._login, "url", None)
+                )
                 _LOGGER.debug(
                     "%s: scheduling ha_state update(force_refresh: %s)",
                     hide_email(self._login.email),
-                    not is_http2_enabled(self.hass, self._login.email),
+                    not is_http2_enabled(
+                        self.hass, self._login.email, getattr(self._login, "url", None)
+                    ),
                 )
                 self.async_schedule_update_ha_state(force_refresh=force_refresh)
         elif "bluetooth_change" in event:
@@ -1055,7 +1072,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             if self._session.get("state"):
                 self._set_attrs(self._session)
                 # Safely access 'http2' setting
-                push_disabled = not is_http2_enabled(self.hass, self._login.email)
+                push_disabled = not is_http2_enabled(
+                    self.hass, self._login.email, getattr(self._login, "url", None)
+                )
                 if (
                     push_disabled
                     and self.hass
@@ -1120,7 +1139,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         await self.alexa_api.set_bluetooth(devices["address"])
                     self._source = source
         # Safely access 'http2' setting
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     def _get_source(self):
@@ -1413,7 +1434,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         await self.refresh(device, no_throttle=True)
 
         # Safely access 'http2' setting
-        push_enabled = is_http2_enabled(self.hass, self._login.email)
+        push_enabled = is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        )
 
         _LOGGER.debug("is push_enabled? %s", push_enabled)
 
@@ -1642,7 +1665,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._media_vol_level = volume
 
         # Let http2push update the new volume level
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             # Otherwise we do it ourselves
             await self.async_update()
 
@@ -1689,7 +1714,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self.hass.async_create_task(self.alexa_api.set_volume(volume))
             else:
                 await self.alexa_api.set_volume(volume)
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     def _get_session_parent(self) -> Optional["AlexaClient"]:
@@ -1757,7 +1784,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self.device_name,
                 result,
             )
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     @_catch_login_errors
@@ -1775,7 +1804,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self.hass.async_create_task(self.alexa_api.pause())
             else:
                 await self.alexa_api.pause()
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     @_catch_login_errors
@@ -1806,7 +1837,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         getattr(getattr(self, "_login", None), "url", None),
                     )["options"][CONF_QUEUE_DELAY],
                 )
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     @_catch_login_errors
@@ -1845,7 +1878,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self.hass.async_create_task(self.alexa_api.next())
             else:
                 await self.alexa_api.next()
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     @_catch_login_errors
@@ -1863,7 +1898,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self.hass.async_create_task(self.alexa_api.previous())
             else:
                 await self.alexa_api.previous()
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     @_catch_login_errors
@@ -2229,7 +2266,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     timer=timer,
                     **kwargs,
                 )
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     @property

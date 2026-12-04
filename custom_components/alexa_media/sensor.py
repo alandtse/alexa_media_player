@@ -1202,7 +1202,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         account_dict = get_account(
             self.hass,
             self._account,
-            getattr(getattr(self, "_login", None), "url", None),
+            getattr(getattr(self._client, "_login", None), "url", None),
         )
         notifications = account_dict.get("notifications")
         if notifications is None:

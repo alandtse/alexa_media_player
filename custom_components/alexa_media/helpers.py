@@ -545,7 +545,7 @@ def report_relogin_required(hass, login, email, *, require_status: bool = True) 
 def _existing_serials(hass, login_obj) -> list:
     """Retrieve existing serial numbers for a given login object."""
     email: str = login_obj.email
-    account = get_account_or_none(hass, email)
+    account = get_account_or_none(hass, email, getattr(login_obj, "url", None))
     if account is not None:
         existing_serials = list(account["entities"]["media_player"].keys())
         device_data = account.get("devices", {}).get("media_player", {})
@@ -680,10 +680,12 @@ async def async_restart_device(
         return False
 
 
-def is_http2_enabled(hass: HomeAssistant | None, login_email: str) -> bool:
+def is_http2_enabled(
+    hass: HomeAssistant | None, login_email: str, url: str | None = None
+) -> bool:
     """Whether HTTP2 push is enabled for the current account session"""
     if hass:
-        account = get_account_or_none(hass, login_email)
+        account = get_account_or_none(hass, login_email, url)
         if account is not None:
             return bool(account.get("http2"))
     return False

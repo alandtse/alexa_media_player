@@ -770,7 +770,9 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
         self.schedule_update_ha_state()
 
         # Confirm quickly, but debounce to avoid spamming across multiple entities.
-        account = get_account_or_none(self.hass, self._login.email)
+        account = get_account_or_none(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        )
         if account:
             debouncer = account.get("confirm_refresh_debouncer")
             if debouncer:

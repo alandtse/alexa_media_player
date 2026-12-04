@@ -54,13 +54,16 @@ def _clear_display_recovery_caches():
     from custom_components.alexa_media.display import (
         _DISPLAY_PENDING,
         _DISPLAY_RELOAD_BUDGET,
+        _DISPLAY_RELOGIN_REPORTED,
     )
 
     _DISPLAY_PENDING.clear()
     _DISPLAY_RELOAD_BUDGET.clear()
+    _DISPLAY_RELOGIN_REPORTED.clear()
     yield
     _DISPLAY_PENDING.clear()
     _DISPLAY_RELOAD_BUDGET.clear()
+    _DISPLAY_RELOGIN_REPORTED.clear()
 
 
 class _TrackingLock(asyncio.Lock):

@@ -113,7 +113,7 @@ from .const import (
     STARTUP_MESSAGE,
 )
 from .coordinator import AlexaMediaCoordinator
-from .display import _DISPLAY_PENDING, _DISPLAY_RELOAD_BUDGET
+from .display import _DISPLAY_PENDING, _DISPLAY_RELOAD_BUDGET, _DISPLAY_RELOGIN_REPORTED
 from .exceptions import TimeoutException
 from .helpers import (
     _catch_login_errors,
@@ -355,6 +355,10 @@ def _clear_display_relogin_marker(hass, email: str, account=None) -> None:
         account = get_account_or_none(hass, email)
     if account is not None:
         account["display_relogin_reported"] = False
+        entry = account.get("config_entry")
+        entry_id = getattr(entry, "entry_id", None)
+        if entry_id:
+            _DISPLAY_RELOGIN_REPORTED.pop(entry_id, None)
 
 
 def _pop_relogin_listeners(hass, email: str, account=None) -> None:
@@ -3759,7 +3763,12 @@ async def async_unload_entry(hass, entry) -> bool:
         if other is not entry
         and getattr(other, "runtime_data", None) is not None
         and getattr(other, "state", ConfigEntryState.LOADED)
-        in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_IN_PROGRESS)
+        in (
+            ConfigEntryState.LOADED,
+            ConfigEntryState.SETUP_IN_PROGRESS,
+            ConfigEntryState.SETUP_RETRY,
+            ConfigEntryState.SETUP_ERROR,
+        )
     ]
     if not other_accounts:
         _LOGGER.debug("Removing per-run domain data")
@@ -3823,6 +3832,7 @@ def _stop_display_recovery(hass, email: str, entry, *, clear_caches=False) -> No
         # must still release the cross-reload display records.
         _DISPLAY_RELOAD_BUDGET.pop(entry_id, None)
         _DISPLAY_PENDING.pop(entry_id, None)
+        _DISPLAY_RELOGIN_REPORTED.pop(entry_id, None)
     account = getattr(entry, "runtime_data", None)
     if account is None:
         return

@@ -522,12 +522,9 @@ class AlexaMediaServices:
         """Return usable accounts, allowing recovery during setup when requested."""
         accounts: dict[str, Any] = {}
         for email, runtime_data in iter_accounts(self.hass):
-            if email in accounts:
-                raise ServiceValidationError(
-                    f"Multiple Alexa accounts use {email}; the service cannot "
-                    "choose one by email"
-                )
-            accounts[email] = runtime_data
+            entry = runtime_data.get("config_entry")
+            key = getattr(entry, "entry_id", None) or f"{email}|{runtime_data.url}"
+            accounts[key] = runtime_data
         # Recovery needs a live relogin handler and an entry that can still
         # recover: a login object alone can be a setup or unload window where
         # the event would be lost.
@@ -547,7 +544,7 @@ class AlexaMediaServices:
             return bool(account.get("relogin_unsubs")) and state in recovery_states
 
         loaded = {
-            email: account for email, account in accounts.items() if _eligible(account)
+            key: account for key, account in accounts.items() if _eligible(account)
         }
         if not loaded:
             raise ServiceValidationError(
@@ -562,7 +559,20 @@ class AlexaMediaServices:
         """Reject requests that name accounts unavailable to this service."""
         if not requested_emails:
             return
-        missing = [email for email in requested_emails if email not in accounts]
+        missing = []
+        for email in requested_emails:
+            matches = [
+                account
+                for account in accounts.values()
+                if getattr(account, "email", None) == email
+            ]
+            if not matches:
+                missing.append(email)
+            elif len(matches) > 1:
+                raise ServiceValidationError(
+                    f"Multiple Alexa accounts use {email}; specify the "
+                    "marketplace to choose one"
+                )
         if missing:
             raise ServiceValidationError(
                 "No eligible Alexa Media account found for: " + ", ".join(missing)
@@ -585,7 +595,8 @@ class AlexaMediaServices:
         self._validate_requested_emails(requested_emails, accounts)
         success = False
 
-        for email, account_dict in accounts.items():
+        for account_key, account_dict in accounts.items():
+            email = getattr(account_dict, "email", "")
             if requested_emails and email not in requested_emails:
                 continue
 
@@ -631,7 +642,8 @@ class AlexaMediaServices:
         accounts = self._get_accounts()
         self._validate_requested_emails(requested_emails, accounts)
 
-        for email, account_dict in accounts.items():
+        for account_key, account_dict in accounts.items():
+            email = getattr(account_dict, "email", "")
             if requested_emails and email not in requested_emails:
                 continue
 
@@ -760,7 +772,8 @@ class AlexaMediaServices:
             _LOGGER.error("Entity %s not found or not part of %s", entity_id, DOMAIN)
             return None, None, None
         unique_id = entity_entry.unique_id
-        for email, account_dict in self._get_accounts().items():
+        for account_key, account_dict in self._get_accounts().items():
+            email = getattr(account_dict, "email", "")
             for device in AlexaAPI.devices.get(email, []):
                 serial = device.get("serialNumber")
                 if not serial:
@@ -1235,7 +1248,8 @@ class AlexaMediaServices:
                 history_data_total.append(entry)
 
         # Iterate accounts and collect history
-        for email, account_dict in self._get_accounts().items():
+        for account_key, account_dict in self._get_accounts().items():
+            email = getattr(account_dict, "email", "")
             login_obj = account_dict["login_obj"]
             try:
                 await _collect_history_for_account(login_obj)
@@ -1287,7 +1301,8 @@ class AlexaMediaServices:
         self._validate_requested_emails(target_emails, accounts)
         any_matched = False
 
-        for email, account_dict in accounts.items():
+        for account_key, account_dict in accounts.items():
+            email = getattr(account_dict, "email", "")
             if target_emails and email not in target_emails:
                 continue
 
@@ -1336,12 +1351,22 @@ class AlexaMediaServices:
                 )
             self._validate_requested_emails([email], accounts)
         elif len(accounts) == 1:
-            email = next(iter(accounts))
+            email = next(iter(accounts.values())).email
         else:
             raise ServiceValidationError(
                 "Several Alexa Media accounts are loaded; set email to choose one"
             )
-        return email, accounts[email]["login_obj"]
+        matches = [
+            account
+            for account in accounts.values()
+            if getattr(account, "email", None) == email
+        ]
+        if len(matches) != 1:
+            raise ServiceValidationError(
+                f"Multiple Alexa accounts use {email}; the service cannot "
+                "choose one by email"
+            )
+        return email, matches[0]["login_obj"]
 
     async def _smart_home_request(
         self, email: str, login_obj, action: str, request: Callable[..., Any], *args

@@ -152,7 +152,10 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
     @property
     def login(self):
         """Return the current login of the account, which a relogin replaces."""
-        account = get_account_for_entry_or_email(self.hass, self.config_entry)
+        try:
+            account = get_account_for_entry_or_email(self.hass, self.config_entry)
+        except KeyError as err:
+            raise HomeAssistantError("The Alexa account is not loaded") from err
         login = account.get("login_obj") if account is not None else None
         if login is None:
             raise HomeAssistantError("The Alexa account is not loaded")

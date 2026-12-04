@@ -36,6 +36,7 @@ def removal_context(tmp_path):
         "AlexaRuntimeData": dict,
         "_DISPLAY_RELOAD_BUDGET": {"entry": 1},
         "_DISPLAY_PENDING": {"entry": {"SERIAL"}},
+        "_DISPLAY_RELOGIN_REPORTED": {"entry": True},
     }
     namespace["AlexaLogin"].delete_cookiefile = AsyncMock()
     exec(  # nosec B102: execute only the repository hook to isolate HA imports
@@ -189,3 +190,4 @@ async def test_remove_clears_display_recovery_state(removal_context):
     unsub.assert_called_once()
     assert "entry" not in namespace["_DISPLAY_RELOAD_BUDGET"]
     assert "entry" not in namespace["_DISPLAY_PENDING"]
+    assert "entry" not in namespace["_DISPLAY_RELOGIN_REPORTED"]

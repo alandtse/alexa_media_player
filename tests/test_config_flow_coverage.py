@@ -159,6 +159,20 @@ def test_clearing_otp_clears_login_generator():
     flow._save_user_input_to_config({CONF_OTPSECRET: ""})
 
 
+def test_clearing_otp_keeps_a_shared_login_generator():
+    """A loaded login keeps its generator until the entry reloads."""
+    flow = _flow()
+    loaded = MagicMock()
+    flow.login = loaded
+    flow._loaded_login = loaded
+    flow.config = {CONF_OTPSECRET: "OLD-SECRET"}
+
+    flow._save_user_input_to_config({CONF_OTPSECRET: ""})
+
+    assert CONF_OTPSECRET not in flow.config
+    loaded.set_totp.assert_not_called()
+
+
 def test_remove_otp_checkbox_clears_secret_and_generator():
     """The explicit remove checkbox clears the secret and the live generator."""
     flow = _flow()
@@ -688,7 +702,9 @@ async def test_user_step_reuses_loaded_login_and_creates_proxy():
 
     assert result == {"type": "external"}
     assert flow.login is login
-    login.set_totp.assert_called_once_with("")
+    # The loaded login is shared with the running entry; its generator is only
+    # replaced when the entry reloads with the updated data.
+    login.set_totp.assert_not_called()
 
 
 @pytest.mark.asyncio

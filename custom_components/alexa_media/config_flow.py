@@ -335,9 +335,14 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             self.login = self._reuse_login_for(self.config.get(CONF_EMAIL))
             if self.login is not None:
                 self._loaded_login = self.login
-        if self.login is not None and CONF_OTPSECRET in self.explicitly_removed:
-            # The OTP was cleared before a reused login was loaded; remove its
-            # generator too.
+        if (
+            self.login is not None
+            and self.login is not self._loaded_login
+            and CONF_OTPSECRET in self.explicitly_removed
+        ):
+            # The OTP was cleared before a flow-owned login was loaded; remove
+            # its generator too. A loaded login keeps working until the entry
+            # reloads with the updated data.
             self.login.set_totp("")
         try:
             if not self.login or self.login.session.closed:
@@ -999,7 +1004,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         if user_input.get(CONF_OTPSECRET_REMOVE):
             self.config.pop(CONF_OTPSECRET, None)
             self.explicitly_removed.add(CONF_OTPSECRET)
-            if self.login is not None:
+            if self.login is not None and self.login is not self._loaded_login:
                 self.login.set_totp("")
         elif user_input.get(CONF_OTPSECRET) and user_input.get(CONF_OTPSECRET).replace(
             " ", ""
@@ -1011,7 +1016,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             # in-memory generator on a reused login.
             self.config.pop(CONF_OTPSECRET, None)
             self.explicitly_removed.add(CONF_OTPSECRET)
-            if self.login is not None:
+            if self.login is not None and self.login is not self._loaded_login:
                 self.login.set_totp("")
         if CONF_EMAIL in user_input:
             self.config[CONF_EMAIL] = user_input[CONF_EMAIL]

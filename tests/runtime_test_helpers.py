@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.alexa_media.const import DOMAIN
+from custom_components.alexa_media.runtime_data import AlexaRuntimeData
 
 
 def _runtime_entry(hass, email: str, url: str):
@@ -42,7 +43,17 @@ def install_account(
     The same dictionary is stored on the entry, so a test can mutate the
     account it created and the production lookup sees the change.
     """
-    runtime_data = values if values is not None else {}
+    if isinstance(values, AlexaRuntimeData):
+        runtime_data = values
+    else:
+        runtime_data = AlexaRuntimeData()
+        source = values or {}
+        for key, value in source.items():
+            if key in runtime_data.__dataclass_fields__ and key != "extra":
+                setattr(runtime_data, key, value)
+        # Keep the test's original dict as the extra view so later mutations
+        # remain visible without a second copy.
+        runtime_data.extra = source
 
     if isinstance(hass, HomeAssistant) and getattr(hass, "config_entries", None):
         unique_id = f"{email} - {url}"
@@ -76,15 +87,23 @@ def install_account(
         hass.config_entries.async_get_entry.return_value = entry
 
     # Services resolve the owning entry from the runtime record.
-    runtime_data.setdefault("config_entry", entry)
+    runtime_data.config_entry = entry
     return runtime_data
 
 
-def attach_account(entry, values: dict[str, Any] | None = None) -> dict[str, Any]:
+def attach_account(entry, values: dict[str, Any] | None = None) -> AlexaRuntimeData:
     """Attach a runtime record to an existing entry object."""
-    runtime_data = values if values is not None else {}
+    if isinstance(values, AlexaRuntimeData):
+        runtime_data = values
+    else:
+        runtime_data = AlexaRuntimeData()
+        source = values or {}
+        for key, value in source.items():
+            if key in runtime_data.__dataclass_fields__ and key != "extra":
+                setattr(runtime_data, key, value)
+        runtime_data.extra = source
+    runtime_data.config_entry = entry
     entry.runtime_data = runtime_data
-    runtime_data.setdefault("config_entry", entry)
     return runtime_data
 
 

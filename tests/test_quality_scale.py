@@ -318,6 +318,9 @@ async def test_services_survive_unloading_last_account():
     }
     await services.register()
     registrations = hass.services.async_register.call_count
+    # The accounts must be eligible before unload, otherwise the error checks
+    # below could pass for the wrong reason.
+    assert set(services._get_accounts()) == {EMAIL, other_email}
     with (
         patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
         patch("custom_components.alexa_media.DEPENDENT_ALEXA_COMPONENTS", []),

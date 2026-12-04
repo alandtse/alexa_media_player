@@ -168,17 +168,19 @@ class AlexaRuntimeData:
         """
         if self.config_entry is not None:
             email = self.config_entry.data.get(CONF_EMAIL)
-            if email:
+            if isinstance(email, str) and email:
                 return email
-        if self.login_obj is not None:
-            return self.login_obj.email or ""
+        login = self.get("login_obj")
+        if login is not None:
+            return login.email or ""
         return ""
 
     @property
     def url(self) -> str:
         """Return the account URL, even before the login object exists."""
-        if self.login_obj is not None:
-            return self.login_obj.url or ""
+        login = self.get("login_obj")
+        if login is not None:
+            return login.url or ""
         if self.config_entry is not None:
             return self.config_entry.data.get(CONF_URL, "")
         return ""
@@ -194,34 +196,33 @@ class AlexaRuntimeData:
 
     def __getitem__(self, key: str) -> Any:
         """Return a runtime value by its legacy dictionary key."""
+        if key in self.extra:
+            return self.extra[key]
         value = self._known_field(key)
         if value is not _MISSING:
             return value
-        try:
-            return self.extra[key]
-        except KeyError:
-            raise KeyError(key) from None
+        raise KeyError(key)
 
     def __setitem__(self, key: str, value: Any) -> None:
         """Store a runtime value under its legacy dictionary key."""
         if key in self.__dataclass_fields__ and key != "extra":
             setattr(self, key, value)
-            return
         self.extra[key] = value
 
     def __delitem__(self, key: str) -> None:
         """Delete a runtime value by its legacy dictionary key."""
-        if key in self.__dataclass_fields__ and key != "extra":
-            raise KeyError(key)
-        del self.extra[key]
+        if key in self.extra:
+            del self.extra[key]
+            return
+        raise KeyError(key)
 
     def __contains__(self, key: object) -> bool:
         """Return whether a legacy key is present."""
         if not isinstance(key, str):
             return False
-        if key in self.__dataclass_fields__ and key != "extra":
+        if key in self.extra:
             return True
-        return key in self.extra
+        return key in self.__dataclass_fields__ and key != "extra"
 
     def get(self, key: str, default: Any = None) -> Any:
         """Return a runtime value by key, or ``default`` when absent."""
@@ -233,8 +234,9 @@ class AlexaRuntimeData:
     def pop(self, key: str, default: Any = _MISSING) -> Any:
         """Remove and return a legacy key."""
         if key in self.__dataclass_fields__ and key != "extra":
-            value = getattr(self, key)
+            value = self[key]
             setattr(self, key, None)
+            self.extra.pop(key, None)
             return value
         if key in self.extra:
             return self.extra.pop(key)
@@ -245,15 +247,38 @@ class AlexaRuntimeData:
     def setdefault(self, key: str, default: Any = None) -> Any:
         """Return a legacy key, creating it with ``default`` when absent."""
         try:
-            return self[key]
+            value = self[key]
         except KeyError:
             self[key] = default
             return default
+        if key in self.__dataclass_fields__ and key != "extra":
+            self.extra.setdefault(key, value)
+        return value
 
     def update(self, values: dict[str, Any]) -> None:
         """Apply several legacy keys at once."""
         for key, value in values.items():
             self[key] = value
+
+    def keys(self):
+        """Return the legacy keys, so ``dict(account)`` and ``**account`` work."""
+        return [key for key in self.__dataclass_fields__ if key != "extra"] + list(
+            self.extra
+        )
+
+    def items(self):
+        """Return legacy key/value pairs."""
+        for key in self.keys():
+            yield key, self[key]
+
+    def values(self):
+        """Return legacy values."""
+        for key in self.keys():
+            yield self[key]
+
+    def __iter__(self):
+        """Iterate over legacy keys."""
+        return iter(self.keys())
 
     # ------------------------------------------------------------------
     # Entity helpers

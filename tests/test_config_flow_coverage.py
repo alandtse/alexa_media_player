@@ -989,6 +989,53 @@ async def test_options_flow_factory_and_empty_form():
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_reauth_submitted_email_replaces_selected_login():
+    """Submitting a new email must not reuse the previously selected login."""
+    flow = _flow()
+    flow.context = {"entry_id": "entry"}
+    old_login = _login()
+    old_login.stats = {
+        "login_timestamp": __import__("datetime").datetime.now()
+        - __import__("datetime").timedelta(minutes=5)
+    }
+    install_account(flow.hass, EMAIL, {"login_obj": old_login})
+    entry = flow.hass._runtime_test_entries[0]
+    flow.config = {CONF_EMAIL: EMAIL, "reauth": True}
+    flow._reuse_loaded_login = True
+
+    with patch("custom_components.alexa_media.config_flow.sleep", new=AsyncMock()):
+        await flow.async_step_reauth(None)
+    assert flow.login is old_login
+
+    new_login = _login()
+    flow._test_login = AsyncMock(return_value={"type": "create_entry"})
+    with (
+        patch(
+            "custom_components.alexa_media.config_flow.calculate_uuid",
+            new_callable=AsyncMock,
+            return_value={"uuid": "uuid"},
+        ),
+        patch(
+            "custom_components.alexa_media.config_flow.AlexaLogin",
+            return_value=new_login,
+        ) as login_factory,
+    ):
+        result = await flow.async_step_user_legacy(
+            {
+                CONF_EMAIL: "new@example.com",
+                CONF_URL: URL,
+                CONF_PASSWORD: PASSWORD,
+                CONF_DEBUG: False,
+            }
+        )
+
+    assert result == {"type": "create_entry"}
+    assert flow.login is new_login
+    assert login_factory.call_args.kwargs["email"] == "new@example.com"
+    assert old_login.email == EMAIL
+
+
 async def test_reauth_uses_total_seconds_for_login_age():
     """Reauth measures elapsed time with total_seconds rather than wrapping at 24h."""
     now = datetime(2026, 11, 22, 12, 0, 0)

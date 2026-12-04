@@ -691,7 +691,7 @@ async def test_a_failed_list_unload_keeps_the_account(unload):
     hass = MagicMock()
     hass.config_entries.async_forward_entry_unload = unload
     account = {"login_obj": MagicMock(), "todo_forwarded": True}
-    install_account(hass, EMAIL, account)
+    account = install_account(hass, EMAIL, account)
     config_entry = MagicMock(data={"email": EMAIL}, runtime_data=None)
     with patch(
         "custom_components.alexa_media.close_connections", new_callable=AsyncMock

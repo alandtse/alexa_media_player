@@ -314,8 +314,14 @@ class DisplayState:
         supported: dict[str, Any] | None = None,
         *,
         probed: bool = False,
+        incomplete: bool = False,
     ) -> None:
-        """Initialize the display state."""
+        """Initialize the display state.
+
+        ``incomplete`` marks a probe where at least one setting could not be
+        resolved. The confirmed settings get controls now; the entry reload
+        that is still pending probes the rest again.
+        """
         self.hass = hass
         self.login = login
         self.device = device
@@ -331,6 +337,7 @@ class DisplayState:
         self._refresh_lock = asyncio.Lock()
         self._unsub = None
         self._probed = probed
+        self.incomplete = incomplete
         self._stopped = False
         self._refresh_tasks: set[asyncio.Task] = set()
 
@@ -679,17 +686,30 @@ async def _async_ensure_display_state(
     async with semaphore:
         values, failed = await async_probe_display_settings(hass, login, device)
     if failed:
-        # Do not commit a partial capability result: the missing setting
-        # would never get an entity, and polling only reads supported
-        # settings. Reload the entry later to retry the whole probe.
-        failed_serials.add(serial)
+        # Keep the serial pending so the scheduled reload probes the
+        # unresolved settings again. Polling only reads supported settings,
+        # so a setting missing here gets its entity after that reload.
         pending.add(serial)
         _schedule_display_reload(hass, account_dict)
+        if not values:
+            failed_serials.add(serial)
+            _LOGGER.debug(
+                "%s: Display settings probe failed; retrying on the next setup",
+                hide_serial(serial),
+            )
+            return None
         _LOGGER.debug(
-            "%s: Display settings probe incomplete; retrying on the next setup",
+            "%s: Display settings probe incomplete; adding controls for %s "
+            "and retrying the rest on the next setup",
             hide_serial(serial),
+            ", ".join(sorted(values)),
         )
-        return None
+        state = DisplayState(
+            hass, login, device, supported=values, probed=True, incomplete=True
+        )
+        state.client = client
+        states[serial] = state
+        return state
     failed_serials.discard(serial)
     pending.discard(serial)
     _clear_display_reload_budget(hass, account_dict)
@@ -723,6 +743,8 @@ async def async_get_display_state(
     sibling platform must not retry it, succeed, and cancel the reload that
     repairs the platform which is still missing its entities. The next setup
     attempt clears that memo, even though the account dict survives retries.
+    A partial probe returns a state for the confirmed settings; it stays
+    pending so the scheduled reload still probes the unresolved ones.
     """
     serial = device.get("serialNumber")
     if not serial:
@@ -732,10 +754,12 @@ async def async_get_display_state(
     state = states.get(serial)
     if state is not None:
         # A setup retry can supply a new login/client while reusing the
-        # probed state from the previous attempt.
-        pending = _display_pending(hass, account_dict)
-        pending.discard(serial)
-        _cancel_display_reload_if_idle(hass, account_dict)
+        # probed state from the previous attempt. An incomplete state keeps its
+        # serial pending so the reload that probes the rest is not cancelled.
+        if getattr(state, "incomplete", False) is not True:
+            pending = _display_pending(hass, account_dict)
+            pending.discard(serial)
+            _cancel_display_reload_if_idle(hass, account_dict)
         state.login = login
         state.client = client
         return state

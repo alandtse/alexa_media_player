@@ -1231,6 +1231,82 @@ async def test_switch_setup_skips_unsupported_display(device_type):
 
 
 @pytest.mark.asyncio
+async def test_switch_setup_partial_probe_adds_confirmed_switch_once():
+    """A partial probe adds the confirmed switch once across setup retries."""
+    from custom_components.alexa_media.switch import async_setup_platform
+
+    client = MagicMock()
+    client.unique_id = SERIAL
+    client._login = MagicMock(email=EMAIL)
+    account_dict = {
+        "devices": {
+            "media_player": {
+                SERIAL: {
+                    "serialNumber": SERIAL,
+                    "deviceType": SHOW_TYPE,
+                    "deviceFamily": "ECHO_SHOW",
+                    "deviceAccountId": "account-id",
+                    "capabilities": [],
+                }
+            },
+            "number": {},
+            "smart_switch": [],
+        },
+        "entities": {
+            "media_player": {SERIAL: client},
+            "switch": {},
+            "smart_switch": [],
+            "amazon_kids_switch": [],
+        },
+        "options": {},
+        "coordinator": MagicMock(),
+        "login_obj": MagicMock(),
+        "config_entry": MagicMock(entry_id="entry"),
+    }
+    hass = MagicMock()
+    hass.config.as_dict.return_value = {"components": set()}
+    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
+    submitted = []
+
+    async def _add(_account, entities, add_callback, *_args):
+        add_callback(list(entities), False)
+        submitted.extend(entities)
+        return True
+
+    with (
+        patch(
+            "custom_components.alexa_media.display.async_probe_display_settings",
+            new_callable=AsyncMock,
+            return_value=({SETTING_DISPLAY_POWER: "ON"}, True),
+        ) as probe,
+        patch(
+            "custom_components.alexa_media.display.async_call_later",
+            return_value=MagicMock(),
+        ),
+        patch(
+            "custom_components.alexa_media.switch.add_devices",
+            side_effect=_add,
+        ),
+    ):
+        await async_setup_platform(hass, {"email": EMAIL}, MagicMock())
+        await _drain_display_registration(account_dict)
+        await async_setup_platform(hass, {"email": EMAIL}, MagicMock())
+        await _drain_display_registration(account_dict)
+
+    probe.assert_awaited_once()
+    switches = account_dict["entities"]["switch"][SERIAL]
+    assert "display_power" in switches
+    assert "adaptive_brightness" not in switches
+    display_switches = [
+        entity
+        for entity in submitted
+        if isinstance(entity, (AlexaDisplayPowerSwitch, AlexaAdaptiveBrightnessSwitch))
+    ]
+    assert [type(entity) for entity in display_switches] == [AlexaDisplayPowerSwitch]
+    assert _display_pending(hass, account_dict) == {SERIAL}
+
+
+@pytest.mark.asyncio
 async def test_number_setup_creates_display_brightness():
     """The number platform creates brightness for display models."""
     from custom_components.alexa_media.number import async_setup_platform
@@ -1599,9 +1675,139 @@ async def test_transient_probe_failure_is_not_cached_as_unsupported():
             MagicMock(), account_dict, MagicMock(), _device(), MagicMock()
         )
 
-    assert state is None
+    assert state is not None
+    assert state.incomplete is True
     assert account_dict["display_unsupported"] == set()
-    assert account_dict["display_states"] == {}
+    assert SERIAL in account_dict["display_probe_pending"]
+
+
+def _partial_probe_account(hass) -> dict:
+    """Return an account dict wired for entry-scoped reload bookkeeping."""
+    account_dict = {
+        "display_states": {},
+        "config_entry": MagicMock(entry_id="entry"),
+    }
+    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
+    return account_dict
+
+
+@pytest.mark.asyncio
+async def test_partial_probe_keeps_confirmed_settings():
+    """Settings that probed successfully get controls when another fails."""
+    hass = MagicMock()
+    account_dict = _partial_probe_account(hass)
+    unsub = MagicMock()
+
+    with (
+        patch(
+            "custom_components.alexa_media.display.async_probe_display_settings",
+            new_callable=AsyncMock,
+            return_value=(
+                {SETTING_DISPLAY_POWER: "ON", SETTING_BRIGHTNESS: 40},
+                True,
+            ),
+        ),
+        patch(
+            "custom_components.alexa_media.display.async_call_later",
+            return_value=unsub,
+        ) as later,
+    ):
+        state = await async_get_display_state(
+            hass, account_dict, MagicMock(), _device(), MagicMock()
+        )
+
+    assert state is account_dict["display_states"][SERIAL]
+    assert state.incomplete is True
+    assert state.supports(SETTING_DISPLAY_POWER)
+    assert state.supports(SETTING_BRIGHTNESS)
+    assert not state.supports(SETTING_ADAPTIVE_BRIGHTNESS)
+    assert state.value(SETTING_BRIGHTNESS) == 40
+    assert _display_pending(hass, account_dict) == {SERIAL}
+    assert SERIAL not in account_dict.get("display_probe_failed", set())
+    assert SERIAL not in account_dict["display_unsupported"]
+    later.assert_called_once()
+    assert account_dict["display_reload_unsub"] is unsub
+
+
+@pytest.mark.asyncio
+async def test_sibling_platform_keeps_partial_probe_reload():
+    """The second platform reuses a partial state without cancelling the reload."""
+    hass = MagicMock()
+    account_dict = _partial_probe_account(hass)
+    unsub = MagicMock()
+
+    with (
+        patch(
+            "custom_components.alexa_media.display.async_probe_display_settings",
+            new_callable=AsyncMock,
+            return_value=({SETTING_BRIGHTNESS: 40}, True),
+        ) as probe,
+        patch(
+            "custom_components.alexa_media.display.async_call_later",
+            return_value=unsub,
+        ),
+    ):
+        first = await async_get_display_state(
+            hass, account_dict, MagicMock(), _device(), MagicMock()
+        )
+        second = await async_get_display_state(
+            hass, account_dict, MagicMock(), _device(), MagicMock()
+        )
+
+    assert first is second
+    probe.assert_awaited_once()
+    assert _display_pending(hass, account_dict) == {SERIAL}
+    unsub.assert_not_called()
+    assert account_dict["display_reload_unsub"] is unsub
+
+
+@pytest.mark.asyncio
+async def test_partial_probe_recovers_after_reload():
+    """The reload probes again and a full result clears the pending state."""
+    hass = MagicMock()
+    account_dict = _partial_probe_account(hass)
+    unsub = MagicMock()
+
+    with (
+        patch(
+            "custom_components.alexa_media.display.async_probe_display_settings",
+            new_callable=AsyncMock,
+            side_effect=[
+                ({SETTING_BRIGHTNESS: 40}, True),
+                (
+                    {
+                        SETTING_DISPLAY_POWER: "ON",
+                        SETTING_BRIGHTNESS: 40,
+                        SETTING_ADAPTIVE_BRIGHTNESS: "OFF",
+                    },
+                    False,
+                ),
+            ],
+        ) as probe,
+        patch(
+            "custom_components.alexa_media.display.async_call_later",
+            return_value=unsub,
+        ),
+    ):
+        partial = await async_get_display_state(
+            hass, account_dict, MagicMock(), _device(), MagicMock()
+        )
+        # The scheduled reload fires: unload retires the states and the next
+        # setup clears the failed-probe memo before probing again.
+        account_dict["display_reload_unsub"] = None
+        partial.async_stop()
+        account_dict["display_states"] = {}
+        account_dict.pop("display_probe_failed", None)
+        full = await async_get_display_state(
+            hass, account_dict, MagicMock(), _device(), MagicMock()
+        )
+
+    assert probe.await_count == 2
+    assert full is not partial
+    assert full.incomplete is False
+    assert all(full.supports(setting) for setting in DISPLAY_SETTINGS)
+    assert _display_pending(hass, account_dict) == set()
+    assert "entry" not in hass.data[DATA_ALEXAMEDIA]["display_reload_budget"]
 
 
 @pytest.mark.asyncio

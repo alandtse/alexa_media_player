@@ -2037,12 +2037,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             try:
                 await send
             except AlexapyLoginError as err:
-                current = (
-                    self.hass.data.get(DATA_ALEXAMEDIA, {})
-                    .get("accounts", {})
-                    .get(self.email, {})
-                    .get("login_obj")
+                account = get_account_or_none(
+                    self.hass, self.email, getattr(self._login, "url", None)
                 )
+                current = (account or {}).get("login_obj")
                 # A replaced login's failure must not reset its replacement
                 if current is login:
                     report_relogin_required(self.hass, login, self.email)

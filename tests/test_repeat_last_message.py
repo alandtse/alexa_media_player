@@ -341,7 +341,7 @@ class TestRepeatLastMessage:
         """A login error from a replaced login leaves the new login alone."""
         (kitchen,) = await self._setup(hass, "Kitchen")
         await self._notify(hass, "Dinner is ready", ["media_player.kitchen"])
-        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        account = get_account(hass, EMAIL)
         events = async_capture_events(hass, "alexa_media_relogin_required")
 
         async def send(*args, **kwargs):

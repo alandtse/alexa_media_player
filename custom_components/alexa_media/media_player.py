@@ -145,7 +145,10 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account = safe_get(discovery_info, ["config", CONF_EMAIL])
     if account is None:
         raise ConfigEntryNotReady
-    account_dict = get_account(hass, account, (config or {}).get(CONF_URL))
+    account_url = (config or {}).get(CONF_URL)
+    if not account_url and discovery_info:
+        account_url = safe_get(discovery_info, ["config", CONF_URL])
+    account_dict = get_account(hass, account, account_url)
     entry_setup = len(account_dict["entities"]["media_player"])
     media_players = account_dict["devices"]["media_player"]
     alexa_client = None
@@ -163,15 +166,13 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
             alexa_client = AlexaClient(
                 device,
                 account_dict["login_obj"],
-                get_account(hass, account, (config or {}).get(CONF_URL))[
-                    "second_account_index"
-                ],
+                get_account(hass, account, account_url)["second_account_index"],
             )
             await alexa_client.init(device)
             devices.append(alexa_client)
-            get_account(hass, account, (config or {}).get(CONF_URL))["entities"][
-                "media_player"
-            ][key] = alexa_client
+            get_account(hass, account, account_url)["entities"]["media_player"][
+                key
+            ] = alexa_client
         else:
             _LOGGER.debug(
                 "%s: Skipping already added device: %s:%s",

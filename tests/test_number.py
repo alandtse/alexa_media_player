@@ -107,6 +107,31 @@ async def test_setup_creates_number_for_echo_with_volume(mock_hass, mock_account
 
 
 @pytest.mark.asyncio
+async def test_discovery_uses_the_marketplace_url(mock_hass, mock_account_dict):
+    """Discovery selects the entry whose marketplace matches the config."""
+    install_account(
+        mock_hass,
+        EMAIL,
+        {"login_obj": MagicMock(email=EMAIL, url="amazon.co.uk")},
+        url="amazon.co.uk",
+    )
+    with patch(
+        "custom_components.alexa_media.number.add_devices",
+        new_callable=AsyncMock,
+        return_value=True,
+    ) as mock_add_devices:
+        assert await async_setup_platform(
+            mock_hass,
+            {},
+            MagicMock(),
+            discovery_info={"config": {"email": EMAIL, "url": "amazon.com"}},
+        )
+
+    assert list(mock_account_dict["entities"]["number"]) == [SERIAL]
+    assert mock_add_devices.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_setup_returns_before_display_probe(
     mock_hass, mock_account_dict, mock_client
 ):

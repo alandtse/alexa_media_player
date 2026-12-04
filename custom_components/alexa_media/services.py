@@ -568,11 +568,6 @@ class AlexaMediaServices:
             ]
             if not matches:
                 missing.append(email)
-            elif len(matches) > 1:
-                raise ServiceValidationError(
-                    f"Multiple Alexa accounts use {email}; specify the "
-                    "marketplace to choose one"
-                )
         if missing:
             raise ServiceValidationError(
                 "No eligible Alexa Media account found for: " + ", ".join(missing)

@@ -3775,11 +3775,15 @@ async def async_unload_entry(hass, entry) -> bool:
         integration_data.pop("metrics", None)
         integration_data.pop("notify_service", None)
     if integration_data.get("config_flows") == {}:
-        _LOGGER.debug("Removing config_flows data")
         async_dismiss_persistent_notification(
             hass, f"alexa_media_{slugify(email)}{slugify((entry.data['url'])[7:])}"
         )
-        integration_data.pop("config_flows")
+        if not other_accounts:
+            _LOGGER.debug("Removing config_flows data")
+            integration_data.pop("config_flows")
+    elif other_accounts:
+        # Another loaded entry can still start a reauth flow.
+        integration_data.setdefault("config_flows", {})
     if not integration_data:
         _LOGGER.debug("Removing alexa_media data structure")
         hass.data.pop(DATA_ALEXAMEDIA, None)

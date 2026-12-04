@@ -347,3 +347,31 @@ async def test_services_survive_unloading_last_account():
         await services.repeat_last_message(
             MagicMock(data={"entity_id": ["media_player.kitchen"]}, context=Context())
         )
+
+
+@pytest.mark.asyncio
+async def test_unload_keeps_config_flows_for_another_account():
+    """A reauth flow can still start while another entry stays loaded."""
+    hass = MagicMock()
+    install_account(hass, EMAIL, {"login_obj": MagicMock()})
+    install_account(hass, "other@example.com", {"login_obj": MagicMock()})
+    first, second = hass._runtime_test_entries
+    hass.data = {
+        DATA_ALEXAMEDIA: {
+            "services": MagicMock(),
+            "config_flows": {},
+        }
+    }
+    with (
+        patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
+        patch("custom_components.alexa_media.DEPENDENT_ALEXA_COMPONENTS", []),
+        patch(
+            "custom_components.alexa_media.close_connections", new_callable=AsyncMock
+        ),
+    ):
+        assert await async_unload_entry(hass, first)
+        first.state = ConfigEntryState.NOT_LOADED
+
+    assert "config_flows" in hass.data[DATA_ALEXAMEDIA]
+    assert first.runtime_data is not None
+    assert second.runtime_data is not None

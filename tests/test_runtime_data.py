@@ -326,8 +326,8 @@ async def test_setup_retry_reuses_runtime_data_and_refreshes_options(hass, fake_
     assert runtime["options"][CONF_QUEUE_DELAY] == 3.0
 
 
-async def test_services_reject_ambiguous_email(hass):
-    """Services never guess between two entries that share an email."""
+async def test_services_reject_ambiguous_smart_home_email(hass):
+    """Smart-home calls never guess between two entries that share an email."""
     first = _entry(EMAIL, "amazon.com")
     second = _entry(EMAIL, "amazon.co.uk")
     first.runtime_data = AlexaRuntimeData(
@@ -342,8 +342,39 @@ async def test_services_reject_ambiguous_email(hass):
     second.mock_state(hass, ConfigEntryState.LOADED)
 
     services = AlexaMediaServices(hass)
+    accounts = services._get_accounts()
+    # Shared handlers can act on every matching account without guessing.
+    services._validate_requested_emails([EMAIL], accounts)
     with pytest.raises(ServiceValidationError, match="Multiple Alexa accounts use"):
-        services._validate_requested_emails([EMAIL], services._get_accounts())
+        await services._smart_home_account(
+            MagicMock(context=MagicMock(user_id=None), data={ATTR_EMAIL: EMAIL})
+        )
+
+
+async def test_requested_duplicate_email_acts_on_every_marketplace(hass):
+    """A targeted force_logout reaches both entries that share the email."""
+    accounts = []
+    for url in ("amazon.com", "amazon.co.uk"):
+        entry = _entry(EMAIL, url)
+        entry.runtime_data = AlexaRuntimeData(
+            login_obj=MagicMock(email=EMAIL, url=url), config_entry=entry
+        )
+        entry.runtime_data["relogin_unsubs"] = (MagicMock(),)
+        entry.add_to_hass(hass)
+        entry.mock_state(hass, ConfigEntryState.LOADED)
+        accounts.append(entry.runtime_data)
+
+    services = AlexaMediaServices(hass)
+    with patch(
+        "custom_components.alexa_media.services.report_relogin_required",
+        return_value=True,
+    ) as report:
+        assert await services.force_logout(MagicMock(data={ATTR_EMAIL: [EMAIL]}))
+
+    assert report.call_count == 2
+    assert {call.args[1] for call in report.call_args_list} == {
+        account["login_obj"] for account in accounts
+    }
 
 
 async def test_unrelated_duplicate_email_does_not_block_a_service(hass):

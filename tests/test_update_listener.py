@@ -652,7 +652,9 @@ async def test_remove_retires_failed_entry_runtime_account():
     login.close.assert_awaited_once()
 
     # A record owned by a different entry is preserved.
+    entry.runtime_data = other.runtime_data
     await alexa_media._retire_runtime_account(hass, "b@example.com", entry)
+    assert entry.runtime_data is other.runtime_data
     assert other.runtime_data is not None
     login.close.assert_awaited_once()
 

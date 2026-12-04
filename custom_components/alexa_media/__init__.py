@@ -2090,6 +2090,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             ttl=_RETAINED_SAMPLE_TTL,
             graphql_light_ids=graphql_light_ids,
         )
+        coordinator.entity_sample_observations = last_entity_state_seen
         return last_good_entity_state
 
     @_catch_login_errors

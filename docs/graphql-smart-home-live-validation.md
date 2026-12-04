@@ -75,6 +75,10 @@ When a bulb reports brightness only within its colour property, check that
 a colour-only command keeps that level, including zero. Rapid commands to one
 light should use the last accepted brightness when building the next colour
 payload. A pending confirmation refresh should still allow the next write.
+When only one brightness property has a usable timestamp, check that the
+latest coordinator poll determines which value the colour-only command uses.
+If dispatch and confirmation both fail, Home Assistant should surface the
+dispatch error and log the confirmation failure.
 
 ## Abbotsford HAOS smoke test
 

@@ -703,7 +703,7 @@ def merge_entity_samples(
     return merged
 
 
-def _sample_key(state: AlexaCapabilityState) -> SampleKey:
+def capability_sample_key(state: AlexaCapabilityState) -> SampleKey:
     """Identify one capability property, keeping the instance for multi-metric."""
     instance = state.get("instance")
     return (
@@ -733,7 +733,7 @@ def _sample_rival(
     return untagged if untagged in retained else None
 
 
-def _newest_sample(
+def newest_sample(
     previous_state: AlexaCapabilityState,
     previous_seen: SampleObservation,
     current_state: AlexaCapabilityState,
@@ -784,7 +784,7 @@ def retain_entity_samples(
     for entity_id in entity_ids:
         retained = {}
         for state in previous.get(entity_id, []):
-            key = _sample_key(state)
+            key = capability_sample_key(state)
             seen = previously_seen.get((entity_id, key))
             if seen is None:
                 if ttl is not None:
@@ -796,10 +796,10 @@ def retain_entity_samples(
             observed[(entity_id, key)] = seen
 
         for state in current.get(entity_id, []):
-            key = _sample_key(state)
+            key = capability_sample_key(state)
             existing = key if key in retained else _sample_rival(retained, key)
             if existing is not None and (
-                _newest_sample(
+                newest_sample(
                     retained[existing], observed[(entity_id, existing)], state, seen_now
                 )
                 is not state
@@ -834,7 +834,7 @@ def retain_entity_samples(
                 if color_seen != temp_seen or (
                     color_time and temp_time and color_time != temp_time
                 ):
-                    winner = _newest_sample(
+                    winner = newest_sample(
                         color_state, color_seen, temp_state, temp_seen
                     )
                     stale = temp_key if winner is color_state else color_key

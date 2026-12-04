@@ -10,6 +10,7 @@ from homeassistant.components.light import ColorMode
 from homeassistant.exceptions import HomeAssistantError
 import pytest
 
+from custom_components.alexa_media import light as light_module
 from custom_components.alexa_media.alexa_entity import (
     get_entity_data,
     retain_entity_samples,
@@ -546,7 +547,8 @@ async def test_light_requested_state_after_write(
             "_color_before_request",
             "_brightness_before_request",
             "_color_brightness",
-            "_color_brightness_at",
+            "_color_brightness_observation",
+            "_brightness_requested_monotonic",
             "_observed_brightness",
             "_observed_hs",
             "_observed_kelvin",
@@ -628,6 +630,164 @@ def _light_sample(namespace, name, value, *, timestamped=True):
     if timestamped:
         sample["timeOfSample"] = datetime.now(timezone.utc).isoformat()
     return sample
+
+
+def _publish_brightness_poll(light, samples, sequence, started):
+    """Use the production merge and its metadata when publishing mocked polls."""
+    coordinator = light.coordinator
+    coordinator.data, coordinator.entity_sample_observations = retain_entity_samples(
+        ["bulb"],
+        coordinator.data,
+        coordinator.entity_sample_observations,
+        {"bulb": samples},
+        poll_sequence=sequence,
+        now=started,
+        ttl=timedelta(seconds=60),
+        graphql_light_ids={"bulb"},
+    )
+    light._handle_coordinator_update()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "dedicated_timestamp",
+        "nested_timestamp",
+        "dedicated_poll",
+        "nested_poll",
+        "expected",
+    ),
+    [
+        (True, False, 1, 2, 0.7),
+        (False, True, 2, 1, 0.2),
+        (False, True, 1, 2, 0.7),
+        (True, False, 2, 1, 0.2),
+        (True, False, 1, 1, 0.2),
+        (False, True, 1, 1, 0.2),
+        (True, True, 2, 1, 0.7),
+    ],
+)
+async def test_color_brightness_reconciles_poll_observations(
+    graph_ql_light,
+    dedicated_timestamp,
+    nested_timestamp,
+    dedicated_poll,
+    nested_poll,
+    expected,
+):
+    light, setter = graph_ql_light
+    light.coordinator.entity_sample_observations = {}
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        dedicated = _light_sample(
+            "Brightness", "brightness", 20, timestamped=dedicated_timestamp
+        )
+        clock.tick(timedelta(seconds=1))
+        nested = _light_sample(
+            "Color", "color", {"brightness": 0.7}, timestamped=nested_timestamp
+        )
+        if dedicated_poll == nested_poll:
+            _publish_brightness_poll(light, [dedicated, nested], 1, 1)
+        else:
+            # The earlier-started poll finishes last and omits the other property.
+            samples = {dedicated_poll: dedicated, nested_poll: nested}
+            _publish_brightness_poll(light, [samples[2]], 2, 2)
+            _publish_brightness_poll(light, [samples[1]], 1, 1)
+        await light.async_turn_on(hs_color=(120, 100))
+        assert setter.await_args.kwargs["color"][2] == expected
+        light.coordinator.data = {}
+        await light.async_turn_on(hs_color=(240, 100))
+        assert setter.await_args.kwargs["color"][2] == expected
+
+
+@pytest.mark.asyncio
+async def test_color_brightness_rejects_late_prewrite_observations(graph_ql_light):
+    light, setter = graph_ql_light
+    light.coordinator.entity_sample_observations = {}
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        first_poll_started = light_module.monotonic()
+        stale = _light_sample("Brightness", "brightness", 20)
+        clock.tick(timedelta(seconds=1))
+        await light.async_turn_on(brightness=204)
+        clock.tick(timedelta(seconds=17))
+        slow = _light_sample("Color", "color", {"brightness": 0.2}, timestamped=False)
+        _publish_brightness_poll(light, [slow], 1, first_poll_started)
+        _publish_brightness_poll(light, [stale], 2, light_module.monotonic())
+        await light.async_turn_on(hs_color=(120, 100))
+        assert setter.await_args.kwargs["color"][2] == 0.8
+        newer = _light_sample("Color", "color", {"brightness": 0.6}, timestamped=False)
+        _publish_brightness_poll(light, [newer], 3, light_module.monotonic())
+        await light.async_turn_on(hs_color=(120, 100))
+        assert setter.await_args.kwargs["color"][2] == 0.6
+        light.coordinator.data = {"bulb": [stale]}
+        await light.async_turn_on(hs_color=(120, 100))
+        assert setter.await_args.kwargs["color"][2] == 0.6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entity_class", [AlexaLight, SmartSwitch])
+@pytest.mark.parametrize("dispatch", ["reject", "raise", "accepted", "cancel"])
+async def test_graphql_dispatch_error_survives_failed_confirmation(
+    entity_class, dispatch, monkeypatch, caplog
+):
+    login = SimpleNamespace(email="test")
+    coordinator = MagicMock(data={})
+    entity = entity_class(
+        coordinator,
+        login,
+        {
+            "id": "bulb",
+            "name": "Bulb",
+            "brightness": True,
+            "color": True,
+            "color_temperature": True,
+        },
+    )
+    account = {
+        "login_obj": login,
+        "control_endpoint_snapshot": (
+            login,
+            [{"id": "endpoint", "legacyAppliance": {"entityId": "bulb"}}],
+        ),
+    }
+    entity.hass = SimpleNamespace(
+        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
+    )
+    monkeypatch.setattr(entity, "schedule_update_ha_state", MagicMock())
+    refresh_error = RuntimeError("confirmation failure")
+    dispatch_error = OSError("dispatch failure")
+    coordinator.async_request_refresh = AsyncMock(side_effect=refresh_error)
+    setter = AsyncMock(return_value=dispatch == "accepted")
+    if dispatch == "raise":
+        setter.side_effect = dispatch_error
+    elif dispatch == "cancel":
+        setter.side_effect = asyncio.CancelledError
+    phoenix = AsyncMock()
+    monkeypatch.setattr(AlexaAPI, "set_light_state_gql", setter)
+    monkeypatch.setattr(AlexaAPI, "set_light_state", phoenix)
+    expected_error = {
+        "accepted": RuntimeError,
+        "raise": OSError,
+        "reject": HomeAssistantError,
+        "cancel": asyncio.CancelledError,
+    }
+    with pytest.raises(expected_error[dispatch]) as caught:
+        await entity.async_turn_on()
+    if dispatch == "raise":
+        assert caught.value is dispatch_error
+    elif dispatch == "accepted":
+        assert caught.value is refresh_error
+    elif dispatch == "reject":
+        assert "did not confirm" in str(caught.value)
+    assert ("confirmation also failed" in caplog.text) == (dispatch != "accepted")
+    assert entity.is_on is (dispatch == "accepted")
+    coordinator.async_request_refresh.assert_awaited_once()
+    setter.side_effect = None
+    setter.return_value = True
+    coordinator.async_request_refresh.side_effect = None
+    await entity.async_turn_off()
+    assert entity.is_on is False
+    assert setter.await_count == coordinator.async_request_refresh.await_count == 2
+    phoenix.assert_not_awaited()
 
 
 @pytest.mark.asyncio

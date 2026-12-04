@@ -516,6 +516,8 @@ async def test_overlapping_polls_without_timestamps_keep_newest_samples(
         await hass.async_block_till_done()
         account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
         coordinator = account["coordinator"]
+        observation_key = (entity_id, ("Alexa.RangeController", "rangeValue", "9"))
+        initial_sequence = coordinator.entity_sample_observations[observation_key][1]
         account["entities"]["sensor"]["AQMSERIAL0000001"] = {
             "Temperature": MagicMock(enabled=True, alexa_entity_id=entity_id)
         }
@@ -530,6 +532,10 @@ async def test_overlapping_polls_without_timestamps_keep_newest_samples(
             release[1 - first_to_finish].set()
 
         assert coordinator.data[entity_id] == newer[entity_id]
+        assert (
+            coordinator.entity_sample_observations[observation_key][1]
+            == initial_sequence + 2
+        )
 
 
 @pytest.mark.parametrize("first_to_finish", [0, 1])

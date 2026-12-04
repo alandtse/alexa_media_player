@@ -2,11 +2,14 @@
 
 from collections.abc import Callable
 from contextlib import AsyncExitStack
+import logging
 
 from alexapy import AlexaAPI
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import DATA_ALEXAMEDIA
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_control_gql(
@@ -49,16 +52,24 @@ async def async_control_gql(
             "Alexa discovery returned multiple GraphQL endpoints for this device"
         )
 
-    async def refresh():
-        debouncer = account.get("confirm_refresh_debouncer")
-        if debouncer:
-            await debouncer.async_call()
-        else:
-            await entity.coordinator.async_request_refresh()
+    async def refresh(_exc_type, dispatch_error, _traceback):
+        try:
+            debouncer = account.get("confirm_refresh_debouncer")
+            if debouncer:
+                await debouncer.async_call()
+            else:
+                await entity.coordinator.async_request_refresh()
+        except Exception:
+            if dispatch_error is None:
+                raise
+            _LOGGER.warning(
+                "Alexa smart-home confirmation also failed after a command error",
+                exc_info=True,
+            )
 
     async with AsyncExitStack() as local_confirmation:
         stack = confirmation if confirmation is not None else local_confirmation
-        stack.push_async_callback(refresh)
+        stack.push_async_exit(refresh)
         accepted = await setter(
             entity._login,
             entity.alexa_entity_id,
@@ -66,8 +77,8 @@ async def async_control_gql(
             endpoints=endpoints,
             **kwargs,
         )
-        if accepted is True and on_accepted is not None:
+        if accepted is not True:
+            raise HomeAssistantError("Alexa did not confirm every smart-home operation")
+        if on_accepted is not None:
             on_accepted()
-    if accepted is not True:
-        raise HomeAssistantError("Alexa did not confirm every smart-home operation")
     return True

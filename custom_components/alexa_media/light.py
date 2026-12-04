@@ -12,6 +12,7 @@ from contextlib import AsyncExitStack
 import datetime
 import logging
 from math import sqrt
+from time import monotonic
 from typing import Optional
 
 from alexapy import AlexaAPI, hide_serial
@@ -41,8 +42,10 @@ from . import (
     hide_email,
 )
 from .alexa_entity import (
+    capability_sample_key,
     capability_sample_time,
     is_cap_state_still_acceptable,
+    newest_sample,
     parse_brightness_from_coordinator,
     parse_color_from_coordinator,
     parse_color_temp_from_coordinator,
@@ -178,8 +181,9 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         self._observed_kelvin = None
         # Readback used in GraphQL colour payloads has a stricter cutoff than display.
         self._brightness_before_request = (None, None)
+        self._brightness_requested_monotonic = None
         self._color_brightness = None
-        self._color_brightness_at = None
+        self._color_brightness_observation = None
         self._color_before_request = None
         self._confirmed_color_at = None
 
@@ -256,7 +260,9 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         return self._sample("Alexa.ColorController", "color")
 
     def _color_brightness_sample(self):
-        candidates = []
+        winner = None
+        level = None
+        observations = getattr(self.coordinator, "entity_sample_observations", None)
         for nested, sample, before in zip(
             (False, True),
             (self._brightness_sample(), self._hs_sample()),
@@ -264,30 +270,52 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         ):
             if not _sample_after_request(sample, self._requested_brightness_at, before):
                 continue
+            seen = (
+                observations.get((self.alexa_entity_id, capability_sample_key(sample)))
+                if isinstance(observations, dict)
+                else None
+            )
+            if (
+                seen is not None
+                and self._brightness_requested_monotonic is not None
+                and capability_sample_time(sample) is None
+                and seen[0] <= self._brightness_requested_monotonic
+            ):
+                # A slow pre-write poll may finish after the optimistic TTL.
+                continue
             value = sample["value"]
             if nested:
                 value = value.get("brightness") if isinstance(value, dict) else None
             limit = 1 if nested else 100
             if type(value) not in (int, float) or not 0 <= value <= limit:
                 continue
-            sampled_at = capability_sample_time(sample)
-            if (
-                sampled_at is not None
-                and self._color_brightness_at is not None
-                and sampled_at < self._color_brightness_at
-            ):
-                continue
+            observation = seen if seen is not None else (0.0, 0)
+            if winner is not None:
+                previous, previous_seen = winner
+                # Dedicated brightness is visited first and wins ties.
+                if (
+                    newest_sample(sample, observation, previous, previous_seen)
+                    is not sample
+                ):
+                    continue
+            winner = (sample, observation)
             level = value if nested else alexa_brightness_to_ha(value) / 255
-            candidates.append((sampled_at, level))
-        if candidates:
-            # The dedicated property wins ties. Without timestamps neither
-            # property can prove it is fresher than the other.
-            return max(
-                candidates,
-                key=lambda candidate: candidate[0]
-                or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc),
-            )
-        return None, self._color_brightness
+        previous_winner = self._color_brightness_observation
+        if winner is None:
+            return previous_winner, self._color_brightness
+        if previous_winner is not None:
+            sample, observation = winner
+            previous, previous_seen = previous_winner
+            if (
+                sample["namespace"] == "Alexa.ColorController"
+                and previous["namespace"] == "Alexa.BrightnessController"
+            ):
+                freshest = newest_sample(sample, observation, previous, previous_seen)
+            else:
+                freshest = newest_sample(previous, previous_seen, sample, observation)
+            if freshest is not sample:
+                return previous_winner, self._color_brightness
+        return winner, level
 
     def _color_samples(self):
         return (
@@ -345,9 +373,9 @@ class AlexaLight(CoordinatorEntity, LightEntity):
     @callback
     def _handle_coordinator_update(self):
         if ColorMode.HS in self._attr_supported_color_modes:
-            sampled_at, self._color_brightness = self._color_brightness_sample()
-            if sampled_at is not None:
-                self._color_brightness_at = sampled_at
+            self._color_brightness_observation, self._color_brightness = (
+                self._color_brightness_sample()
+            )
         if self._color_before_request is not None:
             hs, kelvin, sampled_at = self._confirmed_colors()
             if hs is not None or kelvin is not None:
@@ -435,6 +463,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             color_name = None
 
         brightness_before = (self._brightness_sample(), self._hs_sample())
+        dispatch_started = monotonic()
 
         def record_accepted_state(
             requested_at: datetime.datetime, color_before=None
@@ -445,8 +474,9 @@ class AlexaLight(CoordinatorEntity, LightEntity):
                 self._requested_ha_brightness = brightness
                 self._requested_brightness_at = requested_at
                 self._brightness_before_request = brightness_before
+                self._brightness_requested_monotonic = dispatch_started
                 self._color_brightness = brightness / 255
-                self._color_brightness_at = requested_at
+                self._color_brightness_observation = None
             elif _sample_after_request(
                 self._brightness_sample(),
                 self._requested_brightness_at,

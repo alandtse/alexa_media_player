@@ -255,3 +255,105 @@ async def test_select_option_failure_raises(select):
 
     assert select.current_option == "Simple Alarm"
     select.async_write_ha_state.assert_not_called()
+
+
+def _sound_patches(sounds):
+    """Patch the sound-list and default-sound reads."""
+    return (
+        patch(
+            "custom_components.alexa_media.select.AlexaAPI.get_notification_sounds",
+            new_callable=AsyncMock,
+            side_effect=sounds,
+        ),
+        patch(
+            "custom_components.alexa_media.select.AlexaAPI.get_default_notification_sound",
+            new_callable=AsyncMock,
+            return_value=SOUNDS[0],
+        ),
+        patch("custom_components.alexa_media.select.async_call_later"),
+    )
+
+
+@pytest.mark.asyncio
+async def test_select_failed_first_sound_read_retries_soon(select):
+    """A failed first sound-list read is retried in a minute, not at the next poll."""
+    from custom_components.alexa_media.select import SOUNDS_RETRY_DELAY
+
+    select.async_schedule_update_ha_state = MagicMock()
+    sounds_patch, default_patch, later_patch = _sound_patches([None, SOUNDS])
+    with sounds_patch as mock_sounds, default_patch, later_patch as mock_later:
+        await select.async_update()
+        assert not select.available
+        mock_later.assert_called_once()
+        hass, delay, retry = mock_later.call_args.args
+        assert hass is select.hass
+        assert delay == SOUNDS_RETRY_DELAY
+
+        # The retry asks Home Assistant for a fresh update
+        retry(None)
+        select.async_schedule_update_ha_state.assert_called_once_with(True)
+
+        await select.async_update()
+
+    assert mock_sounds.await_count == 2
+    assert select.available
+    assert select.options == ["Simple Alarm", "Morning Bird"]
+    assert select.current_option == "Simple Alarm"
+    # A successful read schedules no further retry
+    mock_later.assert_called_once()
+    assert select._sounds_retries == 0
+
+
+@pytest.mark.asyncio
+async def test_select_sound_read_error_still_retries(select):
+    """A sound-list read that raises still schedules the quick retry."""
+    sounds_patch, default_patch, later_patch = _sound_patches(
+        [RuntimeError("network"), SOUNDS]
+    )
+    with sounds_patch, default_patch, later_patch as mock_later:
+        with pytest.raises(RuntimeError):
+            await select.async_update()
+        assert not select.available
+        mock_later.assert_called_once()
+
+        mock_later.call_args.args[2](None)
+        await select.async_update()
+
+    assert select.available
+    assert select.current_option == "Simple Alarm"
+
+
+@pytest.mark.asyncio
+async def test_select_sound_retries_are_bounded(select):
+    """An Echo that keeps returning no sounds falls back to the 30 minute poll."""
+    from custom_components.alexa_media.select import SOUNDS_MAX_RETRIES
+
+    sounds_patch, default_patch, later_patch = _sound_patches(
+        [[]] * (SOUNDS_MAX_RETRIES + 3)
+    )
+    with sounds_patch, default_patch, later_patch as mock_later:
+        # Updates while a retry is pending don't add a second timer
+        await select.async_update()
+        await select.async_update()
+        assert mock_later.call_count == 1
+
+        for _ in range(SOUNDS_MAX_RETRIES + 1):
+            mock_later.call_args.args[2](None)
+            await select.async_update()
+
+    assert mock_later.call_count == SOUNDS_MAX_RETRIES
+    assert not select.available
+
+
+@pytest.mark.asyncio
+async def test_select_removal_cancels_sound_retry(select):
+    """Removing the select cancels a pending sound-list retry."""
+    sounds_patch, default_patch, later_patch = _sound_patches([None])
+    with sounds_patch, default_patch, later_patch as mock_later:
+        await select.async_update()
+
+    unsub = mock_later.return_value
+    await select.async_will_remove_from_hass()
+    unsub.assert_called_once()
+    await select.async_will_remove_from_hass()
+    unsub.assert_called_once()

@@ -15,7 +15,7 @@ from alexapy.errors import (
 )
 from homeassistant.components.todo import DOMAIN as TODO_DOMAIN
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.const import CONF_EMAIL, STATE_UNAVAILABLE
+from homeassistant.const import CONF_EMAIL, CONF_URL, STATE_UNAVAILABLE
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
@@ -130,7 +130,9 @@ async def entry(hass, account):
     async def _unload_entry(hass, config_entry):
         return await hass.config_entries.async_unload_platforms(config_entry, ["todo"])
 
-    config_entry = MockConfigEntry(domain=DOMAIN, data={CONF_EMAIL: EMAIL})
+    config_entry = MockConfigEntry(
+        domain=DOMAIN, data={CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
+    )
     config_entry.add_to_hass(hass)
     with (
         patch.object(alexa_media, "async_setup", AsyncMock(return_value=True)),
@@ -547,6 +549,20 @@ async def test_rejected_retail_endpoints_keep_the_cached_lists(
 
     assert account[ACCOUNT_KEY].unsupported is False
     assert hass.states.get(shop).state == "1"
+
+
+async def test_interval_uses_the_entry_marketplace(hass, api, entry, account):
+    """The polling interval resolves HTTP/2 for this entry's marketplace."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+
+    with patch(
+        "custom_components.alexa_media.todo.is_http2_enabled", return_value=True
+    ) as http2:
+        coordinator._set_interval()
+        http2.assert_called_once_with(hass, EMAIL, "amazon.com")
+
+    assert coordinator.update_interval == LISTS_SCAN_INTERVAL
 
 
 async def test_polling_and_push_refresh(hass, api, entry, account):

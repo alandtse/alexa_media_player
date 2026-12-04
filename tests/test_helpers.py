@@ -417,6 +417,16 @@ def test_is_http2_enabled_http2_object():
     assert is_http2_enabled(hass, "test@example.com") is True
 
 
+def test_is_http2_enabled_uses_the_marketplace_url():
+    """Two entries with the same email keep their own HTTP/2 state."""
+    hass = MagicMock()
+    install_account(hass, "test@example.com", {"http2": MagicMock()}, url="amazon.com")
+    install_account(hass, "test@example.com", {"http2": None}, url="amazon.co.uk")
+
+    assert is_http2_enabled(hass, "test@example.com", "amazon.com") is True
+    assert is_http2_enabled(hass, "test@example.com", "amazon.co.uk") is False
+
+
 # =============================================================================
 # Tests for safe_get function
 # =============================================================================

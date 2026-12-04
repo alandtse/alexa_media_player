@@ -1187,7 +1187,11 @@ class AlexaMediaNotificationSensor(SensorEntity):
     @property
     def should_poll(self):
         """Return the polling state."""
-        return not is_http2_enabled(self.hass, self._account)
+        return not is_http2_enabled(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        )
 
     def _process_state(self, value) -> Optional[datetime.datetime]:
         return dt.as_local(value[self._sensor_property]) if value else None

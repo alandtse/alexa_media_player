@@ -15,6 +15,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media.const import (
+    ATTR_EMAIL,
     CONF_QUEUE_DELAY,
     DATA_ALEXAMEDIA,
     DOMAIN,
@@ -340,6 +341,71 @@ async def test_services_reject_ambiguous_email(hass):
     services = AlexaMediaServices(hass)
     with pytest.raises(ServiceValidationError):
         services._validate_requested_emails([EMAIL], services._get_accounts())
+
+
+async def test_unrelated_duplicate_email_does_not_block_a_service(hass):
+    """Two entries sharing an email must not block a different account."""
+    target = _entry(EMAIL, "amazon.com")
+    target.runtime_data = AlexaRuntimeData(
+        login_obj=MagicMock(email=EMAIL, url="amazon.com"), config_entry=target
+    )
+    target.add_to_hass(hass)
+    target.mock_state(hass, ConfigEntryState.LOADED)
+    for url in ("amazon.co.uk", "amazon.de"):
+        duplicate = _entry(OTHER_EMAIL, url)
+        duplicate.runtime_data = AlexaRuntimeData(
+            login_obj=MagicMock(email=OTHER_EMAIL, url=url), config_entry=duplicate
+        )
+        duplicate.add_to_hass(hass)
+        duplicate.mock_state(hass, ConfigEntryState.LOADED)
+
+    updated = []
+
+    async def update_last_called(login):
+        updated.append(login)
+
+    services = AlexaMediaServices(
+        hass, functions={"update_last_called": update_last_called}
+    )
+    await services.last_call_handler(MagicMock(data={ATTR_EMAIL: [EMAIL]}))
+    await hass.async_block_till_done()
+
+    assert updated == [target.runtime_data["login_obj"]]
+
+
+async def test_entity_target_survives_unrelated_duplicate_emails(hass):
+    """An entity on one account resolves while other entries share an email."""
+    serial = "G090LF1234567890"
+    target = _entry(EMAIL, "amazon.com")
+    target.runtime_data = AlexaRuntimeData(
+        login_obj=MagicMock(email=EMAIL, url="amazon.com"), config_entry=target
+    )
+    target.add_to_hass(hass)
+    target.mock_state(hass, ConfigEntryState.LOADED)
+    for url in ("amazon.co.uk", "amazon.de"):
+        duplicate = _entry(OTHER_EMAIL, url)
+        duplicate.runtime_data = AlexaRuntimeData(
+            login_obj=MagicMock(email=OTHER_EMAIL, url=url), config_entry=duplicate
+        )
+        duplicate.add_to_hass(hass)
+        duplicate.mock_state(hass, ConfigEntryState.LOADED)
+
+    services = AlexaMediaServices(hass)
+    registry = MagicMock()
+    registry.async_get.return_value = MagicMock(platform=DOMAIN, unique_id=serial)
+    with (
+        patch(
+            "custom_components.alexa_media.services.er.async_get",
+            return_value=registry,
+        ),
+        patch("custom_components.alexa_media.services.AlexaAPI") as api,
+    ):
+        api.devices = {EMAIL: [{"serialNumber": serial, "deviceType": "ECHO"}]}
+        login, resolved, device_type = services._resolve_device("media_player.kitchen")
+
+    assert login is target.runtime_data["login_obj"]
+    assert resolved == serial
+    assert device_type == "ECHO"
 
 
 async def test_services_only_expose_loaded_runtime_data(hass, fake_login):

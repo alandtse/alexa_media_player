@@ -29,7 +29,7 @@ from homeassistant.components.todo import (
     TodoListEntity,
     TodoListEntityFeature,
 )
-from homeassistant.const import CONF_EMAIL
+from homeassistant.const import CONF_EMAIL, CONF_URL
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -313,7 +313,9 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         """Poll less often while the HTTP2 push connection is up."""
         self.update_interval = (
             LISTS_SCAN_INTERVAL
-            if is_http2_enabled(self.hass, self.email)
+            if is_http2_enabled(
+                self.hass, self.email, self.config_entry.data.get(CONF_URL)
+            )
             else LISTS_SCAN_INTERVAL_WITHOUT_PUSH
         )
 

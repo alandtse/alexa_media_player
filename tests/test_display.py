@@ -2434,6 +2434,30 @@ async def test_initial_probe_reports_relogin_once_and_resets_after_recovery():
         assert report.call_count == 2
 
 
+def test_relogin_marker_survives_runtime_recreation():
+    """A reload must not report the same unresolved login error again."""
+    from custom_components.alexa_media.display import (
+        _DISPLAY_RELOGIN_REPORTED,
+        _report_display_relogin,
+    )
+
+    hass = MagicMock()
+    account = install_account(hass, EMAIL)
+    entry_id = account.get("config_entry").entry_id
+    account["display_relogin_reported"] = True
+    _DISPLAY_RELOGIN_REPORTED[entry_id] = True
+
+    # A reload builds a fresh runtime record for the same entry.
+    install_account(hass, EMAIL, {})
+    login = MagicMock(email=EMAIL, url="amazon.com")
+    with patch(
+        "custom_components.alexa_media.display.report_relogin_required"
+    ) as report:
+        _report_display_relogin(hass, login)
+
+    report.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_probe_skips_relogin_if_auth_recovered():
     """A probe batch does not report a stale 401 after auth recovered."""

@@ -1398,7 +1398,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             pass
         email = self._login.email
 
-        account_data = get_account_or_none(self.hass, email)
+        account_data = get_account_or_none(
+            self.hass, email, getattr(self._login, "url", None)
+        )
         if (
             self.entity_id is None  # Device has not initialized yet
             or account_data is None
@@ -1991,7 +1993,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             raise ServiceValidationError(
                 f"Can't repeat the last message, {self.entity_id} is unavailable"
             )
-        account = get_account_or_none(self.hass, self.email)
+        account = get_account_or_none(
+            self.hass, self.email, getattr(self._login, "url", None)
+        )
         if account is None:
             raise ServiceValidationError(f"No account found for {self.entity_id}")
         queue_delay = account["options"].get(CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY)

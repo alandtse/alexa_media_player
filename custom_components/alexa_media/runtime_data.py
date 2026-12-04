@@ -261,10 +261,12 @@ class AlexaRuntimeData:
             self[key] = value
 
     def keys(self):
-        """Return the legacy keys, so ``dict(account)`` and ``**account`` work."""
-        return [key for key in self.__dataclass_fields__ if key != "extra"] + list(
-            self.extra
-        )
+        """Return the legacy keys once each, so ``dict(account)`` works."""
+        keys = [key for key in self.__dataclass_fields__ if key != "extra"]
+        for key in self.extra:
+            if key not in keys:
+                keys.append(key)
+        return keys
 
     def items(self):
         """Return legacy key/value pairs."""

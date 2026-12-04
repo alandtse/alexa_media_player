@@ -441,3 +441,17 @@ def test_runtime_mapping_rejects_unknown_keys():
     assert runtime.setdefault("platform_value", 1) == 1
     assert runtime.pop("platform_value") == 1
     assert "platform_value" not in runtime
+
+
+def test_runtime_mapping_keys_are_unique():
+    """A field mirrored into ``extra`` must not be yielded twice."""
+    runtime = AlexaRuntimeData()
+    runtime["login_obj"] = MagicMock()
+    runtime["platform_value"] = 1
+
+    keys = list(runtime.keys())
+    assert len(keys) == len(set(keys))
+    assert keys.count("login_obj") == 1
+    assert dict(runtime)["login_obj"] is runtime.login_obj
+    assert runtime.items()
+    assert len(list(runtime)) == len(keys)

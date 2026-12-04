@@ -1238,6 +1238,112 @@ async def test_reauth_rejects_a_runtime_account_owned_by_another_entry():
 
 
 @pytest.mark.asyncio
+async def test_drop_changed_login_closes_only_a_flow_owned_login():
+    """A borrowed login stays open when the submitted email changes."""
+    flow = _flow()
+    owned = _login()
+    flow.login = owned
+    flow._loaded_login = None
+    flow.config = {CONF_EMAIL: "new@example.com"}
+
+    await flow._drop_changed_login()
+
+    owned.close.assert_awaited_once()
+    assert flow.login is None
+
+    flow = _flow()
+    shared = _login()
+    flow.login = shared
+    flow._loaded_login = shared
+    flow.config = {CONF_EMAIL: "new@example.com"}
+
+    await flow._drop_changed_login()
+
+    shared.close.assert_not_awaited()
+    assert flow.login is None
+
+
+def test_reuse_login_for_requires_a_complete_match():
+    """Reuse only returns a login owned by this email, entry and marketplace."""
+    flow = _flow()
+    flow.config = {CONF_EMAIL: EMAIL, CONF_URL: URL}
+    assert flow._reuse_login_for(None) is None
+    assert flow._reuse_login_for(EMAIL) is None
+
+    runtime = install_account(flow.hass, EMAIL, {})
+    assert flow._reuse_login_for(EMAIL) is None
+
+    runtime["login_obj"] = MagicMock(email="other@example.com", url=URL)
+    assert flow._reuse_login_for(EMAIL) is None
+
+    login = MagicMock(email=EMAIL, url=URL)
+    runtime["login_obj"] = login
+    flow.reauth_entry = MagicMock(entry_id="different", data={CONF_URL: URL})
+    assert flow._reuse_login_for(EMAIL) is None
+
+    flow.reauth_entry = runtime.config_entry
+    assert flow._reuse_login_for(EMAIL) is login
+
+
+@pytest.mark.asyncio
+async def test_user_step_clears_totp_for_a_flow_owned_login():
+    """A flow-owned login loses its generator when the OTP is removed."""
+    flow = _flow()
+    login = _login()
+    flow.login = login
+    flow._loaded_login = None
+    flow.config = {
+        CONF_EMAIL: EMAIL,
+        CONF_URL: URL,
+        CONF_PASSWORD: PASSWORD,
+        CONF_DEBUG: False,
+    }
+    flow.explicitly_removed.add(CONF_OTPSECRET)
+    flow.async_step_start_proxy = AsyncMock(return_value={"type": "external"})
+
+    with (
+        patch(
+            "custom_components.alexa_media.config_flow.get_url",
+            return_value="http://ha",
+        ),
+        patch(
+            "custom_components.alexa_media.config_flow.ClientSession",
+            return_value=_SessionContext(200),
+        ),
+    ):
+        result = await flow.async_step_user(_user_input())
+
+    assert result == {"type": "external"}
+    login.set_totp.assert_called_once_with("")
+
+
+@pytest.mark.asyncio
+async def test_reauth_rejects_a_runtime_account_owned_by_another_entry():
+    """A runtime record owned by another entry cannot be reauthorized."""
+    flow = _flow()
+    flow.login = _login(status={"login_successful": True})
+    flow.config = {CONF_EMAIL: EMAIL, CONF_URL: URL, "reauth": True}
+    install_account(
+        flow.hass,
+        EMAIL,
+        {"login_obj": MagicMock(email=EMAIL, url=URL)},
+    )
+    flow.reauth_entry = MagicMock(
+        entry_id="different",
+        data={CONF_URL: URL},
+        options={},
+        unique_id=f"{EMAIL} - {URL}",
+    )
+    flow.hass.config_entries.async_update_entry = MagicMock()
+    flow.hass.config_entries.async_reload = AsyncMock()
+
+    await flow._test_login()
+
+    flow.async_abort.assert_called_once_with(reason="already_configured")
+    flow.hass.config_entries.async_update_entry.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_reauth_submitted_email_replaces_selected_login():
     """Submitting a new email must not reuse the previously selected login."""
     flow = _flow()
@@ -1399,7 +1505,7 @@ async def test_options_flow_normalizes_public_url_and_device_lists():
     entry = MagicMock()
     entry.entry_id = "entry"
     entry.options = {}
-    entry.data = {CONF_EMAIL: EMAIL}
+    entry.data = {CONF_EMAIL: EMAIL, CONF_QUEUE_DELAY: 4.0}
     flow = OptionsFlowHandler(entry)
     flow.hass = MagicMock()
     flow.handler = entry.entry_id
@@ -1418,5 +1524,6 @@ async def test_options_flow_normalizes_public_url_and_device_lists():
     assert result == {"type": "create_entry"}
     data = flow.async_create_entry.call_args.kwargs["data"]
     assert data[CONF_PUBLIC_URL] == "http://ha/"
+    assert data[CONF_QUEUE_DELAY] == 4.0
     assert data[CONF_INCLUDE_DEVICES] == "kitchen"
     assert data[CONF_EXCLUDE_DEVICES] == "garage"

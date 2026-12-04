@@ -273,6 +273,7 @@ SampleKey = tuple[str | None, str | None, str | None]
 # When a sample was last observed: monotonic seconds, then the poll that saw it.
 SampleObservation = tuple[float, int]
 ObservedSample = tuple["AlexaCapabilityState", SampleObservation]
+LightBrightnessObservations = dict[tuple[bool, bool], ObservedSample]
 
 
 class AlexaEntity(TypedDict):
@@ -766,7 +767,7 @@ def retain_entity_samples(
     now: float,
     ttl: timedelta | None,
     graphql_light_ids: Collection[str] = (),
-    nested_light_brightness: dict[str, ObservedSample] | None = None,
+    light_brightness_observations: dict[str, LightBrightnessObservations] | None = None,
 ) -> tuple[AlexaEntityData, dict[tuple[str, SampleKey], SampleObservation]]:
     """Merge retained and current samples, expiring stale retention when asked.
 
@@ -783,7 +784,7 @@ def retain_entity_samples(
     previous_seen = seen_now = (now, poll_sequence)
     merged = {}
     observed: dict[tuple[str, SampleKey], SampleObservation] = {}
-    nested_observations = {}
+    brightness_observations = {}
     for entity_id in entity_ids:
         retained = {}
         for state in previous.get(entity_id, []):
@@ -815,29 +816,36 @@ def retain_entity_samples(
             observed[(entity_id, key)] = seen_now
 
         if entity_id in graphql_light_ids:
-            if nested_light_brightness is not None:
-                # Track brightness from the original color property independently
-                # of whether that property survives color-mode selection.
-                nested = nested_light_brightness.get(entity_id)
-                if (
-                    nested is not None
-                    and ttl is not None
-                    and now - nested[1][0] > ttl.total_seconds()
-                ):
-                    nested = None
+            if light_brightness_observations is not None:
+                brightness = {
+                    key: observation
+                    for key, observation in light_brightness_observations.get(
+                        entity_id, {}
+                    ).items()
+                    if ttl is None or now - observation[1][0] <= ttl.total_seconds()
+                }
                 for state in current.get(entity_id, []):
-                    if (
+                    nested = (
                         state.get("namespace") == "Alexa.ColorController"
                         and state.get("name") == "color"
-                        and nested_color_brightness(state) is not None
-                        and (
-                            nested is None
-                            or newest_sample(*nested, state, seen_now) is state
-                        )
+                    )
+                    dedicated = (
+                        state.get("namespace") == "Alexa.BrightnessController"
+                        and state.get("name") == "brightness"
+                    )
+                    if not (
+                        (nested and nested_color_brightness(state) is not None)
+                        or (dedicated and valid_alexa_brightness(state.get("value")))
                     ):
-                        nested = (state, seen_now)
-                if nested is not None:
-                    nested_observations[entity_id] = nested
+                        continue
+                    # Within each source, timestamped and untimestamped samples
+                    # are ordered separately so a late poll cannot erase either.
+                    key = (nested, capability_sample_time(state) is not None)
+                    prior = brightness.get(key)
+                    if prior is None or newest_sample(*prior, state, seen_now) is state:
+                        brightness[key] = (state, seen_now)
+                if brightness:
+                    brightness_observations[entity_id] = brightness
             # A retained sample from the previous mode must not win mode selection.
             color = ("Alexa.ColorController", "color", None)
             temperature = (
@@ -868,10 +876,15 @@ def retain_entity_samples(
                     del observed[(entity_id, stale)]
         if retained:
             merged[entity_id] = list(retained.values())
-    if nested_light_brightness is not None:
-        nested_light_brightness.clear()
-        nested_light_brightness.update(nested_observations)
+    if light_brightness_observations is not None:
+        light_brightness_observations.clear()
+        light_brightness_observations.update(brightness_observations)
     return merged, observed
+
+
+def valid_alexa_brightness(value: Any) -> bool:
+    """Validate a dedicated device brightness in the 0–100 range."""
+    return type(value) in (int, float) and 0 <= value <= 100
 
 
 def nested_color_brightness(state: AlexaCapabilityState) -> float | None:

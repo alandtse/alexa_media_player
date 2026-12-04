@@ -1366,11 +1366,31 @@ def _publish_graphql_discovery(
     endpoints = sensor_polling_endpoints(
         endpoint_rows, entities, include_controls=include_controls
     )
-    light_ids = {row["legacyAppliance"]["entityId"] for row in endpoints}.intersection(
-        light["id"] for light in entities["light"]
-    )
+    light_ids = {light["id"] for light in entities["light"]}
+    control_ids = light_ids | {
+        switch["id"] for switch in entities.get("smart_switch", ())
+    }
+    control_mappings = {}
+    for row in endpoints:
+        entity_id = row["legacyAppliance"]["entityId"]
+        if entity_id in control_ids:
+            control_mappings.setdefault(entity_id, set()).add(row["id"])
+    ambiguous = {
+        entity_id for entity_id, ids in control_mappings.items() if len(ids) > 1
+    }
+    polling_endpoints = []
+    seen_controls = set()
+    for row in endpoints:
+        entity_id = row["legacyAppliance"]["entityId"]
+        if entity_id in ambiguous or entity_id in seen_controls:
+            continue
+        polling_endpoints.append(row)
+        if entity_id in control_ids:
+            seen_controls.add(entity_id)
     account["control_endpoint_snapshot"] = (login, endpoints)
-    return endpoints, light_ids
+    return polling_endpoints, light_ids.intersection(
+        row["legacyAppliance"]["entityId"] for row in polling_endpoints
+    )
 
 
 async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
@@ -2099,7 +2119,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             now=entity_poll_started,
             ttl=_RETAINED_SAMPLE_TTL,
             graphql_light_ids=graphql_light_ids,
-            nested_light_brightness=coordinator.nested_light_brightness,
+            light_brightness_observations=coordinator.light_brightness_observations,
         )
         coordinator.entity_sample_observations = last_entity_state_seen
         return last_good_entity_state

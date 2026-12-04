@@ -47,11 +47,11 @@ from .alexa_entity import (
     capability_sample_time,
     is_cap_state_still_acceptable,
     nested_color_brightness,
-    newest_sample,
     parse_brightness_from_coordinator,
     parse_color_from_coordinator,
     parse_color_temp_from_coordinator,
     parse_power_from_coordinator,
+    valid_alexa_brightness,
 )
 from .const import CONF_EXTENDED_ENTITY_DISCOVERY
 from .helpers import add_devices, config_entry_config, safe_get
@@ -80,7 +80,7 @@ def _sample_after_request(sample, since, before, *, seen=None, dispatched=None):
     return is_cap_state_still_acceptable(sample, since)
 
 
-def _nested_observation_expired(seen):
+def _brightness_observation_expired(seen):
     return (
         seen is not None
         and seen[1] > 0
@@ -195,11 +195,10 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         self._observed_hs = None
         self._observed_kelvin = None
         # Readback used in GraphQL colour payloads has a stricter cutoff than display.
-        self._brightness_before_request = (None, None)
+        self._brightness_before_request = ()
         self._brightness_requested_monotonic = None
         self._color_brightness = None
         self._color_brightness_observation = None
-        self._confirmed_brightness_at = None
         self._color_before_request = None
         self._color_requested_monotonic = None
         self._confirmed_color_at = None
@@ -249,14 +248,16 @@ class AlexaLight(CoordinatorEntity, LightEntity):
     @property
     def brightness(self):
         """Return brightness."""
-        bright = parse_brightness_from_coordinator(
-            self.coordinator, self.alexa_entity_id, self._requested_brightness_at
+        bright = alexa_brightness_to_ha(
+            parse_brightness_from_coordinator(
+                self.coordinator, self.alexa_entity_id, self._requested_brightness_at
+            )
         )
         if bright is None:
             if self._observed_brightness is not None:
                 return self._observed_brightness
             return self._requested_ha_brightness
-        return alexa_brightness_to_ha(bright)
+        return bright
 
     def _sample(self, namespace, name):
         return next(
@@ -284,84 +285,69 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             )
         return None
 
-    def _nested_brightness_observation(self):
-        observations = getattr(self.coordinator, "nested_light_brightness", None)
+    def _brightness_observations(self):
+        observations = getattr(self.coordinator, "light_brightness_observations", None)
         if isinstance(observations, dict) and self.alexa_entity_id in observations:
-            return observations[self.alexa_entity_id]
-        sample = self._hs_sample()
-        return sample, self._observation(sample)
+            return observations[self.alexa_entity_id].values()
+        return tuple(
+            (sample, self._observation(sample) or (0.0, 0))
+            for sample in (self._brightness_sample(), self._hs_sample())
+            if sample is not None
+        )
 
     def _color_brightness_sample(self):
-        dedicated = self._brightness_sample()
-        nested, nested_seen = self._nested_brightness_observation()
-        cached = self._color_brightness_observation
-        cached_level = self._color_brightness
-        if (
-            cached is not None
-            and cached[0]["namespace"] == "Alexa.ColorController"
-            and _nested_observation_expired(cached[1])
-        ):
-            cached = None
-            cached_level = None
-
-        winner = None
-        level = None
-        # The mixed timestamp/sequence comparison is non-transitive. First
-        # reject each candidate that loses to the cache on its own merits.
-        # Then compare the remaining dedicated and nested readings once.
-        for is_nested, sample, seen, before in zip(
-            (False, True),
-            (dedicated, nested),
-            (self._observation(dedicated), nested_seen),
-            self._brightness_before_request,
-        ):
-            if is_nested and _nested_observation_expired(seen):
-                continue
-            if not _sample_after_request(
+        candidates = list(self._brightness_observations())
+        if self._color_brightness_observation is not None:
+            candidates.append(self._color_brightness_observation)
+        dated = []
+        undated = []
+        for sample, seen in candidates:
+            if _brightness_observation_expired(seen) or not _sample_after_request(
                 sample,
                 self._requested_brightness_at,
-                before,
-                seen=seen,
+                next(
+                    (
+                        prior
+                        for prior in self._brightness_before_request
+                        if prior is sample
+                    ),
+                    None,
+                ),
+                seen=seen if seen[1] else None,
                 dispatched=self._brightness_requested_monotonic,
             ):
                 continue
-            sampled_at = capability_sample_time(sample)
-            if (
-                sampled_at is not None
-                and self._confirmed_brightness_at is not None
-                and sampled_at < self._confirmed_brightness_at
-            ):
-                continue
-            if is_nested:
-                value = nested_color_brightness(sample)
+            dedicated = sample["namespace"] == "Alexa.BrightnessController"
+            if dedicated:
+                brightness = alexa_brightness_to_ha(sample["value"])
+                level = brightness / 255 if brightness is not None else None
             else:
-                percent = sample["value"]
-                value = (
-                    alexa_brightness_to_ha(percent) / 255
-                    if type(percent) in (int, float) and 0 <= percent <= 100
-                    else None
-                )
-            if value is None:
+                level = nested_color_brightness(sample)
+            if level is None:
                 continue
-            observation = seen if seen is not None else (0.0, 0)
-            if cached is not None:
-                old_sample, old_seen = cached
-                if (
-                    is_nested
-                    and old_sample["namespace"] == "Alexa.BrightnessController"
-                ):
-                    freshest = newest_sample(sample, observation, old_sample, old_seen)
-                else:
-                    freshest = newest_sample(old_sample, old_seen, sample, observation)
-                if freshest is not sample:
-                    continue
-            if (
-                winner is not None
-                and newest_sample(sample, observation, *winner) is not sample
-            ):
-                continue
-            winner, level = (sample, observation), value
-        return (winner, level) if winner is not None else (cached, cached_level)
+            sampled_at = capability_sample_time(sample)
+            candidate = ((sample, seen), level)
+            if sampled_at is not None:
+                dated.append(((sampled_at, seen[1], dedicated), candidate))
+            else:
+                undated.append(((seen[1], dedicated), candidate))
+
+        # Pick the newest device timestamp independently of delivery order.
+        # Then compare that reading with the best untimestamped poll by sequence.
+        newest_dated = max(dated, key=lambda item: item[0], default=None)
+        newest_undated = max(undated, key=lambda item: item[0], default=None)
+        if newest_dated is not None and (
+            newest_undated is None or newest_dated[0][1:] >= newest_undated[0]
+        ):
+            return newest_dated[1]
+        if newest_undated is not None:
+            return newest_undated[1]
+        level = (
+            self._color_brightness
+            if self._color_brightness_observation is None
+            else None
+        )
+        return None, level
 
     def _color_samples(self):
         return (
@@ -428,12 +414,6 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             self._color_brightness_observation, self._color_brightness = (
                 self._color_brightness_sample()
             )
-            if self._color_brightness_observation is not None:
-                sampled_at = capability_sample_time(
-                    self._color_brightness_observation[0]
-                )
-                if sampled_at is not None:
-                    self._confirmed_brightness_at = sampled_at
         if self._color_before_request is not None:
             hs, kelvin, sampled_at = self._confirmed_colors()
             if hs is not None or kelvin is not None:
@@ -442,7 +422,32 @@ class AlexaLight(CoordinatorEntity, LightEntity):
                 self._requested_kelvin = kelvin
                 if sampled_at is not None:
                     self._confirmed_color_at = sampled_at
+        elif self._observed_hs is not None or self._observed_kelvin is not None:
+            hs, kelvin = self._observed_color_readback()
+            if hs is not None or kelvin is not None:
+                self._observed_hs = hs
+                self._observed_kelvin = kelvin
         super()._handle_coordinator_update()
+
+    def _observed_color_readback(self):
+        hsb = (
+            parse_color_from_coordinator(
+                self.coordinator, self.alexa_entity_id, self._requested_color_at
+            )
+            if ColorMode.HS in self._attr_supported_color_modes
+            else None
+        )
+        kelvin = (
+            parse_color_temp_from_coordinator(
+                self.coordinator, self.alexa_entity_id, self._requested_color_at
+            )
+            if ColorMode.COLOR_TEMP in self._attr_supported_color_modes
+            else None
+        )
+        hs = hsb_to_alexa_color(hsb)[0] if hsb is not None else None
+        if hs == (0, 0) and kelvin is None:
+            kelvin = self._observed_kelvin or self._requested_kelvin
+        return hs, kelvin_to_alexa(kelvin)[0]
 
     @property
     def color_temp_kelvin(self):
@@ -452,16 +457,14 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             if hs is not None or kelvin is not None:
                 return kelvin
             return self._requested_kelvin
-        kelvin = parse_color_temp_from_coordinator(
-            self.coordinator, self.alexa_entity_id, self._requested_color_at
+        hs, kelvin = self._observed_color_readback()
+        if hs is not None or kelvin is not None:
+            return kelvin
+        return (
+            self._observed_kelvin
+            if self._observed_kelvin is not None
+            else self._requested_kelvin
         )
-        if kelvin is None:
-            return (
-                self._observed_kelvin
-                if self._observed_kelvin is not None
-                else self._requested_kelvin
-            )
-        return kelvin_to_alexa(kelvin)[0]
 
     @property
     def hs_color(self):
@@ -471,20 +474,12 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             if hs is not None or kelvin is not None:
                 return hs
             return self._requested_hs
-        hsb = parse_color_from_coordinator(
-            self.coordinator, self.alexa_entity_id, self._requested_color_at
+        hs, kelvin = self._observed_color_readback()
+        if hs is not None or kelvin is not None:
+            return hs
+        return (
+            self._observed_hs if self._observed_hs is not None else self._requested_hs
         )
-        if hsb is None:
-            return (
-                self._observed_hs
-                if self._observed_hs is not None
-                else self._requested_hs
-            )
-        (
-            adjusted_hs,
-            color_name,  # pylint:disable=unused-variable
-        ) = hsb_to_alexa_color(hsb)
-        return adjusted_hs
 
     @property
     def assumed_state(self) -> bool:
@@ -520,9 +515,8 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             adjusted_hs = None
             color_name = None
 
-        brightness_before = (
-            self._brightness_sample(),
-            self._nested_brightness_observation()[0],
+        brightness_before = tuple(
+            sample for sample, _ in self._brightness_observations()
         )
         dispatch_started = monotonic()
 
@@ -538,11 +532,17 @@ class AlexaLight(CoordinatorEntity, LightEntity):
                 self._brightness_requested_monotonic = dispatch_started
                 self._color_brightness = brightness / 255
                 self._color_brightness_observation = None
-                self._confirmed_brightness_at = None
             elif _sample_after_request(
-                self._brightness_sample(),
+                dedicated := self._brightness_sample(),
                 self._requested_brightness_at,
-                self._brightness_before_request[0],
+                next(
+                    (
+                        prior
+                        for prior in self._brightness_before_request
+                        if prior is dedicated
+                    ),
+                    None,
+                ),
             ):
                 self._observed_brightness = self.brightness
             if adjusted_kelvin is not None:
@@ -674,7 +674,7 @@ def ha_brightness_to_alexa(ha_brightness: Optional[float]) -> Optional[float]:
 
 def alexa_brightness_to_ha(alexa: Optional[float]) -> Optional[int]:
     """Convert Alexa brightness to HA brightness."""
-    return round(alexa / 100 * 255) if alexa is not None else None
+    return round(alexa / 100 * 255) if valid_alexa_brightness(alexa) else None
 
 
 # This is a fairly complete list of all the colors that Alexa will respond to and their associated RGB value.

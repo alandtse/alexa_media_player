@@ -87,12 +87,14 @@ snapshot. The display TTL does not establish freshness. Nested brightness
 keeps the original colour property's observation and retention lifetime even
 when temperature wins colour-mode selection.
 
-For outgoing brightness, compare each current reading against the confirmed
-cache before comparing current readings with each other. Use device
-timestamps when both are usable and poll sequence otherwise. Prefer dedicated
-brightness on ties and preserve the last confirmed timestamp across
-untimestamped readings so a known older timestamp cannot regain priority.
-Explicit brightness always takes precedence.
+For outgoing brightness, keep at most one timestamped and one untimestamped
+reading per brightness source, with each reading's own retention lifetime.
+Among timestamped readings, the newest device timestamp wins. Compare that
+winner with the latest untimestamped poll by poll sequence. Dedicated
+brightness wins ties. For example, nested 50% at device time 20 from poll 1,
+untimestamped nested 60% from poll 2, and dedicated 20% at device time 10
+from poll 3 always produce 60%, regardless of delivery order. Explicit
+brightness always takes precedence.
 
 ## Abbotsford HAOS smoke test
 

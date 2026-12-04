@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timedelta, timezone
+from itertools import permutations
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,7 +21,7 @@ from custom_components.alexa_media.alexa_entity import (
     retain_entity_samples,
     sensor_polling_endpoints,
 )
-from custom_components.alexa_media.light import AlexaLight
+from custom_components.alexa_media.light import AlexaLight, alexa_brightness_to_ha
 from custom_components.alexa_media.smart_home_control import (
     DATA_ALEXAMEDIA,
     AlexaAPI,
@@ -553,7 +554,6 @@ async def test_light_requested_state_after_write(
             "_brightness_before_request",
             "_color_brightness",
             "_color_brightness_observation",
-            "_confirmed_brightness_at",
             "_brightness_requested_monotonic",
             "_observed_brightness",
             "_observed_hs",
@@ -625,7 +625,7 @@ def graph_ql_light(monkeypatch):
         data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
     )
     coordinator.entity_sample_observations = {}
-    coordinator.nested_light_brightness = {}
+    coordinator.light_brightness_observations = {}
     setter = AsyncMock(return_value=True)
     monkeypatch.setattr(AlexaAPI, "set_light_state_gql", setter)
     monkeypatch.setattr(light, "schedule_update_ha_state", MagicMock())
@@ -652,7 +652,7 @@ def _publish_brightness_poll(light, samples, sequence, started):
         now=started,
         ttl=_RETAINED_SAMPLE_TTL,
         graphql_light_ids={"bulb"},
-        nested_light_brightness=coordinator.nested_light_brightness,
+        light_brightness_observations=coordinator.light_brightness_observations,
     )
     light._handle_coordinator_update()
 
@@ -676,8 +676,177 @@ def test_discovery_publishes_one_account_snapshot(include_controls):
     assert endpoints == (rows[:2] if include_controls else [rows[1]])
     assert light_ids == ({"bulb"} if include_controls else set())
     assert account["control_endpoint_snapshot"][0] is login
-    assert account["control_endpoint_snapshot"][1] is endpoints
+    assert account["control_endpoint_snapshot"][1] == endpoints
     assert other["control_endpoint_snapshot"] == (other_login, [])
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_controls_use_phoenix_readback_but_reject_writes(monkeypatch):
+    login = SimpleNamespace(email="test")
+    account = {"login_obj": login}
+    entities = {
+        "light": [{"id": "bulb"}, {"id": "unique"}, {"id": "unmapped"}],
+        "smart_switch": [{"id": "plug"}],
+        "temperature": [{"id": "sensor"}],
+    }
+    rows = [
+        {"id": endpoint, "legacyAppliance": {"entityId": entity_id}}
+        for entity_id, endpoint in (
+            ("bulb", "bulb-on"),
+            ("bulb", "bulb-off"),
+            ("plug", "plug-on"),
+            ("plug", "plug-off"),
+            ("unique", "single"),
+            ("unique", "single"),
+            ("sensor", "sensor-endpoint"),
+        )
+    ]
+    endpoints, light_ids = _publish_graphql_discovery(
+        account,
+        login,
+        rows,
+        entities,
+        include_controls=True,
+    )
+    assert light_ids == {"unique"}
+    assert endpoints == [rows[4], rows[6]]
+    assert account["control_endpoint_snapshot"] == (login, rows)
+    off = {"namespace": "Alexa.PowerController", "name": "powerState", "value": "OFF"}
+    on = {**off, "value": "ON"}
+    phoenix_reads = {entity_id: [off] for entity_id in ("bulb", "plug", "unmapped")}
+
+    async def gql_read(login_obj, entity_ids, *, endpoints):
+        return {
+            entity_id: [
+                off if row["id"].endswith("-off") else on
+                for row in endpoints
+                if row["legacyAppliance"]["entityId"] == entity_id
+            ]
+            for entity_id in entity_ids
+        }
+
+    with (
+        patch.object(AlexaAPI, "get_entity_state_gql", side_effect=gql_read) as gql,
+        patch(
+            "custom_components.alexa_media.alexa_entity._get_legacy_entity_data",
+            AsyncMock(return_value=phoenix_reads),
+        ) as phoenix,
+    ):
+        polled = await get_entity_data(
+            login,
+            ["bulb", "plug", "unmapped", "unique", "sensor"],
+            endpoints=endpoints,
+        )
+    gql.assert_awaited_once_with(login, ["unique", "sensor"], endpoints=endpoints)
+    phoenix.assert_awaited_once_with(login, ["bulb", "plug", "unmapped"])
+    assert polled == {**phoenix_reads, "unique": [on], "sensor": [on]}
+
+    coordinator = MagicMock(data=polled, async_request_refresh=AsyncMock())
+    hass = SimpleNamespace(data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}})
+    setter = AsyncMock(return_value=True)
+    phoenix_write = AsyncMock(return_value={"controlResponses": [{"code": "SUCCESS"}]})
+    monkeypatch.setattr(AlexaAPI, "set_light_state_gql", setter)
+    monkeypatch.setattr(AlexaAPI, "set_light_state", phoenix_write)
+    for entity_id, cls in (
+        ("bulb", AlexaLight),
+        ("plug", SmartSwitch),
+        ("unique", AlexaLight),
+        ("unmapped", AlexaLight),
+    ):
+        entity = cls(
+            coordinator,
+            login,
+            {
+                "id": entity_id,
+                "name": entity_id,
+                "brightness": True,
+                "color": True,
+                "color_temperature": True,
+            },
+        )
+        entity.hass = hass
+        monkeypatch.setattr(entity, "schedule_update_ha_state", MagicMock())
+        if entity_id in {"bulb", "plug"}:
+            with pytest.raises(HomeAssistantError, match="multiple GraphQL endpoints"):
+                await entity.async_turn_on()
+            setter.assert_not_awaited()
+            phoenix_write.assert_not_awaited()
+        else:
+            await entity.async_turn_on()
+    setter.assert_awaited_once()
+    assert setter.await_args.args[1] == "unique"
+    phoenix_write.assert_awaited_once()
+    assert phoenix_write.await_args.args[1] == "unmapped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_hs", [False, True])
+async def test_power_only_observed_color_yields_to_external_mode(
+    graph_ql_light, first_hs
+):
+    light, _ = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        color = _light_sample("Color", "color", {"hue": 120, "saturation": 1})
+        temperature = _light_sample(
+            "ColorTemperature", "colorTemperatureInKelvin", 4000
+        )
+        first, second = (color, temperature) if first_hs else (temperature, color)
+        _publish_brightness_poll(light, [first], 1, light_module.monotonic())
+        await light.async_turn_on()
+        light.coordinator.data = {}
+        initial_mode = ColorMode.HS if first_hs else ColorMode.COLOR_TEMP
+        assert light.color_mode == initial_mode
+        clock.tick(timedelta(seconds=1))
+        _publish_brightness_poll(light, [second], 2, light_module.monotonic())
+        expected = (None, 4000) if first_hs else ((120, 100), None)
+        assert (light.hs_color, light.color_temp_kelvin) == expected
+        light.coordinator.data = {}
+        assert (light.hs_color, light.color_temp_kelvin) == expected
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (0, 0),
+        (50, 128),
+        (100, 255),
+        (-1, None),
+        (120, None),
+        ("50", None),
+        (True, None),
+        (None, None),
+        (float("nan"), None),
+        (float("inf"), None),
+        ({}, None),
+    ],
+)
+def test_alexa_brightness_conversion_validates_readback(value, expected):
+    assert alexa_brightness_to_ha(value) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fallback", [None, "observed", "requested"])
+@pytest.mark.parametrize("invalid", [120, True, "40", float("nan"), -1, float("inf")])
+async def test_invalid_device_brightness_uses_display_fallback(
+    graph_ql_light, fallback, invalid
+):
+    light, _ = graph_ql_light
+    expected = None
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        if fallback == "observed":
+            light.coordinator.data = {
+                "bulb": [_light_sample("Brightness", "brightness", 40)]
+            }
+            await light.async_turn_on()
+            expected = 102
+        elif fallback == "requested":
+            await light.async_turn_on(brightness=204)
+            expected = 204
+        clock.tick(timedelta(seconds=1))
+        light.coordinator.data = {
+            "bulb": [_light_sample("Brightness", "brightness", invalid)]
+        }
+        assert light.brightness == expected
 
 
 @pytest.mark.asyncio
@@ -695,7 +864,9 @@ async def test_nested_brightness_survives_mode_pruning(graph_ql_light, level):
         start = light_module.monotonic()
         _publish_brightness_poll(light, [color, temperature], 1, start)
         assert light.coordinator.data == {"bulb": [temperature]}
-        nested, seen = light.coordinator.nested_light_brightness["bulb"]
+        nested, seen = light.coordinator.light_brightness_observations["bulb"][
+            (True, True)
+        ]
         assert nested is color
         assert seen == (start, 1)
         assert light.hs_color is None
@@ -715,13 +886,13 @@ async def test_nested_brightness_survives_mode_pruning(graph_ql_light, level):
             await light.async_turn_on(hs_color=(120, 100))
             assert setter.await_args.kwargs["color"][2] == 1
             _publish_brightness_poll(light, [], 2, light_module.monotonic())
-            assert light.coordinator.nested_light_brightness == {}
+            assert light.coordinator.light_brightness_observations == {}
             await light.async_turn_on(hs_color=(120, 100))
             assert setter.await_args.kwargs["color"][2] == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("completion_order", [(2, 3), (3, 2)])
+@pytest.mark.parametrize("completion_order", list(permutations((1, 2, 3))))
 async def test_brightness_candidates_cannot_eliminate_a_fresher_candidate(
     graph_ql_light, completion_order
 ):
@@ -734,18 +905,25 @@ async def test_brightness_candidates_cannot_eliminate_a_fresher_candidate(
             "Color", "color", {"brightness": 0.6}, timestamped=False
         )
         start = light_module.monotonic()
-        _publish_brightness_poll(light, [confirmed], 1, start)
-        polls = {2: untimestamped, 3: dedicated}
+        polls = {1: confirmed, 2: untimestamped, 3: dedicated}
         for sequence in completion_order:
             _publish_brightness_poll(
                 light, [polls[sequence]], sequence, start + sequence
             )
         await light.async_turn_on(hs_color=(120, 100))
         assert setter.await_args.kwargs["color"][2] == 0.6
+        data = light.coordinator.data
+        observations = light.coordinator.light_brightness_observations
         light.coordinator.data = {}
-        light.coordinator.nested_light_brightness = {}
+        light.coordinator.light_brightness_observations = {}
         await light.async_turn_on(hs_color=(240, 100))
         assert setter.await_args.kwargs["color"][2] == 0.6
+        light.coordinator.data = data
+        light.coordinator.light_brightness_observations = observations
+        # Poll 1 expires first. Its timestamp must no longer disqualify poll 3.
+        clock.tick(_RETAINED_SAMPLE_TTL + timedelta(seconds=2))
+        await light.async_turn_on(hs_color=(120, 100))
+        assert setter.await_args.kwargs["color"][2] == 0.2
 
 
 @pytest.mark.asyncio

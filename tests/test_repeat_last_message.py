@@ -337,6 +337,26 @@ class TestRepeatLastMessage:
 
         assert len(events) == 1
 
+    async def test_stale_login_error_does_not_request_relogin(self, hass):
+        """A login error from a replaced login leaves the new login alone."""
+        (kitchen,) = await self._setup(hass, "Kitchen")
+        await self._notify(hass, "Dinner is ready", ["media_player.kitchen"])
+        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        events = async_capture_events(hass, "alexa_media_relogin_required")
+
+        async def send(*args, **kwargs):
+            # The login is replaced while the request is still in flight
+            account["login_obj"] = MagicMock(email=EMAIL, url="amazon.com")
+            raise AlexapyLoginError
+
+        kitchen.alexa_api.send_tts.side_effect = send
+
+        with pytest.raises(HomeAssistantError):
+            await self._repeat(hass, "media_player.kitchen")
+        await hass.async_block_till_done()
+
+        assert not events
+
     async def test_repeat_uses_replaced_login(self, hass):
         """A login replaced since the last send is picked up before repeating."""
         (kitchen,) = await self._setup(hass, "Kitchen")

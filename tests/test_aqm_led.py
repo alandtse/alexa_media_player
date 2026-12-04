@@ -174,9 +174,9 @@ def test_state_scoped_to_instance(switch, value, expected):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("toggle", "expected"), [(True, "ON"), (False, "OFF")])
+@pytest.mark.parametrize("toggle", [True, False])
 async def test_graphql_poll_supplies_led_temperature_and_air_quality(
-    switch, appliance, monkeypatch, toggle, expected
+    switch, appliance, monkeypatch, toggle
 ):
     """A shared AQM endpoint feeds the LED and both sensor parsers."""
     entity_id = appliance["entityId"]
@@ -187,67 +187,34 @@ async def test_graphql_poll_supplies_led_temperature_and_air_quality(
     )
     assert snapshot
     temperature = {"value": 21.5, "scale": "CELSIUS"}
-    if callable(getattr(AlexaAPI, "get_entity_state_gql", None)):
-        # Run the draft library's real query parser when it is installed.
-        features = [
-            {
-                "instance": 11,
-                "properties": [
-                    {"__typename": "ToggleState", "toggleStateValue": toggle}
-                ],
-            },
-            {"properties": [{"__typename": "TemperatureSensor", "value": temperature}]},
-            {
-                "instance": "9",
-                "properties": [
-                    {"__typename": "RangeValue", "rangeValue": {"value": 34}}
-                ],
-            },
-        ]
-        response = MagicMock(
-            status=200,
-            json=AsyncMock(
-                return_value={
-                    "data": {
-                        "listEndpoints": {
-                            "endpoints": [
-                                {"endpointId": endpoint_id, "features": features}
-                            ]
-                        }
+    # AlexaPy 1.40.0 is pinned, so always run its real GraphQL parser; an
+    # AttributeError here means the pinned library lost the state API.
+    assert callable(AlexaAPI.get_entity_state_gql)
+    features = [
+        {
+            "instance": 11,
+            "properties": [{"__typename": "ToggleState", "toggleStateValue": toggle}],
+        },
+        {"properties": [{"__typename": "TemperatureSensor", "value": temperature}]},
+        {
+            "instance": "9",
+            "properties": [{"__typename": "RangeValue", "rangeValue": {"value": 34}}],
+        },
+    ]
+    response = MagicMock(
+        status=200,
+        json=AsyncMock(
+            return_value={
+                "data": {
+                    "listEndpoints": {
+                        "endpoints": [{"endpointId": endpoint_id, "features": features}]
                     }
                 }
-            ),
-        )
-        monkeypatch.setattr(
-            AlexaAPI, "_static_request", AsyncMock(return_value=response)
-        )
-    else:
-        # Published 1.38.0 has no state API. Exercise its future response contract.
-        normalized = [
-            {
-                "namespace": "Alexa.ToggleController",
-                "name": "toggleState",
-                "instance": 11,
-                "value": expected,
-            },
-            {
-                "namespace": "Alexa.TemperatureSensor",
-                "name": "temperature",
-                "value": temperature,
-            },
-            {
-                "namespace": "Alexa.RangeController",
-                "name": "rangeValue",
-                "instance": "9",
-                "value": 34,
-            },
-        ]
-        monkeypatch.setattr(
-            AlexaAPI,
-            "get_entity_state_gql",
-            AsyncMock(return_value={entity_id: normalized}),
-            raising=False,
-        )
+            }
+        ),
+    )
+    request = AsyncMock(return_value=response)
+    monkeypatch.setattr(AlexaAPI, "_static_request", request)
     legacy = AsyncMock()
     monkeypatch.setattr(AlexaAPI, "get_entity_state", legacy)
     coordinator = switch.coordinator
@@ -259,6 +226,7 @@ async def test_graphql_poll_supplies_led_temperature_and_air_quality(
     assert switch.is_on is toggle
     assert parse_temperature_from_coordinator(coordinator, entity_id) == temperature
     assert parse_air_quality_from_coordinator(coordinator, entity_id, "9") == 34
+    request.assert_awaited()
     legacy.assert_not_awaited()
 
 

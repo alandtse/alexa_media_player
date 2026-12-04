@@ -58,6 +58,13 @@ deterministically hold the sample at 20% and verify that the colour arguments
 passed to `set_light_state_gql` specify 80% brightness for both commands,
 including when the confirmation refresh raises.
 
+For power and colour commands, compare the Home Assistant state immediately
+after Alexa accepts the write and after the coordinator receives a newer
+sample. An accepted colour-temperature write should switch HA to
+`color_temp` mode even while the coordinator still holds the previous HS
+sample. An unrelated power or colour command should preserve brightness and
+allow a newer brightness sample to take precedence.
+
 ## Abbotsford HAOS smoke test
 
 Record the exact AMP candidate SHA, HAOS/Core versions, AlexaPy 1.40.0 and the

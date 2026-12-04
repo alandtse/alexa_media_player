@@ -217,7 +217,11 @@ async def test_published_graphql_control_and_state_feedback(
     if kind == "light":
         assert type(entity.brightness) is int
         assert entity.brightness == 128
-        assert entity.hs_color == (0, 100)
+        if "color_temp_kelvin" in kwargs:
+            assert entity.hs_color is None
+            assert entity.color_mode == ColorMode.COLOR_TEMP
+        else:
+            assert entity.hs_color == (0, 100)
         assert entity.color_temp_kelvin == 2700
 
 
@@ -386,6 +390,173 @@ async def test_light_color_only_preserves_accepted_brightness(
     await entity.async_turn_on(brightness=153, hs_color=(0, 100))
     assert setter.await_args.kwargs["brightness"] == 60
     assert setter.await_args.kwargs["color"][2] == 0.6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("power_on", "kwargs", "expected_hs", "expected_kelvin", "expected_brightness"),
+    [
+        (True, {}, (0, 100), 2700, 128),
+        (False, {}, (0, 100), 2700, 128),
+        (True, {"hs_color": (240, 100)}, (240, 100), 2700, 128),
+        (True, {"color_temp_kelvin": 2200}, None, 2200, 128),
+        (True, {"brightness": 204}, (0, 100), 2700, 204),
+    ],
+    ids=["on", "off", "hs", "color-temperature", "brightness"],
+)
+@pytest.mark.parametrize(
+    "outcome", ["graphql", "refresh_error", "phoenix", "rejected", "raised"]
+)
+async def test_light_requested_state_after_write(
+    monkeypatch,
+    power_on,
+    kwargs,
+    expected_hs,
+    expected_kelvin,
+    expected_brightness,
+    outcome,
+):
+    """Publish accepted state before refresh and reconcile with newer samples."""
+    login = SimpleNamespace(email="test")
+    coordinator = MagicMock()
+    entity = AlexaLight(
+        coordinator,
+        login,
+        {
+            "id": "bulb",
+            "name": "Bulb",
+            "brightness": True,
+            "color": True,
+            "color_temperature": True,
+        },
+    )
+    use_phoenix = outcome == "phoenix"
+    endpoints = [{"id": "endpoint", "legacyAppliance": {"entityId": "bulb"}}]
+    account = {
+        "login_obj": login,
+        "control_endpoint_snapshot": (login, [] if use_phoenix else endpoints),
+    }
+    entity.hass = SimpleNamespace(
+        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
+    )
+    old_request = datetime.now(timezone.utc) - timedelta(seconds=2)
+    entity._requested_state_at = old_request
+    entity._requested_power = not power_on
+    entity._requested_hs = (0, 100)
+    entity._requested_kelvin = 2700
+    entity._requested_ha_brightness = 51
+    entity._requested_brightness_at = old_request
+
+    def samples(at, power, hue, kelvin, brightness):
+        return [
+            {
+                "namespace": namespace,
+                "name": name,
+                "value": value,
+                "timeOfSample": at.isoformat(),
+            }
+            for namespace, name, value in (
+                ("Alexa.PowerController", "powerState", power),
+                ("Alexa.ColorController", "color", {"hue": hue, "saturation": 1}),
+                (
+                    "Alexa.ColorTemperatureController",
+                    "colorTemperatureInKelvin",
+                    kelvin,
+                ),
+                ("Alexa.BrightnessController", "brightness", brightness),
+            )
+        ]
+
+    old_sample = old_request - timedelta(seconds=1)
+    coordinator.data = {"bulb": samples(old_sample, not power_on, 120, 6500, 20)}
+    # This brightness is newer than the preceding brightness write, but older
+    # than the command under test. Only another brightness write can mask it.
+    coordinator.data["bulb"][-1]["value"] = 50
+    coordinator.data["bulb"][-1]["timeOfSample"] = (
+        old_request + timedelta(seconds=1)
+    ).isoformat()
+    publish = MagicMock()
+    monkeypatch.setattr(entity, "schedule_update_ha_state", publish)
+    dispatch_times = []
+
+    async def set_graphql(*args, **kwargs):
+        dispatch_times.append(datetime.now(timezone.utc))
+        if outcome == "raised":
+            raise HomeAssistantError("Setter failed")
+        return outcome != "rejected"
+
+    def assert_accepted_state():
+        assert entity.is_on is power_on
+        assert entity.hs_color == expected_hs
+        assert entity.color_temp_kelvin == expected_kelvin
+        assert entity.brightness == expected_brightness
+        assert entity.color_mode == (
+            ColorMode.COLOR_TEMP if expected_hs is None else ColorMode.HS
+        )
+        assert entity._requested_state_at > old_request
+        assert entity._requested_brightness_at == (
+            entity._requested_state_at if "brightness" in kwargs else old_request
+        )
+        assert entity._requested_ha_brightness == kwargs.get("brightness", 51)
+        publish.assert_called_once_with()
+
+    async def refresh():
+        if outcome in {"graphql", "refresh_error", "phoenix"}:
+            assert_accepted_state()
+        if outcome == "refresh_error":
+            raise RuntimeError("Refresh failed")
+
+    coordinator.async_request_refresh = AsyncMock(side_effect=refresh)
+    if use_phoenix:
+        account["confirm_refresh_debouncer"] = SimpleNamespace(
+            async_call=AsyncMock(side_effect=refresh)
+        )
+    graphql = AsyncMock(side_effect=set_graphql)
+    phoenix = AsyncMock(return_value={"controlResponses": [{"code": "SUCCESS"}]})
+    monkeypatch.setattr(AlexaAPI, "set_light_state_gql", graphql)
+    monkeypatch.setattr(AlexaAPI, "set_light_state", phoenix)
+
+    async def write():
+        if power_on:
+            await entity.async_turn_on(**kwargs)
+        else:
+            await entity.async_turn_off()
+
+    if outcome in {"rejected", "raised"}:
+        with pytest.raises(HomeAssistantError, match="confirm every|Setter failed"):
+            await write()
+        assert entity._requested_power is not power_on
+        assert entity._requested_hs == (0, 100)
+        assert entity._requested_kelvin == 2700
+        assert entity._requested_ha_brightness == 51
+        assert (
+            entity._requested_state_at == entity._requested_brightness_at == old_request
+        )
+        publish.assert_not_called()
+        phoenix.assert_not_awaited()
+        return
+    if outcome == "refresh_error":
+        with pytest.raises(RuntimeError, match="Refresh failed"):
+            await write()
+    else:
+        await write()
+    assert_accepted_state()
+    if use_phoenix:
+        phoenix.assert_awaited_once()
+        graphql.assert_not_awaited()
+        account["confirm_refresh_debouncer"].async_call.assert_awaited_once()
+    else:
+        phoenix.assert_not_awaited()
+        graphql.assert_awaited_once()
+        coordinator.async_request_refresh.assert_awaited_once()
+        assert entity._requested_state_at <= dispatch_times[0]
+
+    newer = entity._requested_state_at + timedelta(seconds=1)
+    coordinator.data = {"bulb": samples(newer, not power_on, 120, 6500, 60)}
+    assert entity.is_on is not power_on
+    assert entity.hs_color == (120, 100)
+    assert entity.color_temp_kelvin == 6500
+    assert entity.brightness == 153
 
 
 @pytest.mark.asyncio

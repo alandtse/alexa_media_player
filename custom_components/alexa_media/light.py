@@ -256,6 +256,27 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             adjusted_hs = None
             color_name = None
 
+        def record_accepted_state(requested_at: datetime.datetime) -> None:
+            self._requested_power = power_on
+            if brightness is not None:
+                self._requested_ha_brightness = brightness
+                self._requested_brightness_at = requested_at
+            self._requested_kelvin = (
+                adjusted_kelvin
+                if adjusted_kelvin is not None
+                else self.color_temp_kelvin
+            )
+            if adjusted_kelvin is not None:
+                # Clear HS so Home Assistant reports the color temperature mode.
+                self._requested_hs = None
+            else:
+                self._requested_hs = (
+                    adjusted_hs if adjusted_hs is not None else self.hs_color
+                )
+            # Read the preceding color state before advancing its cutoff.
+            self._requested_state_at = requested_at
+            self.schedule_update_ha_state()
+
         if callable(getattr(AlexaAPI, "set_light_state_gql", None)):
             percent = ha_brightness_to_alexa(brightness)
             color = None
@@ -269,16 +290,10 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             # The confirmation refresh can collect a newer sample during the write.
             requested_at = datetime.datetime.now(datetime.timezone.utc)
 
-            def record_accepted_brightness() -> None:
-                self._requested_ha_brightness = brightness
-                self._requested_brightness_at = requested_at
-
             if await async_control_gql(
                 self,
                 power_on,
-                on_accepted=(
-                    record_accepted_brightness if brightness is not None else None
-                ),
+                on_accepted=lambda: record_accepted_state(requested_at),
                 brightness=round(percent) if percent is not None else None,
                 color=color,
                 color_temperature=(
@@ -304,25 +319,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             if not response.get("code") == "SUCCESS":
                 # If something failed any state is possible, fallback to a full refresh
                 return await self.coordinator.async_request_refresh()
-        self._requested_power = power_on
-        self._requested_ha_brightness = (
-            brightness if brightness is not None else self.brightness
-        )
-        self._requested_kelvin = (
-            adjusted_kelvin if adjusted_kelvin is not None else self.color_temp_kelvin
-        )
-        if adjusted_hs is not None:
-            self._requested_hs = adjusted_hs
-        elif adjusted_kelvin is not None:
-            # If a kelvin value was set, it is critical that color is cleared out so that color mode is set properly
-            self._requested_hs = None
-        else:
-            self._requested_hs = self.hs_color
-        self._requested_state_at = datetime.datetime.now(
-            datetime.timezone.utc
-        )  # must be set last so that previous getters work properly
-        self._requested_brightness_at = self._requested_state_at
-        self.schedule_update_ha_state()
+        record_accepted_state(datetime.datetime.now(datetime.timezone.utc))
 
         # Confirm quickly, but debounce to avoid spamming during slider drags.
         account = self.hass.data[DATA_ALEXAMEDIA]["accounts"].get(self._login.email)

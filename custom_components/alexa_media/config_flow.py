@@ -118,16 +118,19 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             "amazon.com",
         )
 
-    def _drop_changed_login(self) -> None:
+    async def _drop_changed_login(self) -> None:
         """Drop a selected login when the submitted email no longer matches."""
         if self.login is None:
             return
         email = (self.config.get(CONF_EMAIL) or "").casefold()
         login_email = (getattr(self.login, "email", "") or "").casefold()
-        if login_email != email:
-            _LOGGER.debug("Submitted email changed; dropping the selected login")
-            self.login = None
-            self._loaded_login = None
+        if login_email == email:
+            return
+        _LOGGER.debug("Submitted email changed; dropping the selected login")
+        if self.login is not self._loaded_login:
+            await self.login.close()
+        self.login = None
+        self._loaded_login = None
 
     def _reuse_login_for(self, email: str | None):
         """Return a loaded login only when it belongs to this email and entry."""
@@ -210,7 +213,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
 
         """Provide a proxy for login."""
         self._save_user_input_to_config(user_input=user_input)
-        self._drop_changed_login()
+        await self._drop_changed_login()
         """ Internal URL for proxy authentication """
         try:
             hass_url: str = get_url(self.hass, allow_external=False)
@@ -559,7 +562,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         """Handle legacy input for the config flow."""
         # pylint: disable=too-many-return-statements
         self._save_user_input_to_config(user_input=user_input)
-        self._drop_changed_login()
+        await self._drop_changed_login()
         self.data_schema = self._update_schema_defaults()
         if not user_input:
             self.automatic_steps = 0

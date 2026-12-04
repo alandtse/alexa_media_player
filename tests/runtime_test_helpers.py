@@ -47,7 +47,7 @@ def install_account(
         runtime_data = values
     else:
         runtime_data = AlexaRuntimeData()
-        source = values or {}
+        source = values if values is not None else {}
         for key, value in source.items():
             if key in runtime_data.__dataclass_fields__ and key != "extra":
                 setattr(runtime_data, key, value)
@@ -97,7 +97,7 @@ def attach_account(entry, values: dict[str, Any] | None = None) -> AlexaRuntimeD
         runtime_data = values
     else:
         runtime_data = AlexaRuntimeData()
-        source = values or {}
+        source = values if values is not None else {}
         for key, value in source.items():
             if key in runtime_data.__dataclass_fields__ and key != "extra":
                 setattr(runtime_data, key, value)

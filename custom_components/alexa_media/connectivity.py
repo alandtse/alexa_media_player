@@ -11,6 +11,7 @@ class EchoConnectivityState:
         self.values: dict[str, bool | None] = {}
         self.account_available = True
         self.generation = 0
+        self.authentication_generation = 0
         self._invalidated_generation = -1
         self._push_generation: dict[str, int] = {}
         self._listeners: list[Callable] = []
@@ -25,10 +26,12 @@ class EchoConnectivityState:
         for listener in tuple(self._listeners):
             listener()
 
-    def invalidate(self):
+    def invalidate(self, *, authentication=False):
         """Discard observations after account failure; cache cannot recover them."""
         self.account_available = False
         self.generation += 1
+        if authentication:
+            self.authentication_generation = self.generation
         self._invalidated_generation = self.generation
         self.values = dict.fromkeys(self.values)
         self.notify()

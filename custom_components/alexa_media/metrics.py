@@ -89,9 +89,8 @@ class DataCache:
         """Store value in cache.
 
         Note: Stores a direct reference (not a copy) for performance.
-        Callers should treat cached values as read-only unless the caller created
-        the cached object, is solely responsible for all mutations, and intentionally
-        enriches it in-place (e.g., the device-dict refresh in async_update_data).
+        Callers should treat cached values as read-only and copy them before
+        mutating them.
 
         Args:
             key: Cache key

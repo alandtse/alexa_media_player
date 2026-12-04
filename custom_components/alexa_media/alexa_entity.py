@@ -900,8 +900,8 @@ def retain_entity_samples(
                         modes[key] = (state, seen_now)
                 if modes:
                     color_observations[entity_id] = modes
-                for key in (color_key, temp_key):
-                    if key is not None:
+                for key in tuple(retained):
+                    if key[:2] in (color[:2], temperature[:2]):
                         del retained[key]
                         del observed[(entity_id, key)]
                 for state, seen in preferred_colors(modes.values()):
@@ -940,8 +940,7 @@ def is_light_color_sample(state: AlexaCapabilityState) -> bool:
     property_key = (state.get("namespace"), state.get("name"))
     if property_key == ("Alexa.ColorController", "color"):
         return isinstance(value, dict) and all(
-            type(value.get(name, 0)) in (int, float)
-            and 0 <= value.get(name, 0) <= limit
+            type(value.get(name)) in (int, float) and 0 <= value[name] <= limit
             for name, limit in (("hue", 360), ("saturation", 1))
         )
     if property_key == ("Alexa.ColorTemperatureController", "colorTemperatureInKelvin"):

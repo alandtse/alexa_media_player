@@ -6,9 +6,10 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from alexapy import AlexaAPI
+from alexapy import AlexaAPI, hide_email
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_URL
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -21,6 +22,11 @@ from custom_components.alexa_media.const import (
     DATA_ALEXAMEDIA,
     DOMAIN,
 )
+from custom_components.alexa_media.discovery_routing import (
+    discovery_routing,
+    invalidate_discovery_authentication,
+)
+from custom_components.alexa_media.metrics import DataCache
 from custom_components.alexa_media.smart_home_control import async_control_gql
 
 EMAIL = "test@example.com"
@@ -380,7 +386,14 @@ async def test_graphql_snapshot_survives_failed_rediscovery(
 
 
 @pytest.mark.parametrize(
-    "outcome", ["newer_success", "newer_failure", "login_replaced", "unloaded"]
+    "outcome",
+    [
+        "newer_success",
+        "newer_failure",
+        "login_replaced",
+        "same_login_reset",
+        "unloaded",
+    ],
 )
 async def test_overlapping_discovery_publishes_only_current_success(
     hass, amazon_api, aqm_endpoint, outcome
@@ -455,22 +468,76 @@ async def test_overlapping_discovery_publishes_only_current_success(
         other_snapshot = other_account["control_endpoint_snapshot"]
         coordinator = account["coordinator"]
         old_login = account["login_obj"]
+        routing = discovery_routing(account)
+        cache = hass.data[DATA_ALEXAMEDIA]["metrics"].api_cache
+        cache_key = f"{EMAIL}_{entry.entry_id}_devices"
+        original_owner = routing.owner
+        assert routing.read_inventory(cache, cache_key) == [_sample_echo_device()]
         account["options"][CONF_EXTENDED_ENTITY_DISCOVERY] = True
         account["should_get_network"] = True
         try:
             async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
                 stale = tasks.create_task(coordinator._async_refresh())
                 await older_started.wait()
-                if outcome == "login_replaced":
-                    login = FakeAlexaLogin("amazon.com", EMAIL)
-                    await login.login()
-                    account["login_obj"] = login
-                if outcome == "unloaded":
-                    accounts.pop(EMAIL)
-                else:
+                if outcome in {"login_replaced", "same_login_reset"}:
+                    if outcome == "login_replaced":
+                        login = FakeAlexaLogin("amazon.com", EMAIL)
+                        await login.login()
+                        account["login_obj"] = login
+                    else:
+                        reset_started = asyncio.Event()
+                        release_reset = asyncio.Event()
+
+                        async def reset():
+                            old_login.status.clear()
+                            reset_started.set()
+                            await release_reset.wait()
+
+                        old_login.reset.side_effect = reset
+                        hass.bus.async_fire(
+                            "alexa_media_relogin_required", {"email": hide_email(EMAIL)}
+                        )
+                        await reset_started.wait()
+                    release_older.set()
+                    await stale
+                    assert requests == 2
+                    assert "control_endpoint_snapshot" not in account
+                    assert not account["devices"]["light"]
+                    assert account["should_get_network"]
+                    assert routing.owner is not original_owner
+                    assert routing.endpoints is None
+                    assert routing.read_inventory(cache, cache_key) is None
+                    entity = SimpleNamespace(
+                        _login=account["login_obj"],
+                        hass=hass,
+                        alexa_entity_id="aqm-entity",
+                        coordinator=coordinator,
+                    )
+                    with pytest.raises(
+                        HomeAssistantError, match="discovery is unavailable"
+                    ):
+                        await async_control_gql(entity, True)
+                    setter.assert_not_awaited()
+                    if outcome == "same_login_reset":
+                        with patch(
+                            "custom_components.alexa_media.test_login_status",
+                            AsyncMock(return_value=False),
+                        ) as check_login:
+                            release_reset.set()
+                            await hass.async_block_till_done()
+                            check_login.assert_awaited_once_with(hass, entry, old_login)
+                        await coordinator._async_refresh()
+                        assert requests == 2
+                        assert "control_endpoint_snapshot" not in account
+                        await old_login.login()
                     await coordinator._async_refresh()
-                release_older.set()
-                await stale
+                else:
+                    if outcome == "unloaded":
+                        accounts.pop(EMAIL)
+                    else:
+                        await coordinator._async_refresh()
+                    release_older.set()
+                    await stale
             assert other_account["control_endpoint_snapshot"] is other_snapshot
             if outcome == "unloaded":
                 assert EMAIL not in accounts
@@ -504,6 +571,84 @@ async def test_overlapping_discovery_publishes_only_current_success(
         finally:
             accounts.pop("other@example.com")
             accounts[EMAIL] = account
+
+
+async def test_inventory_cache_newer_refresh_wins_after_reversed_completion(
+    hass, amazon_api
+):
+    devices, _ = amazon_api
+    devices.return_value = [_sample_echo_device()]
+    entry, _ = _entry_with_registered_device(hass)
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+        AsyncMock(),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        coordinator = account["coordinator"]
+        login = account["login_obj"]
+        cache = hass.data[DATA_ALEXAMEDIA]["metrics"].api_cache
+        key = f"{EMAIL}_{entry.entry_id}_devices"
+        routing = discovery_routing(account)
+        saved = routing.read_inventory(cache, key)
+        assert saved == [_sample_echo_device()]
+        await coordinator._async_refresh()
+        devices.assert_awaited_once()
+        assert routing.read_inventory(cache, key) == saved
+
+        previous_waiting, release_previous = asyncio.Event(), asyncio.Event()
+        cookie_calls = 0
+
+        async def save_cookiefile():
+            nonlocal cookie_calls
+            cookie_calls += 1
+            if cookie_calls == 1:
+                previous_waiting.set()
+                await release_previous.wait()
+
+        login.save_cookiefile.side_effect = save_cookiefile
+        older = [{**_sample_echo_device(), "accountName": "Older Echo"}]
+        newer = [{**_sample_echo_device(), "accountName": "Newer Echo"}]
+        devices.side_effect = [older, newer]
+        cache.invalidate(key)
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            earlier = tasks.create_task(coordinator._async_refresh())
+            await previous_waiting.wait()
+            await coordinator._async_refresh()
+            release_previous.set()
+            await earlier
+        assert cookie_calls == 2
+        assert routing.read_inventory(cache, key) == newer
+        assert "bluetooth_state" not in older[0]
+        assert "bluetooth_state" not in newer[0]
+        await coordinator._async_refresh()
+        assert devices.await_count == 3
+
+
+@pytest.mark.parametrize("replace_login", [False, True])
+def test_inventory_cache_rejects_obsolete_owners_and_polls(replace_login):
+    account = {"login_obj": object()}
+    routing = discovery_routing(account)
+    cache = DataCache()
+    owner = routing.owner
+    original_devices = [{"serialNumber": "newer", "features": []}]
+    routing.publish_inventory(cache, "devices", owner, 2, original_devices)
+    routing.publish_inventory(cache, "devices", owner, 1, [{"serialNumber": "older"}])
+    cached = routing.read_inventory(cache, "devices")
+    assert cached == original_devices
+    cached[0]["features"].append("enriched")
+    assert routing.read_inventory(cache, "devices") == original_devices
+    if replace_login:
+        account["login_obj"] = object()
+        discovery_routing(account)
+    else:
+        invalidate_discovery_authentication(account)
+    assert routing.read_inventory(cache, "devices") is None
+    replacement_devices = [{"serialNumber": "replacement"}]
+    routing.publish_inventory(cache, "devices", routing.owner, 3, replacement_devices)
+    routing.publish_inventory(cache, "devices", owner, 4, original_devices)
+    assert routing.read_inventory(cache, "devices") == replacement_devices
 
 
 @pytest.mark.parametrize("first_to_finish", [0, 1])

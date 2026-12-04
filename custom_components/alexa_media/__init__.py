@@ -9,6 +9,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 
 import asyncio
 import contextlib
+from copy import deepcopy
 from datetime import datetime, timedelta
 from json import JSONDecodeError, loads
 import logging
@@ -113,6 +114,7 @@ from .const import (
     STARTUP_MESSAGE,
 )
 from .coordinator import AlexaMediaCoordinator
+from .discovery_routing import discovery_routing, invalidate_discovery_authentication
 from .exceptions import TimeoutException
 from .helpers import (
     _catch_login_errors,
@@ -1022,7 +1024,7 @@ async def async_setup_entry(hass, config_entry):
             # or another relogin cannot reuse the same login_obj mid-reset.
             account_data["login_in_progress"] = True
             try:
-                connectivity_state(account_data).invalidate()
+                invalidate_discovery_authentication(account_data)
                 _LOGGER.debug(
                     "%s: Received relogin request: %s", hide_email(email), event
                 )
@@ -1412,11 +1414,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     pending_dnd_updates: dict[str, bool] = {}
     scheduled_dnd_tasks: dict[str, asyncio.Task] = {}
 
-    discovery_login = None
-    polling_endpoints = []
-    graphql_light_ids: set[str] = set()
-    graphql_light_color_properties = {}
-    published_discovery_sequence = 0
+    sample_owner = None
     bootstrap_pending = True
     # The coordinator clears its published data when authentication is unavailable.
     last_good_entity_state: AlexaEntityData = {}
@@ -1424,14 +1422,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # answering expires instead of being republished indefinitely.
     last_entity_state_seen: dict[tuple[str, SampleKey], SampleObservation] = {}
     entity_poll_sequence = 0
-
-    async def poll_entity_data(login, entity_ids):
-        """Fetch current samples with this login's discovery snapshot."""
-        return await get_entity_data(
-            login,
-            entity_ids,
-            endpoints=polling_endpoints if login is discovery_login else None,
-        )
 
     async def async_update_data() -> Optional[AlexaEntityData]:
         # noqa pylint: disable=too-many-branches
@@ -1455,10 +1445,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         media_player since this object is one per account.
         Each AlexaAPI call generally results in two webpage requests.
         """
-        nonlocal bootstrap_pending, discovery_login, entity_poll_sequence
-        nonlocal graphql_light_ids, last_good_entity_state, last_entity_state_seen
-        nonlocal polling_endpoints
-        nonlocal published_discovery_sequence, graphql_light_color_properties
+        nonlocal bootstrap_pending, sample_owner, entity_poll_sequence
+        nonlocal last_good_entity_state, last_entity_state_seen
         # Stamp the refresh when it starts, not when it merges: a slow response
         # can arrive after a later refresh already published newer samples.
         entity_poll_sequence += 1
@@ -1475,19 +1463,29 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if not login_obj or not _network_allowed(login_obj):
             connectivity.invalidate()
             return None
+        routing = discovery_routing(account)
+        owner = routing.owner
+        if sample_owner is not owner:
+            sample_owner = owner
+            bootstrap_pending = True
+            last_good_entity_state = {}
+            last_entity_state_seen = {}
+            coordinator.entity_sample_observations = {}
+            coordinator.light_brightness_observations.clear()
+            coordinator.light_color_observations.clear()
         connectivity_generation = connectivity.generation
 
         def account_owns_login():
             return (
                 hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {}).get(email)
                 is account
-                and account.get("login_obj") is login_obj
+                and discovery_routing(account).owner is owner
             )
 
         def account_is_current():
             return account_owns_login() and _network_allowed(login_obj)
 
-        routing_sequence = published_discovery_sequence
+        routing_sequence = routing.sequence
         # AlexaPy returns this same list on its no-data cache fallback.
         previous_api_devices = AlexaAPI.devices.get(email)
         account = hass.data[DATA_ALEXAMEDIA]["accounts"][email]
@@ -1505,12 +1503,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             "should_get_network"
         ]
         use_graphql = callable(getattr(AlexaAPI, "get_entity_state_gql", None))
-        if use_graphql and discovery_login is not login_obj:
-            discovery_login = None
-            polling_endpoints = []
-            graphql_light_ids.clear()
-            graphql_light_color_properties = {}
-            should_get_network = True
         first_run = hass.data[DATA_ALEXAMEDIA]["accounts"][email]["first_run"]
         network_discovery_failed = False
         devices = {}
@@ -1526,8 +1518,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         cache_key_prefix = f"{email}_{entry_id}"
         cached_devices = None
         _used_cached_devices = False
+        inventory_for_cache = None
+        alexapy_cached_inventory = False
         if metrics:
-            cached_devices = metrics.api_cache.get(f"{cache_key_prefix}_devices")
+            cached_devices = routing.read_inventory(
+                metrics.api_cache, f"{cache_key_prefix}_devices"
+            )
 
         _PER_TASK_TIMEOUT = 45
 
@@ -1551,8 +1547,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         if cached_devices and not new_devices:
             _LOGGER.debug("%s: Using cached devices data", hide_email(email))
-            # NOTE: DataCache returns direct references. We intentionally enrich device dicts
-            # in-place each refresh cycle (bluetooth_state/locale/dnd/etc.).
             devices = cached_devices
             _used_cached_devices = True
             # Still need fresh bluetooth, preferences, and DND
@@ -1603,8 +1597,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             account["entities"]
         )
         bootstrap_ids: set[str] | None = None
+        entities_to_monitor -= routing.pending_endpoint_ids
         if entities_to_monitor:
-            tasks.append(poll_entity_data(login_obj, list(entities_to_monitor)))
+            tasks.append(
+                get_entity_data(
+                    login_obj, list(entities_to_monitor), endpoints=routing.endpoints
+                )
+            )
 
         if should_get_network:
             tasks.append(
@@ -1648,22 +1647,17 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     # Record API call metrics
                     if metrics:
                         metrics.record_api_call("initial_fetch", fetch_time)
-                        # Cache devices for faster next boot.
-                        # Skip if devices is empty (timed-out fallback) to avoid
-                        # caching a stale empty list that would persist across boots.
-                        if not _used_cached_devices and devices:
-                            metrics.api_cache.cache_set(
-                                f"{cache_key_prefix}_devices", devices
-                            )
-
                     _t_post = time.monotonic()
                     if not account_is_current():
                         return coordinator.data
-                    if (
-                        should_get_network
-                        and poll_sequence <= published_discovery_sequence
-                    ):
+                    if should_get_network and poll_sequence <= routing.sequence:
                         return coordinator.data
+                    if not _used_cached_devices and devices:
+                        alexapy_cached_inventory = devices is previous_api_devices
+                        if metrics and not alexapy_cached_inventory:
+                            inventory_for_cache = deepcopy(devices)
+                        # AlexaPy may return shared inventory dictionaries.
+                        devices = deepcopy(devices)
                     if should_get_network:
                         if not optional_task_results:
                             network_discovery_failed = True
@@ -1709,6 +1703,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 hass.data[DATA_ALEXAMEDIA]["accounts"][email][
                                     "devices"
                                 ].update(alexa_entities)
+                                polling_endpoints, graphql_light_ids = [], set()
                                 if use_graphql:
                                     polling_endpoints, graphql_light_ids = (
                                         _publish_graphql_discovery(
@@ -1725,26 +1720,29 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                             ),
                                         )
                                     )
-                                    discovery_login = login_obj
-                                    graphql_light_color_properties = {
-                                        light["id"]: {
-                                            name
-                                            for name, flag in (
-                                                ("color", "color"),
-                                                (
-                                                    "colorTemperatureInKelvin",
-                                                    "color_temperature",
-                                                ),
-                                            )
-                                            if light[flag]
-                                        }
-                                        for light in alexa_entities["light"]
-                                        if light["id"] in graphql_light_ids
+                                color_properties = {
+                                    light["id"]: {
+                                        name
+                                        for name, flag in (
+                                            ("color", "color"),
+                                            (
+                                                "colorTemperatureInKelvin",
+                                                "color_temperature",
+                                            ),
+                                        )
+                                        if light[flag]
                                     }
-                                account["should_get_network"] = False
-                                published_discovery_sequence = routing_sequence = (
-                                    poll_sequence
+                                    for light in alexa_entities["light"]
+                                    if light["id"] in graphql_light_ids
+                                }
+                                routing.publish(
+                                    account,
+                                    poll_sequence,
+                                    polling_endpoints,
+                                    graphql_light_ids,
+                                    color_properties,
                                 )
+                                routing_sequence = poll_sequence
 
                                 _entities_to_monitor = set()
                                 for type_of_entity, entities in alexa_entities.items():
@@ -1781,9 +1779,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 _t_ed = time.monotonic()
                                 try:
                                     entity_state = await asyncio.wait_for(
-                                        poll_entity_data(
+                                        get_entity_data(
                                             login_obj,
                                             list(_entities_to_monitor),
+                                            endpoints=routing.endpoints,
                                         ),
                                         timeout=10.0,
                                     )
@@ -1806,10 +1805,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         len(list(entities_to_monitor)),
                     )
 
-                if (
-                    not account_is_current()
-                    or routing_sequence != published_discovery_sequence
-                ):
+                if not account_is_current() or routing_sequence != routing.sequence:
                     return coordinator.data
 
                 if new_devices and optional_task_results:
@@ -1876,12 +1872,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     )
 
         except (AlexapyLoginError, JSONDecodeError):
-            if (
-                not account_owns_login()
-                or routing_sequence != published_discovery_sequence
-            ):
+            if not account_owns_login() or routing_sequence != routing.sequence:
                 return coordinator.data
-            connectivity.invalidate()
+            invalidate_discovery_authentication(account)
             _LOGGER.debug(
                 "%s: Alexa API disconnected; attempting to relogin : status %s",
                 hide_email(email),
@@ -2038,7 +2031,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         connectivity.inventory(
             devices,
             connectivity_generation,
-            cached=_used_cached_devices,
+            cached=_used_cached_devices or alexapy_cached_inventory,
             previous_inventory=previous_api_devices,
         )
         async_dispatcher_send(
@@ -2079,7 +2072,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     f"Timeout while loading platforms: {ex}"
                 ) from ex
 
-        if not account_is_current() or routing_sequence != published_discovery_sequence:
+        if not account_is_current() or routing_sequence != routing.sequence:
             return coordinator.data
         account["new_devices"] = False
         # prune stale devices only when network discovery did not fail
@@ -2122,7 +2115,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     )
 
         await login_obj.save_cookiefile()
-        if not account_is_current() or routing_sequence != published_discovery_sequence:
+        if not account_is_current() or routing_sequence != routing.sequence:
             return coordinator.data
         if login_obj.access_token:
             hass.config_entries.async_update_entry(
@@ -2153,7 +2146,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     )
                 hass.data[DATA_ALEXAMEDIA]["accounts"][email]["first_run"] = False
 
-        if not account_is_current() or routing_sequence != published_discovery_sequence:
+        if not account_is_current() or routing_sequence != routing.sequence:
             return coordinator.data
         if connectivity_generation >= connectivity._invalidated_generation:
             connectivity.account_available = True
@@ -2172,12 +2165,20 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             poll_sequence=poll_sequence,
             now=entity_poll_started,
             ttl=_RETAINED_SAMPLE_TTL,
-            graphql_light_ids=graphql_light_ids,
-            graphql_light_color_properties=graphql_light_color_properties,
+            graphql_light_ids=routing.light_ids,
+            graphql_light_color_properties=routing.color_properties,
             light_color_observations=coordinator.light_color_observations,
             light_brightness_observations=coordinator.light_brightness_observations,
         )
         coordinator.entity_sample_observations = last_entity_state_seen
+        if inventory_for_cache is not None:
+            routing.publish_inventory(
+                metrics.api_cache,
+                f"{cache_key_prefix}_devices",
+                owner,
+                poll_sequence,
+                inventory_for_cache,
+            )
         return last_good_entity_state
 
     @_catch_login_errors

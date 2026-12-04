@@ -203,7 +203,6 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         self._color_brightness_observation = None
         self._color_before_request = None
         self._color_requested_monotonic = None
-        self._confirmed_color_at = None
 
     @property
     def device_name(self):
@@ -394,13 +393,6 @@ class AlexaLight(CoordinatorEntity, LightEntity):
                 )
             ):
                 continue
-            sampled_at = capability_sample_time(sample)
-            if (
-                sampled_at is not None
-                and self._confirmed_color_at is not None
-                and sampled_at < self._confirmed_color_at
-            ):
-                continue
             eligible.append((sample, seen))
 
         selected = {sample["name"]: sample for sample, _ in preferred_colors(eligible)}
@@ -420,15 +412,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         if hs == (0, 0) and kelvin is None:
             # A white HS reading still uses the temperature mode on a dual-mode light.
             kelvin = self._requested_kelvin
-        newest_at = max(
-            (
-                at
-                for sample in selected.values()
-                if (at := capability_sample_time(sample)) is not None
-            ),
-            default=None,
-        )
-        return hs, kelvin, newest_at
+        return hs, kelvin
 
     @callback
     def _handle_coordinator_update(self):
@@ -437,13 +421,11 @@ class AlexaLight(CoordinatorEntity, LightEntity):
                 self._color_brightness_sample()
             )
         if self._color_before_request is not None:
-            hs, kelvin, sampled_at = self._confirmed_colors()
+            hs, kelvin = self._confirmed_colors()
             if hs is not None or kelvin is not None:
                 # Keep the confirmed mode if a later poll omits both properties.
                 self._requested_hs = hs
                 self._requested_kelvin = kelvin
-                if sampled_at is not None:
-                    self._confirmed_color_at = sampled_at
         elif self._observed_hs is not None or self._observed_kelvin is not None:
             hs, kelvin = self._observed_color_readback()
             if hs is not None or kelvin is not None:
@@ -475,7 +457,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
     def color_temp_kelvin(self):
         """Return color temperature."""
         if self._color_before_request is not None:
-            hs, kelvin, _ = self._confirmed_colors()
+            hs, kelvin = self._confirmed_colors()
             if hs is not None or kelvin is not None:
                 return kelvin
             return self._requested_kelvin
@@ -492,7 +474,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
     def hs_color(self):
         """Return hs color."""
         if self._color_before_request is not None:
-            hs, kelvin, _ = self._confirmed_colors()
+            hs, kelvin = self._confirmed_colors()
             if hs is not None or kelvin is not None:
                 return hs
             return self._requested_hs
@@ -582,7 +564,6 @@ class AlexaLight(CoordinatorEntity, LightEntity):
                 self._color_requested_monotonic = (
                     dispatch_started if color_before is not None else None
                 )
-                self._confirmed_color_at = None
             elif self._color_before_request is None:
                 hs_sample, temperature_sample = self._color_samples()
                 if _sample_after_request(hs_sample, self._requested_color_at, None):

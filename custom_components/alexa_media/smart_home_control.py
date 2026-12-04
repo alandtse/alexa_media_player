@@ -8,6 +8,7 @@ from alexapy import AlexaAPI
 from homeassistant.exceptions import HomeAssistantError
 
 from .const import DATA_ALEXAMEDIA
+from .discovery_routing import discovery_routing
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -32,6 +33,10 @@ async def async_control_gql(
     account = entity.hass.data[DATA_ALEXAMEDIA]["accounts"].get(entity._login.email)
     if not account or account.get("login_obj") is not entity._login:
         raise HomeAssistantError("Alexa smart-home control requires the current login")
+    routing = discovery_routing(account)
+    owner = routing.owner
+    if entity.alexa_entity_id in routing.pending_endpoint_ids:
+        raise HomeAssistantError("Alexa GraphQL endpoint discovery is unavailable")
     snapshot = account.get("control_endpoint_snapshot")
     if snapshot is None:
         return False
@@ -80,6 +85,12 @@ async def async_control_gql(
         )
         if accepted is not True:
             raise HomeAssistantError("Alexa did not confirm every smart-home operation")
+        if (
+            entity.hass.data[DATA_ALEXAMEDIA]["accounts"].get(entity._login.email)
+            is not account
+            or discovery_routing(account).owner is not owner
+        ):
+            raise HomeAssistantError("Alexa login changed during smart-home control")
         if on_accepted is not None:
             on_accepted()
     return True

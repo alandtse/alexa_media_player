@@ -560,7 +560,6 @@ async def test_light_requested_state_after_write(
         state_fields = (
             "_requested_color_at",
             "_color_requested_monotonic",
-            "_confirmed_color_at",
             "_color_before_request",
             "_brightness_before_request",
             "_color_brightness",
@@ -1525,31 +1524,12 @@ async def test_external_color_mode_supersedes_requested_mode(
         assert light.color_mode == requested_mode
 
         seen = sample(requested_mode, timestamped=timestamped)
-        previous, observed = retain_entity_samples(
-            ["bulb"],
-            None,
-            None,
-            {"bulb": [seen]},
-            poll_sequence=1,
-            now=1,
-            ttl=None,
-            graphql_light_ids={"bulb"},
-        )
+        seen_at = light_module.monotonic()
+        _publish_brightness_poll(light, [seen], 1, seen_at)
         clock.tick(timedelta(seconds=1))
         external = sample(external_mode, timestamped=timestamped)
-        merged, merged_observed = retain_entity_samples(
-            ["bulb"],
-            previous,
-            observed,
-            {"bulb": [external]},
-            poll_sequence=2,
-            now=light_module.monotonic(),
-            ttl=None,
-            graphql_light_ids={"bulb"},
-        )
-        assert merged == {"bulb": [external]}
-        light.coordinator.data = merged
-        light.coordinator.entity_sample_observations = merged_observed
+        _publish_brightness_poll(light, [external], 2, light_module.monotonic())
+        assert light.coordinator.data == {"bulb": [external]}
         clock.tick(timedelta(seconds=1))
         await light.async_turn_off()
         await light.async_turn_on(brightness=102)
@@ -1559,10 +1539,9 @@ async def test_external_color_mode_supersedes_requested_mode(
         light.coordinator.data = {}
         assert light.color_mode == external_mode
         if timestamped:
-            light.coordinator.data = {"bulb": [seen]}
-            light._handle_coordinator_update()
+            _publish_brightness_poll(light, [seen], 1, seen_at)
             assert light.color_mode == external_mode
-        light.coordinator.data = {"bulb": [stale]}
+        _publish_brightness_poll(light, [stale], 0, seen_at - 30)
         assert light.color_mode == external_mode
         if request_hs:
             assert light.hs_color is None
@@ -1633,6 +1612,13 @@ async def test_mixed_color_polls_converge_in_every_completion_order(
         assert light.hs_color == (120, 100)
         assert light.color_mode == ColorMode.HS
         assert light.color_temp_kelvin is None
+
+        clock.tick(_RETAINED_SAMPLE_TTL + timedelta(seconds=2))
+        _publish_brightness_poll(light, [], 4, light_module.monotonic())
+        assert light.coordinator.data == {"bulb": [temperature]}
+        assert light.hs_color is None
+        assert light.color_mode == ColorMode.COLOR_TEMP
+        assert light.color_temp_kelvin == 4000
 
 
 @pytest.mark.asyncio
@@ -1839,3 +1825,76 @@ def test_graphql_light_mode_follows_confirmed_transition(timestamped, rgb_first)
     )
     assert coordinator.data[device] == [second]
     assert light.color_mode == new_mode
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse_samples", [False, True])
+@pytest.mark.parametrize("reverse_completion", [False, True])
+async def test_retained_color_removes_every_unselected_instance(
+    graph_ql_light, reverse_samples, reverse_completion
+):
+    light, _ = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        hs = _light_sample(
+            "Color", "color", {"hue": 120, "saturation": 1, "brightness": 0.3}
+        )
+        temperature = _light_sample(
+            "ColorTemperature", "colorTemperatureInKelvin", 2700
+        )
+        temperature2 = {**temperature, "instance": "alternate"}
+        power = _light_sample("Power", "powerState", "ON")
+        clock.tick(timedelta(seconds=1))
+        winner = _light_sample("ColorTemperature", "colorTemperatureInKelvin", 4000)
+        winner["instance"] = "selected"
+        clock.tick(timedelta(seconds=1))
+        first = [hs, {**hs, "instance": "alternate"}, temperature, temperature2, power]
+        now = light_module.monotonic()
+        polls = [
+            (first[::-1] if reverse_samples else first, 1, now),
+            ([winner], 2, now + 1),
+        ]
+        for samples, sequence, started in polls[::-1] if reverse_completion else polls:
+            _publish_brightness_poll(light, samples, sequence, started)
+        assert len(light.coordinator.data["bulb"]) == 2
+        assert winner in light.coordinator.data["bulb"]
+        assert power in light.coordinator.data["bulb"]
+        assert len(light.coordinator.entity_sample_observations) == 2
+        assert light.color_mode == ColorMode.COLOR_TEMP
+        assert light.color_temp_kelvin == 4000
+        assert light.hs_color is None
+        assert light._color_brightness == 0.3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {},
+        {"hue": 20},
+        {"saturation": 1},
+        {"hue": True, "saturation": 1},
+        {"hue": 20, "saturation": "1"},
+        {"hue": float("nan"), "saturation": 1},
+        {"hue": 20, "saturation": float("inf")},
+        {"hue": 361, "saturation": 1},
+        {"hue": 20, "saturation": -0.1},
+    ],
+)
+@pytest.mark.parametrize("level", [0, 0.2])
+async def test_invalid_hs_preserves_temperature_and_nested_brightness(
+    graph_ql_light, invalid, level
+):
+    light, setter = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        await light.async_turn_on(color_temp_kelvin=2700)
+        clock.tick(timedelta(seconds=1))
+        temp = _light_sample("ColorTemperature", "colorTemperatureInKelvin", 4000)
+        _publish_brightness_poll(light, [temp], 1, light_module.monotonic())
+        clock.tick(timedelta(seconds=1))
+        incomplete = _light_sample("Color", "color", {**invalid, "brightness": level})
+        _publish_brightness_poll(light, [incomplete], 2, light_module.monotonic())
+        assert light.coordinator.data == {"bulb": [temp]}
+        assert light.color_mode == ColorMode.COLOR_TEMP
+        assert light.color_temp_kelvin == 4000
+        await light.async_turn_on(hs_color=(120, 100))
+        assert setter.await_args.kwargs["color"][2] == level

@@ -120,6 +120,8 @@ class AlexaRuntimeData:
 
     def __post_init__(self):
         """Initialize computed fields after dataclass creation."""
+        # Keys removed through the mapping facade stay absent until set again.
+        self._removed: set[str] = set()
         # Initialize options from config_entry if available
         if self.config_entry:
             from .const import (
@@ -194,10 +196,25 @@ class AlexaRuntimeData:
             return getattr(self, key)
         return _MISSING
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Clear a removed marker when a field is assigned directly."""
+        object.__setattr__(self, name, value)
+        removed = self.__dict__.get("_removed")
+        if removed is not None:
+            removed.discard(name)
+
+    def _drop_field(self, key: str) -> None:
+        """Clear a typed field and remember that it was removed."""
+        object.__setattr__(self, key, None)
+        self.extra.pop(key, None)
+        self._removed.add(key)
+
     def __getitem__(self, key: str) -> Any:
         """Return a runtime value by its legacy dictionary key."""
         if key in self.extra:
             return self.extra[key]
+        if key in self._removed:
+            raise KeyError(key)
         value = self._known_field(key)
         if value is not _MISSING:
             return value
@@ -211,14 +228,17 @@ class AlexaRuntimeData:
 
     def __delitem__(self, key: str) -> None:
         """Delete a runtime value by its legacy dictionary key."""
+        is_field = key in self.__dataclass_fields__ and key != "extra"
         if key in self.extra:
             del self.extra[key]
-            return
-        raise KeyError(key)
+        elif not is_field or key in self._removed:
+            raise KeyError(key)
+        if is_field:
+            self._drop_field(key)
 
     def __contains__(self, key: object) -> bool:
         """Return whether a legacy key is present."""
-        if not isinstance(key, str):
+        if not isinstance(key, str) or key in self._removed:
             return False
         if key in self.extra:
             return True
@@ -233,16 +253,24 @@ class AlexaRuntimeData:
 
     def pop(self, key: str, default: Any = _MISSING) -> Any:
         """Remove and return a legacy key."""
-        if key in self.__dataclass_fields__ and key != "extra":
-            value = self[key]
-            setattr(self, key, None)
-            self.extra.pop(key, None)
-            return value
+        is_field = key in self.__dataclass_fields__ and key != "extra"
+        if key in self._removed:
+            if default is _MISSING:
+                raise KeyError(key)
+            return default
         if key in self.extra:
-            return self.extra.pop(key)
-        if default is _MISSING:
+            value = self.extra[key]
+        elif is_field:
+            value = getattr(self, key)
+        elif default is _MISSING:
             raise KeyError(key)
-        return default
+        else:
+            return default
+        if is_field:
+            self._drop_field(key)
+        else:
+            del self.extra[key]
+        return value
 
     def setdefault(self, key: str, default: Any = None) -> Any:
         """Return a legacy key, creating it with ``default`` when absent."""
@@ -262,9 +290,13 @@ class AlexaRuntimeData:
 
     def keys(self):
         """Return the legacy keys once each, so ``dict(account)`` works."""
-        keys = [key for key in self.__dataclass_fields__ if key != "extra"]
+        keys = [
+            key
+            for key in self.__dataclass_fields__
+            if key != "extra" and key not in self._removed
+        ]
         for key in self.extra:
-            if key not in keys:
+            if key not in keys and key not in self._removed:
                 keys.append(key)
         return keys
 

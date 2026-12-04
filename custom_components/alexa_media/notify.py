@@ -20,7 +20,6 @@ from homeassistant.components.notify import (
     SERVICE_NOTIFY,
     BaseNotificationService,
 )
-from homeassistant.const import CONF_EMAIL
 from homeassistant.helpers.group import expand_entity_ids
 import voluptuous as vol
 
@@ -31,7 +30,7 @@ from .const import (
     DOMAIN,
     NOTIFY_URL,
 )
-from .helpers import iter_accounts, retry_async
+from .helpers import iter_account_records, iter_accounts, retry_async
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,10 +58,9 @@ async def async_get_service(hass, config, discovery_info=None):
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
     _LOGGER.debug("Attempting to unload notify")
-    target_account = entry.data[CONF_EMAIL]
     other_accounts = False
-    for account, account_dict in iter_accounts(hass):
-        if account == target_account:
+    for record_entry, _email, account_dict in iter_account_records(hass):
+        if record_entry is entry:
             if "entities" not in account_dict:
                 continue
             for device in account_dict["entities"]["media_player"].values():

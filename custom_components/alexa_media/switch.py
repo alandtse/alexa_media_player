@@ -203,7 +203,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
             continue
         device_name = _norm_filter_token(details["name"])
         if (led_include and device_name not in led_include) or (
-            not led_include and device_name in led_exclude
+            device_name in led_exclude
         ):
             continue
         unique_id = f"{details['id']}_led_indicator"

@@ -595,3 +595,28 @@ def test_runtime_mapping_keys_are_unique():
     assert dict(runtime)["login_obj"] is runtime.login_obj
     assert runtime.items()
     assert len(list(runtime)) == len(keys)
+
+
+def test_runtime_mapping_removal_is_consistent():
+    """Deleting or popping a field removes it from every mapping view."""
+    runtime = AlexaRuntimeData()
+    callback = MagicMock()
+    runtime["setup_alexa"] = callback
+
+    del runtime["setup_alexa"]
+    assert "setup_alexa" not in runtime
+    assert "setup_alexa" not in runtime.keys()
+    assert runtime.get("setup_alexa") is None
+    with pytest.raises(KeyError):
+        runtime["setup_alexa"]
+    assert runtime.pop("setup_alexa", "missing") == "missing"
+
+    runtime["setup_alexa"] = callback
+    assert runtime.pop("setup_alexa") is callback
+    assert "setup_alexa" not in runtime
+    with pytest.raises(KeyError):
+        runtime.pop("setup_alexa")
+
+    # Defaults that were never removed still read normally.
+    assert runtime["coordinator"] is None
+    assert "coordinator" in runtime

@@ -5,9 +5,12 @@ Tests the notification service using pytest-homeassistant-custom-component.
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from homeassistant.components.notify import SERVICE_NOTIFY
 import pytest
-from runtime_test_helpers import install_account
+from runtime_test_helpers import install_account, remove_account
 
+from custom_components.alexa_media import notify as notify_module
+from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
 from custom_components.alexa_media.notify import AlexaNotificationService
 
 # =============================================================================
@@ -603,3 +606,34 @@ class TestAsyncSendMessageGroupExpansion:
         assert "Living Room Echo" in expanded  # plain target
         assert "media_player.echo_group" not in expanded
         assert "group.echo_players" not in expanded
+
+
+@pytest.mark.asyncio
+async def test_unload_keeps_shared_service_for_the_same_email():
+    """Unloading one marketplace entry must not tear down the other's service."""
+    hass = MagicMock()
+    notify_service = MagicMock()
+    hass.data = {DATA_ALEXAMEDIA: {"notify_service": notify_service}}
+    first = install_account(hass, "same@example.com", {})
+    first["entities"]["media_player"]["SERIAL1"] = MagicMock(
+        entity_id="media_player.kitchen"
+    )
+    second = install_account(hass, "same@example.com", {}, url="amazon.co.uk")
+    second["entities"]["media_player"]["SERIAL2"] = MagicMock(
+        entity_id="media_player.office"
+    )
+
+    assert await notify_module.async_unload_entry(hass, first.config_entry)
+
+    hass.services.async_remove.assert_called_once_with(
+        SERVICE_NOTIFY, f"{DOMAIN}_kitchen"
+    )
+    assert hass.data[DATA_ALEXAMEDIA]["notify_service"] is notify_service
+
+    hass.services.async_remove.reset_mock()
+    remove_account(hass, "same@example.com", "amazon.com")
+    assert await notify_module.async_unload_entry(hass, second.config_entry)
+
+    hass.services.async_remove.assert_any_call(SERVICE_NOTIFY, f"{DOMAIN}_office")
+    hass.services.async_remove.assert_any_call(SERVICE_NOTIFY, DOMAIN)
+    assert "notify_service" not in hass.data[DATA_ALEXAMEDIA]

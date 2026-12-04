@@ -393,7 +393,8 @@ async def test_control_rejects_unconfirmed_success(body):
     "include,exclude,count",
     [
         ([], [], 1),
-        (["Office AQM"], ["Office AQM"], 1),
+        (["Office AQM"], [], 1),
+        (["Office AQM"], ["Office AQM"], 0),
         ([], ["Office AQM"], 0),
         (["Other"], [], 0),
     ],

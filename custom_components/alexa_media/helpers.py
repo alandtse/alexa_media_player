@@ -278,7 +278,7 @@ async def add_devices(
     def _devices_preview(devs: list[Entity]) -> str:
         max_items = 8
         labels = [_device_label(d) for d in devs[:max_items]]
-        suffix = f" â€¦(+{len(devs) - max_items} more)" if len(devs) > max_items else ""
+        suffix = f" …(+{len(devs) - max_items} more)" if len(devs) > max_items else ""
         return ", ".join(labels) + suffix
 
     def _parent_echo_name(dev: Entity) -> str | None:

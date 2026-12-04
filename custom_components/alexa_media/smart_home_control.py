@@ -1,6 +1,7 @@
 """Account-scoped GraphQL control for smart-home entities."""
 
 from collections.abc import Callable
+from contextlib import AsyncExitStack
 
 from alexapy import AlexaAPI
 from homeassistant.exceptions import HomeAssistantError
@@ -9,12 +10,18 @@ from .const import DATA_ALEXAMEDIA
 
 
 async def async_control_gql(
-    entity, power_on, *, on_accepted: Callable[[], None] | None = None, **kwargs
+    entity,
+    power_on,
+    *,
+    on_accepted: Callable[[], None] | None = None,
+    confirmation: AsyncExitStack | None = None,
+    **kwargs,
 ):
     """Send a GraphQL command and reconcile it through coordinator state.
 
     Return False when GraphQL control is unavailable for this entity.
     Call on_accepted before requesting a confirmation refresh.
+    A caller can defer confirmation until after releasing its command lock.
     """
     setter = getattr(AlexaAPI, "set_light_state_gql", None)
     if not callable(setter):
@@ -41,7 +48,17 @@ async def async_control_gql(
         raise HomeAssistantError(
             "Alexa discovery returned multiple GraphQL endpoints for this device"
         )
-    try:
+
+    async def refresh():
+        debouncer = account.get("confirm_refresh_debouncer")
+        if debouncer:
+            await debouncer.async_call()
+        else:
+            await entity.coordinator.async_request_refresh()
+
+    async with AsyncExitStack() as local_confirmation:
+        stack = confirmation if confirmation is not None else local_confirmation
+        stack.push_async_callback(refresh)
         accepted = await setter(
             entity._login,
             entity.alexa_entity_id,
@@ -51,12 +68,6 @@ async def async_control_gql(
         )
         if accepted is True and on_accepted is not None:
             on_accepted()
-    finally:
-        debouncer = account.get("confirm_refresh_debouncer")
-        if debouncer:
-            await debouncer.async_call()
-        else:
-            await entity.coordinator.async_request_refresh()
     if accepted is not True:
         raise HomeAssistantError("Alexa did not confirm every smart-home operation")
     return True

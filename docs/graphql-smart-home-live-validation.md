@@ -71,6 +71,11 @@ GraphQL command should keep the accepted brightness until a newer reading
 supersedes it. On a dual-mode bulb, also switch from RGB to white and back
 using the Alexa app and check that HA follows each external mode change.
 
+When a bulb reports brightness only within its colour property, check that
+a colour-only command keeps that level, including zero. Rapid commands to one
+light should use the last accepted brightness when building the next colour
+payload. A pending confirmation refresh should still allow the next write.
+
 ## Abbotsford HAOS smoke test
 
 Record the exact AMP candidate SHA, HAOS/Core versions, AlexaPy 1.40.0 and the

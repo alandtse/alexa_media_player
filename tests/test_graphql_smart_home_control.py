@@ -1,5 +1,6 @@
 """Tests for account-scoped GraphQL smart-home routing."""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -539,8 +540,22 @@ async def test_light_requested_state_after_write(
             await entity.async_turn_off()
 
     if outcome in {"rejected", "raised"}:
+        state_fields = (
+            "_requested_color_at",
+            "_confirmed_color_at",
+            "_color_before_request",
+            "_brightness_before_request",
+            "_color_brightness",
+            "_color_brightness_at",
+            "_observed_brightness",
+            "_observed_hs",
+            "_observed_kelvin",
+        )
+        before = {field: getattr(entity, field) for field in state_fields}
         with pytest.raises(HomeAssistantError, match="confirm every|Setter failed"):
             await write()
+        assert entity._requested_color_at == old_request
+        assert {field: getattr(entity, field) for field in state_fields} == before
         assert entity._requested_power is not power_on
         assert entity._requested_hs == (0, 100)
         assert entity._requested_kelvin == 2700
@@ -613,6 +628,191 @@ def _light_sample(namespace, name, value, *, timestamped=True):
     if timestamped:
         sample["timeOfSample"] = datetime.now(timezone.utc).isoformat()
     return sample
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("separate", "nested", "offset", "expected"),
+    [
+        (None, 0.2, None, 0.2),
+        (None, 0, None, 0),
+        (None, 1.2, None, 1),
+        (20, 0.7, -1, 0.2),
+        (20, 0.7, 0, 0.2),
+        (20, 0.7, 1, 0.7),
+        (20, 0.7, None, 0.2),
+    ],
+)
+async def test_color_write_reuses_best_brightness_property(
+    graph_ql_light, separate, nested, offset, expected
+):
+    light, setter = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        samples = []
+        if separate is not None:
+            samples.append(_light_sample("Brightness", "brightness", separate))
+        if offset is not None:
+            clock.tick(timedelta(seconds=offset))
+        color = _light_sample(
+            "Color",
+            "color",
+            {"hue": 0, "saturation": 1, "brightness": nested},
+            timestamped=offset is not None,
+        )
+        light.coordinator.data = {"bulb": [*samples, color]}
+        await light.async_turn_on(hs_color=(120, 100))
+        assert setter.await_args.kwargs["color"][2] == expected
+        clock.tick(timedelta(seconds=2))
+        await light.async_turn_on(hs_color=(120, 100), brightness=204)
+        assert setter.await_args.kwargs["color"][2] == 0.8
+        clock.tick(timedelta(seconds=17))
+        await light.async_turn_on(hs_color=(240, 100))
+        assert setter.await_args.kwargs["color"][2] == 0.8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phoenix", [False, True])
+@pytest.mark.parametrize("power_on", [False, True])
+async def test_power_write_keeps_observed_attribute_fallbacks(
+    graph_ql_light, monkeypatch, phoenix, power_on
+):
+    light, setter = graph_ql_light
+    if phoenix:
+        account = light.hass.data[DATA_ALEXAMEDIA]["accounts"]["test"]
+        account["control_endpoint_snapshot"] = (light._login, [])
+        legacy = AsyncMock(return_value={"controlResponses": [{"code": "SUCCESS"}]})
+        monkeypatch.setattr(AlexaAPI, "set_light_state", legacy)
+
+    def samples(level, hue, temperature):
+        return {
+            "bulb": [
+                _light_sample("Brightness", "brightness", level),
+                _light_sample("Color", "color", {"hue": hue, "saturation": 1}),
+                _light_sample(
+                    "ColorTemperature", "colorTemperatureInKelvin", temperature
+                ),
+            ]
+        }
+
+    light.coordinator.data = samples(50, 0, 2700)
+    if power_on:
+        await light.async_turn_on()
+    else:
+        await light.async_turn_off()
+    if phoenix:
+        legacy.assert_awaited_once()
+        setter.assert_not_awaited()
+    light.coordinator.data = {}
+    assert (light.brightness, light.hs_color, light.color_temp_kelvin) == (
+        128,
+        (0, 100),
+        2700,
+    )
+    assert light._requested_brightness_at is light._requested_color_at is None
+    assert (
+        light._requested_ha_brightness
+        is light._requested_hs
+        is light._requested_kelvin
+        is None
+    )
+    light.coordinator.data = samples(60, 120, 4000)
+    assert (light.brightness, light.hs_color, light.color_temp_kelvin) == (
+        153,
+        (120, 100),
+        4000,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ({"brightness": 51}, {"brightness": 204}, 204),
+        ({"hs_color": (0, 100)}, {"hs_color": (120, 100)}, (120, 100)),
+        ({"brightness": 204}, {"hs_color": (120, 100)}, 0.8),
+    ],
+)
+async def test_overlapping_light_writes_serialize_dispatch(
+    graph_ql_light, first, second, expected
+):
+    light, setter = graph_ql_light
+    release_write = asyncio.Event()
+    release_refresh = asyncio.Event()
+    refresh_started = asyncio.Event()
+
+    async def dispatch(*args, **kwargs):
+        if setter.await_count == 1:
+            await release_write.wait()
+        return True
+
+    async def refresh():
+        if not refresh_started.is_set():
+            refresh_started.set()
+            await release_refresh.wait()
+            raise RuntimeError("confirmation failed")
+
+    setter.side_effect = dispatch
+    light.coordinator.async_request_refresh.side_effect = refresh
+    loop = asyncio.get_running_loop()
+    first_task = asyncio.Task(light.async_turn_on(**first), loop=loop, eager_start=True)
+    second_task = asyncio.Task(
+        light.async_turn_on(**second), loop=loop, eager_start=True
+    )
+    try:
+        assert setter.await_count == 1
+        release_write.set()
+        await asyncio.wait_for(refresh_started.wait(), timeout=5)
+        await asyncio.wait_for(second_task, timeout=5)
+        assert not first_task.done()
+        if "brightness" in second:
+            assert light.brightness == expected
+        elif "brightness" in first:
+            assert setter.await_args.kwargs["color"][2] == expected
+        else:
+            assert light.hs_color == expected
+        release_refresh.set()
+        with pytest.raises(RuntimeError, match="confirmation failed"):
+            await asyncio.wait_for(first_task, timeout=5)
+    finally:
+        release_write.set()
+        release_refresh.set()
+        await asyncio.gather(first_task, second_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["reject", "raise", "cancel"])
+async def test_failed_inflight_light_write_unblocks_next(graph_ql_light, failure):
+    light, setter = graph_ql_light
+    release = asyncio.Event()
+
+    async def dispatch(*args, **kwargs):
+        if setter.await_count > 1:
+            return True
+        await release.wait()
+        if failure == "raise":
+            raise RuntimeError("setter failed")
+        return False
+
+    setter.side_effect = dispatch
+    loop = asyncio.get_running_loop()
+    first = asyncio.Task(
+        light.async_turn_on(brightness=51), loop=loop, eager_start=True
+    )
+    second = asyncio.Task(
+        light.async_turn_on(brightness=204), loop=loop, eager_start=True
+    )
+    if failure == "cancel":
+        first.cancel()
+    release.set()
+    error = {
+        "cancel": asyncio.CancelledError,
+        "raise": RuntimeError,
+        "reject": HomeAssistantError,
+    }
+    with pytest.raises(error[failure]):
+        await asyncio.wait_for(first, timeout=5)
+    await asyncio.wait_for(second, timeout=5)
+    assert light.brightness == 204
 
 
 @pytest.mark.asyncio

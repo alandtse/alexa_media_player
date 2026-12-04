@@ -319,8 +319,8 @@ class AlexaLight(CoordinatorEntity, LightEntity):
                 continue
             dedicated = sample["namespace"] == "Alexa.BrightnessController"
             if dedicated:
-                brightness = alexa_brightness_to_ha(sample["value"])
-                level = brightness / 255 if brightness is not None else None
+                brightness = sample["value"]
+                level = brightness / 100 if valid_alexa_brightness(brightness) else None
             else:
                 level = nested_color_brightness(sample)
             if level is None:
@@ -332,8 +332,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             else:
                 undated.append(((seen[1], dedicated), candidate))
 
-        # Pick the newest device timestamp independently of delivery order.
-        # Then compare that reading with the best untimestamped poll by sequence.
+        # Mixed timestamp and poll-sequence comparisons are not transitive.
         newest_dated = max(dated, key=lambda item: item[0], default=None)
         newest_undated = max(undated, key=lambda item: item[0], default=None)
         if newest_dated is not None and (

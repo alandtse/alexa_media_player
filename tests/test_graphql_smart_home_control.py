@@ -657,6 +657,119 @@ def _publish_brightness_poll(light, samples, sequence, started):
     light._handle_coordinator_update()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [120, "60", True, float("nan"), float("inf"), None])
+async def test_invalid_graphql_brightness_preserves_last_valid_readback(
+    graph_ql_light, invalid
+):
+    light, _ = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        await light.async_turn_on(brightness=204)
+        clock.tick(timedelta(seconds=1))
+        valid = _light_sample("Brightness", "brightness", 60)
+        started = light_module.monotonic()
+        _publish_brightness_poll(light, [valid], 1, started)
+        assert light.brightness == 153
+        clock.tick(timedelta(seconds=1))
+        malformed = _light_sample("Brightness", "brightness", invalid)
+        _publish_brightness_poll(light, [malformed], 2, light_module.monotonic())
+        key = ("bulb", ("Alexa.BrightnessController", "brightness", None))
+        assert light.coordinator.data["bulb"][0] is valid
+        assert light.coordinator.entity_sample_observations[key] == (started, 1)
+        assert light.brightness == 153
+
+        clock.tick(timedelta(seconds=1))
+        zero = _light_sample("Brightness", "brightness", 0)
+        _publish_brightness_poll(light, [zero], 3, light_module.monotonic())
+        assert light.brightness == 0
+        assert light.coordinator.data["bulb"][0] is zero
+
+
+def test_invalid_graphql_brightness_does_not_extend_retention():
+    valid = {
+        "namespace": "Alexa.BrightnessController",
+        "name": "brightness",
+        "value": 60,
+    }
+    invalid = {**valid, "value": 120}
+    last_seen = {
+        (entity_id, ("Alexa.BrightnessController", "brightness", None)): (0, 1)
+        for entity_id in ("bulb", "phoenix")
+    }
+    merged, observed = retain_entity_samples(
+        ["bulb", "phoenix"],
+        {"bulb": [valid], "phoenix": [valid]},
+        last_seen,
+        {"bulb": [invalid], "phoenix": [invalid]},
+        poll_sequence=2,
+        now=8,
+        ttl=timedelta(seconds=10),
+        graphql_light_ids={"bulb"},
+    )
+    assert merged == {"bulb": [valid], "phoenix": [invalid]}
+    assert observed[("bulb", ("Alexa.BrightnessController", "brightness", None))] == (
+        0,
+        1,
+    )
+    merged, observed = retain_entity_samples(
+        ["bulb", "phoenix"],
+        merged,
+        observed,
+        {"bulb": [invalid]},
+        poll_sequence=3,
+        now=11,
+        ttl=timedelta(seconds=10),
+        graphql_light_ids={"bulb"},
+    )
+    assert merged == {"phoenix": [invalid]}
+    assert all(entity_id != "bulb" for entity_id, _ in observed)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("percent", "display"), [(0, 0), (10, 26), (30, 76), (50, 128), (100, 255)]
+)
+async def test_color_payload_uses_unquantized_alexa_brightness(
+    graph_ql_light, percent, display
+):
+    light, setter = graph_ql_light
+    sample = _light_sample("Brightness", "brightness", percent)
+    _publish_brightness_poll(light, [sample], 1, light_module.monotonic())
+    assert light.brightness == display
+    await light.async_turn_on(hs_color=(120, 100))
+    assert setter.await_args.kwargs["color"][2] == percent / 100
+    await light.async_turn_on(hs_color=(120, 100), brightness=153)
+    assert setter.await_args.kwargs["color"][2] == 0.6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("dedicated_poll", "nested_poll", "expected"),
+    [(1, 2, 0.7), (2, 1, 0.2), (1, 1, 0.2)],
+)
+async def test_equal_device_timestamps_use_poll_sequence_before_source(
+    graph_ql_light, dedicated_poll, nested_poll, expected
+):
+    light, setter = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True):
+        dedicated = _light_sample("Brightness", "brightness", 20)
+        nested = _light_sample("Color", "color", {"brightness": 0.7})
+        if dedicated_poll == nested_poll:
+            _publish_brightness_poll(
+                light, [nested, dedicated], 1, light_module.monotonic()
+            )
+        else:
+            for sequence, sample in (
+                (dedicated_poll, dedicated),
+                (nested_poll, nested),
+            ):
+                _publish_brightness_poll(
+                    light, [sample], sequence, light_module.monotonic()
+                )
+        await light.async_turn_on(hs_color=(120, 100))
+        assert setter.await_args.kwargs["color"][2] == expected
+
+
 @pytest.mark.parametrize("include_controls", [False, True])
 def test_discovery_publishes_one_account_snapshot(include_controls):
     login, other_login = object(), object()

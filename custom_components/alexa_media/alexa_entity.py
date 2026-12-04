@@ -786,8 +786,16 @@ def retain_entity_samples(
     observed: dict[tuple[str, SampleKey], SampleObservation] = {}
     brightness_observations = {}
     for entity_id in entity_ids:
+        is_graphql_light = entity_id in graphql_light_ids
+        current_samples = current.get(entity_id, [])
+        if is_graphql_light:
+            current_samples = [
+                state for state in current_samples if _valid_graphql_light_sample(state)
+            ]
         retained = {}
         for state in previous.get(entity_id, []):
+            if is_graphql_light and not _valid_graphql_light_sample(state):
+                continue
             key = capability_sample_key(state)
             seen = previously_seen.get((entity_id, key))
             if seen is None:
@@ -799,7 +807,7 @@ def retain_entity_samples(
             retained[key] = state
             observed[(entity_id, key)] = seen
 
-        for state in current.get(entity_id, []):
+        for state in current_samples:
             key = capability_sample_key(state)
             existing = key if key in retained else _sample_rival(retained, key)
             if existing is not None and (
@@ -815,7 +823,7 @@ def retain_entity_samples(
             retained[key] = state
             observed[(entity_id, key)] = seen_now
 
-        if entity_id in graphql_light_ids:
+        if is_graphql_light:
             if light_brightness_observations is not None:
                 brightness = {
                     key: observation
@@ -824,7 +832,7 @@ def retain_entity_samples(
                     ).items()
                     if ttl is None or now - observation[1][0] <= ttl.total_seconds()
                 }
-                for state in current.get(entity_id, []):
+                for state in current_samples:
                     nested = (
                         state.get("namespace") == "Alexa.ColorController"
                         and state.get("name") == "color"
@@ -835,7 +843,7 @@ def retain_entity_samples(
                     )
                     if not (
                         (nested and nested_color_brightness(state) is not None)
-                        or (dedicated and valid_alexa_brightness(state.get("value")))
+                        or dedicated
                     ):
                         continue
                     # Within each source, timestamped and untimestamped samples
@@ -885,6 +893,15 @@ def retain_entity_samples(
 def valid_alexa_brightness(value: Any) -> bool:
     """Validate a dedicated device brightness in the 0–100 range."""
     return type(value) in (int, float) and 0 <= value <= 100
+
+
+def _valid_graphql_light_sample(state: AlexaCapabilityState) -> bool:
+    """Keep invalid dedicated brightness from replacing retained readback."""
+    return (
+        state.get("namespace") != "Alexa.BrightnessController"
+        or state.get("name") != "brightness"
+        or valid_alexa_brightness(state.get("value"))
+    )
 
 
 def nested_color_brightness(state: AlexaCapabilityState) -> float | None:

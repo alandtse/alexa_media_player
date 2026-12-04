@@ -89,9 +89,10 @@ when temperature wins colour-mode selection.
 
 For outgoing brightness, keep at most one timestamped and one untimestamped
 reading per brightness source, with each reading's own retention lifetime.
-Among timestamped readings, the newest device timestamp wins. Compare that
-winner with the latest untimestamped poll by poll sequence. Dedicated
-brightness wins ties. For example, nested 50% at device time 20 from poll 1,
+Rank timestamped readings by newest device timestamp, then later poll
+sequence, then dedicated brightness if both tie. Compare that winner with
+the latest untimestamped reading by poll sequence, with dedicated brightness
+breaking a tie. For example, nested 50% at device time 20 from poll 1,
 untimestamped nested 60% from poll 2, and dedicated 20% at device time 10
 from poll 3 always produce 60%, regardless of delivery order. Explicit
 brightness always takes precedence.

@@ -1356,9 +1356,17 @@ class AlexaMediaServices:
                 f"Unable to {action}: the Alexa login of {hide_email(email)} "
                 "expired; reauthenticate the account"
             ) from err
-        except (AlexapyConnectionError, AlexapyTooManyRequestsError) as err:
+        except (
+            AlexapyConnectionError,
+            AlexapyTooManyRequestsError,
+            TimeoutError,
+        ) as err:
             raise HomeAssistantError(
                 f"Unable to {action}: Alexa did not respond ({type(err).__name__})"
+            ) from err
+        except AlexapyError as err:
+            raise HomeAssistantError(
+                f"Unable to {action}: Alexa returned an error ({type(err).__name__})"
             ) from err
 
     async def _change_smart_home(
@@ -1433,9 +1441,11 @@ class AlexaMediaServices:
                 )
         except HomeAssistantError as err:
             # The confirmation read runs after the request, so the group may
-            # exist even though the call failed.
-            if not isinstance(
-                err.__cause__, (AlexapyConnectionError, AlexapyTooManyRequestsError)
+            # exist even though the call failed. Only an expired login stops
+            # the request before it reaches Alexa.
+            cause = err.__cause__
+            if isinstance(cause, AlexapyLoginError) or not isinstance(
+                cause, (AlexapyError, TimeoutError)
             ):
                 raise
             raise HomeAssistantError(
@@ -1454,6 +1464,8 @@ class AlexaMediaServices:
 
     async def rename_smart_home_group(self, call: ServiceCall) -> None:
         """Rename a smart-home group and keep its members."""
+        # Before the lock: a rejected call must not add an entry to the lock dict.
+        await self._require_admin(call)
         group_id = call.data[ATTR_GROUP_ID]
         async with self._smart_home_group_lock(group_id):
             await self._change_smart_home(
@@ -1466,6 +1478,7 @@ class AlexaMediaServices:
 
     async def set_smart_home_group_members(self, call: ServiceCall) -> None:
         """Replace the members of a smart-home group."""
+        await self._require_admin(call)
         group_id = call.data[ATTR_GROUP_ID]
         async with self._smart_home_group_lock(group_id):
             await self._refuse_unlisted_members(call, group_id)

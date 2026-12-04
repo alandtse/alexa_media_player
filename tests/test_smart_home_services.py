@@ -1,10 +1,16 @@
 """Tests for the smart-home group and device services."""
 
 import asyncio
+import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from alexapy import AlexaAPI, AlexapyLoginError
-from alexapy.errors import AlexapyConnectionError, AlexapyTooManyRequestsError
+from alexapy.errors import (
+    AlexapyConnectionError,
+    AlexapyError,
+    AlexapyTooManyRequestsError,
+)
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context, SupportsResponse
 from homeassistant.exceptions import (
@@ -16,6 +22,7 @@ from homeassistant.exceptions import (
 import pytest
 import voluptuous as vol
 
+from custom_components import alexa_media
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
 from custom_components.alexa_media.services import (
     CREATE_SMART_HOME_GROUP_SCHEMA,
@@ -280,13 +287,28 @@ async def test_create_smart_home_group_unconfirmed(call, amazon, group):
         await call("create_smart_home_group", {"name": "Office"})
 
 
-@pytest.mark.parametrize("error", [AlexapyConnectionError, AlexapyTooManyRequestsError])
+@pytest.mark.parametrize(
+    "error",
+    [AlexapyConnectionError, AlexapyTooManyRequestsError, TimeoutError, AlexapyError],
+)
 async def test_create_smart_home_group_error_warns_against_retry(call, amazon, error):
     """A transport error during creation may hide a created group."""
     amazon.create_appliance_group.side_effect = error
 
     with pytest.raises(HomeAssistantError, match="check get_smart_home_groups"):
         await call("create_smart_home_group", {"name": "Office"})
+
+
+async def test_create_smart_home_group_expired_login_does_not_warn(call, amazon):
+    """An expired login stops the request before Alexa, so no group can exist."""
+    amazon.create_appliance_group.side_effect = AlexapyLoginError
+
+    with (
+        patch("custom_components.alexa_media.services.report_relogin_required"),
+        pytest.raises(HomeAssistantError, match="reauthenticate") as raised,
+    ):
+        await call("create_smart_home_group", {"name": "Office"})
+    assert "check get_smart_home_groups" not in str(raised.value)
 
 
 async def test_changes_to_one_group_do_not_overlap(call, amazon):
@@ -491,10 +513,44 @@ async def test_only_admins_change_the_account(hass, call, amazon, service, calle
 
 
 @pytest.mark.parametrize(
+    "service", ["rename_smart_home_group", "set_smart_home_group_members"]
+)
+async def test_rejected_group_change_adds_no_lock(hass, accounts, amazon, service):
+    """A non-admin call is rejected before a lock is created for its group ID."""
+    services = AlexaMediaServices(hass)
+    await services.register()
+    context = Context(user_id="caller")
+
+    with (
+        patch.object(
+            hass.auth, "async_get_user", return_value=MagicMock(is_admin=False)
+        ),
+        pytest.raises(Unauthorized),
+    ):
+        await hass.services.async_call(
+            DOMAIN, service, DATA[service], blocking=True, context=context
+        )
+    assert services._smart_home_group_locks == {}
+    assert amazon.mock_calls == []
+
+
+def test_every_service_has_an_english_translation():
+    """The services in strings.json and translations/en.json stay in sync."""
+    root = Path(alexa_media.__file__).parent
+    strings = json.loads((root / "strings.json").read_text(encoding="utf-8"))
+    english = json.loads(
+        (root / "translations" / "en.json").read_text(encoding="utf-8")
+    )
+    assert english["services"] == strings["services"]
+
+
+@pytest.mark.parametrize(
     ("error", "message"),
     [
         (AlexapyConnectionError, "did not respond"),
         (AlexapyTooManyRequestsError, "did not respond"),
+        (TimeoutError, "did not respond"),
+        (AlexapyError, "returned an error"),
         (AlexapyLoginError, "reauthenticate"),
     ],
 )

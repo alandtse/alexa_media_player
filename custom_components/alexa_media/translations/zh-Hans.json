@@ -19,10 +19,10 @@
     "step": {
       "domain_mismatch": {
         "data": {
-          "use_reported_domain": "Change configuration to the Amazon-reported region"
+          "use_reported_domain": "将配置更改为亚马逊返回的区域"
         },
-        "description": "Amazon reports that this account belongs to **{reported_domain}**, but Alexa Media Player was configured to use **{configured_domain}**.\n\nYou can change to the reported region and authenticate again, or deselect and attempt to continue with your currently configured region.",
-        "title": "Alexa Media Player - Amazon Region Mismatch"
+        "description": "亚马逊返回的账户所属区域为 **{reported_domain}**，但 Alexa Media Player 配置的区域为 **{configured_domain}**。\n\n你可以切换到返回的区域并重新认证，也可以取消勾选，尝试继续使用当前配置的区域。",
+        "title": "Alexa Media Player - 亚马逊账户区域不匹配"
       },
       "proxy_warning": {
         "data": {

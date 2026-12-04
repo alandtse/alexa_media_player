@@ -345,6 +345,23 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         """Initialize."""
         await self.refresh(device, skip_api=True)
 
+    def _account_record(self):
+        """Return the runtime record that owns this entity."""
+        entry = getattr(getattr(self, "platform", None), "config_entry", None)
+        if entry is not None:
+            try:
+                return get_account_for_entry_or_email(
+                    self.hass,
+                    entry,
+                    self._login.email,
+                    getattr(self._login, "url", None),
+                )
+            except KeyError:
+                return None
+        return get_account_or_none(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        )
+
     async def async_added_to_hass(self):
         """Perform tasks after loading."""
         # Register event handler on bus
@@ -355,10 +372,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._handle_event,
         )
         # Register to coordinator:
-        email = self._login.email
-        coordinator = get_account(
-            self.hass, email, getattr(self._login, "url", None)
-        ).get("coordinator")
+        account = self._account_record()
+        coordinator = account.get("coordinator") if account is not None else None
         if coordinator:
             coordinator.async_add_listener(self.update)
 
@@ -366,10 +381,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         """Prepare to remove entity."""
         # Register event handler on bus
         self._listener()
-        email = self._login.email
-        coordinator = get_account(
-            self.hass, email, getattr(self._login, "url", None)
-        ).get("coordinator")
+        account = self._account_record()
+        coordinator = account.get("coordinator") if account is not None else None
         if coordinator:
             try:
                 coordinator.async_remove_listener(self.update)

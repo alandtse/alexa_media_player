@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from alexapy import AlexapyConnectionError
@@ -337,9 +338,11 @@ async def test_services_reject_ambiguous_email(hass):
     )
     first.add_to_hass(hass)
     second.add_to_hass(hass)
+    first.mock_state(hass, ConfigEntryState.LOADED)
+    second.mock_state(hass, ConfigEntryState.LOADED)
 
     services = AlexaMediaServices(hass)
-    with pytest.raises(ServiceValidationError):
+    with pytest.raises(ServiceValidationError, match="Multiple Alexa accounts use"):
         services._validate_requested_emails([EMAIL], services._get_accounts())
 
 
@@ -380,6 +383,10 @@ async def test_entity_target_survives_unrelated_duplicate_emails(hass):
     target.runtime_data = AlexaRuntimeData(
         login_obj=MagicMock(email=EMAIL, url="amazon.com"), config_entry=target
     )
+    target.runtime_data["entities"]["media_player"][serial] = MagicMock(
+        unique_id=serial
+    )
+    target.runtime_data["devices"]["media_player"][serial] = {"deviceType": "ECHO"}
     target.add_to_hass(hass)
     target.mock_state(hass, ConfigEntryState.LOADED)
     for url in ("amazon.co.uk", "amazon.de"):
@@ -393,19 +400,86 @@ async def test_entity_target_survives_unrelated_duplicate_emails(hass):
     services = AlexaMediaServices(hass)
     registry = MagicMock()
     registry.async_get.return_value = MagicMock(platform=DOMAIN, unique_id=serial)
-    with (
-        patch(
-            "custom_components.alexa_media.services.er.async_get",
-            return_value=registry,
-        ),
-        patch("custom_components.alexa_media.services.AlexaAPI") as api,
+    with patch(
+        "custom_components.alexa_media.services.er.async_get",
+        return_value=registry,
     ):
-        api.devices = {EMAIL: [{"serialNumber": serial, "deviceType": "ECHO"}]}
         login, resolved, device_type = services._resolve_device("media_player.kitchen")
 
     assert login is target.runtime_data["login_obj"]
     assert resolved == serial
     assert device_type == "ECHO"
+
+
+async def test_cached_music_assets_use_the_marketplace(hass):
+    """A resolved login reads the notifications of its own marketplace."""
+    asset_id = "00000000-0000-4000-8000-000000000001"
+    first = _entry(EMAIL, "amazon.com")
+    first.runtime_data = AlexaRuntimeData(
+        login_obj=MagicMock(email=EMAIL, url="amazon.com"), config_entry=first
+    )
+    first.runtime_data["notifications"] = {
+        "S1": {
+            "Alarm": {
+                "a": {
+                    "provider": "Amazon Music",
+                    "musicEntity": "US track",
+                    "musicAlarmId": asset_id,
+                }
+            }
+        }
+    }
+    second = _entry(EMAIL, "amazon.co.uk")
+    second.runtime_data = AlexaRuntimeData(
+        login_obj=MagicMock(email=EMAIL, url="amazon.co.uk"), config_entry=second
+    )
+    second.runtime_data["notifications"] = {
+        "S2": {
+            "Alarm": {
+                "b": {
+                    "provider": "Spotify",
+                    "musicEntity": "UK track",
+                    "musicAlarmId": asset_id,
+                }
+            }
+        }
+    }
+    first.add_to_hass(hass)
+    second.add_to_hass(hass)
+    first.mock_state(hass, ConfigEntryState.LOADED)
+    second.mock_state(hass, ConfigEntryState.LOADED)
+
+    services = AlexaMediaServices(hass)
+    assets = services._cached_music_assets(second.runtime_data["login_obj"])
+
+    assert assets == {services._music_key("Spotify", "UK track"): asset_id}
+
+
+async def test_media_teardown_uses_the_owning_entry(hass):
+    """Teardown removes its coordinator listener after a reauth email change."""
+    from custom_components.alexa_media.media_player import AlexaClient
+
+    entry = _entry("new@example.com", "amazon.com")
+    new_login = MagicMock(email="new@example.com", url="amazon.com")
+    new_login.save_cookiefile = AsyncMock()
+    new_login.close = AsyncMock()
+    entry.runtime_data = AlexaRuntimeData(login_obj=new_login, config_entry=entry)
+    coordinator = MagicMock()
+    entry.runtime_data["coordinator"] = coordinator
+    entry.add_to_hass(hass)
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+
+    entity = object.__new__(AlexaClient)
+    entity.hass = hass
+    entity._login = MagicMock(email="old@example.com", url="amazon.com")
+    entity._listener = MagicMock()
+    entity.platform = SimpleNamespace(config_entry=entry)
+    entity.update = MagicMock()
+
+    await entity.async_will_remove_from_hass()
+
+    entity._listener.assert_called_once()
+    coordinator.async_remove_listener.assert_called_once_with(entity.update)
 
 
 async def test_services_only_expose_loaded_runtime_data(hass, fake_login):

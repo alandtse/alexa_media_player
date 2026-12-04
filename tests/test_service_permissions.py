@@ -39,7 +39,7 @@ async def test_service_entity_permissions(
     hass, service, data, permission, api_method, caller
 ):
     """Exercise registered handlers with both permitted and forbidden contexts."""
-    login = MagicMock(email=EMAIL)
+    login = MagicMock(email=EMAIL, url="amazon.com")
     alarm = {
         "notificationIndex": "idx",
         "originalDate": "2026-01-01",
@@ -54,6 +54,8 @@ async def test_service_entity_permissions(
             "config_entry": MagicMock(state=ConfigEntryState.LOADED),
             "login_obj": login,
             "notifications": {SERIAL: {"Alarm": {"idx": alarm}}},
+            "entities": {"media_player": {SERIAL: MagicMock(unique_id=SERIAL)}},
+            "devices": {"media_player": {SERIAL: {"deviceType": "ECHO"}}},
         },
     )
     hass.states.async_set(ENTITY_ID, "idle", {"previous_volume": 0.25})

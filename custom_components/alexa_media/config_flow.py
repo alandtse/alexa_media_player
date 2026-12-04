@@ -797,7 +797,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             if existing_entry:
                 # A loaded runtime record belongs to exactly one config entry.
                 # Refuse to attach its login to a different entry.
-                target_account = get_account_or_none(self.hass, email)
+                target_account = get_account_or_none(self.hass, email, login.url)
                 if target_account is not None:
                     target_entry = target_account.get("config_entry")
                     if (

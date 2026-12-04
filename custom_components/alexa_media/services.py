@@ -669,7 +669,9 @@ class AlexaMediaServices:
                     )
                 finally:
                     # Clean up task reference when done
-                    account = get_account_or_none(self.hass, email)
+                    account = get_account_or_none(
+                        self.hass, email, getattr(login_obj, "url", None)
+                    )
                     if (
                         account is not None
                         and account.get("service_update_last_called_task")
@@ -772,16 +774,21 @@ class AlexaMediaServices:
             _LOGGER.error("Entity %s not found or not part of %s", entity_id, DOMAIN)
             return None, None, None
         unique_id = entity_entry.unique_id
-        for account_key, account_dict in self._get_accounts().items():
-            email = getattr(account_dict, "email", "")
-            for device in AlexaAPI.devices.get(email, []):
-                serial = device.get("serialNumber")
-                if not serial:
+        for account_dict in self._get_accounts().values():
+            # The entity map is per account, so the owning marketplace wins even
+            # when another entry uses the same email.
+            entities = account_dict.get("entities", {}).get("media_player", {})
+            if not isinstance(entities, dict):
+                continue
+            for serial, entity in entities.items():
+                if getattr(entity, "unique_id", None) != unique_id:
                     continue
-                # Match the media_player unique id convention: raw serial for the
-                # primary account, slugify("<serial>_<email>") for secondaries.
-                if unique_id in (serial, slugify(f"{serial}_{email}")):
-                    return account_dict["login_obj"], serial, device.get("deviceType")
+                devices = account_dict.get("devices", {}).get("media_player", {})
+                device = devices.get(serial) if isinstance(devices, dict) else None
+                device_type = (
+                    device.get("deviceType") if isinstance(device, dict) else None
+                )
+                return account_dict.get("login_obj"), serial, device_type
         _LOGGER.error("No Alexa Media account/device found for entity %s", entity_id)
         return None, None, None
 
@@ -898,7 +905,9 @@ class AlexaMediaServices:
         login_obj, serial, device_type = self._resolve_device(entity_id)
         if not login_obj:
             raise ServiceValidationError(f"{entity_id} is not an Alexa Media device")
-        account = get_account_or_none(self.hass, login_obj.email)
+        account = get_account_or_none(
+            self.hass, login_obj.email, getattr(login_obj, "url", None)
+        )
         time_zone_id = safe_get(
             account,
             ["devices", "media_player", serial, "timeZoneId"],
@@ -909,7 +918,9 @@ class AlexaMediaServices:
     def _resolve_alarm(self, entity_id, alarm_id):
         """Resolve a media_player entity_id and alarm id to (login_obj, serial, alarm, time_zone)."""
         login_obj, serial, _, time_zone = self._resolve_alarm_device(entity_id)
-        account = get_account_or_none(self.hass, login_obj.email)
+        account = get_account_or_none(
+            self.hass, login_obj.email, getattr(login_obj, "url", None)
+        )
         alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
         for index, alarm in alarms.items():
             if alarm_id in (index, alarm.get("id")):
@@ -955,7 +966,9 @@ class AlexaMediaServices:
         import uuid
 
         result = {}
-        account = get_account_or_none(self.hass, login_obj.email)
+        account = get_account_or_none(
+            self.hass, login_obj.email, getattr(login_obj, "url", None)
+        )
         notifications = account.get("notifications", {}) if account else {}
         for device_notifications in notifications.values():
             if not isinstance(device_notifications, dict):
@@ -1047,7 +1060,9 @@ class AlexaMediaServices:
         entity_id = call.data[ATTR_ENTITY_ID]
         await self._check_entity_permissions(call, (entity_id,), POLICY_READ)
         login_obj, serial, _, _ = self._resolve_alarm_device(entity_id)
-        account = get_account_or_none(self.hass, login_obj.email)
+        account = get_account_or_none(
+            self.hass, login_obj.email, getattr(login_obj, "url", None)
+        )
         alarms = safe_get(account, ["notifications", serial, "Alarm"], {}) or {}
         result = []
         for alarm in alarms.values():

@@ -369,6 +369,54 @@ class TestReauthReload:
         flow.hass.config_entries.async_update_entry.assert_not_called()
         flow.hass.config_entries.async_reload.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_reauth_allows_the_new_email_on_a_different_marketplace(self):
+        """Ownership checks use the marketplace, not the email alone."""
+        old_email = "old@example.com"
+        new_email = "new@example.com"
+
+        flow = AlexaMediaFlowHandler()
+        flow.hass = MagicMock()
+        flow.config = {CONF_EMAIL: new_email, CONF_URL: "amazon.com", "reauth": True}
+        flow.login = MagicMock()
+        flow.login.email = new_email
+        flow.login.url = "amazon.com"
+        flow.login.status = {"login_successful": True}
+        flow.login.access_token = "test_token"  # nosec B105
+        flow.login.refresh_token = "test_refresh"  # nosec B105
+        flow.login.expires_in = 3600
+        flow.login.mac_dms = "test_mac"
+        flow.login.code_verifier = "test_verifier"
+        flow.login.authorization_code = "test_code"
+        flow.hass.data = {DATA_ALEXAMEDIA: {"config_flows": {}}}
+
+        old_runtime = install_account(
+            flow.hass,
+            old_email,
+            {"login_obj": MagicMock(email=old_email, url="amazon.com")},
+        )
+        flow.reauth_entry = old_runtime.config_entry
+        install_account(
+            flow.hass,
+            new_email,
+            {"login_obj": MagicMock(email=new_email, url="amazon.co.uk")},
+            url="amazon.co.uk",
+        )
+
+        flow.hass.config_entries.async_update_entry = MagicMock()
+        flow.hass.config_entries.async_reload = AsyncMock()
+        flow.hass.bus.async_fire = MagicMock()
+        flow.async_abort = MagicMock(return_value={"type": "abort"})
+
+        with patch(
+            "custom_components.alexa_media.config_flow.async_dismiss_persistent_notification"
+        ):
+            await flow._test_login()
+
+        flow.async_abort.assert_called_once_with(reason="reauth_successful")
+        flow.hass.config_entries.async_update_entry.assert_called_once()
+        assert flow.reauth_entry.runtime_data["login_obj"] is flow.login
+
 
 class TestConfigFlowInvalidOtpKeyDataSchema:
     """Tests for handling invalid OTP key errors in config flow.

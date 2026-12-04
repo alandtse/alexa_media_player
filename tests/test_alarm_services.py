@@ -84,10 +84,12 @@ async def test_skip_next_alarm_registered(alarm_id):
     """Verify both alarm ID formats through the registered service."""
     services, login, schedule = make_services(RECURRING_ALARM.copy())
     del services._resolve_device
-    get_account(services.hass, EMAIL)["login_obj"] = login
-    get_account(services.hass, EMAIL)["config_entry"] = MagicMock(
-        state=ConfigEntryState.LOADED
-    )
+    login.url = "amazon.com"
+    account = get_account(services.hass, EMAIL)
+    account["login_obj"] = login
+    account["config_entry"] = MagicMock(state=ConfigEntryState.LOADED)
+    account["entities"]["media_player"][SERIAL] = MagicMock(unique_id=SERIAL)
+    account["devices"]["media_player"][SERIAL] = {"deviceType": DEVICE_TYPE}
     await services.register()
     registered = {
         args[1]: (args[2], kwargs["schema"])
@@ -96,11 +98,6 @@ async def test_skip_next_alarm_registered(alarm_id):
     handler, schema = registered["skip_next_alarm"]
     with (
         patch("custom_components.alexa_media.services.er.async_get") as registry,
-        patch.object(
-            AlexaAPI,
-            "devices",
-            {EMAIL: [{"serialNumber": SERIAL, "deviceType": DEVICE_TYPE}]},
-        ),
         patch.object(
             AlexaAPI, "skip_next_alarm", autospec=True, return_value=True
         ) as skip,

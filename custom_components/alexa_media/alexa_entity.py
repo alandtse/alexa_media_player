@@ -274,6 +274,7 @@ SampleKey = tuple[str | None, str | None, str | None]
 SampleObservation = tuple[float, int]
 ObservedSample = tuple["AlexaCapabilityState", SampleObservation]
 LightBrightnessObservations = dict[tuple[bool, bool], ObservedSample]
+LightColorObservations = dict[tuple[str, bool], ObservedSample]
 
 
 class AlexaEntity(TypedDict):
@@ -768,6 +769,8 @@ def retain_entity_samples(
     ttl: timedelta | None,
     graphql_light_ids: Collection[str] = (),
     light_brightness_observations: dict[str, LightBrightnessObservations] | None = None,
+    graphql_light_color_properties: dict[str, set[str]] | None = None,
+    light_color_observations: dict[str, LightColorObservations] | None = None,
 ) -> tuple[AlexaEntityData, dict[tuple[str, SampleKey], SampleObservation]]:
     """Merge retained and current samples, expiring stale retention when asked.
 
@@ -785,6 +788,7 @@ def retain_entity_samples(
     merged = {}
     observed: dict[tuple[str, SampleKey], SampleObservation] = {}
     brightness_observations = {}
+    color_observations = {}
     for entity_id in entity_ids:
         is_graphql_light = entity_id in graphql_light_ids
         current_samples = current.get(entity_id, [])
@@ -867,7 +871,44 @@ def retain_entity_samples(
                 if temperature in retained
                 else _sample_rival(retained, temperature)
             )
-            if color_key is not None and temp_key is not None:
+            if (
+                light_color_observations is not None
+                or graphql_light_color_properties is not None
+            ):
+                supported = (
+                    graphql_light_color_properties.get(entity_id, set())
+                    if graphql_light_color_properties is not None
+                    else {"color", "colorTemperatureInKelvin"}
+                )
+                modes = {
+                    key: candidate
+                    for key, candidate in (light_color_observations or {})
+                    .get(entity_id, {})
+                    .items()
+                    if key[0] in supported
+                    and (ttl is None or now - candidate[1][0] <= ttl.total_seconds())
+                }
+                for state in current_samples:
+                    if not is_light_color_sample(state):
+                        continue
+                    name = state["name"]
+                    if name not in supported:
+                        continue
+                    key = (name, capability_sample_time(state) is not None)
+                    prior = modes.get(key)
+                    if prior is None or newest_sample(*prior, state, seen_now) is state:
+                        modes[key] = (state, seen_now)
+                if modes:
+                    color_observations[entity_id] = modes
+                for key in (color_key, temp_key):
+                    if key is not None:
+                        del retained[key]
+                        del observed[(entity_id, key)]
+                for state, seen in preferred_colors(modes.values()):
+                    key = capability_sample_key(state)
+                    retained[key] = state
+                    observed[(entity_id, key)] = seen
+            elif color_key is not None and temp_key is not None:
                 color_seen = observed[(entity_id, color_key)]
                 temp_seen = observed[(entity_id, temp_key)]
                 color_state, temp_state = retained[color_key], retained[temp_key]
@@ -887,7 +928,59 @@ def retain_entity_samples(
     if light_brightness_observations is not None:
         light_brightness_observations.clear()
         light_brightness_observations.update(brightness_observations)
+    if light_color_observations is not None:
+        light_color_observations.clear()
+        light_color_observations.update(color_observations)
     return merged, observed
+
+
+def is_light_color_sample(state: AlexaCapabilityState) -> bool:
+    """Identify usable HS or color-temperature properties."""
+    value = state.get("value")
+    property_key = (state.get("namespace"), state.get("name"))
+    if property_key == ("Alexa.ColorController", "color"):
+        return isinstance(value, dict) and all(
+            type(value.get(name, 0)) in (int, float)
+            and 0 <= value.get(name, 0) <= limit
+            for name, limit in (("hue", 360), ("saturation", 1))
+        )
+    if property_key == ("Alexa.ColorTemperatureController", "colorTemperatureInKelvin"):
+        return type(value) in (int, float) and 0 < value < float("inf")
+    return False
+
+
+def preferred_colors(candidates: Iterable[ObservedSample]) -> list[ObservedSample]:
+    """Choose color using independent timestamp and poll-sequence ordering."""
+    dated = []
+    undated = []
+    candidates = list(candidates)
+    for sample, seen in candidates:
+        sampled_at = capability_sample_time(sample)
+        rank = (seen[1], sample["name"] == "color")
+        if sampled_at is None:
+            undated.append((rank, (sample, seen)))
+        else:
+            dated.append(((sampled_at, *rank), (sample, seen)))
+    newest_dated = max(dated, key=lambda item: item[0], default=None)
+    newest_undated = max(undated, key=lambda item: item[0], default=None)
+    if newest_dated is not None and (
+        newest_undated is None or newest_dated[0][1:] >= newest_undated[0]
+    ):
+        winner = newest_dated[1]
+    elif newest_undated is not None:
+        winner = newest_undated[1]
+    else:
+        return []
+    sample, seen = winner
+    sample_at = capability_sample_time(sample)
+    # Preserve both properties when the same poll provides no evidence of a transition.
+    for other, other_seen in candidates:
+        if other["name"] == sample["name"] or other_seen != seen:
+            continue
+        other_at = capability_sample_time(other)
+        if sample_at is None or other_at is None or sample_at == other_at:
+            return [winner, (other, other_seen)]
+    return [winner]
 
 
 def valid_alexa_brightness(value: Any) -> bool:

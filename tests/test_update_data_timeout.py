@@ -3,6 +3,7 @@
 import asyncio
 from copy import deepcopy
 from datetime import datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from alexapy import AlexaAPI
@@ -14,11 +15,13 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.alexa_media.const import (
     CONF_EXCLUDE_DEVICES,
+    CONF_EXTENDED_ENTITY_DISCOVERY,
     CONF_INCLUDE_DEVICES,
     CONF_SCAN_INTERVAL,
     DATA_ALEXAMEDIA,
     DOMAIN,
 )
+from custom_components.alexa_media.smart_home_control import async_control_gql
 
 EMAIL = "test@example.com"
 DEVICE_SERIAL = "G090XXXXXXXXXXXX"
@@ -374,6 +377,133 @@ async def test_graphql_snapshot_survives_failed_rediscovery(
                     }
                 ]
             }
+
+
+@pytest.mark.parametrize(
+    "outcome", ["newer_success", "newer_failure", "login_replaced", "unloaded"]
+)
+async def test_overlapping_discovery_publishes_only_current_success(
+    hass, amazon_api, aqm_endpoint, outcome
+):
+    devices, _ = amazon_api
+    devices.return_value = [_sample_echo_device()]
+    entry, _ = _entry_with_registered_device(hass)
+
+    def bulb(endpoint, name):
+        return {
+            "id": endpoint,
+            "legacyAppliance": {
+                **aqm_endpoint["legacyAppliance"],
+                "entityId": "bulb",
+                "applianceId": "bulb-appliance",
+                "friendlyName": name,
+                "applianceTypes": ["LIGHT"],
+                "capabilities": [
+                    {
+                        "interfaceName": namespace,
+                        "properties": {
+                            "supported": [{"name": prop}],
+                            "retrievable": True,
+                            "proactivelyReported": True,
+                        },
+                    }
+                    for namespace, prop in (
+                        ("Alexa.PowerController", "powerState"),
+                        (
+                            "Alexa.ColorTemperatureController",
+                            "colorTemperatureInKelvin",
+                        ),
+                    )
+                ],
+            },
+        }
+
+    older_started, release_older = asyncio.Event(), asyncio.Event()
+    initial = [aqm_endpoint]
+    older = [bulb("old-endpoint", "Older Bulb")]
+    newer = [bulb("new-endpoint", "Newer Bulb")]
+    requests = 0
+
+    async def discover(login):
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            return initial
+        if requests == 2:
+            older_started.set()
+            await release_older.wait()
+            return older
+        return None if outcome == "newer_failure" else newer
+
+    state = AsyncMock(return_value={})
+    setter = AsyncMock(return_value=True)
+    with (
+        patch.object(AlexaAPI, "get_devices_gql", discover),
+        patch.object(AlexaAPI, "get_entity_state_gql", state),
+        patch.object(AlexaAPI, "set_light_state_gql", setter),
+        patch(
+            "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+            AsyncMock(),
+        ),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        accounts = hass.data[DATA_ALEXAMEDIA]["accounts"]
+        account = accounts[EMAIL]
+        other_account = {"control_endpoint_snapshot": object()}
+        accounts["other@example.com"] = other_account
+        other_snapshot = other_account["control_endpoint_snapshot"]
+        coordinator = account["coordinator"]
+        old_login = account["login_obj"]
+        account["options"][CONF_EXTENDED_ENTITY_DISCOVERY] = True
+        account["should_get_network"] = True
+        try:
+            async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+                stale = tasks.create_task(coordinator._async_refresh())
+                await older_started.wait()
+                if outcome == "login_replaced":
+                    login = FakeAlexaLogin("amazon.com", EMAIL)
+                    await login.login()
+                    account["login_obj"] = login
+                if outcome == "unloaded":
+                    accounts.pop(EMAIL)
+                else:
+                    await coordinator._async_refresh()
+                release_older.set()
+                await stale
+            assert other_account["control_endpoint_snapshot"] is other_snapshot
+            if outcome == "unloaded":
+                assert EMAIL not in accounts
+                assert (
+                    account["control_endpoint_snapshot"][1][0]["id"] == "aqm-endpoint"
+                )
+                return
+            endpoint, name = (
+                ("old-endpoint", "Older Bulb")
+                if outcome == "newer_failure"
+                else ("new-endpoint", "Newer Bulb")
+            )
+            login, endpoints = account["control_endpoint_snapshot"]
+            assert login is account["login_obj"]
+            assert endpoints == [
+                {"id": endpoint, "legacyAppliance": {"entityId": "bulb"}}
+            ]
+            assert account["devices"]["light"][0]["name"] == name
+            assert account["should_get_network"] is False
+            assert any(
+                call.kwargs["endpoints"] == endpoints for call in state.await_args_list
+            )
+            entity = SimpleNamespace(
+                _login=login,
+                hass=hass,
+                alexa_entity_id="bulb",
+                coordinator=SimpleNamespace(async_request_refresh=AsyncMock()),
+            )
+            assert await async_control_gql(entity, True)
+            setter.assert_awaited_once_with(login, "bulb", True, endpoints=endpoints)
+        finally:
+            accounts.pop("other@example.com")
+            accounts[EMAIL] = account
 
 
 @pytest.mark.parametrize("first_to_finish", [0, 1])

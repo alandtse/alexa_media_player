@@ -46,11 +46,13 @@ from .alexa_entity import (
     capability_sample_key,
     capability_sample_time,
     is_cap_state_still_acceptable,
+    is_light_color_sample,
     nested_color_brightness,
     parse_brightness_from_coordinator,
     parse_color_from_coordinator,
     parse_color_temp_from_coordinator,
     parse_power_from_coordinator,
+    preferred_colors,
     valid_alexa_brightness,
 )
 from .const import CONF_EXTENDED_ENTITY_DISCOVERY
@@ -80,7 +82,7 @@ def _sample_after_request(sample, since, before, *, seen=None, dispatched=None):
     return is_cap_state_still_acceptable(sample, since)
 
 
-def _brightness_observation_expired(seen):
+def _observation_expired(seen):
     return (
         seen is not None
         and seen[1] > 0
@@ -302,7 +304,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         dated = []
         undated = []
         for sample, seen in candidates:
-            if _brightness_observation_expired(seen) or not _sample_after_request(
+            if _observation_expired(seen) or not _sample_after_request(
                 sample,
                 self._requested_brightness_at,
                 next(
@@ -359,35 +361,51 @@ class AlexaLight(CoordinatorEntity, LightEntity):
     def _confirmed_colors(self):
         """Read eligible GraphQL color properties, including mode transitions."""
 
-        def eligible(sample, before, mode):
+        observations = getattr(self.coordinator, "light_color_observations", None)
+        retained = (
+            observations.get(self.alexa_entity_id)
+            if isinstance(observations, dict)
+            else None
+        )
+        if retained is None:
+            candidates = (
+                (sample, self._observation(sample) or (0.0, 0))
+                for sample in self._color_samples()
+                if sample is not None
+            )
+        else:
+            candidates = retained.values()
+
+        old_color, old_temperature = self._color_before_request
+        eligible = []
+        for sample, seen in candidates:
+            is_hs = sample["name"] == "color"
+            mode = ColorMode.HS if is_hs else ColorMode.COLOR_TEMP
             if (
                 mode not in self._attr_supported_color_modes
+                or not is_light_color_sample(sample)
+                or _observation_expired(seen)
                 or not _sample_after_request(
                     sample,
                     self._requested_color_at,
-                    before,
-                    seen=self._observation(sample),
+                    old_color if is_hs else old_temperature,
+                    seen=seen if seen[1] else None,
                     dispatched=self._color_requested_monotonic,
                 )
             ):
-                return None, None
+                continue
             sampled_at = capability_sample_time(sample)
-            if sampled_at is not None and self._confirmed_color_at is not None:
-                if sampled_at < self._confirmed_color_at:
-                    return None, None
-            return sample, sampled_at
+            if (
+                sampled_at is not None
+                and self._confirmed_color_at is not None
+                and sampled_at < self._confirmed_color_at
+            ):
+                continue
+            eligible.append((sample, seen))
 
-        color, temperature = self._color_samples()
-        old_color, old_temperature = self._color_before_request
-        color, color_at = eligible(color, old_color, ColorMode.HS)
-        temperature, temperature_at = eligible(
-            temperature, old_temperature, ColorMode.COLOR_TEMP
-        )
-        if color_at is not None and temperature_at is not None:
-            if color_at < temperature_at:
-                color = None
-            elif temperature_at < color_at:
-                temperature = None
+        selected = {sample["name"]: sample for sample, _ in preferred_colors(eligible)}
+        color = selected.get("color")
+        temperature = selected.get("colorTemperatureInKelvin")
         hs = None
         if color is not None:
             value = color["value"]
@@ -403,7 +421,12 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             # A white HS reading still uses the temperature mode on a dual-mode light.
             kelvin = self._requested_kelvin
         newest_at = max(
-            (at for at in (color_at, temperature_at) if at is not None), default=None
+            (
+                at
+                for sample in selected.values()
+                if (at := capability_sample_time(sample)) is not None
+            ),
+            default=None,
         )
         return hs, kelvin, newest_at
 

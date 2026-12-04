@@ -19,7 +19,12 @@ from .const import DOMAIN, SCAN_INTERVAL
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
-    from .alexa_entity import LightBrightnessObservations, SampleKey, SampleObservation
+    from .alexa_entity import (
+        LightBrightnessObservations,
+        LightColorObservations,
+        SampleKey,
+        SampleObservation,
+    )
     from .runtime_data import AlexaRuntimeData
 
 _LOGGER = logging.getLogger(__name__)
@@ -56,6 +61,7 @@ class AlexaMediaCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             tuple[str, SampleKey], SampleObservation
         ] = {}
         self.light_brightness_observations: dict[str, LightBrightnessObservations] = {}
+        self.light_color_observations: dict[str, LightColorObservations] = {}
         self.runtime_data = runtime_data
         self._scan_interval = scan_interval or SCAN_INTERVAL.total_seconds()
 

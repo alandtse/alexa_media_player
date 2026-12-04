@@ -99,18 +99,31 @@ brightness always takes precedence.
 
 ## Abbotsford HAOS smoke test
 
-Record the exact AMP candidate SHA, HAOS/Core versions, AlexaPy 1.40.0 and the
-Amazon marketplace. Use a harmless load on the Amazon Wi-Fi Smart Plug.
+Use only `light.alexa_test_bulb` (Alexa Test Bulb, Sengled Z01-A19NAE26,
+paired directly with an Echo Zigbee hub). The combined development build
+already installed on Abbotsford cannot establish a result for this PR.
+Obtain separate approval before installing, restarting, or controlling
+the bulb. Record the exact candidate SHA, compare the running component
+with the candidate, and record the installed AlexaPy version. Keep its
+published pin for the candidate test.
 
-1. Toggle the plug and a Sengled Bluetooth bulb from Home Assistant. Confirm
-   physical output and HA state, then repeat from the Alexa app and watch HA
-   converge. Try back-to-back changes and watch for a return to stale state.
-2. On a dimmable Sengled bulb, check low, medium and full brightness. On
-   a bulb that supports both colour modes, run the RGB-to-warm/cool-to-RGB
-   sequence and check `color_mode` in Developer Tools → States. Record
-   unsupported capabilities as such.
-3. Reload the integration, repeat one plug and bulb change, and record
-   pass, fail or unsupported, including any lag or errors.
+1. Check discovery under the current `amazon.ca` login. Confirm a unique
+   GraphQL endpoint and the bulb's power, brightness, and temperature
+   capabilities. Record a redacted mapping and the initial physical state.
+2. Turn the test bulb on and off from HA. Check the GraphQL operation,
+   acknowledgement, physical result, and subsequent coordinator readback.
+3. Set two distinct brightness levels and switch between supported warm
+   and cool temperatures. Record requested, physically observed, and
+   coordinator-reported values. Check that HA stays in temperature mode.
+4. Change power, brightness, and temperature in the Alexa app. Refresh HA
+   and check that newer readback supersedes accepted state from earlier HA
+   commands.
+5. Send rapid successive brightness and temperature changes from HA. Check
+   local dispatch order, accepted-state publication, and convergence to the
+   observed endpoint state. Restore the starting state when finished.
+
+RGB and smart-plug control require other devices. Keep these paths covered
+by the automated suite.
 
 ## Diagnostics and evidence
 

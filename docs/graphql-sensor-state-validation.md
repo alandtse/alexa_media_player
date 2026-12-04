@@ -12,9 +12,18 @@ Mapped Echo temperatures, AQM entities, lights, and smart switches use GraphQL. 
 required APIs, lights and smart switches continue to poll through Phoenix.
 Guard and standalone contact and battery sensors remain on Phoenix.
 
-This describes polling. With the GraphQL control API available, a light or
-smart switch command requires a current account mapping. Rejected GraphQL
-commands do not retry through Phoenix.
+Light and smart switch writes use GraphQL when current account discovery
+provides one unambiguous endpoint. Unmapped devices use legacy Phoenix
+control. Conflicting endpoint IDs raise a mapping error. A rejected GraphQL
+dispatch is reconciled without a Phoenix retry.
+
+[AlexaPy !541](https://gitlab.com/keatontaylor/alexapy/-/merge_requests/541)
+addresses a transport issue separately from AMP. In
+[authenticated amazon.ca testing](https://gitlab.com/keatontaylor/alexapy/-/merge_requests/541#note_4400676814),
+Phoenix POST and PUT returned HTTP 403 with the hardcoded `DNT: 1` header
+and HTTP 200 when the header was omitted. Physical bulb control was
+confirmed under those conditions. Results may differ for other accounts and
+request configurations. AMP continues to pin AlexaPy 1.40.0.
 
 ## Validation
 

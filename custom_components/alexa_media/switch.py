@@ -8,6 +8,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 """
 
 import asyncio
+from contextlib import AsyncExitStack
 import datetime
 from functools import partial
 import logging
@@ -705,6 +706,7 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
         # That delay(1-5s in practice) causes the UI controls to jump all over the place after _set_state
         self._requested_state_at = None  # When was state last set in UTC
         self._requested_power = None
+        self._command_lock = asyncio.Lock()
 
     @property
     def device_name(self):
@@ -743,12 +745,22 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
         return not last_refresh_success
 
     async def _set_state(self, power_on: bool) -> None:
-        def record_accepted_power() -> None:
+        async with AsyncExitStack() as confirmation, self._command_lock:
+            await self._write_state(power_on, confirmation)
+
+    async def _write_state(self, power_on: bool, confirmation: AsyncExitStack) -> None:
+        def record_accepted_power(requested_at: datetime.datetime) -> None:
             self._requested_power = power_on
-            self._requested_state_at = datetime.datetime.now(datetime.timezone.utc)
+            self._requested_state_at = requested_at
             self.schedule_update_ha_state()
 
-        if await async_control_gql(self, power_on, on_accepted=record_accepted_power):
+        dispatched_at = datetime.datetime.now(datetime.timezone.utc)
+        if await async_control_gql(
+            self,
+            power_on,
+            on_accepted=lambda: record_accepted_power(dispatched_at),
+            confirmation=confirmation,
+        ):
             return
         response = await AlexaAPI.set_light_state(
             self._login,
@@ -758,27 +770,27 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
 
         if not isinstance(response, dict):
             # If something failed any state is possible, fallback to a full refresh
-            await self.coordinator.async_request_refresh()
+            confirmation.push_async_callback(self.coordinator.async_request_refresh)
             return
 
         control_responses = response.get("controlResponses", [])
         if not control_responses:
-            await self.coordinator.async_request_refresh()
+            confirmation.push_async_callback(self.coordinator.async_request_refresh)
             return
         for ctrl_resp in control_responses:
             if ctrl_resp.get("code") != "SUCCESS":
                 # If something failed any state is possible, fallback to a full refresh
-                await self.coordinator.async_request_refresh()
+                confirmation.push_async_callback(self.coordinator.async_request_refresh)
                 return
 
-        record_accepted_power()
+        record_accepted_power(datetime.datetime.now(datetime.timezone.utc))
 
         # Confirm quickly, but debounce to avoid spamming across multiple entities.
         account = self.hass.data[DATA_ALEXAMEDIA]["accounts"].get(self._login.email)
         if account:
             debouncer = account.get("confirm_refresh_debouncer")
             if debouncer:
-                await debouncer.async_call()
+                confirmation.push_async_callback(debouncer.async_call)
 
     async def async_turn_on(self, **kwargs):
         """Turn on."""

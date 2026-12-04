@@ -143,6 +143,15 @@ async def test_published_graphql_control_and_state_feedback(
         if data["operationName"] == "getEndpointFeatures":
             assert data["variables"]["endpointIds"] == ["endpoint"]
             confirming_temp = "setColorTemperature" in commands
+            confirmation = (
+                {
+                    "timeOfSample": (
+                        datetime.now(timezone.utc) + timedelta(seconds=1)
+                    ).isoformat()
+                }
+                if commands
+                else {}
+            )
             return reply(
                 {
                     "listEndpoints": {
@@ -156,15 +165,17 @@ async def test_published_graphql_control_and_state_feedback(
                                                 "__typename": "Power",
                                                 "powerStateValue": (
                                                     "ON"
-                                                    if power and commands
+                                                    if not power and commands
                                                     else "OFF"
                                                 ),
+                                                **confirmation,
                                             },
                                             {
                                                 "__typename": "Brightness",
                                                 "brightnessStateValue": (
-                                                    50 if commands else 20
+                                                    60 if commands else 20
                                                 ),
+                                                **confirmation,
                                             },
                                             {
                                                 "__typename": "Color",
@@ -232,12 +243,12 @@ async def test_published_graphql_control_and_state_feedback(
     else:
         await entity.async_turn_off()
     assert commands == {"turnOn" if power else "turnOff": None, **payloads}
-    assert entity.is_on is power
+    assert entity.is_on is not power
     debounce.assert_awaited_once()
     legacy.assert_not_awaited()
     if kind == "light":
         assert type(entity.brightness) is int
-        assert entity.brightness == 128
+        assert entity.brightness == 153
         if "color_temp_kelvin" in kwargs:
             assert entity.hs_color is None
             assert entity.color_mode == ColorMode.COLOR_TEMP
@@ -626,6 +637,7 @@ def graph_ql_light(monkeypatch):
     )
     coordinator.entity_sample_observations = {}
     coordinator.light_brightness_observations = {}
+    coordinator.light_color_observations = {}
     setter = AsyncMock(return_value=True)
     monkeypatch.setattr(AlexaAPI, "set_light_state_gql", setter)
     monkeypatch.setattr(light, "schedule_update_ha_state", MagicMock())
@@ -653,6 +665,17 @@ def _publish_brightness_poll(light, samples, sequence, started):
         ttl=_RETAINED_SAMPLE_TTL,
         graphql_light_ids={"bulb"},
         light_brightness_observations=coordinator.light_brightness_observations,
+        light_color_observations=coordinator.light_color_observations,
+        graphql_light_color_properties={
+            "bulb": {
+                name
+                for mode, name in (
+                    (ColorMode.HS, "color"),
+                    (ColorMode.COLOR_TEMP, "colorTemperatureInKelvin"),
+                )
+                if mode in light.supported_color_modes
+            }
+        },
     )
     light._handle_coordinator_update()
 
@@ -1565,16 +1588,114 @@ async def test_single_color_mode_ignores_unsupported_sample(
             await light.async_turn_on(color_temp_kelvin=2700)
         clock.tick(timedelta(seconds=1))
         if supports_hs:
+            supported = _light_sample("Color", "color", {"hue": 240, "saturation": 1})
+            _publish_brightness_poll(light, [supported], 1, light_module.monotonic())
+            clock.tick(timedelta(seconds=1))
             sample = _light_sample("ColorTemperature", "colorTemperatureInKelvin", 4000)
         else:
+            supported = _light_sample(
+                "ColorTemperature", "colorTemperatureInKelvin", 4000
+            )
+            _publish_brightness_poll(light, [supported], 1, light_module.monotonic())
+            clock.tick(timedelta(seconds=1))
             sample = _light_sample("Color", "color", {"hue": 120, "saturation": 1})
-        light.coordinator.data = {"bulb": [sample]}
-        light._handle_coordinator_update()
+        _publish_brightness_poll(light, [sample], 2, light_module.monotonic())
+        assert light.coordinator.data == {"bulb": [supported]}
         assert light.color_mode == mode
         if supports_hs:
-            assert light.hs_color == (0, 100)
+            assert light.hs_color == (240, 100)
         else:
-            assert light.color_temp_kelvin == 2700
+            assert light.color_temp_kelvin == 4000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completion_order", list(permutations((1, 2, 3))))
+async def test_mixed_color_polls_converge_in_every_completion_order(
+    graph_ql_light, completion_order
+):
+    light, _ = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        await light.async_turn_on(color_temp_kelvin=2700)
+        clock.tick(timedelta(seconds=10))
+        temperature = _light_sample(
+            "ColorTemperature", "colorTemperatureInKelvin", 4000
+        )
+        clock.tick(timedelta(seconds=10))
+        timestamped_hs = _light_sample("Color", "color", {"hue": 0, "saturation": 1})
+        untimestamped_hs = _light_sample(
+            "Color", "color", {"hue": 120, "saturation": 1}, timestamped=False
+        )
+        now = light_module.monotonic()
+        polls = {1: timestamped_hs, 2: untimestamped_hs, 3: temperature}
+        for sequence in completion_order:
+            _publish_brightness_poll(light, [polls[sequence]], sequence, now + sequence)
+        assert light.coordinator.data == {"bulb": [untimestamped_hs]}
+        assert light.hs_color == (120, 100)
+        assert light.color_mode == ColorMode.HS
+        assert light.color_temp_kelvin is None
+
+
+@pytest.mark.asyncio
+async def test_switch_dispatch_order_and_newer_external_power(monkeypatch):
+    login = SimpleNamespace(email="test")
+    coordinator = MagicMock(data={}, async_request_refresh=AsyncMock())
+    switch = SmartSwitch(coordinator, login, {"id": "plug", "name": "Plug"})
+    account = {
+        "login_obj": login,
+        "control_endpoint_snapshot": (
+            login,
+            [{"id": "endpoint", "legacyAppliance": {"entityId": "plug"}}],
+        ),
+    }
+    switch.hass = SimpleNamespace(
+        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
+    )
+    monkeypatch.setattr(switch, "schedule_update_ha_state", MagicMock())
+    dispatch_started, release_dispatch = asyncio.Event(), asyncio.Event()
+    confirm_started, release_confirm = asyncio.Event(), asyncio.Event()
+
+    async def setter(_login, _entity_id, power_on, **kwargs):
+        if power_on:
+            dispatch_started.set()
+            await release_dispatch.wait()
+        return True
+
+    async def confirm():
+        if not confirm_started.is_set():
+            assert switch.is_on is False
+            confirm_started.set()
+            await release_confirm.wait()
+
+    coordinator.async_request_refresh.side_effect = confirm
+    gql = AsyncMock(side_effect=setter)
+    monkeypatch.setattr(AlexaAPI, "set_light_state_gql", gql)
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        async with asyncio.timeout(5):
+            first = asyncio.create_task(switch.async_turn_on())
+            await dispatch_started.wait()
+            dispatched_at = datetime.now(timezone.utc)
+            second = asyncio.Task(
+                switch.async_turn_off(),
+                loop=asyncio.get_running_loop(),
+                eager_start=True,
+            )
+            try:
+                assert gql.await_count == 1
+                clock.tick(timedelta(seconds=1))
+                coordinator.data = {
+                    "plug": [_light_sample("Power", "powerState", "OFF")]
+                }
+                clock.tick(timedelta(seconds=1))
+                release_dispatch.set()
+                await confirm_started.wait()
+                await second
+                assert switch._requested_state_at > dispatched_at
+                assert switch._requested_power is False
+                assert not first.done()
+            finally:
+                release_dispatch.set()
+                release_confirm.set()
+                await asyncio.gather(first, second, return_exceptions=True)
 
 
 @pytest.mark.asyncio

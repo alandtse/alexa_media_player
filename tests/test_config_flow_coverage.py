@@ -1238,6 +1238,35 @@ async def test_reauth_rejects_a_runtime_account_owned_by_another_entry():
 
 
 @pytest.mark.asyncio
+async def test_reauth_closes_the_displaced_login_after_reload():
+    """The loaded login replaced by a successful reauth is closed once."""
+    flow = _flow()
+    loaded = _login()
+    flow.login = loaded
+    flow._loaded_login = loaded
+    flow.config = {CONF_EMAIL: "new@example.com"}
+
+    await flow._drop_changed_login()
+
+    assert flow._displaced_login is loaded
+    flow.login = _login()
+    await flow._close_displaced_login()
+    loaded.close.assert_awaited_once()
+    assert flow._displaced_login is None
+
+    flow._displaced_login = flow.login
+    await flow._close_displaced_login()
+    flow.login.close.assert_not_awaited()
+
+    failing = _login()
+    failing.close.side_effect = RuntimeError("boom")
+    flow.login = None
+    flow._displaced_login = failing
+    await flow._close_displaced_login()
+    assert flow._displaced_login is None
+
+
+@pytest.mark.asyncio
 async def test_drop_changed_login_closes_only_a_flow_owned_login():
     """A borrowed login stays open when the submitted email changes."""
     flow = _flow()

@@ -4,6 +4,7 @@ import asyncio
 from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime
+from json import dumps
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1198,3 +1199,234 @@ async def test_alexapy_fallback_does_not_publish_inventory_or_connectivity(
         assert routing.read_inventory(cache, key) is None
         assert connectivity.values[DEVICE_SERIAL] is False
         assert "bluetooth_state" not in fallback[0]
+
+
+def _bluetooth_inventory(name):
+    return {
+        "bluetoothStates": [
+            {
+                "deviceSerialNumber": DEVICE_SERIAL,
+                "pairedDeviceList": (
+                    []
+                    if name is None
+                    else [
+                        {
+                            "friendlyName": name,
+                            "profiles": ["A2DP-SOURCE"],
+                            "connected": False,
+                        }
+                    ]
+                ),
+            }
+        ]
+    }
+
+
+async def test_cached_inventory_retains_client_metadata_until_success(hass, amazon_api):
+    """A partial refresh preserves the client fields until Amazon reports new ones."""
+    devices, _ = amazon_api
+    devices.return_value = [
+        {
+            **_sample_echo_device(),
+            "appDeviceList": [],
+            "clusterMembers": [],
+            "parentClusters": [],
+            "deviceOwnerCustomerId": "CUSTOMER",
+            "capabilities": ["MUSIC_SKILL", "PAIR_BT_SOURCE"],
+        }
+    ]
+    configured = {
+        "devicePreferences": [
+            {
+                "deviceSerialNumber": DEVICE_SERIAL,
+                "locale": "en-CA",
+                "timeZoneId": "America/Vancouver",
+            }
+        ]
+    }
+    enabled = {
+        "doNotDisturbDeviceStatusList": [
+            {"deviceSerialNumber": DEVICE_SERIAL, "enabled": True}
+        ]
+    }
+    entry, _device = _entry_with_registered_device(hass)
+    with (
+        patch.object(
+            AlexaAPI,
+            "get_authentication",
+            AsyncMock(
+                return_value={
+                    "authenticated": True,
+                    "canAccessPrimeMusicContent": False,
+                    "customerEmail": EMAIL,
+                    "customerId": "CUSTOMER",
+                    "customerName": "Test",
+                }
+            ),
+        ),
+        patch.object(
+            AlexaAPI,
+            "get_bluetooth",
+            AsyncMock(return_value=_bluetooth_inventory("Stereo")),
+        ) as bt,
+        patch.object(
+            AlexaAPI, "get_device_preferences", AsyncMock(return_value=configured)
+        ) as preferences,
+        patch.object(AlexaAPI, "get_dnd_state", AsyncMock(return_value=enabled)) as dnd,
+        patch(
+            "custom_components.alexa_media.entity.AlexaAPI",
+            MagicMock(return_value=AsyncMock()),
+        ),
+        patch(
+            "custom_components.alexa_media.HTTP2EchoClient",
+            MagicMock(return_value=MagicMock(async_run=AsyncMock())),
+        ) as http2,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        coordinator = account["coordinator"]
+        client = account["entities"]["media_player"][DEVICE_SERIAL]
+        assert client.source_list == ["Local Speaker", "Stereo"]
+        assert client.extra_state_attributes["locale"] == "en-CA"
+        assert client._timezone == "America/Vancouver"
+        assert client.dnd_state is True
+
+        never_finishes = asyncio.Event()
+
+        async def bluetooth_timeout(_login):
+            await never_finishes.wait()
+
+        bt.side_effect = bluetooth_timeout
+        preferences.return_value = None
+        dnd.return_value = {}
+        with patch("custom_components.alexa_media._OPTIONAL_DEVICE_TIMEOUT", 0.01):
+            await coordinator._async_refresh()
+        devices.assert_awaited_once()
+        assert client.source_list == ["Local Speaker", "Stereo"]
+        assert client.extra_state_attributes["locale"] == "en-CA"
+        assert client._timezone == "America/Vancouver"
+        assert client.dnd_state is True
+
+        bt.side_effect = None
+        bt.return_value = _bluetooth_inventory(None)
+        preferences.return_value = {"devicePreferences": []}
+        dnd.return_value = {"doNotDisturbDeviceStatusList": []}
+        await coordinator._async_refresh()
+        assert client.source_list == ["Local Speaker"]
+        assert client.extra_state_attributes["locale"] == "en-US"
+        assert client._timezone == "UTC"
+        assert client.dnd_state is None
+
+        bt.return_value = _bluetooth_inventory("Recovered")
+        preferences.return_value = configured
+        dnd.return_value = enabled
+        await coordinator._async_refresh()
+        assert client.source_list == ["Local Speaker", "Recovered"]
+        assert client.extra_state_attributes["locale"] == "en-CA"
+        assert client.dnd_state is True
+
+        older_started, release_older = asyncio.Event(), asyncio.Event()
+        attempts = 0
+
+        async def overlapping_bluetooth(_login):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                older_started.set()
+                await release_older.wait()
+                return _bluetooth_inventory("Stale")
+            return _bluetooth_inventory("Push source")
+
+        callback = http2.call_args.kwargs["msg_callback"]
+        message = {
+            "directive": {
+                "payload": {
+                    "renderingUpdates": [
+                        {
+                            "resourceMetadata": dumps(
+                                {
+                                    "command": "PUSH_BLUETOOTH_STATE_CHANGE",
+                                    "payload": dumps(
+                                        {
+                                            "dopplerId": {
+                                                "deviceSerialNumber": DEVICE_SERIAL
+                                            },
+                                            "bluetoothEvent": "DEVICE_CONNECTED",
+                                            "bluetoothEventSuccess": True,
+                                        }
+                                    ),
+                                }
+                            ),
+                        }
+                    ]
+                }
+            }
+        }
+        bt.side_effect = overlapping_bluetooth
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            tasks.create_task(coordinator._async_refresh())
+            await older_started.wait()
+            try:
+                await callback(message)
+                await hass.async_block_till_done()
+                assert client.source_list == ["Local Speaker", "Push source"]
+            finally:
+                release_older.set()
+        assert client.source_list == ["Local Speaker", "Push source"]
+
+        bt.side_effect = None
+        bt.return_value = None
+        preferences.return_value = None
+        dnd.return_value = None
+        invalidate_discovery_authentication(account)
+        await coordinator._async_refresh()
+        assert client.source_list == ["Local Speaker"]
+        assert client.extra_state_attributes["locale"] == "en-US"
+        assert client.dnd_state is None
+
+
+def test_optional_metadata_is_account_owned_and_pruned():
+    first = {"login_obj": object()}
+    other = {"login_obj": object()}
+    first_metadata = discovery_routing(first).device_metadata
+    other_metadata = discovery_routing(other).device_metadata
+    row = _bluetooth_inventory("First")["bluetoothStates"]
+    for metadata in (first_metadata, other_metadata):
+        metadata.inventory(metadata.begin(), [_sample_echo_device()])
+    earlier = first_metadata.begin()
+    later = first_metadata.begin()
+    assert first_metadata.publish("bluetooth", later, row)
+    assert not first_metadata.publish("bluetooth", earlier, [])
+    assert first_metadata.read("bluetooth", DEVICE_SERIAL) == row[0]
+    assert other_metadata.read("bluetooth", DEVICE_SERIAL) is None
+    first_metadata.inventory(first_metadata.begin(), [])
+    assert first_metadata.read("bluetooth", DEVICE_SERIAL) is None
+    first_metadata.inventory(first_metadata.begin(), [_sample_echo_device()])
+    assert first_metadata.publish_bluetooth(DEVICE_SERIAL, earlier, row) is None
+    assert first_metadata.read("bluetooth", DEVICE_SERIAL) is None
+
+
+async def test_alexapy_fallback_cannot_seed_reauthenticated_inventory(
+    hass, amazon_api, monkeypatch
+):
+    devices, _ = amazon_api
+    devices.return_value = [_sample_echo_device()]
+    entry, _ = _entry_with_registered_device(hass)
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+        AsyncMock(),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        foreign_serial = "OBSOLETE_ACCOUNT_DEVICE"
+        fallback = [{**_sample_echo_device(), "serialNumber": foreign_serial}]
+        monkeypatch.setattr(AlexaAPI, "devices", {EMAIL: fallback})
+        devices.return_value = fallback
+        invalidate_discovery_authentication(account)
+        await account["coordinator"]._async_refresh()
+        routing = discovery_routing(account)
+        assert routing.inventory_sequence == 0
+        assert foreign_serial not in account["devices"]["media_player"]
+        assert foreign_serial not in connectivity_state(account).values

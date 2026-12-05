@@ -3,6 +3,7 @@
 from copy import deepcopy
 
 from .connectivity import connectivity_state
+from .device_metadata import DeviceMetadata
 
 
 class DiscoveryRouting:
@@ -20,6 +21,7 @@ class DiscoveryRouting:
         self.pending_endpoint_ids = set()
         self.sequence = 0
         self.inventory_sequence = 0
+        self.device_metadata = DeviceMetadata()
         self.endpoints = None
         self.light_ids = set()
         self.color_properties = {}

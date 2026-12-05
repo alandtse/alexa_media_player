@@ -458,6 +458,76 @@ async def test_overlapping_graphql_polls_keep_newest_samples(
 
 
 @pytest.mark.parametrize("first_to_finish", [0, 1])
+async def test_overlapping_polls_without_timestamps_keep_newest_samples(
+    hass, amazon_api, aqm_endpoint, first_to_finish
+):
+    """A late older refresh must not republish its reading without a timestamp.
+
+    Neither reply carries timeOfSample, so arrival order alone decides unless
+    each refresh keeps the sequence number it was issued with.
+    """
+    devices, _ = amazon_api
+    entry, _ = _entry_with_registered_device(hass)
+    devices.return_value = [_sample_echo_device()]
+
+    def sample(value):
+        return {
+            "namespace": "Alexa.RangeController",
+            "name": "rangeValue",
+            "instance": "9",
+            "value": value,
+        }
+
+    entity_id = "aqm-entity"
+    initial = {entity_id: [sample(10)]}
+    older = {entity_id: [sample(20)]}
+    newer = {entity_id: [sample(30)]}
+    started = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    next_poll = 0
+
+    async def poll(*args, **kwargs):
+        nonlocal next_poll
+        if next_poll == 0:
+            next_poll += 1
+            return initial
+        index = next_poll - 1
+        next_poll += 1
+        started[index].set()
+        await release[index].wait()
+        return (older, newer)[index]
+
+    with (
+        patch.object(
+            AlexaAPI, "get_devices_gql", AsyncMock(return_value=[aqm_endpoint])
+        ),
+        patch.object(AlexaAPI, "get_entity_state_gql", poll, create=True),
+        patch(
+            "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+            AsyncMock(return_value=None),
+        ),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        coordinator = account["coordinator"]
+        account["entities"]["sensor"]["AQMSERIAL0000001"] = {
+            "Temperature": MagicMock(enabled=True, alexa_entity_id=entity_id)
+        }
+
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            refreshes = [tasks.create_task(coordinator._async_refresh())]
+            await started[0].wait()
+            refreshes.append(tasks.create_task(coordinator._async_refresh()))
+            await started[1].wait()
+            release[first_to_finish].set()
+            await refreshes[first_to_finish]
+            release[1 - first_to_finish].set()
+
+        assert coordinator.data[entity_id] == newer[entity_id]
+
+
+@pytest.mark.parametrize("first_to_finish", [0, 1])
 @pytest.mark.parametrize("membership_change", ["register", "remove", "disable"])
 async def test_overlapping_polls_publish_current_membership(
     hass, amazon_api, aqm_endpoint, first_to_finish, membership_change

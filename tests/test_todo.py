@@ -1020,6 +1020,7 @@ async def test_a_repeated_token_keeps_the_cached_items(
     """A continuation token that comes back again ends the read as a failure."""
     await _load(hass, entry)
     shop = _entity_id(hass, entry, "shop-1")
+    cached = await _items(hass, shop)
 
     async def _page(login, list_id, *, limit=100, next_token=None):
         status = "ACTIVE" if next_token is None else second_page_status
@@ -1031,9 +1032,215 @@ async def test_a_repeated_token_keeps_the_cached_items(
     await account[ACCOUNT_KEY].async_refresh()
 
     assert hass.states.get(shop).state == "1"
+    # The cached items stay, not the first page, which has as many open items.
+    assert await _items(hass, shop) == cached
     tokens = [
         call.kwargs["next_token"]
         for call in api.get_list_items_page.await_args_list
         if call.args[1] == "shop-1"
     ]
     assert tokens == [None, "same"]
+
+
+async def _update(hass, entity_id, data):
+    await hass.services.async_call(
+        TODO_DOMAIN,
+        "update_item",
+        data,
+        target={"entity_id": entity_id},
+        blocking=True,
+    )
+
+
+def _fail_reads(api, failing):
+    """Let item reads fail while failing["shop-1"] is True."""
+    original = api.read_items.side_effect
+
+    def _read(login, list_id, **kwargs):
+        if failing.get(list_id):
+            raise AlexapyConnectionError("down")
+        return original(login, list_id, **kwargs)
+
+    api.read_items.side_effect = _read
+
+
+async def test_update_after_an_unconfirmed_write_reads_the_list_first(hass, api, entry):
+    """A status the cache cannot confirm is checked in Alexa, not taken as done."""
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    failing = {}
+    _fail_reads(api, failing)
+
+    async def _complete(login, list_id, item_id, version, *, name, completed):
+        # Alexa applies the change, but the readback afterwards fails.
+        api.items[list_id][0].update(itemStatus="COMPLETE", version=8)
+        failing[list_id] = True
+        return {"itemInfo": {"itemId": item_id}}
+
+    api.update_list_item.side_effect = _complete
+    await _update(hass, shop, {"item": "milk", "status": "completed"})
+    # The cache still shows milk as open.
+    assert {"summary": "milk", "status": "needs_action", "uid": "milk"} in (
+        await _items(hass, shop)
+    )
+
+    failing["shop-1"] = False
+    api.update_list_item.side_effect = None
+    api.update_list_item.reset_mock()
+    api.read_items.reset_mock()
+    await _update(hass, shop, {"item": "milk", "status": "needs_action"})
+
+    api.read_items.assert_awaited_once()
+    api.update_list_item.assert_not_awaited()
+    assert {"summary": "milk", "status": "completed", "uid": "milk"} in (
+        await _items(hass, shop)
+    )
+
+
+async def _unconfirmed_after_alexa_change(hass, api, entry, account, **change):
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    failing = {"shop-1": True}
+    _fail_reads(api, failing)
+    api.items["shop-1"][0].update(version=8, **change)
+    await account[ACCOUNT_KEY].async_refresh()
+    failing["shop-1"] = False
+    assert {"summary": "milk", "status": "needs_action", "uid": "milk"} in (
+        await _items(hass, shop)
+    )
+    return shop
+
+
+async def test_a_status_call_does_not_undo_a_rename_made_in_alexa(
+    hass, api, entry, account
+):
+    """A status-only call carries the cached name; it must not rename the item back."""
+    shop = await _unconfirmed_after_alexa_change(
+        hass, api, entry, account, itemName="oat milk"
+    )
+
+    await _update(hass, shop, {"item": "milk", "status": "needs_action"})
+
+    api.update_list_item.assert_not_awaited()
+    assert {"summary": "oat milk", "status": "needs_action", "uid": "milk"} in (
+        await _items(hass, shop)
+    )
+
+
+async def test_a_rename_call_does_not_reopen_an_item_completed_in_alexa(
+    hass, api, entry, account
+):
+    """A rename-only call carries the cached status; it must not reopen the item."""
+    shop = await _unconfirmed_after_alexa_change(
+        hass, api, entry, account, itemStatus="COMPLETE"
+    )
+
+    await _update(hass, shop, {"item": "milk", "rename": "milk"})
+
+    api.update_list_item.assert_not_awaited()
+    assert {"summary": "milk", "status": "completed", "uid": "milk"} in (
+        await _items(hass, shop)
+    )
+
+
+async def test_a_change_on_an_unconfirmed_list_with_an_old_version_is_reported(
+    hass, api, entry, account
+):
+    """A real change on unconfirmed items goes out; Alexa refuses the old version.
+
+    The failure is reported, and the read after it confirms the list, so the
+    same change works on the next try.
+    """
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    failing = {"shop-1": True}
+    _fail_reads(api, failing)
+    # Alexa checks off milk, which raises its version, while the read fails.
+    api.items["shop-1"][0].update(itemStatus="COMPLETE", version=8)
+    await account[ACCOUNT_KEY].async_refresh()
+    failing["shop-1"] = False
+
+    async def _versioned(login, list_id, item_id, version, *, name, completed):
+        record = next(r for r in api.items[list_id] if r["itemId"] == item_id)
+        if version != record["version"]:
+            return None
+        if name:
+            record["itemName"] = name
+        record["version"] = version + 1
+        return {"itemInfo": {"itemId": item_id}}
+
+    api.update_list_item.side_effect = _versioned
+
+    with pytest.raises(HomeAssistantError, match="Unable to update the item"):
+        await _update(hass, shop, {"item": "milk", "rename": "oat milk"})
+    assert api.update_list_item.await_args.args[3] == 7
+
+    await _update(hass, shop, {"item": "milk", "rename": "oat milk"})
+    assert api.update_list_item.await_args.args[3] == 8
+    assert {"summary": "oat milk", "status": "completed", "uid": "milk"} in (
+        await _items(hass, shop)
+    )
+
+
+async def test_update_on_an_unconfirmed_list_fails_when_alexa_cannot_be_read(
+    hass, api, entry, account
+):
+    """Without a read that confirms the item, the update is reported, not skipped."""
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    failing = {"shop-1": True}
+    _fail_reads(api, failing)
+    await account[ACCOUNT_KEY].async_refresh()
+
+    with pytest.raises(HomeAssistantError, match="confirm its current state"):
+        await _update(hass, shop, {"item": "milk", "status": "needs_action"})
+    api.update_list_item.assert_not_awaited()
+
+
+async def test_update_on_an_unconfirmed_list_without_a_change_sends_nothing(
+    hass, api, entry, account
+):
+    """When the read confirms the cached status, nothing is sent."""
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    failing = {"shop-1": True}
+    _fail_reads(api, failing)
+    await account[ACCOUNT_KEY].async_refresh()
+    failing["shop-1"] = False
+    api.read_items.reset_mock()
+
+    await _update(hass, shop, {"item": "milk", "status": "needs_action"})
+
+    api.read_items.assert_awaited_once()
+    api.update_list_item.assert_not_awaited()
+
+
+async def test_a_custom_list_follows_a_rename_in_alexa(hass, api, entry, account):
+    """A renamed custom list changes its name, not its entity ID."""
+    await _load(hass, entry)
+    custom = _entity_id(hass, entry, "custom-1")
+    shop = _entity_id(hass, entry, "shop-1")
+    shop_name = hass.states.get(shop).name
+    assert hass.states.get(custom).name.endswith("Hardware store")
+
+    renamed = deepcopy(LISTS)
+    renamed[2]["listName"] = "Supplies"
+    api.get_lists.side_effect = lambda login, **kwargs: deepcopy(renamed)
+    await account[ACCOUNT_KEY].async_refresh()
+    await hass.async_block_till_done()
+
+    assert hass.states.get(custom).name.endswith("Supplies")
+    assert _entity_id(hass, entry, "custom-1") == custom
+    assert hass.states.get(shop).name == shop_name
+
+
+async def test_item_read_errors_name_the_list(hass, api, entry, account, caplog):
+    """The log says which list could not be read."""
+    await _load(hass, entry)
+    _fail_reads(api, {"custom-1": True})
+    caplog.set_level(logging.DEBUG, logger="custom_components.alexa_media.todo")
+
+    await account[ACCOUNT_KEY].async_refresh()
+
+    assert "Unable to read the items of Alexa list custom-1" in caplog.text
+    assert "Unable to read the items of Alexa list shop-1" not in caplog.text

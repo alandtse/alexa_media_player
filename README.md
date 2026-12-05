@@ -45,8 +45,9 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 - Restart button for Echo devices that support remote reboot.
 - Alexa shopping, to-do and custom lists as to-do lists on the Alexa Account
   device: add, rename, check off and delete items. Changes made by voice or in
-  the Alexa app arrive through push; disable a list entity to stop reading
-  that list. Alexa keeps every completed item, and a list shows its open items
+  the Alexa app arrive through push while the HTTP2 push connection is up;
+  without it they show up with the next poll, within 5 minutes. Disable a list
+  entity to stop reading that list. Alexa keeps every completed item, and a list shows its open items
   and the newest completed ones: clearing the completed items removes those,
   and the next older ones show up afterwards.
 - Button for each enabled Alexa routine.

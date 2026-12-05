@@ -1948,13 +1948,23 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 message, customer_id=self._customer_id, queue_delay=queue_delay
             )
 
+        login = self._login
+
         async def _send() -> None:
             """Report a login error even when the caller is cancelled."""
             nonlocal login_error
             try:
                 await send
             except AlexapyLoginError as err:
-                report_relogin_required(self.hass, self._login, self.email)
+                current = (
+                    self.hass.data.get(DATA_ALEXAMEDIA, {})
+                    .get("accounts", {})
+                    .get(self.email, {})
+                    .get("login_obj")
+                )
+                # A replaced login's failure must not reset its replacement
+                if current is login:
+                    report_relogin_required(self.hass, login, self.email)
                 login_error = err
 
         login_error: AlexapyLoginError | None = None

@@ -871,6 +871,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         # Stamp the refresh when it starts, not when it merges: a slow response
         # can arrive after a later refresh already published newer samples.
         entity_poll_sequence += 1
+        poll_sequence = entity_poll_sequence
         entity_poll_started = time.monotonic()
         email = config.get(CONF_EMAIL)
         accounts = hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {})
@@ -1514,7 +1515,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             last_good_entity_state,
             last_entity_state_seen,
             entity_state,
-            poll_sequence=entity_poll_sequence,
+            poll_sequence=poll_sequence,
             now=entity_poll_started,
             ttl=_RETAINED_SAMPLE_TTL,
         )

@@ -580,6 +580,16 @@ async def async_restart_device(
         return False
 
 
+def last_called_player(players: tuple, serial: str):
+    """Resolve one player for a physical serial or app-device alias."""
+    for player in players:
+        if player.device_serial_number == serial:
+            return player
+    return next(
+        (player for player in players if player.matches_last_called_alias(serial)), None
+    )
+
+
 def is_http2_enabled(hass: HomeAssistant | None, login_email: str) -> bool:
     """Whether HTTP2 push is enabled for the current account session"""
     if hass:

@@ -1,3 +1,5 @@
+from homeassistant.const import CONF_URL
+
 """
 Alexa Devices Amazon Kids child select.
 
@@ -18,7 +20,14 @@ from homeassistant.helpers.entity import EntityCategory
 from . import CONF_EMAIL, DATA_ALEXAMEDIA, DOMAIN as ALEXA_DOMAIN, hide_email
 from .alexa_media import AlexaMedia
 from .amazon_kids import KIDS_CAPABLE_FAMILIES, OPTION_NONE, async_get_state
-from .helpers import _catch_login_errors, add_devices, config_entry_config, safe_get
+from .helpers import (
+    _catch_login_errors,
+    add_devices,
+    config_entry_config,
+    get_account,
+    get_account_for_entry_or_email,
+    safe_get,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -37,7 +46,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account = safe_get(discovery_info, ["config", CONF_EMAIL])
     if account is None:
         raise ConfigEntryNotReady
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account(hass, account, (config or {}).get(CONF_URL))
     login_obj = account_dict["login_obj"]
     kids_state = async_get_state(hass, account_dict, login_obj)
     media_players = account_dict["entities"]["media_player"]
@@ -96,8 +105,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
 
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
-    account = entry.data[CONF_EMAIL]
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account_for_entry_or_email(hass, entry)
     _LOGGER.debug("Attempting to unload selects")
     for select in account_dict["entities"].get("select", []):
         await select.async_remove()
@@ -202,9 +210,9 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
 
     @property
     def _device(self) -> dict:
-        return self.hass.data[DATA_ALEXAMEDIA]["accounts"][self.email]["devices"][
-            "media_player"
-        ].get(self._client.device_serial_number, {})
+        return get_account(
+            self.hass, self.email, getattr(getattr(self, "_login", None), "url", None)
+        )["devices"]["media_player"].get(self._client.device_serial_number, {})
 
     @property
     def options(self) -> list[str]:

@@ -1,3 +1,5 @@
+from homeassistant.const import CONF_URL
+
 """
 Alexa Devices Switches.
 
@@ -29,7 +31,6 @@ from . import (
     CONF_EMAIL,
     CONF_EXCLUDE_DEVICES,
     CONF_INCLUDE_DEVICES,
-    DATA_ALEXAMEDIA,
     DOMAIN as ALEXA_DOMAIN,
     hide_email,
     hide_serial,
@@ -62,6 +63,9 @@ from .helpers import (
     _norm_filter_token,
     add_devices,
     config_entry_config,
+    get_account,
+    get_account_for_entry_or_email,
+    get_account_or_none,
     safe_get,
 )
 from .services import alarm_days
@@ -84,7 +88,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         raise ConfigEntryNotReady
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account(hass, account, (config or {}).get(CONF_URL))
     media_devices = account_dict["devices"]["media_player"]
     entities = account_dict["entities"]
     clients = entities["media_player"]
@@ -199,7 +203,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
             continue
         device_name = _norm_filter_token(details["name"])
         if (led_include and device_name not in led_include) or (
-            not led_include and device_name in led_exclude
+            device_name in led_exclude
         ):
             continue
         unique_id = f"{details['id']}_led_indicator"
@@ -327,7 +331,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
     ):
         raise PlatformNotReady("Unable to schedule Alexa switches")
     account = config[CONF_EMAIL]
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account_for_entry_or_email(hass, config_entry)
     added: set[str] = set()
 
     @callback
@@ -386,9 +390,8 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
 
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
-    account = entry.data[CONF_EMAIL]
     _LOGGER.debug("Attempting to unload switch")
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account_for_entry_or_email(hass, entry)
     for switches in account_dict["entities"]["switch"].values():
         for device in switches.values():
             _LOGGER.debug("Removing %s", device)
@@ -648,9 +651,9 @@ class AscendingAlarmSwitch(SwitchDevice, AlexaMedia):
 
     @property
     def _device(self) -> dict:
-        return self.hass.data[DATA_ALEXAMEDIA]["accounts"][self.email]["devices"][
-            "media_player"
-        ].get(self._client.device_serial_number, {})
+        return get_account(
+            self.hass, self.email, getattr(getattr(self, "_login", None), "url", None)
+        )["devices"]["media_player"].get(self._client.device_serial_number, {})
 
     @property
     def available(self):
@@ -767,7 +770,9 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
         self.schedule_update_ha_state()
 
         # Confirm quickly, but debounce to avoid spamming across multiple entities.
-        account = self.hass.data[DATA_ALEXAMEDIA]["accounts"].get(self._login.email)
+        account = get_account_or_none(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        )
         if account:
             debouncer = account.get("confirm_refresh_debouncer")
             if debouncer:

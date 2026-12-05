@@ -16,19 +16,21 @@ from alexapy import AlexaAPI, AlexapyConnectionError, AlexapyLoginError
 from alexapy.const import DEFAULT_LOCALE
 from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.components.button import ButtonDeviceClass, ButtonEntity
-from homeassistant.const import CONF_EMAIL
+from homeassistant.const import CONF_EMAIL, CONF_URL
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import EntityCategory
 
-from . import DATA_ALEXAMEDIA, DOMAIN, account_device_identifier
+from . import DOMAIN, account_device_identifier
 from .const import CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
 from .helpers import (
     add_devices,
     async_restart_device,
     config_entry_config,
+    get_account,
+    get_account_for_entry_or_email,
     hide_email,
     report_relogin_required,
     safe_get,
@@ -58,7 +60,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if account is None:
         raise ConfigEntryNotReady
 
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account(hass, account, (config or {}).get(CONF_URL))
     config_entry = account_dict.get("config_entry")
     entities = account_dict.setdefault("entities", {})
     buttons = entities.setdefault("button", {})
@@ -127,8 +129,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
 
 async def async_unload_entry(hass, entry) -> bool:
     """Unload the Alexa button platform."""
-    account = entry.data[CONF_EMAIL]
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account_for_entry_or_email(hass, entry)
     _LOGGER.debug("Attempting to unload buttons")
     for button in account_dict.get("entities", {}).get("button", {}).values():
         await button.async_remove()

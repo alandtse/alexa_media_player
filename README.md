@@ -80,6 +80,50 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.forget_smart_home_device`      | Remove a smart-home device from the Alexa account.      |
 | `alexa_media.discover_smart_home_devices`   | Start an Alexa smart-home device search.                |
 
+## Last Called event
+
+AMP fires `alexa_media_last_called_event` after writing the affected media
+player states and refreshing the legacy notify targets when available. The
+event includes the selected player's `entity_id` and its existing
+`last_called` serial, `name`, `timestamp`, `summary`, and `response` fields.
+
+The `alexa_media.update_last_called` action waits for each selected account's
+history refresh to finish. It reads directly even if a push probe is pending,
+and shares the account's API lock and rate-limit cooldown. An unchanged or
+older result sends the compatibility signal with the cached Last Called value.
+Only a new transition rewrites player states, refreshes notify targets, and
+fires the public Last Called event.
+
+A qualifying HTTP/2 push schedules an account-wide recent voice history read.
+AMP asks for one page of 10 records per attempt, starting 60 seconds before
+the earliest pending push. AlexaPy supplies its default end time, 24 hours
+ahead. The worker tries up to three times when history has yet to show new
+activity. New hints received during the request or publication are picked up in
+a subsequent probe. Like [alexa-remote's push worker](https://github.com/Apollon77/alexa-remote/blob/master/alexa-remote.js),
+this uses a single-page POST per attempt. AMP accepts eligible records across
+the account, including a Sonos command found after a nearby Echo's push.
+
+AMP uses AlexaPy's normalized transcripts and excludes device arbitration,
+wake-word-only records, timeouts, and empty or punctuation-only transcripts.
+An Alexa+ `NO_TEXT_OR_AUDIO_STORED` record with a meaningful transcript can
+qualify. Startup and fallback polling use the existing AlexaPy historical
+lookup and do not emit historical voice-command events. With push working, a
+command that produces no qualifying push anywhere on the account may require
+an explicit refresh. A busy history window can exceed the single-page limit.
+
+### Troubleshooting missing voice activity
+
+An audible Alexa response can occur without a matching record in Review Alexa
+History. Check Amazon's history across all devices and profiles, then compare
+the command time with AMP's push, probe, and activity-selection logs. If AMP
+accepts hints and finishes its retries, an empty page or a page with no eligible
+activity can explain why no event was emitted. In an Echo Dot validation trial,
+both AMP and an independent client missed the same interaction. A later command
+appeared in Amazon history and both clients detected it without an AMP reload.
+
+An eligible record arriving late can still emit a Voice Command event. An
+older activity cannot replace the current Last Called timestamp or response.
+
 ## Smart-home groups and devices
 
 The smart-home services change the Alexa account itself, so a call made by a

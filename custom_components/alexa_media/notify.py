@@ -36,6 +36,13 @@ from .helpers import retry_async
 _LOGGER = logging.getLogger(__name__)
 
 
+async def async_refresh_notify_targets(hass) -> None:
+    """Refresh the legacy services after their platform setup has completed."""
+    notify = hass.data.get(DATA_ALEXAMEDIA, {}).get("notify_service")
+    if notify is not None and hasattr(notify, "services_dict"):
+        await notify.async_register_services()
+
+
 @retry_async(limit=5, delay=2, catch_exceptions=True)
 async def async_get_service(hass, config, discovery_info=None):
     # pylint: disable=unused-argument

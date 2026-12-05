@@ -1087,14 +1087,60 @@ async def test_update_after_an_unconfirmed_write_reads_the_list_first(hass, api,
     failing["shop-1"] = False
     api.update_list_item.side_effect = None
     api.update_list_item.reset_mock()
+    api.read_items.reset_mock()
     await _update(hass, shop, {"item": "milk", "status": "needs_action"})
 
-    api.update_list_item.assert_awaited_once()
-    assert api.update_list_item.await_args.args[1:4] == ("shop-1", "milk", 8)
-    assert api.update_list_item.await_args.kwargs == {
-        "name": None,
-        "completed": False,
-    }
+    api.read_items.assert_awaited_once()
+    api.update_list_item.assert_not_awaited()
+    assert {"summary": "milk", "status": "completed", "uid": "milk"} in (
+        await _items(hass, shop)
+    )
+
+
+async def _unconfirmed_after_alexa_change(hass, api, entry, account, **change):
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    failing = {"shop-1": True}
+    _fail_reads(api, failing)
+    api.items["shop-1"][0].update(version=8, **change)
+    await account[ACCOUNT_KEY].async_refresh()
+    failing["shop-1"] = False
+    assert {"summary": "milk", "status": "needs_action", "uid": "milk"} in (
+        await _items(hass, shop)
+    )
+    return shop
+
+
+async def test_a_status_call_does_not_undo_a_rename_made_in_alexa(
+    hass, api, entry, account
+):
+    """A status-only call carries the cached name; it must not rename the item back."""
+    shop = await _unconfirmed_after_alexa_change(
+        hass, api, entry, account, itemName="oat milk"
+    )
+
+    await _update(hass, shop, {"item": "milk", "status": "needs_action"})
+
+    api.update_list_item.assert_not_awaited()
+    assert {"summary": "oat milk", "status": "needs_action", "uid": "milk"} in (
+        await _items(hass, shop)
+    )
+
+
+async def test_a_rename_call_does_not_reopen_an_item_completed_in_alexa(
+    hass, api, entry, account
+):
+    """A rename-only call carries the cached status; it must not reopen the item."""
+    shop = await _unconfirmed_after_alexa_change(
+        hass, api, entry, account, itemStatus="COMPLETE"
+    )
+
+    await _update(hass, shop, {"item": "milk", "rename": "milk"})
+
+    api.update_list_item.assert_not_awaited()
+    assert {"summary": "milk", "status": "completed", "uid": "milk"} in (
+        await _items(hass, shop)
+    )
 
 
 async def test_a_change_on_an_unconfirmed_list_with_an_old_version_is_reported(

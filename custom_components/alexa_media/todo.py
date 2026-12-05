@@ -571,12 +571,8 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
             alexa_list = self._list
             if alexa_list is None or alexa_list.confirmed:
                 return
-            # The cached item may be older than Alexa, for example when the
-            # read after an earlier change failed. Read the list before
-            # treating the update as done. Home Assistant fills the fields a
-            # call leaves out from that cached item, so the request cannot be
-            # compared with the read state: show what Alexa holds, and write
-            # nothing.
+            # The cache may be older than Alexa. Home Assistant copies omitted
+            # fields from it, so after the read write nothing: a copy could undo Alexa.
             await self.coordinator.async_refresh_list(self._list_id)
             alexa_list = self._list
             if alexa_list is None or not alexa_list.confirmed:

@@ -1065,12 +1065,7 @@ def _fail_reads(api, failing):
 
 
 async def test_update_after_an_unconfirmed_write_reads_the_list_first(hass, api, entry):
-    """A status the cache cannot confirm is checked in Alexa, not taken as done.
-
-    Home Assistant copies the fields a call leaves out from the cached item, so
-    after the read the request cannot be told apart from those copies. The read
-    state is shown, and nothing is written.
-    """
+    """A status the cache cannot confirm is checked in Alexa, not taken as done."""
     await _load(hass, entry)
     shop = _entity_id(hass, entry, "shop-1")
     failing = {}
@@ -1103,7 +1098,6 @@ async def test_update_after_an_unconfirmed_write_reads_the_list_first(hass, api,
 
 
 async def _unconfirmed_after_alexa_change(hass, api, entry, account, **change):
-    """Change milk in Alexa while reads fail, then let the next read succeed."""
     await _load(hass, entry)
     shop = _entity_id(hass, entry, "shop-1")
     failing = {"shop-1": True}
@@ -1111,7 +1105,6 @@ async def _unconfirmed_after_alexa_change(hass, api, entry, account, **change):
     api.items["shop-1"][0].update(version=8, **change)
     await account[ACCOUNT_KEY].async_refresh()
     failing["shop-1"] = False
-    # The cache still holds the old milk.
     assert {"summary": "milk", "status": "needs_action", "uid": "milk"} in (
         await _items(hass, shop)
     )

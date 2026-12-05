@@ -11,6 +11,7 @@ from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.display import (
+    _DISPLAY_RELOAD_BUDGET,
     DISPLAY_FAILURE_LIMIT,
     DISPLAY_PROBE_ATTEMPTS,
     DISPLAY_PROBE_CONCURRENCY,
@@ -1290,11 +1291,10 @@ async def test_switch_setup_partial_probe_adds_confirmed_switch_once():
         "options": {},
         "coordinator": MagicMock(),
         "login_obj": MagicMock(),
-        "config_entry": MagicMock(entry_id="entry"),
     }
     hass = MagicMock()
     hass.config.as_dict.return_value = {"components": set()}
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
+    account_dict = install_account(hass, EMAIL, account_dict)
     submitted = []
 
     async def _add(_account, entities, add_callback, *_args):
@@ -1715,10 +1715,12 @@ def _partial_probe_account(hass) -> dict:
     """Return an account dict wired for entry-scoped reload bookkeeping."""
     account_dict = {
         "display_states": {},
-        "config_entry": MagicMock(entry_id="entry"),
+        "devices": {"media_player": {SERIAL: _device()}},
+        "config_entry": MagicMock(
+            entry_id="entry", data={"email": EMAIL, "url": "amazon.com"}
+        ),
     }
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
-    return account_dict
+    return install_account(hass, EMAIL, account_dict)
 
 
 @pytest.mark.asyncio
@@ -1837,7 +1839,7 @@ async def test_partial_probe_recovers_after_reload():
     assert full.incomplete is False
     assert all(full.supports(setting) for setting in DISPLAY_SETTINGS)
     assert _display_pending(hass, account_dict) == set()
-    assert "entry" not in hass.data[DATA_ALEXAMEDIA]["display_reload_budget"]
+    assert "entry" not in _DISPLAY_RELOAD_BUDGET
 
 
 @pytest.mark.asyncio

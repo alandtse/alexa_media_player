@@ -7,9 +7,23 @@ login object changes. Failed rediscovery keeps the current login's snapshot.
 Partial state responses preserve the original sample timestamps for metrics
 missing from the reply.
 
-Published AlexaPy 1.40.0 provides the GraphQL state API and is pinned by AMP.
-Discovery responses without endpoint IDs still use Phoenix. Guard, lights,
-switches, and standalone contact and battery sensors also use Phoenix in Phase 1.
+Published AlexaPy 1.40.0 provides both GraphQL APIs and is pinned by AMP.
+Mapped Echo temperatures, AQM entities, lights, and smart switches use GraphQL. Without a usable mapping or the
+required APIs, lights and smart switches continue to poll through Phoenix.
+Guard and standalone contact and battery sensors remain on Phoenix.
+
+Light and smart switch writes use GraphQL when current account discovery
+provides one unambiguous endpoint. Unmapped devices use legacy Phoenix
+control. Conflicting endpoint IDs raise a mapping error. A rejected GraphQL
+dispatch is reconciled without a Phoenix retry.
+
+[AlexaPy !541](https://gitlab.com/keatontaylor/alexapy/-/merge_requests/541)
+addresses a transport issue separately from AMP. In
+[authenticated amazon.ca testing](https://gitlab.com/keatontaylor/alexapy/-/merge_requests/541#note_4400676814),
+Phoenix POST and PUT returned HTTP 403 with the hardcoded `DNT: 1` header
+and HTTP 200 when the header was omitted. Physical bulb control was
+confirmed under those conditions. Results may differ for other accounts and
+request configurations. AMP continues to pin AlexaPy 1.40.0.
 
 ## Validation
 
@@ -18,7 +32,7 @@ Install the locked dependencies with Poetry and run the focused tests and the fu
 ```sh
 poetry install
 bash tests/setup.sh
-poetry run pytest -q tests/test_alexa_entity.py tests/test_update_data_timeout.py tests/test_aqm_led.py tests/test_sensor.py
+poetry run pytest -q tests/test_alexa_entity.py tests/test_update_data_timeout.py tests/test_aqm_led.py tests/test_sensor.py tests/test_graphql_smart_home_control.py
 poetry run pytest -q tests
 ```
 

@@ -10,7 +10,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -272,6 +272,9 @@ AlexaEntityData = dict[str, list["AlexaCapabilityState"]]
 SampleKey = tuple[str | None, str | None, str | None]
 # When a sample was last observed: monotonic seconds, then the poll that saw it.
 SampleObservation = tuple[float, int]
+ObservedSample = tuple["AlexaCapabilityState", SampleObservation]
+LightBrightnessObservations = dict[tuple[bool, bool], ObservedSample]
+LightColorObservations = dict[tuple[str, bool], ObservedSample]
 
 
 class AlexaEntity(TypedDict):
@@ -650,6 +653,7 @@ async def get_entity_data(
     *,
     endpoints: list[dict[str, Any]] | None = None,
     previous: AlexaEntityData | None = None,
+    graphql_light_ids: set[str] | None = None,
 ) -> AlexaEntityData:
     """Get and process the entity data into a more usable format."""
     state_gql = getattr(AlexaAPI, "get_entity_state_gql", None)
@@ -679,8 +683,19 @@ async def get_entity_data(
             return None
 
     graphql, legacy = await asyncio.gather(poll_graphql(), poll_legacy())
+    # Light retention validates each raw reading before choosing between duplicates.
+    light_ids = mapped_ids.intersection(graphql_light_ids or ())
     return {
-        **merge_entity_samples(graphql_ids, previous, graphql),
+        **merge_entity_samples(
+            (entity_id for entity_id in graphql_ids if entity_id not in light_ids),
+            previous,
+            graphql,
+        ),
+        **{
+            entity_id: graphql[entity_id]
+            for entity_id in graphql_ids
+            if entity_id in light_ids and graphql and entity_id in graphql
+        },
         **merge_entity_samples(legacy_ids, previous, legacy),
     }
 
@@ -703,7 +718,7 @@ def merge_entity_samples(
     return merged
 
 
-def _sample_key(state: AlexaCapabilityState) -> SampleKey:
+def capability_sample_key(state: AlexaCapabilityState) -> SampleKey:
     """Identify one capability property, keeping the instance for multi-metric."""
     instance = state.get("instance")
     return (
@@ -733,7 +748,7 @@ def _sample_rival(
     return untagged if untagged in retained else None
 
 
-def _newest_sample(
+def newest_sample(
     previous_state: AlexaCapabilityState,
     previous_seen: SampleObservation,
     current_state: AlexaCapabilityState,
@@ -746,8 +761,8 @@ def _newest_sample(
     a comparable timestamp the poll sequence decides, so a slow response cannot
     overwrite a capability a later poll already published.
     """
-    previous_time = _sample_time(previous_state)
-    current_time = _sample_time(current_state)
+    previous_time = capability_sample_time(previous_state)
+    current_time = capability_sample_time(current_state)
     if previous_time and current_time and previous_time != current_time:
         return previous_state if previous_time > current_time else current_state
     if previous_seen[1] > current_seen[1]:
@@ -764,6 +779,10 @@ def retain_entity_samples(
     poll_sequence: int,
     now: float,
     ttl: timedelta | None,
+    graphql_light_ids: Collection[str] = (),
+    light_brightness_observations: dict[str, LightBrightnessObservations] | None = None,
+    graphql_light_color_properties: dict[str, set[str]] | None = None,
+    light_color_observations: dict[str, LightColorObservations] | None = None,
 ) -> tuple[AlexaEntityData, dict[tuple[str, SampleKey], SampleObservation]]:
     """Merge retained and current samples, expiring stale retention when asked.
 
@@ -780,10 +799,20 @@ def retain_entity_samples(
     previous_seen = seen_now = (now, poll_sequence)
     merged = {}
     observed: dict[tuple[str, SampleKey], SampleObservation] = {}
+    brightness_observations = {}
+    color_observations = {}
     for entity_id in entity_ids:
+        is_graphql_light = entity_id in graphql_light_ids
+        current_samples = current.get(entity_id, [])
+        if is_graphql_light:
+            current_samples = [
+                state for state in current_samples if _valid_graphql_light_sample(state)
+            ]
         retained = {}
         for state in previous.get(entity_id, []):
-            key = _sample_key(state)
+            if is_graphql_light and not _valid_graphql_light_sample(state):
+                continue
+            key = capability_sample_key(state)
             seen = previously_seen.get((entity_id, key))
             if seen is None:
                 if ttl is not None:
@@ -794,11 +823,11 @@ def retain_entity_samples(
             retained[key] = state
             observed[(entity_id, key)] = seen
 
-        for state in current.get(entity_id, []):
-            key = _sample_key(state)
+        for state in current_samples:
+            key = capability_sample_key(state)
             existing = key if key in retained else _sample_rival(retained, key)
             if existing is not None and (
-                _newest_sample(
+                newest_sample(
                     retained[existing], observed[(entity_id, existing)], state, seen_now
                 )
                 is not state
@@ -810,12 +839,183 @@ def retain_entity_samples(
             retained[key] = state
             observed[(entity_id, key)] = seen_now
 
+        if is_graphql_light:
+            if light_brightness_observations is not None:
+                brightness = {
+                    key: observation
+                    for key, observation in light_brightness_observations.get(
+                        entity_id, {}
+                    ).items()
+                    if ttl is None or now - observation[1][0] <= ttl.total_seconds()
+                }
+                for state in current_samples:
+                    nested = (
+                        state.get("namespace") == "Alexa.ColorController"
+                        and state.get("name") == "color"
+                    )
+                    dedicated = (
+                        state.get("namespace") == "Alexa.BrightnessController"
+                        and state.get("name") == "brightness"
+                    )
+                    if not (
+                        (nested and nested_color_brightness(state) is not None)
+                        or dedicated
+                    ):
+                        continue
+                    # Within each source, timestamped and untimestamped samples
+                    # are ordered separately so a late poll cannot erase either.
+                    key = (nested, capability_sample_time(state) is not None)
+                    prior = brightness.get(key)
+                    if prior is None or newest_sample(*prior, state, seen_now) is state:
+                        brightness[key] = (state, seen_now)
+                if brightness:
+                    brightness_observations[entity_id] = brightness
+            # A retained sample from the previous mode must not win mode selection.
+            color = ("Alexa.ColorController", "color", None)
+            temperature = (
+                "Alexa.ColorTemperatureController",
+                "colorTemperatureInKelvin",
+                None,
+            )
+            color_key = color if color in retained else _sample_rival(retained, color)
+            temp_key = (
+                temperature
+                if temperature in retained
+                else _sample_rival(retained, temperature)
+            )
+            if (
+                light_color_observations is not None
+                or graphql_light_color_properties is not None
+            ):
+                supported = (
+                    graphql_light_color_properties.get(entity_id, set())
+                    if graphql_light_color_properties is not None
+                    else {"color", "colorTemperatureInKelvin"}
+                )
+                modes = {
+                    key: candidate
+                    for key, candidate in (light_color_observations or {})
+                    .get(entity_id, {})
+                    .items()
+                    if key[0] in supported
+                    and (ttl is None or now - candidate[1][0] <= ttl.total_seconds())
+                }
+                for state in current_samples:
+                    if not is_light_color_sample(state):
+                        continue
+                    name = state["name"]
+                    if name not in supported:
+                        continue
+                    key = (name, capability_sample_time(state) is not None)
+                    prior = modes.get(key)
+                    if prior is None or newest_sample(*prior, state, seen_now) is state:
+                        modes[key] = (state, seen_now)
+                if modes:
+                    color_observations[entity_id] = modes
+                for key in tuple(retained):
+                    if key[:2] in (color[:2], temperature[:2]):
+                        del retained[key]
+                        del observed[(entity_id, key)]
+                for state, seen in preferred_colors(modes.values()):
+                    key = capability_sample_key(state)
+                    retained[key] = state
+                    observed[(entity_id, key)] = seen
+            elif color_key is not None and temp_key is not None:
+                color_seen = observed[(entity_id, color_key)]
+                temp_seen = observed[(entity_id, temp_key)]
+                color_state, temp_state = retained[color_key], retained[temp_key]
+                color_time = capability_sample_time(color_state)
+                temp_time = capability_sample_time(temp_state)
+                if color_seen != temp_seen or (
+                    color_time and temp_time and color_time != temp_time
+                ):
+                    winner = newest_sample(
+                        color_state, color_seen, temp_state, temp_seen
+                    )
+                    stale = temp_key if winner is color_state else color_key
+                    del retained[stale]
+                    del observed[(entity_id, stale)]
         if retained:
             merged[entity_id] = list(retained.values())
+    if light_brightness_observations is not None:
+        light_brightness_observations.clear()
+        light_brightness_observations.update(brightness_observations)
+    if light_color_observations is not None:
+        light_color_observations.clear()
+        light_color_observations.update(color_observations)
     return merged, observed
 
 
-def _sample_time(state: AlexaCapabilityState) -> datetime | None:
+def is_light_color_sample(state: AlexaCapabilityState) -> bool:
+    """Identify usable HS or color-temperature properties."""
+    value = state.get("value")
+    property_key = (state.get("namespace"), state.get("name"))
+    if property_key == ("Alexa.ColorController", "color"):
+        return isinstance(value, dict) and all(
+            type(value.get(name)) in (int, float) and 0 <= value[name] <= limit
+            for name, limit in (("hue", 360), ("saturation", 1))
+        )
+    if property_key == ("Alexa.ColorTemperatureController", "colorTemperatureInKelvin"):
+        return type(value) in (int, float) and 0 < value < float("inf")
+    return False
+
+
+def preferred_colors(candidates: Iterable[ObservedSample]) -> list[ObservedSample]:
+    """Choose color using independent timestamp and poll-sequence ordering."""
+    dated = []
+    undated = []
+    candidates = list(candidates)
+    for sample, seen in candidates:
+        sampled_at = capability_sample_time(sample)
+        rank = (seen[1], sample["name"] == "color")
+        if sampled_at is None:
+            undated.append((rank, (sample, seen)))
+        else:
+            dated.append(((sampled_at, *rank), (sample, seen)))
+    newest_dated = max(dated, key=lambda item: item[0], default=None)
+    newest_undated = max(undated, key=lambda item: item[0], default=None)
+    if newest_dated is not None and (
+        newest_undated is None or newest_dated[0][1:] >= newest_undated[0]
+    ):
+        winner = newest_dated[1]
+    elif newest_undated is not None:
+        winner = newest_undated[1]
+    else:
+        return []
+    sample, seen = winner
+    sample_at = capability_sample_time(sample)
+    # Preserve both properties when the same poll provides no evidence of a transition.
+    for other, other_seen in candidates:
+        if other["name"] == sample["name"] or other_seen != seen:
+            continue
+        other_at = capability_sample_time(other)
+        if sample_at is None or other_at is None or sample_at == other_at:
+            return [winner, (other, other_seen)]
+    return [winner]
+
+
+def valid_alexa_brightness(value: Any) -> bool:
+    """Validate a dedicated device brightness in the 0–100 range."""
+    return type(value) in (int, float) and 0 <= value <= 100
+
+
+def _valid_graphql_light_sample(state: AlexaCapabilityState) -> bool:
+    """Keep invalid dedicated brightness from replacing retained readback."""
+    return (
+        state.get("namespace") != "Alexa.BrightnessController"
+        or state.get("name") != "brightness"
+        or valid_alexa_brightness(state.get("value"))
+    )
+
+
+def nested_color_brightness(state: AlexaCapabilityState) -> float | None:
+    """Read the original unit-range brightness carried by a color property."""
+    color = state.get("value")
+    value = color.get("brightness") if isinstance(color, dict) else None
+    return value if type(value) in (int, float) and 0 <= value <= 1 else None
+
+
+def capability_sample_time(state: AlexaCapabilityState) -> datetime | None:
     """Parse a comparable timestamp without changing the original sample."""
     value = state.get("timeOfSample")
     if not isinstance(value, str):
@@ -847,15 +1047,19 @@ async def _get_legacy_entity_data(
 
 
 def sensor_polling_endpoints(
-    rows: list[dict[str, Any]], alexa_entities: dict
+    rows: list[dict[str, Any]],
+    alexa_entities: dict,
+    *,
+    include_controls: bool = False,
 ) -> list[dict[str, Any]]:
-    """Keep explicit mappings for temperature and air-quality-only entities."""
+    """Keep explicit mappings for entities supported by GraphQL polling."""
+    kinds = {"temperature", "air_quality", "aiaqm"}
+    if include_controls:
+        kinds.update(("light", "smart_switch"))
     sensor_ids = set()
     other_ids = set()
     for kind, entities in alexa_entities.items():
-        ids = (
-            sensor_ids if kind in {"temperature", "air_quality", "aiaqm"} else other_ids
-        )
+        ids = sensor_ids if kind in kinds else other_ids
         ids.update(entity.get("id") for entity in entities)
     sensor_ids.difference_update(other_ids)
     return [
@@ -950,13 +1154,16 @@ def parse_power_from_coordinator(
     coordinator: DataUpdateCoordinator, entity_id: str, since: datetime | None
 ) -> str | None:
     """Get the power state of the entity."""
-    return parse_value_from_coordinator(
+    power = parse_value_from_coordinator(
         coordinator,
         entity_id,
         "Alexa.PowerController",
         "powerState",
         since=since,
     )
+    if isinstance(power, bool):
+        return "ON" if power else "OFF"
+    return power
 
 
 def parse_guard_state_from_coordinator(
@@ -1045,15 +1252,5 @@ def is_cap_state_still_acceptable(
     if datetime.now(timezone.utc) - since > _REQUESTED_STATE_TTL:
         return True
 
-    formatted_time_of_sample = cap_state.get("timeOfSample")
-    if not formatted_time_of_sample:
-        # If we can't prove the sample is newer than the requested state,
-        # do not allow it to override optimistic/requested values.
-        return False
-
-    try:
-        time_of_sample = datetime.fromisoformat(formatted_time_of_sample)
-    except ValueError:
-        return False
-
-    return time_of_sample >= since
+    sample_time = capability_sample_time(cap_state)
+    return sample_time is not None and sample_time >= since

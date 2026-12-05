@@ -1,24 +1,37 @@
 """Tests that a get_devices timeout never prunes the device registry."""
 
 import asyncio
+from contextlib import ExitStack
 from copy import deepcopy
 from datetime import datetime
+from json import dumps
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from alexapy import AlexaAPI
+from alexapy import AlexaAPI, hide_email
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_URL
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.alexa_media import _get_inventory
+from custom_components.alexa_media.connectivity import connectivity_state
 from custom_components.alexa_media.const import (
     CONF_EXCLUDE_DEVICES,
+    CONF_EXTENDED_ENTITY_DISCOVERY,
     CONF_INCLUDE_DEVICES,
     CONF_SCAN_INTERVAL,
     DATA_ALEXAMEDIA,
     DOMAIN,
 )
+from custom_components.alexa_media.discovery_routing import (
+    discovery_routing,
+    invalidate_discovery_authentication,
+)
+from custom_components.alexa_media.metrics import DataCache
+from custom_components.alexa_media.smart_home_control import async_control_gql
 
 EMAIL = "test@example.com"
 DEVICE_SERIAL = "G090XXXXXXXXXXXX"
@@ -376,8 +389,303 @@ async def test_graphql_snapshot_survives_failed_rediscovery(
             }
 
 
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "newer_success",
+        "newer_failure",
+        "login_replaced",
+        "same_login_reset",
+        "same_login_reset_cleanup",
+        "unloaded",
+    ],
+)
+async def test_overlapping_discovery_publishes_only_current_success(
+    hass, amazon_api, aqm_endpoint, outcome
+):
+    devices, _ = amazon_api
+    devices.return_value = [_sample_echo_device()]
+    entry, _ = _entry_with_registered_device(hass)
+
+    def bulb(endpoint, name):
+        return {
+            "id": endpoint,
+            "legacyAppliance": {
+                **aqm_endpoint["legacyAppliance"],
+                "entityId": "bulb",
+                "applianceId": "bulb-appliance",
+                "friendlyName": name,
+                "applianceTypes": ["LIGHT"],
+                "capabilities": [
+                    {
+                        "interfaceName": namespace,
+                        "properties": {
+                            "supported": [{"name": prop}],
+                            "retrievable": True,
+                            "proactivelyReported": True,
+                        },
+                    }
+                    for namespace, prop in (
+                        ("Alexa.PowerController", "powerState"),
+                        (
+                            "Alexa.ColorTemperatureController",
+                            "colorTemperatureInKelvin",
+                        ),
+                    )
+                ],
+            },
+        }
+
+    older_started, release_older = asyncio.Event(), asyncio.Event()
+    initial = [aqm_endpoint]
+    older = [bulb("old-endpoint", "Older Bulb")]
+    newer = [bulb("new-endpoint", "Newer Bulb")]
+    requests = 0
+
+    async def discover(login):
+        nonlocal requests
+        requests += 1
+        if requests == 1:
+            return initial
+        if requests == 2:
+            older_started.set()
+            await release_older.wait()
+            return older
+        return None if outcome == "newer_failure" else newer
+
+    state = AsyncMock(return_value={})
+    setter = AsyncMock(return_value=True)
+    with (
+        patch.object(AlexaAPI, "get_devices_gql", discover),
+        patch.object(AlexaAPI, "get_entity_state_gql", state),
+        patch.object(AlexaAPI, "set_light_state_gql", setter),
+        patch(
+            "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+            AsyncMock(),
+        ),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        accounts = hass.data[DATA_ALEXAMEDIA]["accounts"]
+        account = accounts[EMAIL]
+        other_account = {"control_endpoint_snapshot": object()}
+        accounts["other@example.com"] = other_account
+        other_snapshot = other_account["control_endpoint_snapshot"]
+        coordinator = account["coordinator"]
+        old_login = account["login_obj"]
+        routing = discovery_routing(account)
+        cache = hass.data[DATA_ALEXAMEDIA]["metrics"].api_cache
+        cache_key = f"{EMAIL}_{entry.entry_id}_devices"
+        original_owner = routing.owner
+        assert routing.read_inventory(cache, cache_key) == [_sample_echo_device()]
+        account["options"][CONF_EXTENDED_ENTITY_DISCOVERY] = True
+        account["should_get_network"] = True
+        reset_mocks = ExitStack()
+        release_reset = asyncio.Event()
+        check_login = None
+        exercise_cleanup = outcome == "same_login_reset_cleanup"
+
+        class EarlyAssertion(AssertionError):
+            pass
+
+        try:
+            async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+                stale = tasks.create_task(coordinator._async_refresh())
+                await older_started.wait()
+                if outcome in {
+                    "login_replaced",
+                    "same_login_reset",
+                    "same_login_reset_cleanup",
+                }:
+                    if outcome == "login_replaced":
+                        login = FakeAlexaLogin("amazon.com", EMAIL)
+                        await login.login()
+                        account["login_obj"] = login
+                    else:
+                        reset_started = asyncio.Event()
+
+                        async def reset():
+                            old_login.status.clear()
+                            reset_started.set()
+                            await release_reset.wait()
+
+                        reset_mocks.enter_context(
+                            patch.object(old_login.reset, "side_effect", reset)
+                        )
+                        check_login = reset_mocks.enter_context(
+                            patch(
+                                "custom_components.alexa_media.test_login_status",
+                                AsyncMock(return_value=False),
+                            )
+                        )
+                        hass.bus.async_fire(
+                            "alexa_media_relogin_required", {"email": hide_email(EMAIL)}
+                        )
+                        await reset_started.wait()
+                        if exercise_cleanup:
+                            raise EarlyAssertion(
+                                "test interrupted before reset release"
+                            )
+                    release_older.set()
+                    await stale
+                    assert requests == 2
+                    assert "control_endpoint_snapshot" not in account
+                    assert not account["devices"]["light"]
+                    assert account["should_get_network"]
+                    assert routing.owner is not original_owner
+                    assert routing.endpoints is None
+                    assert routing.read_inventory(cache, cache_key) is None
+                    entity = SimpleNamespace(
+                        _login=account["login_obj"],
+                        hass=hass,
+                        alexa_entity_id="aqm-entity",
+                        coordinator=coordinator,
+                    )
+                    with pytest.raises(
+                        HomeAssistantError, match="discovery is unavailable"
+                    ):
+                        await async_control_gql(entity, True)
+                    setter.assert_not_awaited()
+                    if outcome == "same_login_reset":
+                        release_reset.set()
+                        await hass.async_block_till_done()
+                        check_login.assert_awaited_once_with(hass, entry, old_login)
+                        await coordinator._async_refresh()
+                        assert requests == 2
+                        assert "control_endpoint_snapshot" not in account
+                        await old_login.login()
+                    await coordinator._async_refresh()
+                else:
+                    if outcome == "unloaded":
+                        accounts.pop(EMAIL)
+                    else:
+                        await coordinator._async_refresh()
+                    release_older.set()
+                    await stale
+            assert other_account["control_endpoint_snapshot"] is other_snapshot
+            if outcome == "unloaded":
+                assert EMAIL not in accounts
+                assert (
+                    account["control_endpoint_snapshot"][1][0]["id"] == "aqm-endpoint"
+                )
+                return
+            endpoint, name = (
+                ("old-endpoint", "Older Bulb")
+                if outcome == "newer_failure"
+                else ("new-endpoint", "Newer Bulb")
+            )
+            login, endpoints = account["control_endpoint_snapshot"]
+            assert login is account["login_obj"]
+            assert endpoints == [
+                {"id": endpoint, "legacyAppliance": {"entityId": "bulb"}}
+            ]
+            assert account["devices"]["light"][0]["name"] == name
+            assert account["should_get_network"] is False
+            assert any(
+                call.kwargs["endpoints"] == endpoints for call in state.await_args_list
+            )
+            entity = SimpleNamespace(
+                _login=login,
+                hass=hass,
+                alexa_entity_id="bulb",
+                coordinator=SimpleNamespace(async_request_refresh=AsyncMock()),
+            )
+            assert await async_control_gql(entity, True)
+            setter.assert_awaited_once_with(login, "bulb", True, endpoints=endpoints)
+        except* EarlyAssertion:
+            assert exercise_cleanup
+        finally:
+            release_reset.set()
+            try:
+                if check_login is not None:
+                    await hass.async_block_till_done()
+                    check_login.assert_awaited_once_with(hass, entry, old_login)
+            finally:
+                reset_mocks.close()
+                accounts.pop("other@example.com")
+                accounts[EMAIL] = account
+
+
+async def test_inventory_cache_newer_refresh_wins_after_reversed_completion(
+    hass, amazon_api
+):
+    devices, _ = amazon_api
+    devices.return_value = [_sample_echo_device()]
+    entry, _ = _entry_with_registered_device(hass)
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+        AsyncMock(),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        coordinator = account["coordinator"]
+        login = account["login_obj"]
+        cache = hass.data[DATA_ALEXAMEDIA]["metrics"].api_cache
+        key = f"{EMAIL}_{entry.entry_id}_devices"
+        routing = discovery_routing(account)
+        saved = routing.read_inventory(cache, key)
+        assert saved == [_sample_echo_device()]
+        await coordinator._async_refresh()
+        devices.assert_awaited_once()
+        assert routing.read_inventory(cache, key) == saved
+
+        previous_waiting, release_previous = asyncio.Event(), asyncio.Event()
+        cookie_calls = 0
+
+        async def save_cookiefile():
+            nonlocal cookie_calls
+            cookie_calls += 1
+            if cookie_calls == 1:
+                previous_waiting.set()
+                await release_previous.wait()
+
+        login.save_cookiefile.side_effect = save_cookiefile
+        older = [{**_sample_echo_device(), "accountName": "Older Echo"}]
+        newer = [{**_sample_echo_device(), "accountName": "Newer Echo"}]
+        devices.side_effect = [older, newer]
+        cache.invalidate(key)
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            earlier = tasks.create_task(coordinator._async_refresh())
+            await previous_waiting.wait()
+            await coordinator._async_refresh()
+            release_previous.set()
+            await earlier
+        assert cookie_calls == 2
+        assert routing.read_inventory(cache, key) == newer
+        assert "bluetooth_state" not in older[0]
+        assert "bluetooth_state" not in newer[0]
+        await coordinator._async_refresh()
+        assert devices.await_count == 3
+
+
+@pytest.mark.parametrize("replace_login", [False, True])
+def test_inventory_cache_rejects_obsolete_owners_and_polls(replace_login):
+    account = {"login_obj": object()}
+    routing = discovery_routing(account)
+    cache = DataCache()
+    owner = routing.owner
+    original_devices = [{"serialNumber": "newer", "features": []}]
+    routing.publish_inventory(cache, "devices", owner, 2, original_devices)
+    routing.publish_inventory(cache, "devices", owner, 1, [{"serialNumber": "older"}])
+    cached = routing.read_inventory(cache, "devices")
+    assert cached == original_devices
+    cached[0]["features"].append("enriched")
+    assert routing.read_inventory(cache, "devices") == original_devices
+    if replace_login:
+        account["login_obj"] = object()
+        discovery_routing(account)
+    else:
+        invalidate_discovery_authentication(account)
+    assert routing.read_inventory(cache, "devices") is None
+    replacement_devices = [{"serialNumber": "replacement"}]
+    routing.publish_inventory(cache, "devices", routing.owner, 3, replacement_devices)
+    routing.publish_inventory(cache, "devices", owner, 4, original_devices)
+    assert routing.read_inventory(cache, "devices") == replacement_devices
+
+
 @pytest.mark.parametrize("first_to_finish", [0, 1])
-@pytest.mark.parametrize("conflicting_sample", [False, True])
+@pytest.mark.parametrize("conflicting_sample", ["none", "older", "equal", "missing"])
 async def test_overlapping_graphql_polls_keep_newest_samples(
     hass, amazon_api, aqm_endpoint, first_to_finish, conflicting_sample
 ):
@@ -400,10 +708,16 @@ async def test_overlapping_graphql_polls_keep_newest_samples(
     old_voc = sample("3", 20, "2026-11-27T12:00:00Z")
     new_pm = sample("9", 30, "2026-11-27T12:02:00Z")
     new_voc = sample("3", 40, "2026-11-27T12:03:00Z")
+    if conflicting_sample == "missing":
+        del new_pm["timeOfSample"]
     replies = [[new_pm], [new_voc]]
-    if conflicting_sample:
+    if conflicting_sample == "older":
         # This arrives from a fresh request, but Amazon sampled it earlier.
         replies[1].append(sample(9, 15, "2026-11-27T13:01:00+01:00"))
+    elif conflicting_sample in {"equal", "missing"}:
+        # Put the stale sample in the first request, regardless of finish order.
+        replies[0] = [{**new_pm, "value": 15}]
+        replies[1].append(new_pm)
 
     started = [asyncio.Event(), asyncio.Event()]
     release = [asyncio.Event(), asyncio.Event()]
@@ -510,6 +824,8 @@ async def test_overlapping_polls_without_timestamps_keep_newest_samples(
         await hass.async_block_till_done()
         account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
         coordinator = account["coordinator"]
+        observation_key = (entity_id, ("Alexa.RangeController", "rangeValue", "9"))
+        initial_sequence = coordinator.entity_sample_observations[observation_key][1]
         account["entities"]["sensor"]["AQMSERIAL0000001"] = {
             "Temperature": MagicMock(enabled=True, alexa_entity_id=entity_id)
         }
@@ -524,6 +840,10 @@ async def test_overlapping_polls_without_timestamps_keep_newest_samples(
             release[1 - first_to_finish].set()
 
         assert coordinator.data[entity_id] == newer[entity_id]
+        assert (
+            coordinator.entity_sample_observations[observation_key][1]
+            == initial_sequence + 2
+        )
 
 
 @pytest.mark.parametrize("first_to_finish", [0, 1])
@@ -802,3 +1122,311 @@ async def test_alarm_settings_follow_the_echo(hass, amazon_api):
             "ascending_alarm" not in account["devices"]["media_player"][DEVICE_SERIAL]
         )
         assert devices.await_count == 4
+
+
+async def test_inventory_fallback_observes_shared_cache_inside_per_account_lock(
+    monkeypatch,
+):
+    login = SimpleNamespace(email=EMAIL)
+    other = SimpleNamespace(email="other@example.com")
+    previous = [{"serialNumber": "echo", "online": False}]
+    fresh = [{"serialNumber": "echo", "online": True}]
+    monkeypatch.setattr(AlexaAPI, "devices", {EMAIL: previous})
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def get_response(_method, current_login, _uri, **kwargs):
+        calls.append(current_login.email)
+        if current_login is other:
+            return [{"serialNumber": "other"}]
+        if calls.count(EMAIL) == 1:
+            started.set()
+            await release.wait()
+            return fresh
+        return None
+
+    async def decode(response, *_args):
+        return (response,)
+
+    monkeypatch.setattr(AlexaAPI, "_static_request", get_response)
+    monkeypatch.setattr("alexapy.alexaapi.get_json_value", decode)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(_get_inventory(login))
+        await started.wait()
+        second = asyncio.Task(
+            _get_inventory(login), loop=asyncio.get_running_loop(), eager_start=True
+        )
+        try:
+            assert calls == [EMAIL]
+            assert await _get_inventory(other) == ([{"serialNumber": "other"}], False)
+        finally:
+            release.set()
+            fallback, cached = await second
+    result, fresh_is_cached = first.result()
+    assert not fresh_is_cached
+    assert cached
+    assert result == fallback == fresh
+    assert result is not fallback
+    assert result[0] is not fresh[0]
+
+
+async def test_alexapy_fallback_does_not_publish_inventory_or_connectivity(
+    hass, amazon_api, monkeypatch
+):
+    devices, _ = amazon_api
+    devices.return_value = [_sample_echo_device()]
+    entry, _ = _entry_with_registered_device(hass)
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+        AsyncMock(),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        routing = discovery_routing(account)
+        connectivity = connectivity_state(account)
+        cache = hass.data[DATA_ALEXAMEDIA]["metrics"].api_cache
+        key = f"{EMAIL}_{entry.entry_id}_devices"
+        cache.invalidate(key)
+        published = routing.inventory_sequence
+        fallback = [_sample_echo_device()]
+        monkeypatch.setattr(AlexaAPI, "devices", {EMAIL: fallback})
+        devices.return_value = fallback
+        connectivity.push(DEVICE_SERIAL, {"dopplerConnectionState": "OFFLINE"})
+        await account["coordinator"]._async_refresh()
+        assert routing.inventory_sequence == published
+        assert routing.read_inventory(cache, key) is None
+        assert connectivity.values[DEVICE_SERIAL] is False
+        assert "bluetooth_state" not in fallback[0]
+
+
+def _bluetooth_inventory(name):
+    return {
+        "bluetoothStates": [
+            {
+                "deviceSerialNumber": DEVICE_SERIAL,
+                "pairedDeviceList": (
+                    []
+                    if name is None
+                    else [
+                        {
+                            "friendlyName": name,
+                            "profiles": ["A2DP-SOURCE"],
+                            "connected": False,
+                        }
+                    ]
+                ),
+            }
+        ]
+    }
+
+
+async def test_cached_inventory_retains_client_metadata_until_success(hass, amazon_api):
+    """A partial refresh preserves the client fields until Amazon reports new ones."""
+    devices, _ = amazon_api
+    devices.return_value = [
+        {
+            **_sample_echo_device(),
+            "appDeviceList": [],
+            "clusterMembers": [],
+            "parentClusters": [],
+            "deviceOwnerCustomerId": "CUSTOMER",
+            "capabilities": ["MUSIC_SKILL", "PAIR_BT_SOURCE"],
+        }
+    ]
+    configured = {
+        "devicePreferences": [
+            {
+                "deviceSerialNumber": DEVICE_SERIAL,
+                "locale": "en-CA",
+                "timeZoneId": "America/Vancouver",
+            }
+        ]
+    }
+    enabled = {
+        "doNotDisturbDeviceStatusList": [
+            {"deviceSerialNumber": DEVICE_SERIAL, "enabled": True}
+        ]
+    }
+    entry, _device = _entry_with_registered_device(hass)
+    with (
+        patch.object(
+            AlexaAPI,
+            "get_authentication",
+            AsyncMock(
+                return_value={
+                    "authenticated": True,
+                    "canAccessPrimeMusicContent": False,
+                    "customerEmail": EMAIL,
+                    "customerId": "CUSTOMER",
+                    "customerName": "Test",
+                }
+            ),
+        ),
+        patch.object(
+            AlexaAPI,
+            "get_bluetooth",
+            AsyncMock(return_value=_bluetooth_inventory("Stereo")),
+        ) as bt,
+        patch.object(
+            AlexaAPI, "get_device_preferences", AsyncMock(return_value=configured)
+        ) as preferences,
+        patch.object(AlexaAPI, "get_dnd_state", AsyncMock(return_value=enabled)) as dnd,
+        patch(
+            "custom_components.alexa_media.entity.AlexaAPI",
+            MagicMock(return_value=AsyncMock()),
+        ),
+        patch(
+            "custom_components.alexa_media.HTTP2EchoClient",
+            MagicMock(return_value=MagicMock(async_run=AsyncMock())),
+        ) as http2,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        coordinator = account["coordinator"]
+        client = account["entities"]["media_player"][DEVICE_SERIAL]
+        assert client.source_list == ["Local Speaker", "Stereo"]
+        assert client.extra_state_attributes["locale"] == "en-CA"
+        assert client._timezone == "America/Vancouver"
+        assert client.dnd_state is True
+
+        never_finishes = asyncio.Event()
+
+        async def bluetooth_timeout(_login):
+            await never_finishes.wait()
+
+        bt.side_effect = bluetooth_timeout
+        preferences.return_value = None
+        dnd.return_value = {}
+        with patch("custom_components.alexa_media._OPTIONAL_DEVICE_TIMEOUT", 0.01):
+            await coordinator._async_refresh()
+        devices.assert_awaited_once()
+        assert client.source_list == ["Local Speaker", "Stereo"]
+        assert client.extra_state_attributes["locale"] == "en-CA"
+        assert client._timezone == "America/Vancouver"
+        assert client.dnd_state is True
+
+        bt.side_effect = None
+        bt.return_value = _bluetooth_inventory(None)
+        preferences.return_value = {"devicePreferences": []}
+        dnd.return_value = {"doNotDisturbDeviceStatusList": []}
+        await coordinator._async_refresh()
+        assert client.source_list == ["Local Speaker"]
+        assert client.extra_state_attributes["locale"] == "en-US"
+        assert client._timezone == "UTC"
+        assert client.dnd_state is None
+
+        bt.return_value = _bluetooth_inventory("Recovered")
+        preferences.return_value = configured
+        dnd.return_value = enabled
+        await coordinator._async_refresh()
+        assert client.source_list == ["Local Speaker", "Recovered"]
+        assert client.extra_state_attributes["locale"] == "en-CA"
+        assert client.dnd_state is True
+
+        older_started, release_older = asyncio.Event(), asyncio.Event()
+        attempts = 0
+
+        async def overlapping_bluetooth(_login):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                older_started.set()
+                await release_older.wait()
+                return _bluetooth_inventory("Stale")
+            return _bluetooth_inventory("Push source")
+
+        callback = http2.call_args.kwargs["msg_callback"]
+        message = {
+            "directive": {
+                "payload": {
+                    "renderingUpdates": [
+                        {
+                            "resourceMetadata": dumps(
+                                {
+                                    "command": "PUSH_BLUETOOTH_STATE_CHANGE",
+                                    "payload": dumps(
+                                        {
+                                            "dopplerId": {
+                                                "deviceSerialNumber": DEVICE_SERIAL
+                                            },
+                                            "bluetoothEvent": "DEVICE_CONNECTED",
+                                            "bluetoothEventSuccess": True,
+                                        }
+                                    ),
+                                }
+                            ),
+                        }
+                    ]
+                }
+            }
+        }
+        bt.side_effect = overlapping_bluetooth
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            tasks.create_task(coordinator._async_refresh())
+            await older_started.wait()
+            try:
+                await callback(message)
+                await hass.async_block_till_done()
+                assert client.source_list == ["Local Speaker", "Push source"]
+            finally:
+                release_older.set()
+        assert client.source_list == ["Local Speaker", "Push source"]
+
+        bt.side_effect = None
+        bt.return_value = None
+        preferences.return_value = None
+        dnd.return_value = None
+        invalidate_discovery_authentication(account)
+        await coordinator._async_refresh()
+        assert client.source_list == ["Local Speaker"]
+        assert client.extra_state_attributes["locale"] == "en-US"
+        assert client.dnd_state is None
+
+
+def test_optional_metadata_is_account_owned_and_pruned():
+    first = {"login_obj": object()}
+    other = {"login_obj": object()}
+    first_metadata = discovery_routing(first).device_metadata
+    other_metadata = discovery_routing(other).device_metadata
+    row = _bluetooth_inventory("First")["bluetoothStates"]
+    for metadata in (first_metadata, other_metadata):
+        metadata.inventory(metadata.begin(), [_sample_echo_device()])
+    earlier = first_metadata.begin()
+    later = first_metadata.begin()
+    assert first_metadata.publish("bluetooth", later, row)
+    assert not first_metadata.publish("bluetooth", earlier, [])
+    assert first_metadata.read("bluetooth", DEVICE_SERIAL) == row[0]
+    assert other_metadata.read("bluetooth", DEVICE_SERIAL) is None
+    first_metadata.inventory(first_metadata.begin(), [])
+    assert first_metadata.read("bluetooth", DEVICE_SERIAL) is None
+    first_metadata.inventory(first_metadata.begin(), [_sample_echo_device()])
+    assert first_metadata.publish_bluetooth(DEVICE_SERIAL, earlier, row) is None
+    assert first_metadata.read("bluetooth", DEVICE_SERIAL) is None
+
+
+async def test_alexapy_fallback_cannot_seed_reauthenticated_inventory(
+    hass, amazon_api, monkeypatch
+):
+    devices, _ = amazon_api
+    devices.return_value = [_sample_echo_device()]
+    entry, _ = _entry_with_registered_device(hass)
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+        AsyncMock(),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        foreign_serial = "OBSOLETE_ACCOUNT_DEVICE"
+        fallback = [{**_sample_echo_device(), "serialNumber": foreign_serial}]
+        monkeypatch.setattr(AlexaAPI, "devices", {EMAIL: fallback})
+        devices.return_value = fallback
+        invalidate_discovery_authentication(account)
+        await account["coordinator"]._async_refresh()
+        routing = discovery_routing(account)
+        assert routing.inventory_sequence == 0
+        assert foreign_serial not in account["devices"]["media_player"]
+        assert foreign_serial not in connectivity_state(account).values

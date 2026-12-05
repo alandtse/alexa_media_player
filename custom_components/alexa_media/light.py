@@ -7,9 +7,12 @@ For more details about this platform, please refer to the documentation at
 https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers-needed/58639
 """
 
+import asyncio
+from contextlib import AsyncExitStack
 import datetime
 import logging
 from math import sqrt
+from time import monotonic
 from typing import Optional
 
 from alexapy import AlexaAPI, hide_serial
@@ -20,6 +23,7 @@ from homeassistant.components.light import (
     ColorMode,
     LightEntity,
 )
+from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util.color import (
@@ -38,17 +42,52 @@ from . import (
     hide_email,
 )
 from .alexa_entity import (
+    _RETAINED_SAMPLE_TTL,
+    capability_sample_key,
+    capability_sample_time,
+    is_cap_state_still_acceptable,
+    is_light_color_sample,
+    nested_color_brightness,
     parse_brightness_from_coordinator,
     parse_color_from_coordinator,
     parse_color_temp_from_coordinator,
     parse_power_from_coordinator,
+    preferred_colors,
+    valid_alexa_brightness,
 )
 from .const import CONF_EXTENDED_ENTITY_DISCOVERY
 from .helpers import add_devices, config_entry_config, safe_get
+from .smart_home_control import async_control_gql
 
 _LOGGER = logging.getLogger(__name__)
 
 LOCAL_TIMEZONE = datetime.datetime.now(datetime.timezone.utc).astimezone().tzinfo
+
+
+def _sample_after_request(sample, since, before, *, seen=None, dispatched=None):
+    """Keep known stale samples out even after the optimistic display TTL."""
+    if sample is None or sample.get("value") is None:
+        return False
+    if since is None:
+        return True
+    sampled_at = capability_sample_time(sample)
+    if sampled_at is not None:
+        return sampled_at > since
+    # An unchanged retained sample is not a new observation.
+    if sample is before:
+        return False
+    if dispatched is not None:
+        # Without poll metadata there is no proof of a post-dispatch observation.
+        return seen is not None and seen[0] > dispatched
+    return is_cap_state_still_acceptable(sample, since)
+
+
+def _observation_expired(seen):
+    return (
+        seen is not None
+        and seen[1] > 0
+        and (monotonic() - seen[0] > _RETAINED_SAMPLE_TTL.total_seconds())
+    )
 
 
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
@@ -148,9 +187,22 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         # That delay(1-5s in practice) causes the UI controls to jump all over the place after _set_state
         self._requested_state_at = None  # When was state last set in UTC
         self._requested_power = None
+        self._command_lock = asyncio.Lock()
         self._requested_ha_brightness = None
+        self._requested_brightness_at = None
+        self._requested_color_at = None
         self._requested_kelvin = None
         self._requested_hs = None
+        self._observed_brightness = None
+        self._observed_hs = None
+        self._observed_kelvin = None
+        # Readback used in GraphQL colour payloads has a stricter cutoff than display.
+        self._brightness_before_request = ()
+        self._brightness_requested_monotonic = None
+        self._color_brightness = None
+        self._color_brightness_observation = None
+        self._color_before_request = None
+        self._color_requested_monotonic = None
 
     @property
     def device_name(self):
@@ -197,36 +249,241 @@ class AlexaLight(CoordinatorEntity, LightEntity):
     @property
     def brightness(self):
         """Return brightness."""
-        bright = parse_brightness_from_coordinator(
-            self.coordinator, self.alexa_entity_id, self._requested_state_at
+        bright = alexa_brightness_to_ha(
+            parse_brightness_from_coordinator(
+                self.coordinator, self.alexa_entity_id, self._requested_brightness_at
+            )
         )
         if bright is None:
+            if self._observed_brightness is not None:
+                return self._observed_brightness
             return self._requested_ha_brightness
-        return alexa_brightness_to_ha(bright)
+        return bright
+
+    def _sample(self, namespace, name):
+        return next(
+            (
+                sample
+                for sample in (self.coordinator.data or {}).get(
+                    self.alexa_entity_id, ()
+                )
+                if sample.get("namespace") == namespace and sample.get("name") == name
+            ),
+            None,
+        )
+
+    def _brightness_sample(self):
+        return self._sample("Alexa.BrightnessController", "brightness")
+
+    def _hs_sample(self):
+        return self._sample("Alexa.ColorController", "color")
+
+    def _observation(self, sample):
+        observations = getattr(self.coordinator, "entity_sample_observations", None)
+        if sample is not None and isinstance(observations, dict):
+            return observations.get(
+                (self.alexa_entity_id, capability_sample_key(sample))
+            )
+        return None
+
+    def _brightness_observations(self):
+        observations = getattr(self.coordinator, "light_brightness_observations", None)
+        if isinstance(observations, dict) and self.alexa_entity_id in observations:
+            return observations[self.alexa_entity_id].values()
+        return tuple(
+            (sample, self._observation(sample) or (0.0, 0))
+            for sample in (self._brightness_sample(), self._hs_sample())
+            if sample is not None
+        )
+
+    def _color_brightness_sample(self):
+        candidates = list(self._brightness_observations())
+        if self._color_brightness_observation is not None:
+            candidates.append(self._color_brightness_observation)
+        dated = []
+        undated = []
+        for sample, seen in candidates:
+            if _observation_expired(seen) or not _sample_after_request(
+                sample,
+                self._requested_brightness_at,
+                next(
+                    (
+                        prior
+                        for prior in self._brightness_before_request
+                        if prior is sample
+                    ),
+                    None,
+                ),
+                seen=seen if seen[1] else None,
+                dispatched=self._brightness_requested_monotonic,
+            ):
+                continue
+            dedicated = sample["namespace"] == "Alexa.BrightnessController"
+            if dedicated:
+                brightness = sample["value"]
+                level = brightness / 100 if valid_alexa_brightness(brightness) else None
+            else:
+                level = nested_color_brightness(sample)
+            if level is None:
+                continue
+            sampled_at = capability_sample_time(sample)
+            candidate = ((sample, seen), level)
+            if sampled_at is not None:
+                dated.append(((sampled_at, seen[1], dedicated), candidate))
+            else:
+                undated.append(((seen[1], dedicated), candidate))
+
+        # Mixed timestamp and poll-sequence comparisons are not transitive.
+        newest_dated = max(dated, key=lambda item: item[0], default=None)
+        newest_undated = max(undated, key=lambda item: item[0], default=None)
+        if newest_dated is not None and (
+            newest_undated is None or newest_dated[0][1:] >= newest_undated[0]
+        ):
+            return newest_dated[1]
+        if newest_undated is not None:
+            return newest_undated[1]
+        level = (
+            self._color_brightness
+            if self._color_brightness_observation is None
+            else None
+        )
+        return None, level
+
+    def _color_samples(self):
+        return (
+            self._hs_sample(),
+            self._sample(
+                "Alexa.ColorTemperatureController", "colorTemperatureInKelvin"
+            ),
+        )
+
+    def _confirmed_colors(self):
+        """Read eligible GraphQL color properties, including mode transitions."""
+
+        observations = getattr(self.coordinator, "light_color_observations", None)
+        retained = (
+            observations.get(self.alexa_entity_id)
+            if isinstance(observations, dict)
+            else None
+        )
+        if retained is None:
+            candidates = (
+                (sample, self._observation(sample) or (0.0, 0))
+                for sample in self._color_samples()
+                if sample is not None
+            )
+        else:
+            candidates = retained.values()
+
+        old_color, old_temperature = self._color_before_request
+        eligible = []
+        for sample, seen in candidates:
+            is_hs = sample["name"] == "color"
+            mode = ColorMode.HS if is_hs else ColorMode.COLOR_TEMP
+            if (
+                mode not in self._attr_supported_color_modes
+                or not is_light_color_sample(sample)
+                or _observation_expired(seen)
+                or not _sample_after_request(
+                    sample,
+                    self._requested_color_at,
+                    old_color if is_hs else old_temperature,
+                    seen=seen if seen[1] else None,
+                    dispatched=self._color_requested_monotonic,
+                )
+            ):
+                continue
+            eligible.append((sample, seen))
+
+        selected = {sample["name"]: sample for sample, _ in preferred_colors(eligible)}
+        color = selected.get("color")
+        temperature = selected.get("colorTemperatureInKelvin")
+        hs = None
+        if color is not None:
+            value = color["value"]
+            hs = hsb_to_alexa_color(
+                (value.get("hue", 0), value.get("saturation", 0), 1)
+            )[0]
+        kelvin = (
+            kelvin_to_alexa(temperature["value"])[0]
+            if temperature is not None
+            else None
+        )
+        if hs == (0, 0) and kelvin is None:
+            # A white HS reading still uses the temperature mode on a dual-mode light.
+            kelvin = self._requested_kelvin
+        return hs, kelvin
+
+    @callback
+    def _handle_coordinator_update(self):
+        if ColorMode.HS in self._attr_supported_color_modes:
+            self._color_brightness_observation, self._color_brightness = (
+                self._color_brightness_sample()
+            )
+        if self._color_before_request is not None:
+            hs, kelvin = self._confirmed_colors()
+            if hs is not None or kelvin is not None:
+                # Keep the confirmed mode if a later poll omits both properties.
+                self._requested_hs = hs
+                self._requested_kelvin = kelvin
+        elif self._observed_hs is not None or self._observed_kelvin is not None:
+            hs, kelvin = self._observed_color_readback()
+            if hs is not None or kelvin is not None:
+                self._observed_hs = hs
+                self._observed_kelvin = kelvin
+        super()._handle_coordinator_update()
+
+    def _observed_color_readback(self):
+        hsb = (
+            parse_color_from_coordinator(
+                self.coordinator, self.alexa_entity_id, self._requested_color_at
+            )
+            if ColorMode.HS in self._attr_supported_color_modes
+            else None
+        )
+        kelvin = (
+            parse_color_temp_from_coordinator(
+                self.coordinator, self.alexa_entity_id, self._requested_color_at
+            )
+            if ColorMode.COLOR_TEMP in self._attr_supported_color_modes
+            else None
+        )
+        hs = hsb_to_alexa_color(hsb)[0] if hsb is not None else None
+        if hs == (0, 0) and kelvin is None:
+            kelvin = self._observed_kelvin or self._requested_kelvin
+        return hs, kelvin_to_alexa(kelvin)[0]
 
     @property
     def color_temp_kelvin(self):
         """Return color temperature."""
-        kelvin = parse_color_temp_from_coordinator(
-            self.coordinator, self.alexa_entity_id, self._requested_state_at
-        )
-        if kelvin is None:
+        if self._color_before_request is not None:
+            hs, kelvin = self._confirmed_colors()
+            if hs is not None or kelvin is not None:
+                return kelvin
             return self._requested_kelvin
-        return kelvin_to_alexa(kelvin)[0]
+        hs, kelvin = self._observed_color_readback()
+        if hs is not None or kelvin is not None:
+            return kelvin
+        return (
+            self._observed_kelvin
+            if self._observed_kelvin is not None
+            else self._requested_kelvin
+        )
 
     @property
     def hs_color(self):
         """Return hs color."""
-        hsb = parse_color_from_coordinator(
-            self.coordinator, self.alexa_entity_id, self._requested_state_at
-        )
-        if hsb is None:
+        if self._color_before_request is not None:
+            hs, kelvin = self._confirmed_colors()
+            if hs is not None or kelvin is not None:
+                return hs
             return self._requested_hs
-        (
-            adjusted_hs,
-            color_name,  # pylint:disable=unused-variable
-        ) = hsb_to_alexa_color(hsb)
-        return adjusted_hs
+        hs, kelvin = self._observed_color_readback()
+        if hs is not None or kelvin is not None:
+            return hs
+        return (
+            self._observed_hs if self._observed_hs is not None else self._requested_hs
+        )
 
     @property
     def assumed_state(self) -> bool:
@@ -237,6 +494,14 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         return not last_refresh_success
 
     async def _set_state(self, power_on, brightness=None, kelvin=None, hs_color=None):
+        # Serialize construction, dispatch and acceptance for this light only.
+        # Exit the lock before awaiting any confirmation refresh.
+        async with AsyncExitStack() as confirmation, self._command_lock:
+            await self._write_state(
+                power_on, brightness, kelvin, hs_color, confirmation
+            )
+
+    async def _write_state(self, power_on, brightness, kelvin, hs_color, confirmation):
         # This is "rounding" on kelvin to the closest value Alexa is willing to acknowledge the existence of.
         # The alternative implementation would be to use effects instead.
         # That is far more non-standard, and would lock users out of things like the Flux integration.
@@ -254,6 +519,89 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             adjusted_hs = None
             color_name = None
 
+        brightness_before = tuple(
+            sample for sample, _ in self._brightness_observations()
+        )
+        dispatch_started = monotonic()
+
+        def record_accepted_state(
+            requested_at: datetime.datetime, color_before=None
+        ) -> None:
+            self._requested_power = power_on
+            if brightness is not None:
+                self._observed_brightness = None
+                self._requested_ha_brightness = brightness
+                self._requested_brightness_at = requested_at
+                self._brightness_before_request = brightness_before
+                self._brightness_requested_monotonic = dispatch_started
+                self._color_brightness = brightness / 255
+                self._color_brightness_observation = None
+            elif _sample_after_request(
+                dedicated := self._brightness_sample(),
+                self._requested_brightness_at,
+                next(
+                    (
+                        prior
+                        for prior in self._brightness_before_request
+                        if prior is dedicated
+                    ),
+                    None,
+                ),
+            ):
+                self._observed_brightness = self.brightness
+            if adjusted_kelvin is not None:
+                # Clear HS so Home Assistant reports the color temperature mode.
+                self._requested_kelvin = adjusted_kelvin
+                self._requested_hs = None
+            elif adjusted_hs is not None:
+                self._requested_kelvin = self.color_temp_kelvin
+                self._requested_hs = adjusted_hs
+            if adjusted_kelvin is not None or adjusted_hs is not None:
+                self._requested_color_at = requested_at
+                self._observed_kelvin = None
+                self._observed_hs = None
+                self._color_before_request = color_before
+                self._color_requested_monotonic = (
+                    dispatch_started if color_before is not None else None
+                )
+            elif self._color_before_request is None:
+                hs_sample, temperature_sample = self._color_samples()
+                if _sample_after_request(hs_sample, self._requested_color_at, None):
+                    self._observed_hs = self.hs_color
+                if _sample_after_request(
+                    temperature_sample, self._requested_color_at, None
+                ):
+                    self._observed_kelvin = self.color_temp_kelvin
+            self._requested_state_at = requested_at
+            self.schedule_update_ha_state()
+
+        if callable(getattr(AlexaAPI, "set_light_state_gql", None)):
+            percent = ha_brightness_to_alexa(brightness)
+            color = None
+            if adjusted_hs is not None:
+                level = brightness / 255 if brightness is not None else None
+                if level is None:
+                    _, level = self._color_brightness_sample()
+                if level is None:
+                    level = 1
+                color = (adjusted_hs[0], adjusted_hs[1] / 100, level)
+            color_before = self._color_samples()
+            # A coordinator poll may collect a newer sample during the write.
+            requested_at = datetime.datetime.now(datetime.timezone.utc)
+
+            if await async_control_gql(
+                self,
+                power_on,
+                on_accepted=lambda: record_accepted_state(requested_at, color_before),
+                confirmation=confirmation,
+                brightness=round(percent) if percent is not None else None,
+                color=color,
+                color_temperature=(
+                    round(adjusted_kelvin) if adjusted_kelvin is not None else None
+                ),
+            ):
+                return
+
         response = await AlexaAPI.set_light_state(
             self._login,
             self.alexa_entity_id,
@@ -263,37 +611,25 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             color_name=color_name,
         )
         if not isinstance(response, dict):
-            return await self.coordinator.async_request_refresh()
+            confirmation.push_async_callback(self.coordinator.async_request_refresh)
+            return
         control_responses = response.get("controlResponses", [])
+        if not control_responses:
+            confirmation.push_async_callback(self.coordinator.async_request_refresh)
+            return
         for response in control_responses:
             if not response.get("code") == "SUCCESS":
                 # If something failed any state is possible, fallback to a full refresh
-                return await self.coordinator.async_request_refresh()
-        self._requested_power = power_on
-        self._requested_ha_brightness = (
-            brightness if brightness is not None else self.brightness
-        )
-        self._requested_kelvin = (
-            adjusted_kelvin if adjusted_kelvin is not None else self.color_temp_kelvin
-        )
-        if adjusted_hs is not None:
-            self._requested_hs = adjusted_hs
-        elif adjusted_kelvin is not None:
-            # If a kelvin value was set, it is critical that color is cleared out so that color mode is set properly
-            self._requested_hs = None
-        else:
-            self._requested_hs = self.hs_color
-        self._requested_state_at = datetime.datetime.now(
-            datetime.timezone.utc
-        )  # must be set last so that previous getters work properly
-        self.schedule_update_ha_state()
+                confirmation.push_async_callback(self.coordinator.async_request_refresh)
+                return
+        record_accepted_state(datetime.datetime.now(datetime.timezone.utc))
 
         # Confirm quickly, but debounce to avoid spamming during slider drags.
         account = self.hass.data[DATA_ALEXAMEDIA]["accounts"].get(self._login.email)
         if account:
             debouncer = account.get("confirm_refresh_debouncer")
             if debouncer:
-                await debouncer.async_call()
+                confirmation.push_async_callback(debouncer.async_call)
 
     async def async_turn_on(self, **kwargs):
         """Turn on."""
@@ -339,9 +675,9 @@ def ha_brightness_to_alexa(ha_brightness: Optional[float]) -> Optional[float]:
     return (ha_brightness / 255 * 100) if ha_brightness is not None else None
 
 
-def alexa_brightness_to_ha(alexa: Optional[float]) -> Optional[float]:
+def alexa_brightness_to_ha(alexa: Optional[float]) -> Optional[int]:
     """Convert Alexa brightness to HA brightness."""
-    return (alexa / 100 * 255) if alexa is not None else None
+    return round(alexa / 100 * 255) if valid_alexa_brightness(alexa) else None
 
 
 # This is a fairly complete list of all the colors that Alexa will respond to and their associated RGB value.

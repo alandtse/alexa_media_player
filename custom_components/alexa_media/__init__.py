@@ -759,8 +759,14 @@ async def async_setup(hass, config):
     if "services" not in hass.data[DATA_ALEXAMEDIA]:
 
         async def _service_update_last_called(login_obj):
-            """Update last_called for the account behind a login object."""
-            await _async_update_last_called_global(hass, login_obj, login_obj.email)
+            """Update last_called for the account behind a login object.
+
+            Read history directly: the probe worker's debounce and pacing would
+            delay the answer by several seconds, and callers send TTS right after.
+            """
+            await _async_update_last_called_global(
+                hass, login_obj, login_obj.email, direct=True
+            )
 
         def _service_schedule_notifications_refresh(
             hass, email, device_serial=None, reason=""
@@ -877,11 +883,14 @@ async def _async_update_last_called_global(
     email: str,
     last_called: dict | None = None,
     force: bool = False,
+    direct: bool = False,
 ) -> None:
     """Update the last called device globally (standalone function).
 
     This version is defined at module level for use in background tasks.
     It delegates storage/dispatch to _store_and_dispatch_last_called.
+    A refresh without a payload goes to the probe worker unless ``force`` or
+    ``direct`` is set; ``direct`` reads history now without forcing a dispatch.
     """
     if not _network_allowed(login_obj):
         return
@@ -894,6 +903,7 @@ async def _async_update_last_called_global(
     if (
         (not isinstance(last_called, dict) or not last_called.get("summary"))
         and not force
+        and not direct
         and account
     ):
         trigger = account.get("last_called_probe_trigger")

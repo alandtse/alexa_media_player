@@ -18,6 +18,16 @@ from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 
 EMAIL = "test@example.com"  # noqa: S105
 BUTTON = "custom_components.alexa_media.button"
+MORNING_NODE = {
+    "@type": "com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode",
+    "type": "Alexa.Speak",
+    "operationPayload": {"textToSpeak": "Good morning"},
+}
+OTHER_NODE = {
+    "@type": "com.amazon.alexa.behaviors.model.OpaquePayloadOperationNode",
+    "type": "Alexa.Speak",
+    "operationPayload": {"textToSpeak": "Other routine"},
+}
 SHADOWING_ROUTINES = [
     {"automationId": "amzn1.alexa.automation.4", "name": "GOOD MORNING"},
     {
@@ -33,8 +43,20 @@ SHADOWING_ROUTINES = [
 def _client(**attributes):
     """Create a mock media player client."""
     client = MagicMock(**{"available": True, "device_family": "ECHO", **attributes})
+    client.alexa_api.run_behavior = AsyncMock()
     client.alexa_api.run_routine = AsyncMock()
     return client
+
+
+def _sequence(*nodes):
+    """Return a routine sequence running nodes."""
+    return {
+        "@type": "com.amazon.alexa.behaviors.model.Sequence",
+        "startNode": {
+            "@type": "com.amazon.alexa.behaviors.model.SerialNode",
+            "nodesToExecute": list(nodes),
+        },
+    }
 
 
 async def _hang(_login):
@@ -70,6 +92,7 @@ def automations():
             "automationId": "amzn1.alexa.automation.1",
             "name": "Good morning",
             "status": "ENABLED",
+            "sequence": _sequence(MORNING_NODE),
         },
         {
             "automationId": "amzn1.alexa.automation.2",
@@ -216,9 +239,11 @@ async def test_press_runs_routine_on_available_echo(
     await button.async_press()
 
     echo.check_login_changes.assert_called_once()
-    echo.alexa_api.run_routine.assert_awaited_once_with("Good morning", queue_delay=3.0)
-    offline.alexa_api.run_routine.assert_not_awaited()
-    group.alexa_api.run_routine.assert_not_awaited()
+    echo.alexa_api.run_behavior.assert_awaited_once_with(
+        [MORNING_NODE], queue_delay=3.0
+    )
+    offline.alexa_api.run_behavior.assert_not_awaited()
+    group.alexa_api.run_behavior.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -233,8 +258,10 @@ async def test_press_skips_unusable_echo(
 
     await button.async_press()
 
-    echo.alexa_api.run_routine.assert_awaited_once()
-    unusable.alexa_api.run_routine.assert_not_awaited()
+    echo.alexa_api.run_behavior.assert_awaited_once_with(
+        [MORNING_NODE], queue_delay=3.0
+    )
+    unusable.alexa_api.run_behavior.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -259,7 +286,9 @@ async def test_press_uses_current_routine_name(
 
     await button.async_press()
 
-    echo.alexa_api.run_routine.assert_awaited_once_with("Morning", queue_delay=3.0)
+    echo.alexa_api.run_behavior.assert_awaited_once_with(
+        [MORNING_NODE], queue_delay=3.0
+    )
 
 
 @pytest.mark.asyncio
@@ -275,7 +304,7 @@ async def test_press_disabled_or_deleted_routine_raises(
     with pytest.raises(HomeAssistantError, match="not an enabled"):
         await button.async_press()
 
-    echo.alexa_api.run_routine.assert_not_awaited()
+    echo.alexa_api.run_behavior.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -289,40 +318,172 @@ async def test_press_prefers_last_called_echo(
 
     await button.async_press()
 
-    last.alexa_api.run_routine.assert_awaited_once()
-    echo.alexa_api.run_routine.assert_not_awaited()
+    last.alexa_api.run_behavior.assert_awaited_once_with(
+        [MORNING_NODE], queue_delay=3.0
+    )
+    echo.alexa_api.run_behavior.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("other", SHADOWING_ROUTINES)
-async def test_press_routine_shadowed_by_earlier_match_raises(
+async def test_press_runs_this_routine_when_another_matches_its_name(
     button, echo, automations, mock_get_automations, other
 ):
-    """A routine alexapy would mistake for this one by name or phrase is an error."""
-    automations.insert(0, dict(other, status="ENABLED"))
+    """A routine alexapy would find first by name or phrase is not run instead."""
+    automations.insert(0, dict(other, status="ENABLED", sequence=_sequence(OTHER_NODE)))
 
-    with pytest.raises(HomeAssistantError, match="Another Alexa routine"):
-        await button.async_press()
+    await button.async_press()
 
+    echo.alexa_api.run_behavior.assert_awaited_once_with(
+        [MORNING_NODE], queue_delay=3.0
+    )
     echo.alexa_api.run_routine.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_press_routine_ahead_of_same_name_runs(
+async def test_press_runs_validated_routine_when_routines_change(
     button, echo, automations, mock_get_automations
 ):
-    """A routine that alexapy finds first by its name still runs."""
-    automations.append(
+    """Renaming routines after the press is validated can't swap the routine run."""
+    renamed = [
+        dict(automations[0], name="New"),
         {
             "automationId": "amzn1.alexa.automation.4",
             "name": "Good morning",
             "status": "ENABLED",
-        }
-    )
+            "sequence": _sequence(OTHER_NODE),
+        },
+    ]
+    mock_get_automations.side_effect = [automations, renamed]
 
     await button.async_press()
 
-    echo.alexa_api.run_routine.assert_awaited_once()
+    echo.alexa_api.run_behavior.assert_awaited_once_with(
+        [MORNING_NODE], queue_delay=3.0
+    )
+    echo.alexa_api.run_routine.assert_not_awaited()
+    assert mock_get_automations.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_press_fills_in_current_device(
+    button, echo, automations, mock_get_automations
+):
+    """Routine actions on the current device run on the pressing Echo."""
+    echo._device_type = "A3S5BH2HU6VAYF"
+    echo.device_serial_number = "G090XXXX"
+    echo._locale = None
+    node = {
+        "type": "Alexa.Speak",
+        "operationPayload": {
+            "deviceType": "ALEXA_CURRENT_DEVICE_TYPE",
+            "deviceSerialNumber": "ALEXA_CURRENT_DSN",
+            "locale": "ALEXA_CURRENT_LOCALE",
+            "customerId": "ALEXA_CUSTOMER_ID",
+            "targets": [{"deviceSerialNumber": "ALEXA_CURRENT_DSN"}],
+        },
+    }
+    other_device = {
+        "type": "Alexa.Speak",
+        "operationPayload": {
+            "deviceType": "A1RABVCI4QCIKC",
+            "deviceSerialNumber": "OTHER",
+            "locale": "de-DE",
+        },
+    }
+    automations[0]["sequence"] = _sequence(node, other_device)
+
+    await button.async_press()
+
+    echo.alexa_api.run_behavior.assert_awaited_once_with(
+        [
+            {
+                "type": "Alexa.Speak",
+                "operationPayload": {
+                    "deviceType": "A3S5BH2HU6VAYF",
+                    "deviceSerialNumber": "G090XXXX",
+                    "locale": "en-US",
+                    "customerId": "ALEXA_CUSTOMER_ID",
+                    "targets": [{"deviceSerialNumber": "G090XXXX"}],
+                },
+            },
+            other_device,
+        ],
+        queue_delay=3.0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_press_uses_current_device_locale(
+    button, echo, automations, mock_get_automations
+):
+    """The current locale placeholder uses the pressing Echo's locale."""
+    echo._locale = "de-DE"
+    node = {
+        "type": "Alexa.Speak",
+        "operationPayload": {"locale": "ALEXA_CURRENT_LOCALE"},
+    }
+    automations[0]["sequence"] = _sequence(node)
+
+    await button.async_press()
+
+    echo.alexa_api.run_behavior.assert_awaited_once_with(
+        [{"type": "Alexa.Speak", "operationPayload": {"locale": "de-DE"}}],
+        queue_delay=3.0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_press_runs_start_node_without_node_list(
+    button, echo, automations, mock_get_automations
+):
+    """A routine whose start node is a single action runs that action."""
+    automations[0]["sequence"] = {"startNode": MORNING_NODE}
+
+    await button.async_press()
+
+    echo.alexa_api.run_behavior.assert_awaited_once_with(MORNING_NODE, queue_delay=3.0)
+
+
+@pytest.mark.asyncio
+async def test_press_uses_default_queue_delay(
+    mock_account_dict, button, echo, mock_get_automations
+):
+    """Without a queue delay option the default delay is used."""
+    mock_account_dict["options"] = {}
+
+    await button.async_press()
+
+    echo.alexa_api.run_behavior.assert_awaited_once_with(
+        [MORNING_NODE], queue_delay=1.5
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sequence",
+    [
+        None,
+        {},
+        {"startNode": None},
+        {"startNode": "node"},
+        {"startNode": {}},
+        _sequence(),
+        {"startNode": {"nodesToExecute": "invalid"}},
+        {"startNode": {"nodesToExecute": None}},
+        "sequence",
+    ],
+)
+async def test_press_routine_without_actions_raises(
+    button, echo, automations, mock_get_automations, sequence
+):
+    """A routine without a sequence to run is an error."""
+    automations[0]["sequence"] = sequence
+
+    with pytest.raises(HomeAssistantError, match="has no actions"):
+        await button.async_press()
+
+    echo.alexa_api.run_behavior.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -348,7 +509,7 @@ async def test_press_when_routines_cannot_be_fetched_raises(
     ):
         await button.async_press()
 
-    echo.alexa_api.run_routine.assert_not_awaited()
+    echo.alexa_api.run_behavior.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -366,11 +527,14 @@ async def test_press_when_routine_fails_to_run_raises(
     button, echo, mock_get_automations, mock_relogin, error
 ):
     """An error while running the routine is reported."""
-    echo.alexa_api.run_routine.side_effect = error
+    echo.alexa_api.run_behavior.side_effect = error
 
     with pytest.raises(HomeAssistantError, match="Unable to run Good morning"):
         await button.async_press()
 
+    echo.alexa_api.run_behavior.assert_awaited_once_with(
+        [MORNING_NODE], queue_delay=3.0
+    )
     relogin = call(button.hass, echo._login, echo._login.email)
     assert mock_relogin.call_args_list == (
         [relogin] if error is AlexapyLoginError else []
@@ -389,7 +553,7 @@ async def test_press_cancelled_during_send_still_runs_routine(
         await release.wait()
         sent.set()
 
-    echo.alexa_api.run_routine.side_effect = _send
+    echo.alexa_api.run_behavior.side_effect = _send
     press = asyncio.create_task(button.async_press())
     async with asyncio.timeout(1):
         await sending.wait()
@@ -398,3 +562,7 @@ async def test_press_cancelled_during_send_still_runs_routine(
             await press
         release.set()
         await sent.wait()
+
+    echo.alexa_api.run_behavior.assert_awaited_once_with(
+        [MORNING_NODE], queue_delay=3.0
+    )

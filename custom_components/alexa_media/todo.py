@@ -83,7 +83,8 @@ class AlexaList:
 
     ``items`` is None while the items of the list could not be read yet.
     ``older_completed`` is True when the last read stopped before older
-    completed items, which the entity does not show.
+    completed items, which the entity does not show. ``confirmed`` is False
+    while ``items`` are cached ones that the last read could not confirm.
     """
 
     list_id: str
@@ -91,6 +92,7 @@ class AlexaList:
     name: str | None
     items: dict[str, dict[str, Any]] | None
     older_completed: bool = False
+    confirmed: bool = True
 
 
 def _unique_id(config_entry, list_id: str) -> str:
@@ -201,17 +203,22 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     continue
                 list_id = record["listId"]
                 old = previous.get(list_id)
-                items, older_completed = (
-                    (old.items, old.older_completed) if old else (None, False)
+                items, older_completed, confirmed = (
+                    (old.items, old.older_completed, old.confirmed)
+                    if old
+                    else (None, False, True)
                 )
                 if self._wanted(list_id):
-                    items, older_completed = await self._read_items(list_id, old)
+                    items, older_completed, confirmed = await self._read_items(
+                        list_id, old
+                    )
                 lists[list_id] = AlexaList(
                     list_id=list_id,
                     list_type=str(record.get("listType") or ""),
                     name=record.get("listName") or None,
                     items=items,
                     older_completed=older_completed,
+                    confirmed=confirmed,
                 )
         self._set_interval()
         return lists
@@ -227,12 +234,21 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
 
     async def _read_items(
         self, list_id: str, cached: AlexaList | None
-    ) -> tuple[dict[str, dict[str, Any]] | None, bool]:
+    ) -> tuple[dict[str, dict[str, Any]] | None, bool, bool]:
         """Read the items of one list, or return the cached items on failure.
 
-        Returns the items and whether older completed items were left unread.
+        Returns the items, whether older completed items were left unread and
+        whether this read confirmed the items (False for cached ones).
         """
-        kept = (cached.items, cached.older_completed) if cached else (None, False)
+        kept = (
+            (cached.items, cached.older_completed, False)
+            if cached
+            else (
+                None,
+                False,
+                False,
+            )
+        )
         login = None
         try:
             login = self.login
@@ -240,19 +256,21 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         except AlexapyLoginError as err:
             self.report_login_error(login)
             _LOGGER.debug(
-                "%s: Unable to read the items of an Alexa list: %s",
+                "%s: Unable to read the items of Alexa list %s: %s",
                 hide_email(self.email),
+                list_id,
                 err,
             )
             return kept
         except (AlexapyError, ClientError, HomeAssistantError, ValueError) as err:
             _LOGGER.debug(
-                "%s: Unable to read the items of an Alexa list: %s",
+                "%s: Unable to read the items of Alexa list %s: %s",
                 hide_email(self.email),
+                list_id,
                 err,
             )
             return kept
-        return kept if result is None else result
+        return kept if result is None else (*result, True)
 
     async def _read_item_pages(
         self, login, list_id: str
@@ -318,10 +336,13 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             current = (self.data or {}).get(list_id)
             if current is None:
                 return
-            items, older_completed = await self._read_items(list_id, current)
+            items, older_completed, confirmed = await self._read_items(list_id, current)
             data = dict(self.data or {})
             data[list_id] = replace(
-                current, items=items, older_completed=older_completed
+                current,
+                items=items,
+                older_completed=older_completed,
+                confirmed=confirmed,
             )
             # Publish without async_set_updated_data, which would restart the
             # polling timer.
@@ -441,10 +462,21 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
             identifiers={account_device_identifier(config_entry)},
         )
         description = LIST_DESCRIPTIONS.get(alexa_list.list_type)
+        # Built-in lists keep their translated names; custom lists show the
+        # name from Alexa and follow a rename there.
+        self._custom = description is None
         if description:
             self.entity_description = description
         else:
             self._attr_name = alexa_list.name or "List"
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Take over a new name of a custom list from Alexa."""
+        alexa_list = self._list
+        if self._custom and alexa_list is not None and alexa_list.name:
+            self._attr_name = alexa_list.name
+        super()._handle_coordinator_update()
 
     @property
     def _list(self) -> AlexaList | None:
@@ -517,18 +549,37 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
         finally:
             await self.coordinator.async_refresh_list(self._list_id)
 
-    async def async_update_todo_item(self, item: TodoItem) -> None:
-        """Rename an item or check it off, in one request."""
+    def _changes(
+        self, item: TodoItem
+    ) -> tuple[dict[str, Any], str | None, bool | None]:
+        """Return the cached record and the name and status that differ from it."""
         record = self._item(item.uid)
         name = (
             item.summary
             if item.summary and item.summary != record.get("itemName")
             else None
         )
-        completed = item.status == TodoItemStatus.COMPLETED
+        completed: bool | None = item.status == TodoItemStatus.COMPLETED
         if completed == (record.get("itemStatus") == ITEM_COMPLETE):
             completed = None
+        return record, name, completed
+
+    async def async_update_todo_item(self, item: TodoItem) -> None:
+        """Rename an item or check it off, in one request."""
+        record, name, completed = self._changes(item)
         if name is None and completed is None:
+            alexa_list = self._list
+            if alexa_list is None or alexa_list.confirmed:
+                return
+            # The cache may be older than Alexa. Home Assistant copies omitted
+            # fields from it, so after the read write nothing: a copy could undo Alexa.
+            await self.coordinator.async_refresh_list(self._list_id)
+            alexa_list = self._list
+            if alexa_list is None or not alexa_list.confirmed:
+                raise HomeAssistantError(
+                    "Unable to update the item: the Alexa list could not be read "
+                    "to confirm its current state"
+                )
             return
         try:
             version = _version(record, "update the item")

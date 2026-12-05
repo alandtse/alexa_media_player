@@ -573,7 +573,10 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
                 return
             # The cached item may be older than Alexa, for example when the
             # read after an earlier change failed. Read the list before
-            # treating the update as done.
+            # treating the update as done. Home Assistant fills the fields a
+            # call leaves out from that cached item, so the request cannot be
+            # compared with the read state: show what Alexa holds, and write
+            # nothing.
             await self.coordinator.async_refresh_list(self._list_id)
             alexa_list = self._list
             if alexa_list is None or not alexa_list.confirmed:
@@ -581,9 +584,7 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
                     "Unable to update the item: the Alexa list could not be read "
                     "to confirm its current state"
                 )
-            record, name, completed = self._changes(item)
-            if name is None and completed is None:
-                return
+            return
         try:
             version = _version(record, "update the item")
             await self._call(

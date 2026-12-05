@@ -111,6 +111,27 @@ def _account_url(runtime_data: Any, entry) -> str:
     return str(url) if isinstance(url, str) else ""
 
 
+def last_called_target_key(
+    email: str,
+    entity_name: str,
+    url: str | None = None,
+    *,
+    entry_id: str | None = None,
+    duplicate: bool = False,
+) -> str:
+    """Return the notify target that points at an account's last-called Echo."""
+    if duplicate:
+        host = ""
+        if isinstance(url, str) and url:
+            host = url.replace("https://", "").replace("http://", "").split("/")[0]
+        suffix = f"_{email}_{host or entry_id}" if (host or entry_id) else f"_{email}"
+    elif entity_name and entity_name[-1:].isdigit():
+        suffix = f"_{email}"
+    else:
+        suffix = ""
+    return f"last_called{suffix}"
+
+
 def get_account(hass: HomeAssistant, email: str, url: str | None = None) -> Any:
     """Return the runtime data for an account email and optional URL.
 

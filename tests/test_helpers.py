@@ -13,6 +13,7 @@ from custom_components.alexa_media.helpers import (
     _existing_serials,
     add_devices,
     is_http2_enabled,
+    last_called_target_key,
     report_relogin_required,
     safe_get,
 )
@@ -415,6 +416,25 @@ def test_is_http2_enabled_http2_object():
     install_account(hass, "test@example.com", {"http2": mock_http2_client})
 
     assert is_http2_enabled(hass, "test@example.com") is True
+
+
+def test_last_called_target_key_disambiguates_marketplaces():
+    """Shared emails keep one last-called target per marketplace."""
+    assert last_called_target_key("e@example.com", "kitchen", None) == "last_called"
+    assert (
+        last_called_target_key("e@example.com", "kitchen_2", None)
+        == "last_called_e@example.com"
+    )
+    assert (
+        last_called_target_key("e@example.com", "kitchen", "amazon.com", duplicate=True)
+        == "last_called_e@example.com_amazon.com"
+    )
+    assert (
+        last_called_target_key(
+            "e@example.com", "kitchen", None, entry_id="entry", duplicate=True
+        )
+        == "last_called_e@example.com_entry"
+    )
 
 
 def test_is_http2_enabled_uses_the_marketplace_url():

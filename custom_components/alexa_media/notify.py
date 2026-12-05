@@ -30,7 +30,12 @@ from .const import (
     DOMAIN,
     NOTIFY_URL,
 )
-from .helpers import iter_account_records, iter_accounts, retry_async
+from .helpers import (
+    iter_account_records,
+    iter_accounts,
+    last_called_target_key,
+    retry_async,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -147,7 +152,11 @@ class AlexaNotificationService(BaseNotificationService):
     def targets(self):
         """Return a dictionary of Alexa devices."""
         devices = {}
-        for email, account_dict in iter_accounts(self.hass):
+        accounts = list(iter_accounts(self.hass))
+        email_counts = {}
+        for email, _ in accounts:
+            email_counts[email] = email_counts.get(email, 0) + 1
+        for email, account_dict in accounts:
             if "entities" not in account_dict:
                 continue
             last_called_entity = None
@@ -176,8 +185,14 @@ class AlexaNotificationService(BaseNotificationService):
                             last_called_entity = entity
             if last_called_entity is not None:
                 entity_name = (last_called_entity.entity_id).split(".")[1]
-                entity_name_last_called = (
-                    f"last_called{'_'+ email if entity_name[-1:].isdigit() else ''}"
+                login = account_dict.get("login_obj")
+                entry = account_dict.get("config_entry")
+                entity_name_last_called = last_called_target_key(
+                    email,
+                    entity_name,
+                    getattr(login, "url", None),
+                    entry_id=getattr(entry, "entry_id", None),
+                    duplicate=email_counts[email] > 1,
                 )
                 devices[entity_name_last_called] = last_called_entity.unique_id
         return devices

@@ -78,6 +78,8 @@ from .helpers import (
     get_account_for_entry_or_email,
     get_account_or_none,
     is_http2_enabled,
+    iter_account_records,
+    last_called_target_key,
     report_relogin_required,
     safe_get,
 )
@@ -2400,10 +2402,23 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         targets = notify.targets
 
         entity_name = (self.entity_id or "").split(".", 1)[-1]
-        suffix = (
-            f"_{self._login.email}" if entity_name and entity_name[-1].isdigit() else ""
+        account = self._account_record()
+        entry = getattr(account, "config_entry", None) if account is not None else None
+        duplicate = (
+            sum(
+                1
+                for _entry, email, _runtime in iter_account_records(self.hass)
+                if email == self._login.email
+            )
+            > 1
         )
-        last_called_key = f"last_called{suffix}"
+        last_called_key = last_called_target_key(
+            self._login.email,
+            entity_name,
+            getattr(self._login, "url", None),
+            entry_id=getattr(entry, "entry_id", None),
+            duplicate=duplicate,
+        )
         last_called_uid = targets.get(last_called_key)
 
         _LOGGER.debug(

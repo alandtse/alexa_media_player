@@ -637,3 +637,35 @@ async def test_unload_keeps_shared_service_for_the_same_email():
     hass.services.async_remove.assert_any_call(SERVICE_NOTIFY, f"{DOMAIN}_office")
     hass.services.async_remove.assert_any_call(SERVICE_NOTIFY, DOMAIN)
     assert "notify_service" not in hass.data[DATA_ALEXAMEDIA]
+
+
+@pytest.mark.asyncio
+async def test_last_called_targets_do_not_collide_for_a_shared_email():
+    """Two marketplaces with the same email keep separate last-called targets."""
+    hass = MagicMock()
+    for url, entity_id, unique_id in (
+        ("amazon.com", "media_player.kitchen_2", "uid-kitchen"),
+        ("amazon.co.uk", "media_player.office_3", "uid-office"),
+    ):
+        entity = MagicMock(
+            entity_id=entity_id,
+            unique_id=unique_id,
+            extra_state_attributes={
+                "last_called": True,
+                "last_called_timestamp": 1,
+            },
+        )
+        install_account(
+            hass,
+            "same@example.com",
+            {
+                "login_obj": MagicMock(email="same@example.com", url=url),
+                "entities": {"media_player": {unique_id: entity}},
+            },
+            url=url,
+        )
+
+    targets = AlexaNotificationService(hass).targets
+
+    assert targets["last_called_same@example.com_amazon.com"] == "uid-kitchen"
+    assert targets["last_called_same@example.com_amazon.co.uk"] == "uid-office"

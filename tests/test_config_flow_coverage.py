@@ -989,6 +989,108 @@ async def test_options_flow_factory_and_empty_form():
 
 
 @pytest.mark.asyncio
+async def test_reauth_closes_the_displaced_login_after_reload():
+    """The loaded login replaced by a successful reauth is closed once."""
+    flow = _flow()
+    loaded = _login()
+    flow.login = loaded
+    flow._loaded_login = loaded
+    flow.config = {CONF_EMAIL: "new@example.com"}
+
+    await flow._drop_changed_login()
+
+    assert flow._displaced_login is loaded
+    flow.login = _login()
+    await flow._close_displaced_login()
+    loaded.close.assert_awaited_once()
+    assert flow._displaced_login is None
+
+    flow._displaced_login = flow.login
+    await flow._close_displaced_login()
+    flow.login.close.assert_not_awaited()
+
+    failing = _login()
+    failing.close.side_effect = RuntimeError("boom")
+    flow.login = None
+    flow._displaced_login = failing
+    await flow._close_displaced_login()
+    assert flow._displaced_login is None
+
+
+@pytest.mark.asyncio
+async def test_drop_changed_login_closes_only_a_flow_owned_login():
+    """A borrowed login stays open when the submitted email changes."""
+    flow = _flow()
+    owned = _login()
+    flow.login = owned
+    flow._loaded_login = None
+    flow.config = {CONF_EMAIL: "new@example.com"}
+
+    await flow._drop_changed_login()
+
+    owned.close.assert_awaited_once()
+    assert flow.login is None
+
+    flow = _flow()
+    shared = _login()
+    flow.login = shared
+    flow._loaded_login = shared
+    flow.config = {CONF_EMAIL: "new@example.com"}
+
+    await flow._drop_changed_login()
+
+    shared.close.assert_not_awaited()
+    assert flow.login is None
+
+
+def test_reuse_login_for_requires_a_complete_match():
+    """Reuse only returns a login owned by this email, entry and marketplace."""
+    flow = _flow()
+    flow.config = {CONF_EMAIL: EMAIL, CONF_URL: URL}
+    assert flow._reuse_login_for(None) is None
+    assert flow._reuse_login_for(EMAIL) is None
+
+    runtime = install_account(flow.hass, EMAIL, {})
+    assert flow._reuse_login_for(EMAIL) is None
+
+    runtime["login_obj"] = MagicMock(email="other@example.com", url=URL)
+    assert flow._reuse_login_for(EMAIL) is None
+
+    login = MagicMock(email=EMAIL, url=URL)
+    runtime["login_obj"] = login
+    flow.reauth_entry = MagicMock(entry_id="different", data={CONF_URL: URL})
+    assert flow._reuse_login_for(EMAIL) is None
+
+    flow.reauth_entry = runtime.config_entry
+    assert flow._reuse_login_for(EMAIL) is login
+
+
+@pytest.mark.asyncio
+async def test_reauth_rejects_a_runtime_account_owned_by_another_entry():
+    """A runtime record owned by another entry cannot be reauthorized."""
+    flow = _flow()
+    flow.login = _login(status={"login_successful": True})
+    flow.config = {CONF_EMAIL: EMAIL, CONF_URL: URL, "reauth": True}
+    install_account(
+        flow.hass,
+        EMAIL,
+        {"login_obj": MagicMock(email=EMAIL, url=URL)},
+    )
+    flow.reauth_entry = MagicMock(
+        entry_id="different",
+        data={CONF_URL: URL},
+        options={},
+        unique_id=f"{EMAIL} - {URL}",
+    )
+    flow.hass.config_entries.async_update_entry = MagicMock()
+    flow.hass.config_entries.async_reload = AsyncMock()
+
+    await flow._test_login()
+
+    flow.async_abort.assert_called_once_with(reason="already_configured")
+    flow.hass.config_entries.async_update_entry.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_reauth_submitted_email_replaces_selected_login():
     """Submitting a new email must not reuse the previously selected login."""

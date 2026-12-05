@@ -129,8 +129,23 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         _LOGGER.debug("Submitted email changed; dropping the selected login")
         if self.login is not self._loaded_login:
             await self.login.close()
+        else:
+            # The entry still uses this login until the successful reauth
+            # reloads it; keep it for cleanup after the reload.
+            self._displaced_login = self.login
         self.login = None
         self._loaded_login = None
+
+    async def _close_displaced_login(self) -> None:
+        """Close the loaded login replaced by a successful reauth."""
+        displaced = getattr(self, "_displaced_login", None)
+        self._displaced_login = None
+        if displaced is None or displaced is self.login:
+            return
+        try:
+            await displaced.close()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Unable to close the displaced login: %s", err)
 
     def _reuse_login_for(self, email: str | None):
         """Return a loaded login only when it belongs to this email and entry."""
@@ -171,6 +186,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         self.login = None
         self._reuse_loaded_login = True
         self._loaded_login = None
+        self._displaced_login = None
         self.securitycode: Optional[str] = None
         self.automatic_steps: int = 0
         self.config = OrderedDict()
@@ -869,7 +885,10 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 # Reload the integration to apply new credentials and clear error state
                 try:
                     _LOGGER.debug("Reloading integration for %s", hide_email(email))
-                    await self.hass.config_entries.async_reload(existing_entry.entry_id)
+                    if await self.hass.config_entries.async_reload(
+                        existing_entry.entry_id
+                    ):
+                        await self._close_displaced_login()
                 except Exception:  # noqa: BLE001
                     _LOGGER.warning(
                         "Failed to reload integration for %s; restart may be needed",

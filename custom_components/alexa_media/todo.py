@@ -379,8 +379,8 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         access token as it is, so the refused token is renewed as well. No
         relogin is reported only when the login works and holds a usable token
         other than the refused one: the next read uses it. A renewed token that
-        the list API refuses again within the same episode is not renewed again;
-        that ends in a relogin.
+        the list API refuses again within the same episode is not renewed again
+        while it has not run out; that ends in a relogin.
         """
         if self._relogin_reported:
             return
@@ -392,7 +392,13 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 if logged_in:
                     if _token_replaces(login, rejected):
                         replaced = True  # test_loggedin() renewed the token
-                    elif rejected is None or rejected != self._renewed_token:
+                    elif (
+                        rejected is None
+                        or rejected != self._renewed_token
+                        or not _access_token_usable(login)
+                    ):
+                        # A token renewed in this episode is not renewed again
+                        # when the list API refuses it, unless it has run out.
                         replaced = await _async_renew_access_token(login, rejected)
             except (
                 AlexapyError,

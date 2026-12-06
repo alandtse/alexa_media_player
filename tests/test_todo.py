@@ -1637,3 +1637,39 @@ async def test_waiting_for_the_oauth_lock_is_bounded(hass, api, entry, account):
             report.assert_called_once_with(hass, login, EMAIL, require_status=False)
     finally:
         lock.release()
+
+
+async def test_a_renewed_token_that_ran_out_is_renewed_again(hass, api, entry, account):
+    """Without a good read in between, the token renewed in this episode can run out.
+
+    Its expiry, not a refusal by Alexa, is the reason then: it is renewed again
+    instead of reporting a relogin.
+    """
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = account["login_obj"]
+    login.test_loggedin = AsyncMock(return_value=True)
+    login.access_token = "refused"  # nosec B105
+    login.expires_in = time.time() + 3600
+    login.refresh_token = "refresh"  # nosec B105
+    tokens = iter(["renewed", "renewed again"])
+
+    async def _refresh():
+        login.access_token = next(tokens)
+        login.expires_in = time.time() + 3600
+        return True
+
+    login.refresh_access_token = AsyncMock(side_effect=_refresh)
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        await coordinator.async_report_login_error(login)
+        assert login.access_token == "renewed"  # nosec B105
+
+        # No good read since; the renewed token runs out and is refused.
+        login.expires_in = time.time() - 60
+        await coordinator.async_report_login_error(login)
+        assert login.refresh_access_token.await_count == 2
+        assert login.access_token == "renewed again"  # nosec B105
+        report.assert_not_called()

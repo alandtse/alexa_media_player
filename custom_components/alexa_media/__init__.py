@@ -3579,6 +3579,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 "%s: Login error; will not reconnect http2", hide_email(email)
             )
             return
+        alexa_lists = hass.data[DATA_ALEXAMEDIA]["accounts"][email].get("alexa_lists")
+        if alexa_lists is not None:
+            alexa_lists.async_push_closed()
         errors: int = hass.data[DATA_ALEXAMEDIA]["accounts"][email]["http2error"]
         delay: int = 5 * 2**errors
         last_attempt = hass.data[DATA_ALEXAMEDIA]["accounts"][email][

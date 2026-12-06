@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+import contextlib
 from dataclasses import dataclass, replace
 from datetime import timedelta
 import logging
@@ -55,6 +56,8 @@ LISTS_SCAN_INTERVAL = timedelta(minutes=15)
 LISTS_SCAN_INTERVAL_WITHOUT_PUSH = timedelta(minutes=5)
 # Coalesce the burst of push events that one spoken request can cause.
 LISTS_REFRESH_COOLDOWN = 3.0
+# Seconds a renewal of the OAuth access token may take (it holds the OAuth lock)
+TOKEN_RENEWAL_TIMEOUT = 30
 
 # The account dict key of the coordinator; the HTTP2 push handler refreshes it.
 ACCOUNT_KEY = "alexa_lists"
@@ -142,6 +145,25 @@ def _access_token_usable(login) -> bool:
         and expires
         and expires <= time.time()
     )
+
+
+async def _async_renew_access_token(login) -> None:
+    """Renew an expired OAuth access token under the login's OAuth lock.
+
+    test_loggedin() holds that lock while it validates a copy of the login and
+    then adopts the copy's OAuth state; a renewal outside the lock could be
+    overwritten by such a copy with the old token. The token is checked again
+    under the lock: another request may have renewed it in the meantime. The
+    renewal is bounded, so a hanging request cannot block the lock for long.
+    """
+    if not getattr(login, "refresh_token", None):
+        return
+    lock = getattr(login, "_oauth_lock", None)  # pylint: disable=protected-access
+    async with lock if isinstance(lock, asyncio.Lock) else contextlib.nullcontext():
+        if _access_token_usable(login):
+            return
+        async with asyncio.timeout(TOKEN_RENEWAL_TIMEOUT):
+            await login.refresh_access_token()
 
 
 class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
@@ -349,15 +371,22 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 logged_in = await login.test_loggedin()
                 # test_loggedin() is satisfied by valid cookies alone and then
                 # leaves an expired access token as it is; the list API needs it.
-                if (
-                    logged_in
-                    and not _access_token_usable(login)
-                    and login.refresh_token
-                ):
-                    await login.refresh_access_token()
-            except (AlexapyError, ClientError) as err:
+                if logged_in and not _access_token_usable(login):
+                    await _async_renew_access_token(login)
+            except (
+                AlexapyError,
+                ClientError,
+                TimeoutError,
+                ValueError,
+                TypeError,
+            ) as err:
+                # AlexaPy does not wrap every renewal failure: a request timeout,
+                # a closed session (ValueError) or an answer without a usable
+                # expires_in (TypeError/ValueError) count as a failed renewal.
                 _LOGGER.debug(
-                    "%s: Unable to test the login: %s", hide_email(self.email), err
+                    "%s: Unable to test the login or renew the access token: %s",
+                    hide_email(self.email),
+                    err,
                 )
                 logged_in = False
             if self._relogin_reported:

@@ -837,7 +837,7 @@ async def test_an_expired_token_is_renewed_without_a_relogin(hass, api, entry, a
     shop = _entity_id(hass, entry, "shop-1")
     login = account["login_obj"]
     login.test_loggedin = AsyncMock(return_value=True)
-    login.access_token = "renewed"
+    login.access_token = "renewed"  # nosec B105
     login.expires_in = time.time() + 3600
     login.refresh_access_token = AsyncMock(return_value=True)
 
@@ -1314,7 +1314,17 @@ async def test_item_read_errors_name_the_list(hass, api, entry, account, caplog)
 
 @pytest.mark.parametrize(
     ("renewed", "reported"),
-    [(True, False), (False, True), (AlexapyError("network"), True)],
+    [
+        (True, False),
+        (False, True),
+        (AlexapyError("network"), True),
+        (TimeoutError(), True),
+        (ValueError("Alexa API ClientSession is closed and unrecoverable."), True),
+        (
+            TypeError("int() argument must be a string or a number, not 'NoneType'"),
+            True,
+        ),
+    ],
 )
 async def test_cookies_alone_do_not_hide_an_expired_token(
     hass, api, entry, account, renewed, reported
@@ -1329,15 +1339,15 @@ async def test_cookies_alone_do_not_hide_an_expired_token(
     coordinator = account[ACCOUNT_KEY]
     login = account["login_obj"]
     login.test_loggedin = AsyncMock(return_value=True)
-    login.access_token = "expired"
+    login.access_token = "expired"  # nosec B105
     login.expires_in = time.time() - 60
-    login.refresh_token = "refresh"
+    login.refresh_token = "refresh"  # nosec B105
 
     async def _refresh():
         if isinstance(renewed, Exception):
             raise renewed
         if renewed:
-            login.access_token = "renewed"
+            login.access_token = "renewed"  # nosec B105
             login.expires_in = time.time() + 3600
         return renewed
 
@@ -1398,3 +1408,127 @@ def test_access_token_usable(token, expires, usable):
     """Only a token that is set and has not run out counts for the list API."""
     login = MagicMock(access_token=token, expires_in=expires)
     assert _access_token_usable(login) is usable
+
+
+async def test_the_token_is_renewed_under_the_oauth_lock(hass, api, entry, account):
+    """The renewal holds the login's OAuth lock and checks the token again.
+
+    test_loggedin() adopts a copy of the login's OAuth state under that lock;
+    a renewal outside it could be overwritten with the old token. When another
+    request renewed the token while this one waited for the lock, nothing is
+    renewed again and no relogin is reported.
+    """
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = account["login_obj"]
+    lock = asyncio.Lock()
+    login._oauth_lock = lock  # pylint: disable=protected-access
+    login.test_loggedin = AsyncMock(return_value=True)
+    login.access_token = "expired"  # nosec B105
+    login.expires_in = time.time() - 60
+    login.refresh_token = "refresh"  # nosec B105
+    held = []
+
+    async def _refresh():
+        held.append(lock.locked())
+        login.access_token = "renewed"  # nosec B105
+        login.expires_in = time.time() + 3600
+        return True
+
+    login.refresh_access_token = AsyncMock(side_effect=_refresh)
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        await coordinator.async_report_login_error(login)
+        assert held == [True]
+        report.assert_not_called()
+
+        # Another request renews the token while this one waits for the lock.
+        login.access_token = "expired"  # nosec B105
+        login.expires_in = time.time() - 60
+        login.refresh_access_token.reset_mock()
+        await lock.acquire()
+        task = hass.async_create_task(coordinator.async_report_login_error(login))
+        await asyncio.sleep(0)
+        login.access_token = "renewed elsewhere"  # nosec B105
+        login.expires_in = time.time() + 3600
+        lock.release()
+        await task
+        login.refresh_access_token.assert_not_awaited()
+        report.assert_not_called()
+
+
+async def test_a_hanging_renewal_is_bounded(hass, api, entry, account):
+    """A renewal that does not answer gives up and reports a relogin."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = account["login_obj"]
+    login.test_loggedin = AsyncMock(return_value=True)
+    login.access_token = "expired"  # nosec B105
+    login.expires_in = time.time() - 60
+    login.refresh_token = "refresh"  # nosec B105
+    never = asyncio.Event()
+
+    async def _hang():
+        await never.wait()
+
+    login.refresh_access_token = AsyncMock(side_effect=_hang)
+    with (
+        patch("custom_components.alexa_media.todo.TOKEN_RENEWAL_TIMEOUT", 0.01),
+        patch(
+            "custom_components.alexa_media.todo.report_relogin_required",
+            return_value=True,
+        ) as report,
+    ):
+        await coordinator.async_report_login_error(login)
+        report.assert_called_once_with(hass, login, EMAIL, require_status=False)
+
+
+async def test_cancelling_a_renewal_is_not_swallowed(hass, api, entry, account):
+    """Cancelling the read cancels the renewal instead of reporting a relogin."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = account["login_obj"]
+    login.test_loggedin = AsyncMock(return_value=True)
+    login.access_token = "expired"  # nosec B105
+    login.expires_in = time.time() - 60
+    login.refresh_token = "refresh"  # nosec B105
+    started = asyncio.Event()
+
+    async def _hang():
+        started.set()
+        await asyncio.Event().wait()
+
+    login.refresh_access_token = AsyncMock(side_effect=_hang)
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        task = hass.async_create_task(coordinator.async_report_login_error(login))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        report.assert_not_called()
+
+
+async def test_an_expired_token_without_refresh_token_reports_a_relogin(
+    hass, api, entry, account
+):
+    """Without a refresh token the expired access token cannot be renewed."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = account["login_obj"]
+    login.test_loggedin = AsyncMock(return_value=True)
+    login.access_token = "expired"  # nosec B105
+    login.expires_in = time.time() - 60
+    login.refresh_token = None
+    login.refresh_access_token = AsyncMock(return_value=True)
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        await coordinator.async_report_login_error(login)
+        login.refresh_access_token.assert_not_awaited()
+        report.assert_called_once_with(hass, login, EMAIL, require_status=False)

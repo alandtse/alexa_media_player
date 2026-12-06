@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import timedelta
 import logging
+import time
 from typing import Any
 
 from aiohttp import ClientError
@@ -123,6 +124,24 @@ def _version(record: dict[str, Any], action: str) -> str | int:
             f"Unable to {action}: Alexa returned the item without a version"
         )
     return version
+
+
+def _access_token_usable(login) -> bool:
+    """Return whether the login holds an OAuth access token that has not run out.
+
+    The list API refuses the request without one ("List API requires an active
+    OAuth session"), even when the cookies of the login are still valid.
+    """
+    token = getattr(login, "access_token", None)
+    expires = getattr(login, "expires_in", None)
+    if not isinstance(token, str) or not token:
+        return False
+    return not (
+        isinstance(expires, (int, float))
+        and not isinstance(expires, bool)
+        and expires
+        and expires <= time.time()
+    )
 
 
 class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
@@ -319,20 +338,32 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
 
         The list API needs a valid OAuth access token, which runs out while
         Home Assistant is stopped. Like the rest of the integration, test the
-        login first, which renews the token: when that works, the next read
-        uses the new token and no relogin is reported.
+        login first; when the cookies alone pass that test, renew an expired
+        access token as well. Only when the login works and the token is valid
+        again is no relogin reported: the next read uses the new token.
         """
         if self._relogin_reported:
             return
         if login is not None:
             try:
                 logged_in = await login.test_loggedin()
+                # test_loggedin() is satisfied by valid cookies alone and then
+                # leaves an expired access token as it is; the list API needs it.
+                if (
+                    logged_in
+                    and not _access_token_usable(login)
+                    and login.refresh_token
+                ):
+                    await login.refresh_access_token()
             except (AlexapyError, ClientError) as err:
                 _LOGGER.debug(
                     "%s: Unable to test the login: %s", hide_email(self.email), err
                 )
                 logged_in = False
-            if logged_in:
+            if self._relogin_reported:
+                # Another read reported it while this one was testing the login.
+                return
+            if logged_in and _access_token_usable(login):
                 _LOGGER.debug(
                     "%s: The list API refused the login, which is still valid; "
                     "reading again with the renewed token",

@@ -6,6 +6,7 @@ from datetime import timedelta
 import json
 import logging
 from pathlib import Path
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import ClientError
@@ -39,6 +40,7 @@ from custom_components.alexa_media.todo import (
     LISTS_REFRESH_COOLDOWN,
     LISTS_SCAN_INTERVAL,
     LISTS_SCAN_INTERVAL_WITHOUT_PUSH,
+    _access_token_usable,
 )
 
 EMAIL = "test@example.com"
@@ -835,6 +837,9 @@ async def test_an_expired_token_is_renewed_without_a_relogin(hass, api, entry, a
     shop = _entity_id(hass, entry, "shop-1")
     login = account["login_obj"]
     login.test_loggedin = AsyncMock(return_value=True)
+    login.access_token = "renewed"
+    login.expires_in = time.time() + 3600
+    login.refresh_access_token = AsyncMock(return_value=True)
 
     with patch(
         "custom_components.alexa_media.todo.report_relogin_required",
@@ -846,6 +851,7 @@ async def test_an_expired_token_is_renewed_without_a_relogin(hass, api, entry, a
         ]
         await coordinator.async_refresh()
         login.test_loggedin.assert_awaited_once()
+        login.refresh_access_token.assert_not_awaited()
         assert hass.states.get(shop).state == "1"
         # The next read uses the renewed token.
         await coordinator.async_refresh()
@@ -1304,3 +1310,91 @@ async def test_item_read_errors_name_the_list(hass, api, entry, account, caplog)
 
     assert "Unable to read the items of Alexa list custom-1" in caplog.text
     assert "Unable to read the items of Alexa list shop-1" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("renewed", "reported"),
+    [(True, False), (False, True), (AlexapyError("network"), True)],
+)
+async def test_cookies_alone_do_not_hide_an_expired_token(
+    hass, api, entry, account, renewed, reported
+):
+    """A login that passes on its cookies still needs a valid access token.
+
+    test_loggedin() succeeds on valid cookies and leaves an expired access
+    token as it is. The token is renewed then; a relogin is reported only when
+    that fails, so the list API cannot stay refused without a notice.
+    """
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = account["login_obj"]
+    login.test_loggedin = AsyncMock(return_value=True)
+    login.access_token = "expired"
+    login.expires_in = time.time() - 60
+    login.refresh_token = "refresh"
+
+    async def _refresh():
+        if isinstance(renewed, Exception):
+            raise renewed
+        if renewed:
+            login.access_token = "renewed"
+            login.expires_in = time.time() + 3600
+        return renewed
+
+    login.refresh_access_token = AsyncMock(side_effect=_refresh)
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        api.get_lists.side_effect = AlexapyLoginError(
+            "List API requires an active OAuth session"
+        )
+        await coordinator.async_refresh()
+        login.refresh_access_token.assert_awaited_once()
+        assert report.called is reported
+
+
+async def test_a_relogin_is_reported_once_for_reads_at_the_same_time(
+    hass, api, entry, account
+):
+    """Two reads refused while the login is tested report one relogin."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = account["login_obj"]
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def _slow_test():
+        started.set()
+        await release.wait()
+        return False
+
+    login.test_loggedin = AsyncMock(side_effect=_slow_test)
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        first = hass.async_create_task(coordinator.async_report_login_error(login))
+        await started.wait()
+        second = hass.async_create_task(coordinator.async_report_login_error(login))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(first, second)
+        report.assert_called_once_with(hass, login, EMAIL, require_status=False)
+
+
+@pytest.mark.parametrize(
+    ("token", "expires", "usable"),
+    [
+        ("token", None, True),
+        ("token", 0, True),
+        ("token", time.time() + 3600, True),
+        ("token", time.time() - 3600, False),
+        (None, time.time() + 3600, False),
+        ("", None, False),
+    ],
+)
+def test_access_token_usable(token, expires, usable):
+    """Only a token that is set and has not run out counts for the list API."""
+    login = MagicMock(access_token=token, expires_in=expires)
+    assert _access_token_usable(login) is usable

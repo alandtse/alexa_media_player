@@ -147,23 +147,35 @@ def _access_token_usable(login) -> bool:
     )
 
 
-async def _async_renew_access_token(login) -> None:
-    """Renew an expired OAuth access token under the login's OAuth lock.
+def _token_replaces(login, rejected: str | None) -> bool:
+    """Return whether the login holds a usable access token other than the refused one."""
+    return (
+        _access_token_usable(login) and getattr(login, "access_token", None) != rejected
+    )
 
-    test_loggedin() holds that lock while it validates a copy of the login and
-    then adopts the copy's OAuth state; a renewal outside the lock could be
-    overwritten by such a copy with the old token. The token is checked again
-    under the lock: another request may have renewed it in the meantime. The
-    renewal is bounded, so a hanging request cannot block the lock for long.
+
+async def _async_renew_access_token(login, rejected: str | None) -> bool:
+    """Replace the access token the list API refused, under the login's OAuth lock.
+
+    The list API also refuses a token that has not run out yet, so the refused
+    token is renewed whatever its expiry says. test_loggedin() holds the OAuth
+    lock while it validates a copy of the login and then adopts the copy's OAuth
+    state; a renewal outside the lock could be overwritten by such a copy with
+    the old token. Under the lock the token is checked again: another request
+    may have replaced it in the meantime. Waiting for the lock and the renewal
+    together are bounded, so neither can hold up the read or the write for long.
+
+    Return whether the login now holds a usable token other than the refused one.
     """
     if not getattr(login, "refresh_token", None):
-        return
+        return False
     lock = getattr(login, "_oauth_lock", None)  # pylint: disable=protected-access
-    async with lock if isinstance(lock, asyncio.Lock) else contextlib.nullcontext():
-        if _access_token_usable(login):
-            return
-        async with asyncio.timeout(TOKEN_RENEWAL_TIMEOUT):
+    async with asyncio.timeout(TOKEN_RENEWAL_TIMEOUT):
+        async with lock if isinstance(lock, asyncio.Lock) else contextlib.nullcontext():
+            if _token_replaces(login, rejected):
+                return True
             await login.refresh_access_token()
+    return _token_replaces(login, rejected)
 
 
 class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
@@ -184,6 +196,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         self._fetch_lock = asyncio.Lock()
         # Set while an authentication failure of the list API is reported.
         self._relogin_reported = False
+        self._renewed_token: str | None = None
         # A requested read that has not started yet, and the task that runs it.
         self._read_requested = False
         self._request_task: asyncio.Task | None = None
@@ -236,6 +249,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             if not isinstance(records, list):
                 return self._keep_or_fail("Alexa returned no list data")
             self._relogin_reported = False
+            self._renewed_token = None
 
             previous = self.data or {}
             lists: dict[str, AlexaList] = {}
@@ -359,30 +373,39 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         The episode ends with the next successful read of the lists.
 
         The list API needs a valid OAuth access token, which runs out while
-        Home Assistant is stopped. Like the rest of the integration, test the
-        login first; when the cookies alone pass that test, renew an expired
-        access token as well. Only when the login works and the token is valid
-        again is no relogin reported: the next read uses the new token.
+        Home Assistant is stopped, and it can also refuse a token that has not
+        run out yet. Like the rest of the integration, test the login first;
+        test_loggedin() is satisfied by valid cookies alone and then leaves the
+        access token as it is, so the refused token is renewed as well. No
+        relogin is reported only when the login works and holds a usable token
+        other than the refused one: the next read uses it. A renewed token that
+        the list API refuses again within the same episode is not renewed again;
+        that ends in a relogin.
         """
         if self._relogin_reported:
             return
         if login is not None:
+            rejected = getattr(login, "access_token", None)
+            replaced = False
             try:
                 logged_in = await login.test_loggedin()
-                # test_loggedin() is satisfied by valid cookies alone and then
-                # leaves an expired access token as it is; the list API needs it.
-                if logged_in and not _access_token_usable(login):
-                    await _async_renew_access_token(login)
+                if logged_in:
+                    if _token_replaces(login, rejected):
+                        replaced = True  # test_loggedin() renewed the token
+                    elif rejected is None or rejected != self._renewed_token:
+                        replaced = await _async_renew_access_token(login, rejected)
             except (
                 AlexapyError,
                 ClientError,
                 TimeoutError,
                 ValueError,
                 TypeError,
+                AttributeError,
             ) as err:
                 # AlexaPy does not wrap every renewal failure: a request timeout,
-                # a closed session (ValueError) or an answer without a usable
-                # expires_in (TypeError/ValueError) count as a failed renewal.
+                # a closed session (ValueError), an answer without a usable
+                # expires_in (TypeError/ValueError) or an answer that is not a
+                # JSON object (AttributeError) count as a failed renewal.
                 _LOGGER.debug(
                     "%s: Unable to test the login or renew the access token: %s",
                     hide_email(self.email),
@@ -392,10 +415,11 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             if self._relogin_reported:
                 # Another read reported it while this one was testing the login.
                 return
-            if logged_in and _access_token_usable(login):
+            if logged_in and replaced:
+                self._renewed_token = getattr(login, "access_token", None)
                 _LOGGER.debug(
-                    "%s: The list API refused the login, which is still valid; "
-                    "reading again with the renewed token",
+                    "%s: The list API refused the access token; reading again "
+                    "with a renewed one",
                     hide_email(self.email),
                 )
                 return

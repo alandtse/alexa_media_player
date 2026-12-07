@@ -1401,18 +1401,24 @@ async def test_a_relogin_is_reported_once_for_reads_at_the_same_time(
 
 
 @pytest.mark.parametrize(
-    ("token", "expires", "usable"),
+    ("token", "expires_from_now", "usable"),
     [
         ("token", None, True),
         ("token", 0, True),
-        ("token", time.time() + 3600, True),
-        ("token", time.time() - 3600, False),
-        (None, time.time() + 3600, False),
+        ("token", 3600, True),
+        ("token", -3600, False),
+        (None, 3600, False),
         ("", None, False),
     ],
 )
-def test_access_token_usable(token, expires, usable):
-    """Only a token that is set and has not run out counts for the list API."""
+def test_access_token_usable(token, expires_from_now, usable):
+    """Only a token that is set and has not run out counts for the list API.
+
+    The expiry is given relative to now and computed in the test: a time.time()
+    in the parameters changes the test IDs on every collection, and pytest-xdist
+    workers then disagree on the collected tests.
+    """
+    expires = expires_from_now and time.time() + expires_from_now
     login = MagicMock(access_token=token, expires_in=expires)
     assert _access_token_usable(login) is usable
 

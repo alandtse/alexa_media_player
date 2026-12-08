@@ -22,7 +22,7 @@ from homeassistant.components.light import (
     ColorMode,
     LightEntity,
 )
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util.color import (
     color_hs_to_RGB,
@@ -272,13 +272,15 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             color_temperature_name=color_temperature_name,
             color_name=color_name,
         )
-        if not isinstance(response, dict):
-            return await self.coordinator.async_request_refresh()
-        control_responses = response.get("controlResponses", [])
-        for response in control_responses:
-            if not response.get("code") == "SUCCESS":
-                # If something failed any state is possible, fallback to a full refresh
-                return await self.coordinator.async_request_refresh()
+        if not isinstance(response, dict) or any(
+            ctrl_resp.get("code") != "SUCCESS"
+            for ctrl_resp in response.get("controlResponses") or []
+        ):
+            # If something failed any state is possible, fallback to a full refresh
+            await self.coordinator.async_request_refresh()
+            raise HomeAssistantError(
+                f"Alexa did not accept the light command for {self._name}"
+            )
         self._requested_power = power_on
         self._requested_ha_brightness = (
             brightness if brightness is not None else self.brightness

@@ -751,17 +751,15 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
             power_on,
         )
 
-        if not isinstance(response, dict):
+        if not isinstance(response, dict) or any(
+            ctrl_resp.get("code") != "SUCCESS"
+            for ctrl_resp in response.get("controlResponses") or []
+        ):
             # If something failed any state is possible, fallback to a full refresh
             await self.coordinator.async_request_refresh()
-            return
-
-        control_responses = response.get("controlResponses", [])
-        for ctrl_resp in control_responses:
-            if ctrl_resp.get("code") != "SUCCESS":
-                # If something failed any state is possible, fallback to a full refresh
-                await self.coordinator.async_request_refresh()
-                return
+            raise HomeAssistantError(
+                f"Alexa did not accept the switch command for {self._name}"
+            )
 
         self._requested_power = power_on
         self._requested_state_at = datetime.datetime.now(

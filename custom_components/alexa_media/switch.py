@@ -35,7 +35,11 @@ from . import (
     hide_email,
     hide_serial,
 )
-from .alexa_entity import parse_power_from_coordinator, parse_value_from_coordinator
+from .alexa_entity import (
+    control_refused,
+    parse_power_from_coordinator,
+    parse_value_from_coordinator,
+)
 from .alexa_media import AlexaMedia
 from .amazon_kids import KIDS_CAPABLE_FAMILIES, async_get_state
 from .aqm_led import resolve_endpoint_id, set_led_state
@@ -751,17 +755,12 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
             power_on,
         )
 
-        if not isinstance(response, dict):
+        if control_refused(response):
             # If something failed any state is possible, fallback to a full refresh
             await self.coordinator.async_request_refresh()
-            return
-
-        control_responses = response.get("controlResponses", [])
-        for ctrl_resp in control_responses:
-            if ctrl_resp.get("code") != "SUCCESS":
-                # If something failed any state is possible, fallback to a full refresh
-                await self.coordinator.async_request_refresh()
-                return
+            raise HomeAssistantError(
+                f"Alexa did not accept the switch command for {self._name}"
+            )
 
         self._requested_power = power_on
         self._requested_state_at = datetime.datetime.now(

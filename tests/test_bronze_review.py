@@ -6,6 +6,7 @@ from importlib import import_module
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import CONF_SCAN_INTERVAL
 from homeassistant.exceptions import ServiceValidationError
 import pytest
 from runtime_test_helpers import install_account
@@ -205,6 +206,9 @@ async def test_reauth_shows_effective_options_and_saves_edits(options):
         }  # nosec B105: dummy form input
     )
     for key in CONFIG_ENTRY_OPTION_KEYS:
+        if key == CONF_SCAN_INTERVAL:
+            assert key not in form_defaults
+            continue
         assert form_defaults[key] == options.get(key, legacy[key])
 
     # Include empty/False/zero values: they are deliberate edits, not missing keys.
@@ -268,6 +272,34 @@ async def test_reauth_otp_secret_removal_is_respected(cleared):
         assert CONF_OTPSECRET not in updated["options"]
     else:
         assert updated["data"][CONF_OTPSECRET] == "OLD-SECRET"
+
+
+@pytest.mark.asyncio
+async def test_options_flow_preserves_hidden_polling_interval():
+    """Saving the options form keeps a polling interval stored by an old entry."""
+    entry = MagicMock(
+        entry_id="entry-id",
+        data={"email": EMAIL},
+        options={CONF_SCAN_INTERVAL: 90},
+    )
+    flow = OptionsFlowHandler(entry)
+    flow.hass = MagicMock()
+    flow.handler = entry.entry_id
+    flow._config_entry = entry
+    flow.hass.config_entries.async_get_known_entry.return_value = entry
+    flow.async_show_form = MagicMock(side_effect=lambda **kw: {"type": "form", **kw})
+    flow.async_create_entry = MagicMock(
+        side_effect=lambda **kw: {"type": "create_entry", **kw}
+    )
+
+    form = await flow.async_step_init()
+    defaults = form["data_schema"]({})
+    assert CONF_SCAN_INTERVAL not in defaults
+
+    result = await flow.async_step_init({**defaults, "include_devices": "Kitchen"})
+
+    assert result["data"]["scan_interval"] == 90
+    assert result["data"]["include_devices"] == "Kitchen"
 
 
 @pytest.mark.asyncio
@@ -336,7 +368,8 @@ async def test_options_form_uses_precedence_and_returns_normalized_settings():
 
     form = await flow.async_step_init()
     defaults = form["data_schema"]({})
-    assert defaults == {**SETTINGS, "include_devices": "Office"}
+    expected = {k: v for k, v in SETTINGS.items() if k != "scan_interval"}
+    assert defaults == {**expected, "include_devices": "Office"}
     result = await flow.async_step_init(
         {
             **defaults,
@@ -345,9 +378,10 @@ async def test_options_form_uses_precedence_and_returns_normalized_settings():
         }
     )
     assert result["data"] == {
-        **SETTINGS,
+        **expected,
         "include_devices": "Kitchen",
         "public_url": "https://new.example/",
+        "scan_interval": 90,
     }
     flow.hass.config_entries.async_update_entry.assert_not_called()
     assert entry.data["email"] == EMAIL

@@ -32,6 +32,7 @@ from custom_components.alexa_media.const import (
     CONF_HASS_URL,
     CONF_INCLUDE_DEVICES,
     CONF_OTPSECRET,
+    CONF_OTPSECRET_REMOVE,
     CONF_PROXY_WARNING,
     CONF_PUBLIC_URL,
     CONF_QUEUE_DELAY,
@@ -141,6 +142,54 @@ def test_save_user_input_covers_all_branches():
 
     flow._save_user_input_to_config({CONF_INCLUDE_DEVICES: "office"})
     assert flow.config[CONF_INCLUDE_DEVICES] == "office"
+
+
+def test_clearing_otp_clears_login_generator():
+    """Clearing the OTP field also removes the in-memory TOTP generator."""
+    flow = _flow()
+    flow.login = MagicMock()
+    flow.config = {CONF_OTPSECRET: "OLD-SECRET"}
+
+    flow._save_user_input_to_config({CONF_OTPSECRET: ""})
+
+    assert CONF_OTPSECRET not in flow.config
+    flow.login.set_totp.assert_called_once_with("")
+
+    flow.login = None
+    flow._save_user_input_to_config({CONF_OTPSECRET: ""})
+
+
+def test_clearing_otp_keeps_a_shared_login_generator():
+    """A loaded login keeps its generator until the entry reloads."""
+    flow = _flow()
+    loaded = MagicMock()
+    flow.login = loaded
+    flow._loaded_login = loaded
+    flow.config = {CONF_OTPSECRET: "OLD-SECRET"}
+
+    flow._save_user_input_to_config({CONF_OTPSECRET: ""})
+
+    assert CONF_OTPSECRET not in flow.config
+    loaded.set_totp.assert_not_called()
+
+
+def test_remove_otp_checkbox_clears_secret_and_generator():
+    """The explicit remove checkbox clears the secret and the live generator."""
+    flow = _flow()
+    flow.login = MagicMock()
+    flow.config = {CONF_OTPSECRET: "OLD-SECRET"}
+
+    flow._save_user_input_to_config({CONF_OTPSECRET_REMOVE: True})
+
+    assert CONF_OTPSECRET not in flow.config
+    flow.login.set_totp.assert_called_once_with("")
+
+    # An omitted OTP field means unchanged, not removed.
+    flow.login = MagicMock()
+    flow.config = {CONF_OTPSECRET: "KEEP-SECRET"}
+    flow._save_user_input_to_config({})
+    assert flow.config[CONF_OTPSECRET] == "KEEP-SECRET"
+    flow.login.set_totp.assert_not_called()
 
 
 def test_update_schema_defaults_uses_saved_config():
@@ -294,6 +343,33 @@ async def test_legacy_step_without_input_and_duplicate():
     assert result["type"] == "form"
     assert result["errors"] == {CONF_EMAIL: "identifier_exists"}
 
+    # Recover by changing the account, then finish the flow.
+    flow._test_login = AsyncMock(return_value={"type": "create_entry"})
+    with (
+        patch(
+            "custom_components.alexa_media.config_flow.configured_instances",
+            return_value=set(),
+        ),
+        patch(
+            "custom_components.alexa_media.config_flow.calculate_uuid",
+            new_callable=AsyncMock,
+            return_value={"uuid": "uuid"},
+        ),
+        patch(
+            "custom_components.alexa_media.config_flow.AlexaLogin",
+            return_value=_login(),
+        ),
+    ):
+        result = await flow.async_step_user_legacy(
+            {
+                CONF_EMAIL: EMAIL,
+                CONF_URL: "amazon.co.uk",
+                CONF_PASSWORD: PASSWORD,
+                CONF_DEBUG: False,
+            }
+        )
+    assert result == {"type": "create_entry"}
+
 
 @pytest.mark.asyncio
 async def test_legacy_reuses_loaded_login_and_resumes_status():
@@ -395,6 +471,13 @@ async def test_legacy_login_and_error_paths():
     with pytest.raises(RuntimeError):
         await flow.async_step_user_legacy({CONF_EMAIL: EMAIL})
 
+    # Recover after the user fixes the problem: the same flow finishes.
+    flow.config[CONF_DEBUG] = False
+    flow.login.login.side_effect = None
+    assert await flow.async_step_user_legacy({CONF_EMAIL: EMAIL}) == {
+        "type": "create_entry"
+    }
+
 
 @pytest.mark.asyncio
 async def test_reauth_automatic_and_manual_paths():
@@ -434,6 +517,8 @@ async def test_test_login_success_pops_ephemeral_fields():
         CONF_EMAIL: EMAIL,
         CONF_SECURITYCODE: "123456",
         CONF_HASS_URL: DEFAULT_HASS_URL,
+        CONF_DEBUG: True,
+        CONF_QUEUE_DELAY: 2.0,
     }
     flow.async_set_unique_id = AsyncMock(return_value=None)
     flow._abort_if_unique_id_configured = MagicMock()
@@ -444,6 +529,13 @@ async def test_test_login_success_pops_ephemeral_fields():
     assert result == {"type": "create_entry"}
     assert CONF_SECURITYCODE not in flow.config
     assert CONF_HASS_URL not in flow.config
+    flow.async_set_unique_id.assert_awaited_once_with(f"{EMAIL} - {URL}")
+    entry_data = flow.async_create_entry.call_args.kwargs["data"]
+    entry_options = flow.async_create_entry.call_args.kwargs["options"]
+    assert entry_data[CONF_EMAIL] == EMAIL
+    assert CONF_DEBUG not in entry_data
+    assert CONF_QUEUE_DELAY not in entry_data
+    assert entry_options == {CONF_DEBUG: True, CONF_QUEUE_DELAY: 2.0}
 
 
 @pytest.mark.asyncio
@@ -520,6 +612,13 @@ async def test_test_login_securitycode_and_failure_branches():
     result = await flow._test_login()
     assert result["type"] == "form"
 
+    # Recover after the user fixes the credentials and finish the flow.
+    flow.login = _login({"login_successful": True})
+    flow.async_set_unique_id = AsyncMock(return_value=None)
+    flow._abort_if_unique_id_configured = MagicMock()
+    flow.async_create_entry = MagicMock(return_value={"type": "create_entry"})
+    assert await flow._test_login() == {"type": "create_entry"}
+
 
 class _ResponseContext:
     def __init__(self, status=200):
@@ -587,6 +686,7 @@ async def test_user_step_reuses_loaded_login_and_creates_proxy():
         CONF_DEBUG: False,
     }
     flow.async_step_start_proxy = AsyncMock(return_value={"type": "external"})
+    flow.explicitly_removed.add(CONF_OTPSECRET)
 
     with (
         patch(
@@ -602,6 +702,9 @@ async def test_user_step_reuses_loaded_login_and_creates_proxy():
 
     assert result == {"type": "external"}
     assert flow.login is login
+    # The loaded login is shared with the running entry; its generator is only
+    # replaced when the entry reloads with the updated data.
+    login.set_totp.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -670,6 +773,36 @@ async def test_user_step_requires_hass_url():
 
     assert result["type"] == "form"
     assert any(call.get("prefer_external") for call in calls)
+
+
+@pytest.mark.asyncio
+async def test_user_step_empty_hass_url_is_detected():
+    """An empty hass_url triggers automatic detection like a missing value."""
+    flow = _flow()
+    flow.login = _login()
+    flow.config = {
+        CONF_EMAIL: EMAIL,
+        CONF_URL: URL,
+        CONF_PASSWORD: PASSWORD,
+        CONF_DEBUG: False,
+    }
+    flow.async_step_start_proxy = AsyncMock(return_value={"type": "external"})
+
+    with (
+        patch(
+            "custom_components.alexa_media.config_flow.get_url",
+            return_value="http://ha",
+        ) as get_url,
+        patch(
+            "custom_components.alexa_media.config_flow.ClientSession",
+            return_value=_SessionContext(200),
+        ),
+    ):
+        result = await flow.async_step_user(_user_input(**{CONF_HASS_URL: ""}))
+
+    assert result == {"type": "external"}
+    assert flow.config[CONF_HASS_URL] == "http://ha"
+    assert any(call.kwargs.get("prefer_external") for call in get_url.call_args_list)
 
 
 @pytest.mark.asyncio
@@ -841,6 +974,8 @@ async def test_user_step_invalid_otp_key():
     flow = _flow()
     flow.login = None
     flow.config = {}
+    flow.async_step_start_proxy = AsyncMock(return_value={"type": "external"})
+    new_login = _login()
 
     with (
         patch(
@@ -853,13 +988,24 @@ async def test_user_step_invalid_otp_key():
             return_value={"uuid": "uuid"},
         ),
         patch(
+            "custom_components.alexa_media.config_flow.ClientSession",
+            return_value=_SessionContext(200),
+        ),
+        patch(
             "custom_components.alexa_media.config_flow.AlexaLogin",
             side_effect=AlexapyPyotpInvalidKey("bad"),
-        ),
+        ) as login_cls,
     ):
         result = await flow.async_step_user(_user_input(**{CONF_OTPSECRET: "bad"}))
+        assert result["errors"] == {"base": "2fa_key_invalid"}
 
-    assert result["errors"] == {"base": "2fa_key_invalid"}
+        # Recover after the user removes the invalid key.
+        login_cls.side_effect = None
+        login_cls.return_value = new_login
+        result = await flow.async_step_user(_user_input(**{CONF_OTPSECRET: ""}))
+
+    assert result == {"type": "external"}
+    assert login_cls.call_args.kwargs["otp_secret"] == ""
 
 
 @pytest.mark.asyncio
@@ -1092,6 +1238,141 @@ async def test_reauth_rejects_a_runtime_account_owned_by_another_entry():
 
 
 @pytest.mark.asyncio
+async def test_reauth_closes_the_displaced_login_after_reload():
+    """The loaded login replaced by a successful reauth is closed once."""
+    flow = _flow()
+    loaded = _login()
+    flow.login = loaded
+    flow._loaded_login = loaded
+    flow.config = {CONF_EMAIL: "new@example.com"}
+
+    await flow._drop_changed_login()
+
+    assert flow._displaced_login is loaded
+    flow.login = _login()
+    await flow._close_displaced_login()
+    loaded.close.assert_awaited_once()
+    assert flow._displaced_login is None
+
+    flow._displaced_login = flow.login
+    await flow._close_displaced_login()
+    flow.login.close.assert_not_awaited()
+
+    failing = _login()
+    failing.close.side_effect = RuntimeError("boom")
+    flow.login = None
+    flow._displaced_login = failing
+    await flow._close_displaced_login()
+    assert flow._displaced_login is None
+
+
+@pytest.mark.asyncio
+async def test_drop_changed_login_closes_only_a_flow_owned_login():
+    """A borrowed login stays open when the submitted email changes."""
+    flow = _flow()
+    owned = _login()
+    flow.login = owned
+    flow._loaded_login = None
+    flow.config = {CONF_EMAIL: "new@example.com"}
+
+    await flow._drop_changed_login()
+
+    owned.close.assert_awaited_once()
+    assert flow.login is None
+
+    flow = _flow()
+    shared = _login()
+    flow.login = shared
+    flow._loaded_login = shared
+    flow.config = {CONF_EMAIL: "new@example.com"}
+
+    await flow._drop_changed_login()
+
+    shared.close.assert_not_awaited()
+    assert flow.login is None
+
+
+def test_reuse_login_for_requires_a_complete_match():
+    """Reuse only returns a login owned by this email, entry and marketplace."""
+    flow = _flow()
+    flow.config = {CONF_EMAIL: EMAIL, CONF_URL: URL}
+    assert flow._reuse_login_for(None) is None
+    assert flow._reuse_login_for(EMAIL) is None
+
+    runtime = install_account(flow.hass, EMAIL, {})
+    assert flow._reuse_login_for(EMAIL) is None
+
+    runtime["login_obj"] = MagicMock(email="other@example.com", url=URL)
+    assert flow._reuse_login_for(EMAIL) is None
+
+    login = MagicMock(email=EMAIL, url=URL)
+    runtime["login_obj"] = login
+    flow.reauth_entry = MagicMock(entry_id="different", data={CONF_URL: URL})
+    assert flow._reuse_login_for(EMAIL) is None
+
+    flow.reauth_entry = runtime.config_entry
+    assert flow._reuse_login_for(EMAIL) is login
+
+
+@pytest.mark.asyncio
+async def test_user_step_clears_totp_for_a_flow_owned_login():
+    """A flow-owned login loses its generator when the OTP is removed."""
+    flow = _flow()
+    login = _login()
+    flow.login = login
+    flow._loaded_login = None
+    flow.config = {
+        CONF_EMAIL: EMAIL,
+        CONF_URL: URL,
+        CONF_PASSWORD: PASSWORD,
+        CONF_DEBUG: False,
+    }
+    flow.explicitly_removed.add(CONF_OTPSECRET)
+    flow.async_step_start_proxy = AsyncMock(return_value={"type": "external"})
+
+    with (
+        patch(
+            "custom_components.alexa_media.config_flow.get_url",
+            return_value="http://ha",
+        ),
+        patch(
+            "custom_components.alexa_media.config_flow.ClientSession",
+            return_value=_SessionContext(200),
+        ),
+    ):
+        result = await flow.async_step_user(_user_input())
+
+    assert result == {"type": "external"}
+    login.set_totp.assert_called_once_with("")
+
+
+@pytest.mark.asyncio
+async def test_reauth_rejects_a_runtime_account_owned_by_another_entry():
+    """A runtime record owned by another entry cannot be reauthorized."""
+    flow = _flow()
+    flow.login = _login(status={"login_successful": True})
+    flow.config = {CONF_EMAIL: EMAIL, CONF_URL: URL, "reauth": True}
+    install_account(
+        flow.hass,
+        EMAIL,
+        {"login_obj": MagicMock(email=EMAIL, url=URL)},
+    )
+    flow.reauth_entry = MagicMock(
+        entry_id="different",
+        data={CONF_URL: URL},
+        options={},
+        unique_id=f"{EMAIL} - {URL}",
+    )
+    flow.hass.config_entries.async_update_entry = MagicMock()
+    flow.hass.config_entries.async_reload = AsyncMock()
+
+    await flow._test_login()
+
+    flow.async_abort.assert_called_once_with(reason="already_configured")
+    flow.hass.config_entries.async_update_entry.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_reauth_submitted_email_replaces_selected_login():
     """Submitting a new email must not reuse the previously selected login."""
     flow = _flow()
@@ -1184,3 +1465,94 @@ async def test_reauth_uses_total_seconds_for_login_age():
     assert result["step_id"] == "user"
     flow_recent.async_show_form.assert_called_once()
     flow_recent.async_step_user_legacy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reauth_prefills_effective_options_into_form():
+    """Reauth shows values stored in entry.options instead of stale data."""
+    flow = _flow()
+    flow.context = {"entry_id": "entry"}
+    entry = MagicMock()
+    entry.options = {CONF_DEBUG: True, CONF_SCAN_INTERVAL: 30}
+    entry.data = {CONF_DEBUG: False, CONF_SCAN_INTERVAL: 90}
+    flow.hass.config_entries.async_get_entry.return_value = entry
+    flow.config = {CONF_EMAIL: EMAIL}
+    login = _login()
+    login.stats = {"login_timestamp": datetime.now()}
+    flow.login = login
+
+    result = await flow.async_step_reauth(None)
+
+    assert result["type"] == "form"
+    assert flow.config[CONF_DEBUG] is True
+    assert flow.config[CONF_SCAN_INTERVAL] == 30
+
+
+@pytest.mark.asyncio
+async def test_reauth_reconciles_options_and_removed_keys():
+    """Reauth moves effective values to options and drops removed keys."""
+    flow = _flow()
+    flow.login = _login({"login_successful": True})
+    existing = MagicMock()
+    existing.entry_id = "entry"
+    existing.data = {
+        CONF_EMAIL: EMAIL,
+        CONF_DEBUG: False,
+        CONF_SCAN_INTERVAL: 45,
+        "legacy": "keep",
+    }
+    existing.options = {"remove_me": "x", CONF_PUBLIC_URL: "http://old/"}
+    flow.reauth_entry = existing
+    flow.config = {CONF_EMAIL: EMAIL, CONF_DEBUG: True}
+    flow.explicitly_removed = {"remove_me"}
+    flow.hass.config_entries.async_update_entry = MagicMock()
+    flow.hass.config_entries.async_reload = AsyncMock()
+    flow.hass.bus.async_fire = MagicMock()
+
+    with patch(
+        "custom_components.alexa_media.config_flow.async_dismiss_persistent_notification"
+    ):
+        result = await flow._test_login()
+
+    assert result == {"type": "abort"}
+    flow.async_abort.assert_called_with(reason="reauth_successful")
+    update = flow.hass.config_entries.async_update_entry.call_args
+    data = update.kwargs["data"]
+    options = update.kwargs["options"]
+    assert "remove_me" not in data
+    assert "remove_me" not in options
+    assert data["legacy"] == "keep"
+    assert CONF_DEBUG not in data
+    assert CONF_SCAN_INTERVAL not in data
+    assert options[CONF_DEBUG] is True
+    assert options[CONF_SCAN_INTERVAL] == 45
+
+
+@pytest.mark.asyncio
+async def test_options_flow_normalizes_public_url_and_device_lists():
+    """The options flow normalizes the public URL and device filters."""
+    entry = MagicMock()
+    entry.entry_id = "entry"
+    entry.options = {}
+    entry.data = {CONF_EMAIL: EMAIL, CONF_QUEUE_DELAY: 4.0}
+    flow = OptionsFlowHandler(entry)
+    flow.hass = MagicMock()
+    flow.handler = entry.entry_id
+    flow.hass.config_entries.async_get_known_entry.return_value = entry
+    flow._config_entry = entry
+    flow.async_create_entry = MagicMock(return_value={"type": "create_entry"})
+
+    result = await flow.async_step_init(
+        {
+            CONF_PUBLIC_URL: "http://ha",
+            CONF_INCLUDE_DEVICES: " kitchen ",
+            CONF_EXCLUDE_DEVICES: " garage ",
+        }
+    )
+
+    assert result == {"type": "create_entry"}
+    data = flow.async_create_entry.call_args.kwargs["data"]
+    assert data[CONF_PUBLIC_URL] == "http://ha/"
+    assert data[CONF_QUEUE_DELAY] == 4.0
+    assert data[CONF_INCLUDE_DEVICES] == "kitchen"
+    assert data[CONF_EXCLUDE_DEVICES] == "garage"

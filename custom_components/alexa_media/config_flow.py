@@ -63,6 +63,7 @@ from .const import (
     CONF_INCLUDE_DEVICES,
     CONF_OAUTH,
     CONF_OTPSECRET,
+    CONF_OTPSECRET_REMOVE,
     CONF_PROXY_WARNING,
     CONF_PUBLIC_URL,
     CONF_QUEUE_DELAY,
@@ -76,7 +77,6 @@ from .const import (
     DEFAULT_HASS_URL,
     DEFAULT_PUBLIC_URL,
     DEFAULT_QUEUE_DELAY,
-    DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     ISSUE_URL,
 )
@@ -201,11 +201,11 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 (vol.Required(CONF_EMAIL), str),
                 (vol.Required(CONF_PASSWORD), str),
                 (vol.Optional(CONF_OTPSECRET), str),
+                (vol.Optional(CONF_OTPSECRET_REMOVE, default=False), bool),
                 (vol.Optional(CONF_SECURITYCODE), str),
                 (vol.Optional(CONF_PUBLIC_URL), str),
                 (vol.Optional(CONF_INCLUDE_DEVICES, default=""), str),
                 (vol.Optional(CONF_EXCLUDE_DEVICES, default=""), str),
-                (vol.Optional(CONF_SCAN_INTERVAL, default=60), int),
                 (vol.Optional(CONF_QUEUE_DELAY, default=1.5), float),
                 (vol.Optional(CONF_EXTENDED_ENTITY_DISCOVERY, default=False), bool),
                 (vol.Optional(CONF_DEBUG, default=False), bool),
@@ -269,6 +269,10 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                     str,
                 ),
                 (
+                    vol.Optional(CONF_OTPSECRET_REMOVE, default=False),
+                    bool,
+                ),
+                (
                     vol.Optional(
                         CONF_HASS_URL,
                         default=self.config.get(CONF_HASS_URL, hass_url),
@@ -295,15 +299,6 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                         default=self.config.get(CONF_EXCLUDE_DEVICES, ""),
                     ),
                     str,
-                ),
-                (
-                    vol.Optional(
-                        CONF_SCAN_INTERVAL,
-                        default=self.config.get(
-                            CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
-                        ),
-                    ),
-                    int,
                 ),
                 (
                     vol.Optional(
@@ -340,6 +335,15 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             self.login = self._reuse_login_for(self.config.get(CONF_EMAIL))
             if self.login is not None:
                 self._loaded_login = self.login
+        if (
+            self.login is not None
+            and self.login is not self._loaded_login
+            and CONF_OTPSECRET in self.explicitly_removed
+        ):
+            # The OTP was cleared before a flow-owned login was loaded; remove
+            # its generator too. A loaded login keeps working until the entry
+            # reloads with the updated data.
+            self.login.set_totp("")
         try:
             if not self.login or self.login.session.closed:
                 _LOGGER.debug("Creating new login")
@@ -374,7 +378,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 },
             )
         hass_url: str = user_input.get(CONF_HASS_URL)
-        if hass_url is None:
+        if not hass_url:
             try:
                 hass_url = get_url(self.hass, prefer_external=True)
             except NoURLAvailableError:
@@ -386,6 +390,8 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                     data_schema=vol.Schema(self.proxy_schema),
                     description_placeholders={"message": ""},
                 )
+            # async_step_start_proxy reads the URL back from self.config.
+            self.config[CONF_HASS_URL] = hass_url
         hass_url_valid: bool = False
         hass_url_error: str = ""
         async with ClientSession() as session:
@@ -899,8 +905,18 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 "Setting up Alexa devices with %s", dict(obfuscate(self.config))
             )
             self._abort_if_unique_id_configured(self.config)
+            options = {
+                key: self.config[key]
+                for key in CONFIG_ENTRY_OPTION_KEYS
+                if key in self.config
+            }
+            data = {
+                key: value
+                for key, value in self.config.items()
+                if key not in CONFIG_ENTRY_OPTION_KEYS
+            }
             return self.async_create_entry(
-                title=f"{login.email} - {login.url}", data=self.config
+                title=f"{login.email} - {login.url}", data=data, options=options
             )
         if login.status and login.status.get("securitycode_required"):
             _LOGGER.debug(
@@ -985,15 +1001,23 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             self.config[CONF_SECURITYCODE] = self.securitycode
         elif CONF_SECURITYCODE in self.config:
             self.config.pop(CONF_SECURITYCODE)
-        if user_input.get(CONF_OTPSECRET) and user_input.get(CONF_OTPSECRET).replace(
+        if user_input.get(CONF_OTPSECRET_REMOVE):
+            self.config.pop(CONF_OTPSECRET, None)
+            self.explicitly_removed.add(CONF_OTPSECRET)
+            if self.login is not None and self.login is not self._loaded_login:
+                self.login.set_totp("")
+        elif user_input.get(CONF_OTPSECRET) and user_input.get(CONF_OTPSECRET).replace(
             " ", ""
         ):
             self.config[CONF_OTPSECRET] = user_input[CONF_OTPSECRET].replace(" ", "")
             self.explicitly_removed.discard(CONF_OTPSECRET)
-        elif user_input.get(CONF_OTPSECRET):
-            # a blank line
-            self.config.pop(CONF_OTPSECRET)
+        elif CONF_OTPSECRET in user_input:
+            # A blank line or a cleared field removes the stored secret and the
+            # in-memory generator on a reused login.
+            self.config.pop(CONF_OTPSECRET, None)
             self.explicitly_removed.add(CONF_OTPSECRET)
+            if self.login is not None and self.login is not self._loaded_login:
+                self.login.set_totp("")
         if CONF_EMAIL in user_input:
             self.config[CONF_EMAIL] = user_input[CONF_EMAIL]
         if CONF_PASSWORD in user_input:
@@ -1059,6 +1083,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 vol.Required(
                     CONF_OTPSECRET, default=self.config.get(CONF_OTPSECRET, "")
                 ): str,
+                vol.Optional(CONF_OTPSECRET_REMOVE, default=False): bool,
                 vol.Optional(
                     CONF_PUBLIC_URL,
                     default=self.config.get(CONF_PUBLIC_URL, DEFAULT_PUBLIC_URL),
@@ -1071,9 +1096,6 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                     CONF_EXCLUDE_DEVICES,
                     default=self.config.get(CONF_EXCLUDE_DEVICES, ""),
                 ): str,
-                vol.Optional(
-                    CONF_SCAN_INTERVAL, default=self.config.get(CONF_SCAN_INTERVAL, 60)
-                ): int,
                 vol.Optional(
                     CONF_QUEUE_DELAY, default=self.config.get(CONF_QUEUE_DELAY, 1.5)
                 ): float,
@@ -1145,15 +1167,6 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 ),
                 (
                     vol.Optional(
-                        CONF_SCAN_INTERVAL,
-                        default=config_entry_option(
-                            self.config_entry, CONF_SCAN_INTERVAL, 120
-                        ),
-                    ),
-                    int,
-                ),
-                (
-                    vol.Optional(
                         CONF_QUEUE_DELAY,
                         default=config_entry_option(
                             self.config_entry, CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
@@ -1199,6 +1212,13 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 user_input[CONF_EXCLUDE_DEVICES] = user_input[
                     CONF_EXCLUDE_DEVICES
                 ].strip()
+
+            # Preserve options that are no longer shown in the form, such as a
+            # polling interval stored by an older entry.
+            current = {**self.config_entry.data, **self.config_entry.options}
+            for key in CONFIG_ENTRY_OPTION_KEYS:
+                if key not in user_input and key in current:
+                    user_input[key] = current[key]
 
             # The options-flow manager writes the returned data to
             # ConfigEntry.options once the flow finishes.

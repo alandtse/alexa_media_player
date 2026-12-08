@@ -31,7 +31,7 @@ from homeassistant.components.todo import (
     TodoListEntity,
     TodoListEntityFeature,
 )
-from homeassistant.const import CONF_EMAIL
+from homeassistant.const import CONF_EMAIL, CONF_URL
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -43,8 +43,12 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from . import account_device_identifier
-from .const import DATA_ALEXAMEDIA, DOMAIN
-from .helpers import is_http2_enabled, report_relogin_required
+from .const import DOMAIN
+from .helpers import (
+    get_account_for_entry_or_email,
+    is_http2_enabled,
+    report_relogin_required,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -204,10 +208,11 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
     @property
     def login(self):
         """Return the current login of the account, which a relogin replaces."""
-        account = (
-            self.hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {}).get(self.email)
-        )
-        login = account.get("login_obj") if isinstance(account, dict) else None
+        try:
+            account = get_account_for_entry_or_email(self.hass, self.config_entry)
+        except KeyError as err:
+            raise HomeAssistantError("The Alexa account is not loaded") from err
+        login = account.get("login_obj") if account is not None else None
         if login is None:
             raise HomeAssistantError("The Alexa account is not loaded")
         return login
@@ -436,7 +441,9 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         """Poll less often while the HTTP2 push connection is up."""
         self.update_interval = (
             LISTS_SCAN_INTERVAL
-            if is_http2_enabled(self.hass, self.email)
+            if is_http2_enabled(
+                self.hass, self.email, self.config_entry.data.get(CONF_URL)
+            )
             else LISTS_SCAN_INTERVAL_WITHOUT_PUSH
         )
 
@@ -506,7 +513,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities) -> bool:
     does not delay the setup of the account. The entities appear once the
     lists are read. Home Assistant cancels the task when the entry unloads.
     """
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][config_entry.data[CONF_EMAIL]]
+    account = get_account_for_entry_or_email(hass, config_entry)
     coordinator = AlexaListsCoordinator(hass, config_entry)
     account[ACCOUNT_KEY] = coordinator
 

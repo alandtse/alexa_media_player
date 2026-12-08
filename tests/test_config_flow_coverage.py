@@ -14,6 +14,7 @@ from homeassistant.exceptions import Unauthorized
 from homeassistant.helpers.network import NoURLAvailableError
 import httpx
 import pytest
+from runtime_test_helpers import attach_account, install_account, remove_account
 from yarl import URL as YarlURL
 
 from custom_components.alexa_media.config_flow import (
@@ -51,7 +52,7 @@ def _flow() -> AlexaMediaFlowHandler:
     flow.hass = MagicMock()
     flow.hass.config.country = "US"
     flow.hass.config.path = MagicMock(return_value="/config")
-    flow.hass.data = {DATA_ALEXAMEDIA: {"accounts": {}, "config_flows": {}}}
+    flow.hass.data = {DATA_ALEXAMEDIA: {"config_flows": {}}}
     flow.async_show_form = MagicMock(
         side_effect=lambda **kwargs: {"type": "form", **kwargs}
     )
@@ -299,7 +300,7 @@ async def test_legacy_reuses_loaded_login_and_resumes_status():
     """A loaded login can be reused without creating a new AlexaLogin."""
     flow = _flow()
     existing = _login({"login_successful": True})
-    flow.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {"login_obj": existing}
+    install_account(flow.hass, EMAIL, {"login_obj": existing})
     flow.config = {
         "reauth": True,
         CONF_EMAIL: EMAIL,
@@ -460,9 +461,7 @@ async def test_test_login_reauth_account_ownership_and_email_move():
     flow.hass.bus.async_fire = MagicMock()
     flow.async_abort = MagicMock(return_value={"type": "abort"})
 
-    flow.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {
-        "config_entry": MagicMock(entry_id="other")
-    }
+    install_account(flow.hass, EMAIL, {"config_entry": MagicMock(entry_id="other")})
     with patch(
         "custom_components.alexa_media.config_flow.async_dismiss_persistent_notification"
     ):
@@ -472,10 +471,8 @@ async def test_test_login_reauth_account_ownership_and_email_move():
 
     # Same account email, existing runtime account: update the login object.
     flow.async_abort.reset_mock()
-    flow.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {
-        "config_entry": existing,
-        "login_obj": None,
-    }
+    attach_account(existing, {"login_obj": None})
+    flow.hass.config_entries.async_entries.return_value = [existing]
     with patch(
         "custom_components.alexa_media.config_flow.async_dismiss_persistent_notification"
     ):
@@ -582,7 +579,7 @@ async def test_user_step_reuses_loaded_login_and_creates_proxy():
     flow = _flow()
     login = _login()
     flow.login = None
-    flow.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {"login_obj": login}
+    install_account(flow.hass, EMAIL, {"login_obj": login})
     flow.config = {
         CONF_EMAIL: EMAIL,
         CONF_URL: URL,
@@ -910,7 +907,7 @@ async def test_reauth_reuses_loaded_login_and_handles_missing_account():
         "login_timestamp": __import__("datetime").datetime.now()
         - __import__("datetime").timedelta(minutes=5)
     }
-    flow.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {"login_obj": login}
+    install_account(flow.hass, EMAIL, {"login_obj": login})
     flow.async_step_user_legacy = AsyncMock(return_value={"type": "create_entry"})
 
     with patch("custom_components.alexa_media.config_flow.sleep", new=AsyncMock()):
@@ -919,7 +916,7 @@ async def test_reauth_reuses_loaded_login_and_handles_missing_account():
     assert flow.login is login
 
     # No runtime account: the KeyError branch leaves login unset.
-    flow.hass.data[DATA_ALEXAMEDIA]["accounts"].clear()
+    remove_account(flow.hass, EMAIL)
     flow.login = None
     with patch("custom_components.alexa_media.config_flow.sleep", new=AsyncMock()):
         result = await flow.async_step_reauth(None)
@@ -992,6 +989,155 @@ async def test_options_flow_factory_and_empty_form():
 
 
 @pytest.mark.asyncio
+async def test_reauth_closes_the_displaced_login_after_reload():
+    """The loaded login replaced by a successful reauth is closed once."""
+    flow = _flow()
+    loaded = _login()
+    flow.login = loaded
+    flow._loaded_login = loaded
+    flow.config = {CONF_EMAIL: "new@example.com"}
+
+    await flow._drop_changed_login()
+
+    assert flow._displaced_login is loaded
+    flow.login = _login()
+    await flow._close_displaced_login()
+    loaded.close.assert_awaited_once()
+    assert flow._displaced_login is None
+
+    flow._displaced_login = flow.login
+    await flow._close_displaced_login()
+    flow.login.close.assert_not_awaited()
+
+    failing = _login()
+    failing.close.side_effect = RuntimeError("boom")
+    flow.login = None
+    flow._displaced_login = failing
+    await flow._close_displaced_login()
+    assert flow._displaced_login is None
+
+
+@pytest.mark.asyncio
+async def test_drop_changed_login_closes_only_a_flow_owned_login():
+    """A borrowed login stays open when the submitted email changes."""
+    flow = _flow()
+    owned = _login()
+    flow.login = owned
+    flow._loaded_login = None
+    flow.config = {CONF_EMAIL: "new@example.com"}
+
+    await flow._drop_changed_login()
+
+    owned.close.assert_awaited_once()
+    assert flow.login is None
+
+    flow = _flow()
+    shared = _login()
+    flow.login = shared
+    flow._loaded_login = shared
+    flow.config = {CONF_EMAIL: "new@example.com"}
+
+    await flow._drop_changed_login()
+
+    shared.close.assert_not_awaited()
+    assert flow.login is None
+
+
+def test_reuse_login_for_requires_a_complete_match():
+    """Reuse only returns a login owned by this email, entry and marketplace."""
+    flow = _flow()
+    flow.config = {CONF_EMAIL: EMAIL, CONF_URL: URL}
+    assert flow._reuse_login_for(None) is None
+    assert flow._reuse_login_for(EMAIL) is None
+
+    runtime = install_account(flow.hass, EMAIL, {})
+    assert flow._reuse_login_for(EMAIL) is None
+
+    runtime["login_obj"] = MagicMock(email="other@example.com", url=URL)
+    assert flow._reuse_login_for(EMAIL) is None
+
+    login = MagicMock(email=EMAIL, url=URL)
+    runtime["login_obj"] = login
+    flow.reauth_entry = MagicMock(entry_id="different", data={CONF_URL: URL})
+    assert flow._reuse_login_for(EMAIL) is None
+
+    flow.reauth_entry = runtime.config_entry
+    assert flow._reuse_login_for(EMAIL) is login
+
+
+@pytest.mark.asyncio
+async def test_reauth_rejects_a_runtime_account_owned_by_another_entry():
+    """A runtime record owned by another entry cannot be reauthorized."""
+    flow = _flow()
+    flow.login = _login(status={"login_successful": True})
+    flow.config = {CONF_EMAIL: EMAIL, CONF_URL: URL, "reauth": True}
+    install_account(
+        flow.hass,
+        EMAIL,
+        {"login_obj": MagicMock(email=EMAIL, url=URL)},
+    )
+    flow.reauth_entry = MagicMock(
+        entry_id="different",
+        data={CONF_URL: URL},
+        options={},
+        unique_id=f"{EMAIL} - {URL}",
+    )
+    flow.hass.config_entries.async_update_entry = MagicMock()
+    flow.hass.config_entries.async_reload = AsyncMock()
+
+    await flow._test_login()
+
+    flow.async_abort.assert_called_once_with(reason="already_configured")
+    flow.hass.config_entries.async_update_entry.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reauth_submitted_email_replaces_selected_login():
+    """Submitting a new email must not reuse the previously selected login."""
+    flow = _flow()
+    flow.context = {"entry_id": "entry"}
+    old_login = _login()
+    old_login.stats = {
+        "login_timestamp": __import__("datetime").datetime.now()
+        - __import__("datetime").timedelta(minutes=5)
+    }
+    install_account(flow.hass, EMAIL, {"login_obj": old_login})
+    entry = flow.hass._runtime_test_entries[0]
+    flow.config = {CONF_EMAIL: EMAIL, "reauth": True}
+    flow._reuse_loaded_login = True
+
+    with patch("custom_components.alexa_media.config_flow.sleep", new=AsyncMock()):
+        await flow.async_step_reauth(None)
+    assert flow.login is old_login
+
+    new_login = _login()
+    flow._test_login = AsyncMock(return_value={"type": "create_entry"})
+    with (
+        patch(
+            "custom_components.alexa_media.config_flow.calculate_uuid",
+            new_callable=AsyncMock,
+            return_value={"uuid": "uuid"},
+        ),
+        patch(
+            "custom_components.alexa_media.config_flow.AlexaLogin",
+            return_value=new_login,
+        ) as login_factory,
+    ):
+        result = await flow.async_step_user_legacy(
+            {
+                CONF_EMAIL: "new@example.com",
+                CONF_URL: URL,
+                CONF_PASSWORD: PASSWORD,
+                CONF_DEBUG: False,
+            }
+        )
+
+    assert result == {"type": "create_entry"}
+    assert flow.login is new_login
+    assert login_factory.call_args.kwargs["email"] == "new@example.com"
+    assert old_login.email == EMAIL
+
+
 async def test_reauth_uses_total_seconds_for_login_age():
     """Reauth measures elapsed time with total_seconds rather than wrapping at 24h."""
     now = datetime(2026, 11, 22, 12, 0, 0)
@@ -1003,7 +1149,7 @@ async def test_reauth_uses_total_seconds_for_login_age():
     flow_old.config = {CONF_EMAIL: EMAIL}
     old_login = _login()
     old_login.stats = {"login_timestamp": now - timedelta(days=1, seconds=30)}
-    flow_old.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {"login_obj": old_login}
+    install_account(flow_old.hass, EMAIL, {"login_obj": old_login})
     flow_old.async_step_user_legacy = AsyncMock(return_value={"type": "create_entry"})
 
     with (
@@ -1023,9 +1169,7 @@ async def test_reauth_uses_total_seconds_for_login_age():
     flow_recent.config = {CONF_EMAIL: EMAIL}
     recent_login = _login()
     recent_login.stats = {"login_timestamp": now - timedelta(seconds=30)}
-    flow_recent.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] = {
-        "login_obj": recent_login
-    }
+    install_account(flow_recent.hass, EMAIL, {"login_obj": recent_login})
     flow_recent.async_step_user_legacy = AsyncMock(
         return_value={"type": "create_entry"}
     )

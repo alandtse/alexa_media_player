@@ -22,6 +22,7 @@ from custom_components.alexa_media.const import (
     DATA_ALEXAMEDIA,
     DOMAIN,
 )
+from custom_components.alexa_media.runtime_data import AlexaRuntimeData
 from custom_components.alexa_media.services import AlexaMediaServices
 
 SETUP_RETRIES = 3
@@ -139,7 +140,7 @@ async def _wait_until(predicate, timeout=1.0):
 
 def _stored_options(hass, entry):
     """Return the options the integration keeps for the entry's account."""
-    return hass.data[DATA_ALEXAMEDIA]["accounts"][entry.data[CONF_EMAIL]]["options"]
+    return entry.runtime_data["options"]
 
 
 def _change_options(hass, entry):
@@ -206,16 +207,15 @@ async def test_failed_login_check_then_reload_registers_one_update_listener(
     # No relogin handler survives a failed setup, so force_logout must not be
     # able to find a login object that would claim a recovery never started.
     email = entry.data[CONF_EMAIL]
-    assert "login_obj" not in hass.data[DATA_ALEXAMEDIA]["accounts"][email]
-    assert "relogin_unsubs" not in hass.data[DATA_ALEXAMEDIA]["accounts"][email]
-    assert entry.runtime_data is None
+    assert entry.runtime_data.get("login_obj") is None
+    assert "relogin_unsubs" not in entry.runtime_data
     fake_login.last_instance.close.assert_awaited_once()
 
     assert await hass.config_entries.async_reload(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.LOADED
     assert len(entry.update_listeners) == 1
-    assert hass.data[DATA_ALEXAMEDIA]["accounts"][email]["login_obj"] is not None
+    assert entry.runtime_data["login_obj"] is not None
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
@@ -244,7 +244,7 @@ async def test_failed_login_check_keeps_login_when_close_fails(
         assert not await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][entry.data[CONF_EMAIL]]
+    account = entry.runtime_data
     assert checked_login is not None
     assert account["login_obj"] is checked_login
     assert "relogin_unsubs" in account
@@ -359,7 +359,7 @@ async def test_force_logout_defers_only_accounts_still_in_setup(hass, fake_login
         )
         await asyncio.wait_for(fake_login.login_started.wait(), timeout=1)
 
-        second_account = hass.data[DATA_ALEXAMEDIA]["accounts"][second.data[CONF_EMAIL]]
+        second_account = second.runtime_data
         assert second_account["login_in_progress"] is True
         assert "relogin_unsubs" in second_account
 
@@ -409,7 +409,7 @@ async def test_deferred_relogin_runs_after_a_failed_setup_attempt(hass, fake_log
         )
         await asyncio.wait_for(fake_login.login_started.wait(), timeout=1)
 
-        account = hass.data[DATA_ALEXAMEDIA]["accounts"][entry.data[CONF_EMAIL]]
+        account = entry.runtime_data
         assert await AlexaMediaServices(hass).force_logout(MagicMock(data={}))
         await _wait_until(lambda: account.get("relogin_pending"))
 
@@ -446,7 +446,7 @@ async def test_not_loaded_state_clears_retained_relogin_state(hass, fake_login):
         await hass.async_block_till_done()
 
     assert entry.state is ConfigEntryState.SETUP_RETRY
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][entry.data[CONF_EMAIL]]
+    account = entry.runtime_data
     assert "relogin_unsubs" in account
     account["relogin_pending"] = True
 
@@ -465,7 +465,7 @@ async def test_force_logout_defers_before_setup_uuid_lookup_finishes(hass, fake_
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][entry.data[CONF_EMAIL]]
+    account = entry.runtime_data
     login = account["login_obj"]
     login.reset.reset_mock()
 
@@ -500,7 +500,7 @@ async def test_relogin_rechecks_login_in_progress_after_uuid_lookup(hass, fake_l
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][entry.data[CONF_EMAIL]]
+    account = entry.runtime_data
     login = account["login_obj"]
     login.reset.reset_mock()
 
@@ -534,7 +534,7 @@ async def test_relogin_owns_login_while_resetting(hass, fake_login):
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][entry.data[CONF_EMAIL]]
+    account = entry.runtime_data
     login = account["login_obj"]
     login.reset.reset_mock()
 
@@ -577,7 +577,7 @@ async def test_setup_not_ready_when_relogin_keeps_login(hass, fake_login):
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][entry.data[CONF_EMAIL]]
+    account = entry.runtime_data
     account["login_in_progress"] = True
 
     async def no_wait(_delay):
@@ -599,13 +599,10 @@ async def test_setup_attempt_clears_display_probe_failure(hass):
     entry = _config_entry()
     assert await async_setup_component(hass, DOMAIN, {})
     entry.add_to_hass(hass)
-    account = {
-        "display_probe_failed": {"serial"},
-        "login_in_progress": True,
-    }
-    hass.data.setdefault(DATA_ALEXAMEDIA, {}).setdefault("accounts", {})[
-        entry.data[CONF_EMAIL]
-    ] = account
+    account = AlexaRuntimeData(config_entry=entry)
+    account["display_probe_failed"] = {"serial"}
+    account["login_in_progress"] = True
+    entry.runtime_data = account
 
     async def no_wait(_delay):
         return None
@@ -621,46 +618,44 @@ async def test_setup_attempt_clears_display_probe_failure(hass):
 
 def test_clear_display_relogin_marker():
     """A successful account login lets a later display failure report again."""
+    entry = _config_entry()
+    account = AlexaRuntimeData(config_entry=entry)
+    account["display_relogin_reported"] = True
+    entry.runtime_data = account
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"display_relogin_reported": {"test@example.com"}}}
+    hass.data = {}
+    hass.config_entries.async_entries.return_value = [entry]
 
     alexa_media._clear_display_relogin_marker(hass, "test@example.com")
 
-    assert (
-        "test@example.com" not in hass.data[DATA_ALEXAMEDIA]["display_relogin_reported"]
-    )
+    assert account["display_relogin_reported"] is False
 
 
 async def test_remove_retires_failed_entry_runtime_account():
-    """Removing an entry that never unloaded must not leave its account behind."""
-    entry, other = MagicMock(), MagicMock()
+    """Removing an entry that never unloaded must not leave its runtime data."""
+    entry, other = _config_entry("a@example.com"), _config_entry("b@example.com")
     login = MagicMock(close=AsyncMock())
-    hass = MagicMock(
-        data={
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    "a@example.com": {"config_entry": entry, "login_obj": login},
-                    "b@example.com": {"config_entry": other, "login_obj": login},
-                }
-            }
-        }
-    )
+    entry.runtime_data = AlexaRuntimeData(login_obj=login, config_entry=entry)
+    other.runtime_data = AlexaRuntimeData(login_obj=login, config_entry=other)
+    hass = MagicMock()
+    hass.data = {}
 
-    accounts = hass.data[DATA_ALEXAMEDIA]["accounts"]
     seen = {}
 
     async def record_detached():
-        seen["detached"] = "a@example.com" not in accounts
+        seen["detached"] = entry.runtime_data is None
 
     login.close.side_effect = record_detached
     await alexa_media._retire_runtime_account(hass, "a@example.com", entry)
     assert seen["detached"] is True
-    assert "a@example.com" not in accounts
+    assert entry.runtime_data is None
     login.close.assert_awaited_once()
 
     # A record owned by a different entry is preserved.
+    entry.runtime_data = other.runtime_data
     await alexa_media._retire_runtime_account(hass, "b@example.com", entry)
-    assert "b@example.com" in accounts
+    assert entry.runtime_data is other.runtime_data
+    assert other.runtime_data is not None
     login.close.assert_awaited_once()
 
 
@@ -671,7 +666,7 @@ async def test_relogin_skips_status_check_when_entry_unloads(hass, fake_login):
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][entry.data[CONF_EMAIL]]
+    account = entry.runtime_data
     login = account["login_obj"]
     login.reset.reset_mock()
 
@@ -714,7 +709,7 @@ async def test_deferred_request_survives_first_phase_failure(hass, fake_login):
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][entry.data[CONF_EMAIL]]
+    account = entry.runtime_data
     login = account["login_obj"]
     login.reset.reset_mock()
 

@@ -39,6 +39,7 @@ from . import (
     hide_email,
 )
 from .alexa_entity import (
+    control_refused,
     parse_brightness_from_coordinator,
     parse_color_from_coordinator,
     parse_color_temp_from_coordinator,
@@ -272,10 +273,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             color_temperature_name=color_temperature_name,
             color_name=color_name,
         )
-        if not isinstance(response, dict) or any(
-            ctrl_resp.get("code") != "SUCCESS"
-            for ctrl_resp in response.get("controlResponses") or []
-        ):
+        if control_refused(response):
             # If something failed any state is possible, fallback to a full refresh
             await self.coordinator.async_request_refresh()
             raise HomeAssistantError(

@@ -20,12 +20,15 @@ REFUSED_RESPONSES = [
         id="non-success-entry",
     ),
     pytest.param({"controlResponses": [{}]}, id="entry-without-code"),
+    pytest.param({"controlResponses": "ERROR"}, id="non-list"),
+    pytest.param({"controlResponses": [None]}, id="non-dict-entry"),
 ]
 
 ACCEPTED_RESPONSES = [
     pytest.param({"controlResponses": [{"code": "SUCCESS"}]}, id="success"),
     pytest.param({"controlResponses": []}, id="empty"),
     pytest.param({}, id="missing"),
+    pytest.param({"controlResponses": None}, id="null"),
 ]
 
 
@@ -36,7 +39,7 @@ def _coordinator():
     return coordinator
 
 
-def _light():
+def _light(monkeypatch):
     light = AlexaLight(
         _coordinator(),
         MagicMock(),
@@ -48,7 +51,9 @@ def _light():
             "color_temperature": False,
         },
     )
+    light.hass = MagicMock()
     light.schedule_update_ha_state = MagicMock()
+    monkeypatch.setattr(light_platform, "get_account_or_none", lambda *_: None)
     return light
 
 
@@ -72,7 +77,7 @@ def _patch_set_light_state(monkeypatch, module, response):
 async def test_light_refused_control_refreshes_and_raises(monkeypatch, response):
     """A refused light command requests a refresh and fails the service call."""
     _patch_set_light_state(monkeypatch, light_platform, response)
-    light = _light()
+    light = _light(monkeypatch)
 
     with pytest.raises(HomeAssistantError, match="Desk Lamp"):
         await light.async_turn_on(brightness=128)
@@ -88,11 +93,18 @@ async def test_light_refused_control_refreshes_and_raises(monkeypatch, response)
 async def test_light_accepted_control_keeps_requested_state(monkeypatch, response):
     """An accepted light command records the requested state without a refresh."""
     set_light_state = _patch_set_light_state(monkeypatch, light_platform, response)
-    light = _light()
+    light = _light(monkeypatch)
 
     await light.async_turn_on(brightness=128)
 
-    set_light_state.assert_awaited_once()
+    set_light_state.assert_awaited_once_with(
+        light._login,
+        "light-1",
+        True,
+        brightness=light_platform.ha_brightness_to_alexa(128),
+        color_temperature_name=None,
+        color_name=None,
+    )
     light.coordinator.async_request_refresh.assert_not_awaited()
     light.schedule_update_ha_state.assert_called_once()
     assert light._requested_power is True
@@ -150,4 +162,63 @@ async def test_switch_accepted_control_requests_confirm_refresh(monkeypatch):
     await switch.async_turn_on()
 
     debouncer.async_call.assert_awaited_once()
+    assert switch.is_on is True
+
+
+async def test_light_accepted_control_requests_confirm_refresh(monkeypatch):
+    """An accepted light command still debounces a confirming refresh."""
+    _patch_set_light_state(
+        monkeypatch, light_platform, {"controlResponses": [{"code": "SUCCESS"}]}
+    )
+    light = _light(monkeypatch)
+    debouncer = MagicMock(async_call=AsyncMock())
+    monkeypatch.setattr(
+        light_platform,
+        "get_account_or_none",
+        lambda *_: {"confirm_refresh_debouncer": debouncer},
+    )
+
+    await light.async_turn_on()
+
+    debouncer.async_call.assert_awaited_once()
+    light.coordinator.async_request_refresh.assert_not_awaited()
+    assert light.is_on is True
+
+
+async def test_light_refusal_keeps_prior_requested_state(monkeypatch):
+    """A refused light command leaves the last accepted state untouched."""
+    set_light_state = _patch_set_light_state(
+        monkeypatch, light_platform, {"controlResponses": [{"code": "SUCCESS"}]}
+    )
+    light = _light(monkeypatch)
+    await light.async_turn_on(brightness=128)
+    requested_at = light._requested_state_at
+
+    set_light_state.return_value = None
+    with pytest.raises(HomeAssistantError, match="Desk Lamp"):
+        await light.async_turn_off()
+
+    light.coordinator.async_request_refresh.assert_awaited_once()
+    assert light._requested_power is True
+    assert light._requested_ha_brightness == 128
+    assert light._requested_state_at is requested_at
+    assert light.is_on is True
+
+
+async def test_switch_refusal_keeps_prior_requested_state(monkeypatch):
+    """A refused switch command leaves the last accepted state untouched."""
+    set_light_state = _patch_set_light_state(
+        monkeypatch, switch_platform, {"controlResponses": [{"code": "SUCCESS"}]}
+    )
+    switch = _switch(monkeypatch)
+    await switch.async_turn_on()
+    requested_at = switch._requested_state_at
+
+    set_light_state.return_value = None
+    with pytest.raises(HomeAssistantError, match="Coffee Maker"):
+        await switch.async_turn_off()
+
+    switch.coordinator.async_request_refresh.assert_awaited_once()
+    assert switch._requested_power is True
+    assert switch._requested_state_at is requested_at
     assert switch.is_on is True

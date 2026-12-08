@@ -112,3 +112,72 @@ async def test_update_last_called_action_uses_a_direct_refresh():
         await captured["update_last_called"](login)
 
     update.assert_awaited_once_with(hass, login, EMAIL, direct=True)
+
+
+@pytest.mark.asyncio
+async def test_direct_refresh_waits_out_a_rate_limit_cooldown():
+    """During a 429 cooldown the action hands off to the worker instead of asking."""
+    trigger = MagicMock()
+    hass = _hass(trigger)
+    account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+    account["last_called_probe_backoff_s"] = 30.0
+    account["last_called_probe_next_allowed"] = alexa_media.time.monotonic() + 30.0
+
+    with patch.object(
+        alexa_media.AlexaAPI, "get_last_device_serial", AsyncMock()
+    ) as history:
+        await alexa_media._async_update_last_called_global(
+            hass, _login(), EMAIL, direct=True
+        )
+
+    history.assert_not_awaited()
+    trigger.assert_called_once_with("GLOBAL_REFRESH", None)
+
+
+@pytest.mark.asyncio
+async def test_direct_refresh_ignores_success_pacing():
+    """Pacing after a successful read does not slow the action down."""
+    trigger = MagicMock()
+    hass = _hass(trigger)
+    account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+    account["last_called_probe_backoff_s"] = 0.0
+    account["last_called_probe_next_allowed"] = alexa_media.time.monotonic() + 4.0
+    latest = {"serialNumber": SERIAL, "timestamp": 2, "summary": "hi"}
+
+    with (
+        patch.object(
+            alexa_media.AlexaAPI,
+            "get_last_device_serial",
+            AsyncMock(return_value=latest),
+        ) as history,
+        patch.object(alexa_media, "async_dispatcher_send"),
+    ):
+        await alexa_media._async_update_last_called_global(
+            hass, _login(), EMAIL, direct=True
+        )
+
+    history.assert_awaited_once()
+    trigger.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_rate_limited_direct_refresh_schedules_a_backed_off_retry():
+    """A 429 on the action starts the worker's backoff and queues a retry."""
+    trigger = MagicMock()
+    hass = _hass(trigger)
+    account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+    before = alexa_media.time.monotonic()
+
+    with patch.object(
+        alexa_media.AlexaAPI,
+        "get_last_device_serial",
+        AsyncMock(side_effect=alexa_media.AlexapyTooManyRequestsError("429")),
+    ):
+        await alexa_media._async_update_last_called_global(
+            hass, _login(), EMAIL, direct=True
+        )
+
+    assert account["last_called_probe_backoff_s"] >= 30.0
+    assert account["last_called_probe_next_allowed"] >= before + 30.0
+    trigger.assert_called_once_with("GLOBAL_REFRESH", None)
+    assert account["last_called"]["serialNumber"] == "ECHO_A"

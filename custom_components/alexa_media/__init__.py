@@ -877,6 +877,37 @@ def _store_and_dispatch_last_called(
         )
 
 
+def _start_last_called_429_backoff(account: dict) -> tuple[float, float]:
+    """Record a last_called 429 on the account and return (backoff, jitter).
+
+    The probe worker waits until ``last_called_probe_next_allowed`` before its
+    next history read; ``last_called_probe_backoff_s`` stays above zero until a
+    read succeeds, which is how a 429 cooldown is told apart from success pacing.
+    """
+    uk_floor = random.uniform(30.0, 63.0)  # nosec B311  # noqa: S311
+    prev = float(account.get("last_called_probe_backoff_s", 0.0) or 0.0)
+    backoff = (
+        LAST_CALLED_429_BACKOFF_INITIAL_S
+        if prev <= 0.0
+        else min(prev * 2.0, LAST_CALLED_429_BACKOFF_MAX_S)
+    )
+    backoff = max(backoff, uk_floor)
+    jitter = random.uniform(0.0, min(5.0, backoff * 0.1))  # nosec B311  # noqa: S311
+    account["last_called_probe_backoff_s"] = backoff
+    account["last_called_probe_next_allowed"] = time.monotonic() + backoff + jitter
+    return backoff, jitter
+
+
+def _in_last_called_429_cooldown(account: dict | None) -> bool:
+    """Return True while a last_called 429 backoff is still running."""
+    if not account:
+        return False
+    if float(account.get("last_called_probe_backoff_s", 0.0) or 0.0) <= 0.0:
+        return False
+    next_allowed = float(account.get("last_called_probe_next_allowed", 0.0) or 0.0)
+    return time.monotonic() < next_allowed
+
+
 async def _async_update_last_called_global(
     hass: HomeAssistant,
     login_obj,
@@ -911,6 +942,18 @@ async def _async_update_last_called_global(
             trigger("GLOBAL_REFRESH", None)
             return
 
+    # A direct refresh skips debounce and success pacing, but not a 429 cooldown:
+    # the worker reads history once the cooldown ends.
+    if direct and _in_last_called_429_cooldown(account):
+        trigger = account.get("last_called_probe_trigger")
+        if callable(trigger):
+            _LOGGER.debug(
+                "%s: last_called rate-limit cooldown; worker will refresh",
+                hide_email(email),
+            )
+            trigger("GLOBAL_REFRESH", None)
+            return
+
     if not isinstance(last_called, dict) or not last_called.get("summary"):
         try:
             # Do not timebox this call; alexapy may back off/sleep on 429.
@@ -927,6 +970,18 @@ async def _async_update_last_called_global(
             # Task cancelled during unload/shutdown; propagate cancellation.
             raise
         except AlexapyTooManyRequestsError:
+            trigger = account.get("last_called_probe_trigger") if account else None
+            if direct and callable(trigger):
+                backoff, jitter = _start_last_called_429_backoff(account)
+                _LOGGER.debug(
+                    "%s: Rate limited during last_called update; "
+                    "retrying in %.1fs (%.1fs jitter)",
+                    hide_email(email),
+                    backoff,
+                    jitter,
+                )
+                trigger("GLOBAL_REFRESH", None)
+                return
             _LOGGER.debug(
                 "%s: Rate limited during last_called update; skipping",
                 hide_email(email),
@@ -2406,26 +2461,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         except asyncio.CancelledError:
                             raise
                         except AlexapyTooManyRequestsError:
-                            uk_floor = random.uniform(  # noqa: S311
-                                30.0, 63.0
-                            )  # nosec B311
-                            prev = float(
-                                account_live.get("last_called_probe_backoff_s", 0.0)
-                                or 0.0
-                            )
-                            backoff = (
-                                LAST_CALLED_429_BACKOFF_INITIAL_S
-                                if prev <= 0.0
-                                else min(prev * 2.0, LAST_CALLED_429_BACKOFF_MAX_S)
-                            )
-                            backoff = max(backoff, uk_floor)
-                            jitter = random.uniform(  # noqa: S311
-                                0.0, min(5.0, backoff * 0.1)
-                            )  # nosec B311
-
-                            account_live["last_called_probe_backoff_s"] = backoff
-                            account_live["last_called_probe_next_allowed"] = (
-                                time.monotonic() + backoff + jitter
+                            backoff, jitter = _start_last_called_429_backoff(
+                                account_live
                             )
 
                             _LOGGER.debug(

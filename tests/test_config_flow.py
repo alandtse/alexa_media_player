@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_URL
 import pytest
+from runtime_test_helpers import install_account
 from yarl import URL
 
 from custom_components.alexa_media.config_flow import (
@@ -67,7 +68,6 @@ class TestReauthReload:
         # Setup hass.data structure
         flow.hass.data = {
             DATA_ALEXAMEDIA: {
-                "accounts": {},
                 "config_flows": {},
             }
         }
@@ -124,7 +124,6 @@ class TestReauthReload:
 
         flow.hass.data = {
             DATA_ALEXAMEDIA: {
-                "accounts": {},
                 "config_flows": {},
             }
         }
@@ -175,7 +174,6 @@ class TestReauthReload:
 
         flow.hass.data = {
             DATA_ALEXAMEDIA: {
-                "accounts": {},
                 "config_flows": {},
             }
         }
@@ -235,7 +233,6 @@ class TestReauthReload:
 
         flow.hass.data = {
             DATA_ALEXAMEDIA: {
-                "accounts": {},
                 "config_flows": {},
             }
         }
@@ -297,15 +294,9 @@ class TestReauthReload:
             "login_obj": MagicMock(),
             "config_entry": mock_entry,
         }
+        mock_entry.runtime_data = account_data
 
-        flow.hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    old_email: account_data,
-                },
-                "config_flows": {},
-            }
-        }
+        install_account(flow.hass, old_email, account_data)
 
         flow.async_set_unique_id = AsyncMock(return_value=mock_entry)
 
@@ -321,13 +312,10 @@ class TestReauthReload:
         ):
             await flow._test_login()
 
-        accounts = flow.hass.data[DATA_ALEXAMEDIA]["accounts"]
+        runtime_data = mock_entry.runtime_data
 
-        assert old_email not in accounts
-        assert new_email in accounts
-
-        assert accounts[new_email]["config_entry"] is mock_entry
-        assert accounts[new_email]["login_obj"] is flow.login
+        assert runtime_data["config_entry"] is mock_entry
+        assert runtime_data["login_obj"] is flow.login
 
         flow.hass.config_entries.async_reload.assert_called_once_with(
             mock_entry.entry_id
@@ -365,7 +353,7 @@ class TestReauthReload:
         other_entry.unique_id = f"{new_email} - {mock_login.url}"
 
         flow.hass.data = {
-            DATA_ALEXAMEDIA: {"accounts": {}, "config_flows": {}},
+            DATA_ALEXAMEDIA: {"config_flows": {}},
         }
         flow.hass.config_entries.async_entries = MagicMock(
             return_value=[mock_entry, other_entry]
@@ -380,6 +368,54 @@ class TestReauthReload:
         flow.async_abort.assert_called_once_with(reason="already_configured")
         flow.hass.config_entries.async_update_entry.assert_not_called()
         flow.hass.config_entries.async_reload.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_reauth_allows_the_new_email_on_a_different_marketplace(self):
+        """Ownership checks use the marketplace, not the email alone."""
+        old_email = "old@example.com"
+        new_email = "new@example.com"
+
+        flow = AlexaMediaFlowHandler()
+        flow.hass = MagicMock()
+        flow.config = {CONF_EMAIL: new_email, CONF_URL: "amazon.com", "reauth": True}
+        flow.login = MagicMock()
+        flow.login.email = new_email
+        flow.login.url = "amazon.com"
+        flow.login.status = {"login_successful": True}
+        flow.login.access_token = "test_token"  # nosec B105
+        flow.login.refresh_token = "test_refresh"  # nosec B105
+        flow.login.expires_in = 3600
+        flow.login.mac_dms = "test_mac"
+        flow.login.code_verifier = "test_verifier"
+        flow.login.authorization_code = "test_code"
+        flow.hass.data = {DATA_ALEXAMEDIA: {"config_flows": {}}}
+
+        old_runtime = install_account(
+            flow.hass,
+            old_email,
+            {"login_obj": MagicMock(email=old_email, url="amazon.com")},
+        )
+        flow.reauth_entry = old_runtime.config_entry
+        install_account(
+            flow.hass,
+            new_email,
+            {"login_obj": MagicMock(email=new_email, url="amazon.co.uk")},
+            url="amazon.co.uk",
+        )
+
+        flow.hass.config_entries.async_update_entry = MagicMock()
+        flow.hass.config_entries.async_reload = AsyncMock()
+        flow.hass.bus.async_fire = MagicMock()
+        flow.async_abort = MagicMock(return_value={"type": "abort"})
+
+        with patch(
+            "custom_components.alexa_media.config_flow.async_dismiss_persistent_notification"
+        ):
+            await flow._test_login()
+
+        flow.async_abort.assert_called_once_with(reason="reauth_successful")
+        flow.hass.config_entries.async_update_entry.assert_called_once()
+        assert flow.reauth_entry.runtime_data["login_obj"] is flow.login
 
 
 class TestConfigFlowInvalidOtpKeyDataSchema:
@@ -887,9 +923,7 @@ class TestConfigFlowRegionalDomain:
         flow.config[CONF_EMAIL] = "test@example.com"
         flow.config[CONF_DEBUG] = False
         flow._loaded_login = login
-        flow.hass.data = {
-            DATA_ALEXAMEDIA: {"accounts": {"test@example.com": {"login_obj": login}}}
-        }
+        install_account(flow.hass, "test@example.com", {"login_obj": login})
         flow.proxy = MagicMock()
         await flow.async_step_finish_proxy()
 

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.exceptions import HomeAssistantError
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.number import (
@@ -74,7 +75,7 @@ def mock_account_dict(mock_client):
 def mock_hass(mock_account_dict):
     """Create a mock hass object."""
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: mock_account_dict}}}
+    install_account(hass, EMAIL, mock_account_dict)
     return hass
 
 
@@ -103,6 +104,31 @@ async def test_setup_creates_number_for_echo_with_volume(mock_hass, mock_account
     assert numbers[SERIAL].unique_id == f"{SERIAL}_notification_volume"
     assert mock_add_devices.call_args_list[0].args[1] == [numbers[SERIAL]]
     assert mock_add_devices.call_args_list[1].args[1] == []
+
+
+@pytest.mark.asyncio
+async def test_discovery_uses_the_marketplace_url(mock_hass, mock_account_dict):
+    """Discovery selects the entry whose marketplace matches the config."""
+    install_account(
+        mock_hass,
+        EMAIL,
+        {"login_obj": MagicMock(email=EMAIL, url="amazon.co.uk")},
+        url="amazon.co.uk",
+    )
+    with patch(
+        "custom_components.alexa_media.number.add_devices",
+        new_callable=AsyncMock,
+        return_value=True,
+    ) as mock_add_devices:
+        assert await async_setup_platform(
+            mock_hass,
+            {},
+            MagicMock(),
+            discovery_info={"config": {"email": EMAIL, "url": "amazon.com"}},
+        )
+
+    assert list(mock_account_dict["entities"]["number"]) == [SERIAL]
+    assert mock_add_devices.await_count == 1
 
 
 @pytest.mark.asyncio

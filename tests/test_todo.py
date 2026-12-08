@@ -15,7 +15,7 @@ from alexapy.errors import (
 )
 from homeassistant.components.todo import DOMAIN as TODO_DOMAIN
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.const import CONF_EMAIL, STATE_UNAVAILABLE
+from homeassistant.const import CONF_EMAIL, CONF_URL, STATE_UNAVAILABLE
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
@@ -24,6 +24,7 @@ from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
 )
+from runtime_test_helpers import attach_account, install_account
 
 import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media import (
@@ -31,12 +32,15 @@ from custom_components.alexa_media import (
     account_device_identifier,
 )
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
+from custom_components.alexa_media.helpers import get_account
+from custom_components.alexa_media.runtime_data import AlexaRuntimeData
 from custom_components.alexa_media.todo import (
     ACCOUNT_KEY,
     LISTS_DISCOVERY_RETRY_DELAYS,
     LISTS_REFRESH_COOLDOWN,
     LISTS_SCAN_INTERVAL,
     LISTS_SCAN_INTERVAL_WITHOUT_PUSH,
+    AlexaListsCoordinator,
 )
 
 EMAIL = "test@example.com"
@@ -118,9 +122,7 @@ async def entry(hass, account):
     hass.config.components.update({"http", "persistent_notification"})
 
     async def _setup_entry(hass, config_entry):
-        hass.data.setdefault(DATA_ALEXAMEDIA, {}).setdefault("accounts", {})[
-            EMAIL
-        ] = account
+        attach_account(config_entry, account)
         _register_account_device(hass, config_entry)
         await hass.config_entries.async_forward_entry_setups(config_entry, ["todo"])
         return True
@@ -128,7 +130,9 @@ async def entry(hass, account):
     async def _unload_entry(hass, config_entry):
         return await hass.config_entries.async_unload_platforms(config_entry, ["todo"])
 
-    config_entry = MockConfigEntry(domain=DOMAIN, data={CONF_EMAIL: EMAIL})
+    config_entry = MockConfigEntry(
+        domain=DOMAIN, data={CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
+    )
     config_entry.add_to_hass(hass)
     with (
         patch.object(alexa_media, "async_setup", AsyncMock(return_value=True)),
@@ -547,6 +551,20 @@ async def test_rejected_retail_endpoints_keep_the_cached_lists(
     assert hass.states.get(shop).state == "1"
 
 
+async def test_interval_uses_the_entry_marketplace(hass, api, entry, account):
+    """The polling interval resolves HTTP/2 for this entry's marketplace."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+
+    with patch(
+        "custom_components.alexa_media.todo.is_http2_enabled", return_value=True
+    ) as http2:
+        coordinator._set_interval()
+        http2.assert_called_once_with(hass, EMAIL, "amazon.com")
+
+    assert coordinator.update_interval == LISTS_SCAN_INTERVAL
+
+
 async def test_polling_and_push_refresh(hass, api, entry, account):
     """Poll slowly while push is up, faster without it; push asks for a read."""
     account["http2"] = MagicMock()
@@ -636,6 +654,20 @@ async def test_relogin_uses_the_new_login(hass, api, entry, account):
     assert api.get_lists.await_args.args[0] is new_login
 
 
+async def test_lists_login_reads_runtime_data(hass):
+    """The list coordinator reads the login from entry.runtime_data."""
+    config_entry = MockConfigEntry(domain=DOMAIN, data={CONF_EMAIL: EMAIL})
+    config_entry.add_to_hass(hass)
+    login = MagicMock(email=EMAIL)
+    config_entry.runtime_data = AlexaRuntimeData(
+        login_obj=login, config_entry=config_entry
+    )
+
+    coordinator = AlexaListsCoordinator(hass, config_entry)
+
+    assert coordinator.login is login
+
+
 @pytest.mark.parametrize("forwarded", [True, False])
 async def test_entry_unload_unloads_the_lists_only_when_loaded(forwarded):
     """The account unload unloads the to-do platform it forwarded, and only then."""
@@ -644,10 +676,8 @@ async def test_entry_unload_unloads_the_lists_only_when_loaded(forwarded):
     account = {"login_obj": MagicMock()}
     if forwarded:
         account["todo_forwarded"] = True
-    hass.data = {
-        DATA_ALEXAMEDIA: {"services": MagicMock(), "accounts": {EMAIL: account}}
-    }
-    config_entry = MagicMock(data={"email": EMAIL})
+    install_account(hass, EMAIL, account)
+    config_entry = MagicMock(data={"email": EMAIL}, runtime_data=None)
     with (
         patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
         patch("custom_components.alexa_media.DEPENDENT_ALEXA_COMPONENTS", []),
@@ -677,17 +707,15 @@ async def test_a_failed_list_unload_keeps_the_account(unload):
     hass = MagicMock()
     hass.config_entries.async_forward_entry_unload = unload
     account = {"login_obj": MagicMock(), "todo_forwarded": True}
-    hass.data = {
-        DATA_ALEXAMEDIA: {"services": MagicMock(), "accounts": {EMAIL: account}}
-    }
-    config_entry = MagicMock(data={"email": EMAIL})
+    account = install_account(hass, EMAIL, account)
+    config_entry = account.get("config_entry")
     with patch(
         "custom_components.alexa_media.close_connections", new_callable=AsyncMock
     ) as close_connections:
         assert await alexa_media.async_unload_entry(hass, config_entry) is False
 
     unload.assert_awaited_once_with(config_entry, "todo")
-    assert hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL] is account
+    assert config_entry.runtime_data is account
     assert account["todo_forwarded"] is True
     close_connections.assert_not_awaited()
 

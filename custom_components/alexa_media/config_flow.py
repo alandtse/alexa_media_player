@@ -80,7 +80,7 @@ from .const import (
     DOMAIN,
     ISSUE_URL,
 )
-from .helpers import calculate_uuid, config_entry_option
+from .helpers import calculate_uuid, config_entry_option, get_account_or_none
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -118,6 +118,58 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             "amazon.com",
         )
 
+    async def _drop_changed_login(self) -> None:
+        """Drop a selected login when the submitted email no longer matches."""
+        if self.login is None:
+            return
+        email = (self.config.get(CONF_EMAIL) or "").casefold()
+        login_email = (getattr(self.login, "email", "") or "").casefold()
+        if login_email == email:
+            return
+        _LOGGER.debug("Submitted email changed; dropping the selected login")
+        if self.login is not self._loaded_login:
+            await self.login.close()
+        else:
+            # The entry still uses this login until the successful reauth
+            # reloads it; keep it for cleanup after the reload.
+            self._displaced_login = self.login
+        self.login = None
+        self._loaded_login = None
+
+    async def _close_displaced_login(self) -> None:
+        """Close the loaded login replaced by a successful reauth."""
+        displaced = getattr(self, "_displaced_login", None)
+        self._displaced_login = None
+        if displaced is None or displaced is self.login:
+            return
+        try:
+            await displaced.close()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("Unable to close the displaced login: %s", err)
+
+    def _reuse_login_for(self, email: str | None):
+        """Return a loaded login only when it belongs to this email and entry."""
+        if not email:
+            return None
+        reauth_entry = getattr(self, "reauth_entry", None)
+        url = None
+        if reauth_entry is not None:
+            url = reauth_entry.data.get(CONF_URL)
+        if not url:
+            url = self.config.get(CONF_URL)
+        account = get_account_or_none(self.hass, email, url)
+        if account is None:
+            return None
+        if reauth_entry is not None and account.get("config_entry") is not reauth_entry:
+            return None
+        login = account.get("login_obj")
+        if login is None:
+            return None
+        login_email = (getattr(login, "email", "") or "").casefold()
+        if login_email != email.casefold():
+            return None
+        return login
+
     def _update_ord_dict(self, old_dict: OrderedDict, new_dict: dict) -> OrderedDict:
         result: OrderedDict = OrderedDict()
         for k, v in old_dict.items():  # pylint: disable=invalid-name
@@ -134,6 +186,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         self.login = None
         self._reuse_loaded_login = True
         self._loaded_login = None
+        self._displaced_login = None
         self.securitycode: Optional[str] = None
         self.automatic_steps: int = 0
         self.config = OrderedDict()
@@ -176,6 +229,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
 
         """Provide a proxy for login."""
         self._save_user_input_to_config(user_input=user_input)
+        await self._drop_changed_login()
         """ Internal URL for proxy authentication """
         try:
             hass_url: str = get_url(self.hass, allow_external=False)
@@ -283,13 +337,9 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 description_placeholders={"message": ""},
             )
         if self.login is None and self._reuse_loaded_login:
-            try:
-                self.login = self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                    self.config[CONF_EMAIL]
-                ].get("login_obj")
+            self.login = self._reuse_login_for(self.config.get(CONF_EMAIL))
+            if self.login is not None:
                 self._loaded_login = self.login
-            except KeyError:
-                self.login = None
         try:
             if not self.login or self.login.session.closed:
                 _LOGGER.debug("Creating new login")
@@ -310,8 +360,6 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 )
             else:
                 _LOGGER.debug("Using existing login")
-                if self.config.get(CONF_EMAIL):
-                    self.login.email = self.config.get(CONF_EMAIL)
                 if self.config.get(CONF_PASSWORD):
                     self.login.password = self.config.get(CONF_PASSWORD)
                 if self.config.get(CONF_OTPSECRET):
@@ -530,6 +578,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         """Handle legacy input for the config flow."""
         # pylint: disable=too-many-return-statements
         self._save_user_input_to_config(user_input=user_input)
+        await self._drop_changed_login()
         self.data_schema = self._update_schema_defaults()
         if not user_input:
             self.automatic_steps = 0
@@ -555,13 +604,9 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 description_placeholders={"message": ""},
             )
         if self.login is None and self._reuse_loaded_login:
-            try:
-                self.login = self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                    self.config[CONF_EMAIL]
-                ].get("login_obj")
+            self.login = self._reuse_login_for(self.config.get(CONF_EMAIL))
+            if self.login is not None:
                 self._loaded_login = self.login
-            except KeyError:
-                self.login = None
         try:
             if not self.login or self.login.session.closed:
                 _LOGGER.debug("Creating new login")
@@ -581,8 +626,6 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 )
             else:
                 _LOGGER.debug("Using existing login")
-                if self.config.get("reauth") and self.config.get(CONF_EMAIL):
-                    self.login.email = self.config[CONF_EMAIL]
             if (
                 not self.config.get("reauth")
                 and user_input
@@ -709,13 +752,9 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         )
         self.automatic_steps = 0
         if self.login is None and self._reuse_loaded_login:
-            try:
-                self.login = self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                    self.config[CONF_EMAIL]
-                ].get("login_obj")
+            self.login = self._reuse_login_for(self.config.get(CONF_EMAIL))
+            if self.login is not None:
                 self._loaded_login = self.login
-            except KeyError:
-                self.login = None
         seconds_since_login: int = (
             int(
                 (
@@ -768,19 +807,13 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 "code_verifier": login.code_verifier,
                 "authorization_code": login.authorization_code,
             }
-            self.hass.data.setdefault(
-                DATA_ALEXAMEDIA,
-                {"accounts": {}, "config_flows": {}, "notify_service": None},
-            )
-            self.hass.data[DATA_ALEXAMEDIA].setdefault("accounts", {})
+            self.hass.data.setdefault(DATA_ALEXAMEDIA, {})
             self.hass.data[DATA_ALEXAMEDIA].setdefault("config_flows", {})
 
             if existing_entry:
-                old_email = existing_entry.data.get(CONF_EMAIL)
-
-                accounts = self.hass.data[DATA_ALEXAMEDIA]["accounts"]
-
-                target_account = accounts.get(email)
+                # A loaded runtime record belongs to exactly one config entry.
+                # Refuse to attach its login to a different entry.
+                target_account = get_account_or_none(self.hass, email, login.url)
                 if target_account is not None:
                     target_entry = target_account.get("config_entry")
                     if (
@@ -794,8 +827,8 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                         )
                         return self.async_abort(reason="already_configured")
 
-                # Runtime accounts only exist for loaded entries, so also check
-                # every config entry (disabled or not yet loaded) for ownership.
+                # Every config entry, loaded or not, has to be checked for
+                # ownership of this account before the reauth can continue.
                 new_unique_id = f"{login.email} - {login.url}"
                 for other_entry in self.hass.config_entries.async_entries(DOMAIN):
                     if other_entry.entry_id == existing_entry.entry_id:
@@ -808,19 +841,10 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                         )
                         return self.async_abort(reason="already_configured")
 
-                if old_email and old_email != email and old_email in accounts:
-                    _LOGGER.debug(
-                        "Moving Alexa runtime account from %s to %s",
-                        hide_email(old_email),
-                        hide_email(email),
-                    )
-                    account_data = accounts.pop(old_email)
-                    account_data["config_entry"] = existing_entry
-                    account_data["login_obj"] = self.login
-                    accounts[email] = account_data
-                else:
-                    if email in accounts:
-                        accounts[email]["login_obj"] = self.login
+                runtime_data = getattr(existing_entry, "runtime_data", None)
+                if runtime_data is not None:
+                    runtime_data["config_entry"] = existing_entry
+                    runtime_data["login_obj"] = self.login
 
                 # Reconcile legacy settings and values edited during reauth in
                 # one update. Keep unrelated data/options and remove stale copies.
@@ -861,7 +885,10 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 # Reload the integration to apply new credentials and clear error state
                 try:
                     _LOGGER.debug("Reloading integration for %s", hide_email(email))
-                    await self.hass.config_entries.async_reload(existing_entry.entry_id)
+                    if await self.hass.config_entries.async_reload(
+                        existing_entry.entry_id
+                    ):
+                        await self._close_displaced_login()
                 except Exception:  # noqa: BLE001
                     _LOGGER.warning(
                         "Failed to reload integration for %s; restart may be needed",

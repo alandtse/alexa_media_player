@@ -6,6 +6,7 @@ Tests the Alexa Guard alarm control panel functionality.
 from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import CONF_QUEUE_DELAY, DATA_ALEXAMEDIA
 
@@ -105,15 +106,13 @@ class TestApplianceIdExtraction:
         # Use exactly 3 parts: "AAA_BBB_EXPECTED" -> ["AAA", "BBB", "EXPECTED"]
         panel = self._create_panel("AAA_BBB_EXPECTED")
         panel.hass = MagicMock()
-        panel.hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    "test@example.com": {
-                        "options": {CONF_QUEUE_DELAY: 1.0},
-                    }
-                }
-            }
-        }
+        install_account(
+            panel.hass,
+            "test@example.com",
+            {
+                "options": {CONF_QUEUE_DELAY: 1.0},
+            },
+        )
 
         mock_player = MagicMock()
         mock_player.state = "idle"
@@ -147,15 +146,13 @@ class TestApplianceIdExtraction:
         """
         panel = self._create_panel("ABC_DEF")
         panel.hass = MagicMock()
-        panel.hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    "test@example.com": {
-                        "options": {CONF_QUEUE_DELAY: 1.0},
-                    }
-                }
-            }
-        }
+        install_account(
+            panel.hass,
+            "test@example.com",
+            {
+                "options": {CONF_QUEUE_DELAY: 1.0},
+            },
+        )
 
         mock_player = MagicMock()
         mock_player.state = "idle"
@@ -193,15 +190,13 @@ class TestApplianceIdExtraction:
         """Test that appliance_id with no underscores uses the full ID."""
         panel = self._create_panel("SINGLEPARTNOUNDERSCORE")
         panel.hass = MagicMock()
-        panel.hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    "test@example.com": {
-                        "options": {},  # Use default queue delay
-                    }
-                }
-            }
-        }
+        install_account(
+            panel.hass,
+            "test@example.com",
+            {
+                "options": {},  # Use default queue delay
+            },
+        )
 
         mock_player = MagicMock()
         mock_player.state = "idle"
@@ -224,15 +219,13 @@ class TestApplianceIdExtraction:
         """Test that appliance_id with many parts still extracts the third."""
         panel = self._create_panel("A_B_C_D_E_F")
         panel.hass = MagicMock()
-        panel.hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    "test@example.com": {
-                        "options": {CONF_QUEUE_DELAY: 0.5},
-                    }
-                }
-            }
-        }
+        install_account(
+            panel.hass,
+            "test@example.com",
+            {
+                "options": {CONF_QUEUE_DELAY: 0.5},
+            },
+        )
 
         mock_player = MagicMock()
         mock_player.state = "idle"
@@ -509,16 +502,14 @@ class TestAsyncSetupPlatform:
         add_devices_callback = MagicMock()
 
         # Media player device exists but entity not loaded yet
-        hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    account: {
-                        "devices": {"media_player": {"serial1": {"capabilities": []}}},
-                        "entities": {"media_player": {}},  # Empty - not loaded
-                    }
-                }
-            }
-        }
+        install_account(
+            hass,
+            account,
+            {
+                "devices": {"media_player": {"serial1": {"capabilities": []}}},
+                "entities": {"media_player": {}},  # Empty - not loaded
+            },
+        )
 
         with pytest.raises(ConfigEntryNotReady):
             await async_setup_platform(hass, config, add_devices_callback)
@@ -536,16 +527,14 @@ class TestAsyncSetupPlatform:
         config = {"email": account}
         add_devices_callback = AsyncMock()
 
-        hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    account: {
-                        "devices": {"media_player": {}, "guard": []},
-                        "entities": {"media_player": {}},
-                    }
-                }
-            }
-        }
+        install_account(
+            hass,
+            account,
+            {
+                "devices": {"media_player": {}, "guard": []},
+                "entities": {"media_player": {}},
+            },
+        )
 
         with patch(
             "custom_components.alexa_media.alarm_control_panel.add_devices",
@@ -575,28 +564,24 @@ class TestAsyncSetupPlatform:
         mock_login = MagicMock()
         mock_login.email = account
 
-        hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    account: {
-                        "login_obj": mock_login,
-                        "coordinator": MagicMock(),
-                        "devices": {
-                            "media_player": {},
-                            "guard": [
-                                {"appliance_id": "A_B_C", "id": "existing_guard_id"}
-                            ],
-                        },
-                        "entities": {
-                            "media_player": {},
-                            "alarm_control_panel": {
-                                "existing_guard_id": MagicMock()
-                            },  # Already exists
-                        },
-                    }
-                }
-            }
-        }
+        install_account(
+            hass,
+            account,
+            {
+                "login_obj": mock_login,
+                "coordinator": MagicMock(),
+                "devices": {
+                    "media_player": {},
+                    "guard": [{"appliance_id": "A_B_C", "id": "existing_guard_id"}],
+                },
+                "entities": {
+                    "media_player": {},
+                    "alarm_control_panel": {
+                        "existing_guard_id": MagicMock()
+                    },  # Already exists
+                },
+            },
+        )
 
         with patch(
             "custom_components.alexa_media.alarm_control_panel.add_devices",
@@ -624,24 +609,22 @@ class TestAsyncSetupPlatform:
         mock_login = MagicMock()
         mock_login.email = account
 
-        hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    account: {
-                        "login_obj": mock_login,
-                        "coordinator": MagicMock(),
-                        "devices": {
-                            "media_player": {},
-                            "guard": [{"appliance_id": "A_B_C", "id": "new_guard_id"}],
-                        },
-                        "entities": {
-                            "media_player": {},
-                            "alarm_control_panel": {},  # Empty - new device
-                        },
-                    }
-                }
-            }
-        }
+        install_account(
+            hass,
+            account,
+            {
+                "login_obj": mock_login,
+                "coordinator": MagicMock(),
+                "devices": {
+                    "media_player": {},
+                    "guard": [{"appliance_id": "A_B_C", "id": "new_guard_id"}],
+                },
+                "entities": {
+                    "media_player": {},
+                    "alarm_control_panel": {},  # Empty - new device
+                },
+            },
+        )
 
         with patch(
             "custom_components.alexa_media.alarm_control_panel.add_devices",
@@ -671,26 +654,24 @@ class TestAsyncSetupPlatform:
 
         mock_media_player = MagicMock()
 
-        hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    account: {
-                        "login_obj": mock_login,
-                        "coordinator": MagicMock(),
-                        "devices": {
-                            "media_player": {
-                                "serial1": {"capabilities": ["GUARD_EARCON", "OTHER"]}
-                            },
-                            "guard": [{"appliance_id": "A_B_C", "id": "guard_id"}],
-                        },
-                        "entities": {
-                            "media_player": {"serial1": mock_media_player},
-                            "alarm_control_panel": {},
-                        },
-                    }
-                }
-            }
-        }
+        install_account(
+            hass,
+            account,
+            {
+                "login_obj": mock_login,
+                "coordinator": MagicMock(),
+                "devices": {
+                    "media_player": {
+                        "serial1": {"capabilities": ["GUARD_EARCON", "OTHER"]}
+                    },
+                    "guard": [{"appliance_id": "A_B_C", "id": "guard_id"}],
+                },
+                "entities": {
+                    "media_player": {"serial1": mock_media_player},
+                    "alarm_control_panel": {},
+                },
+            },
+        )
 
         with patch(
             "custom_components.alexa_media.alarm_control_panel.add_devices",
@@ -743,20 +724,18 @@ class TestAsyncUnloadEntry:
         mock_device2 = MagicMock()
         mock_device2.async_remove = AsyncMock()
 
-        hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    account: {
-                        "entities": {
-                            "alarm_control_panel": {
-                                "device1": mock_device1,
-                                "device2": mock_device2,
-                            }
-                        }
+        install_account(
+            hass,
+            account,
+            {
+                "entities": {
+                    "alarm_control_panel": {
+                        "device1": mock_device1,
+                        "device2": mock_device2,
                     }
                 }
-            }
-        }
+            },
+        )
 
         result = await async_unload_entry(hass, entry)
         assert result is True
@@ -819,15 +798,13 @@ class TestAttributeErrorHandling:
         """
         panel = self._create_panel()
         panel.hass = MagicMock()
-        panel.hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    "test@example.com": {
-                        "options": {CONF_QUEUE_DELAY: 1.0},
-                    }
-                }
-            }
-        }
+        install_account(
+            panel.hass,
+            "test@example.com",
+            {
+                "options": {CONF_QUEUE_DELAY: 1.0},
+            },
+        )
 
         mock_player = MagicMock()
         mock_player.state = "idle"

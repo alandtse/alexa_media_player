@@ -5,9 +5,12 @@ Tests the notification service using pytest-homeassistant-custom-component.
 
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from homeassistant.components.notify import SERVICE_NOTIFY
 import pytest
+from runtime_test_helpers import install_account, remove_account
 
-from custom_components.alexa_media.const import DATA_ALEXAMEDIA
+from custom_components.alexa_media import notify as notify_module
+from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
 from custom_components.alexa_media.notify import AlexaNotificationService
 
 # =============================================================================
@@ -34,11 +37,14 @@ class TestNotifyDevicesProperty:
     condition is True.
     """
 
-    def _create_service(self, hass_data: dict) -> AlexaNotificationService:
-        """Create a notification service with the given hass.data."""
+    def _create_service(
+        self, accounts: dict[str, dict] | None = None
+    ) -> AlexaNotificationService:
+        """Create a notification service with runtime accounts."""
         service = object.__new__(AlexaNotificationService)
         service.hass = MagicMock()
-        service.hass.data = hass_data
+        for email, account in (accounts or {}).items():
+            install_account(service.hass, email, account)
         return service
 
     def test_devices_keyerror_when_accounts_missing(self):
@@ -49,14 +55,7 @@ class TestNotifyDevicesProperty:
         The bug: Using `and` instead of `or` caused Python to evaluate
         `data["accounts"]` even when "accounts" was not in the dict.
         """
-        service = self._create_service(
-            {
-                DATA_ALEXAMEDIA: {
-                    # 'accounts' key is intentionally MISSING
-                    "config_flows": {},
-                }
-            }
-        )
+        service = self._create_service()
 
         # This MUST NOT raise KeyError
         try:
@@ -76,7 +75,7 @@ class TestNotifyDevicesProperty:
 
     def test_devices_empty_when_accounts_key_missing(self):
         """Test devices returns empty list when accounts key is missing."""
-        service = self._create_service({DATA_ALEXAMEDIA: {"config_flows": {}}})
+        service = self._create_service()
 
         result = service.devices
 
@@ -84,14 +83,7 @@ class TestNotifyDevicesProperty:
 
     def test_devices_empty_when_accounts_is_empty_dict(self):
         """Test devices returns empty list when accounts exists but is empty."""
-        service = self._create_service(
-            {
-                DATA_ALEXAMEDIA: {
-                    "accounts": {},
-                    "config_flows": {},
-                }
-            }
-        )
+        service = self._create_service()
 
         result = service.devices
 
@@ -101,10 +93,7 @@ class TestNotifyDevicesProperty:
         """Test devices handles missing DATA_ALEXAMEDIA gracefully."""
         service = self._create_service({})
 
-        # Should raise KeyError for DATA_ALEXAMEDIA - this is expected behavior
-        # The fix only addresses the accounts key, not DATA_ALEXAMEDIA itself
-        with pytest.raises(KeyError):
-            _ = service.devices
+        assert service.devices == []
 
     def test_devices_returns_media_players(self):
         """Test devices returns media players when accounts exist."""
@@ -117,18 +106,13 @@ class TestNotifyDevicesProperty:
 
         service = self._create_service(
             {
-                DATA_ALEXAMEDIA: {
-                    "accounts": {
-                        "test@example.com": {
-                            "entities": {
-                                "media_player": {
-                                    "serial1": mock_player_1,
-                                    "serial2": mock_player_2,
-                                }
-                            }
+                "test@example.com": {
+                    "entities": {
+                        "media_player": {
+                            "serial1": mock_player_1,
+                            "serial2": mock_player_2,
                         }
-                    },
-                    "config_flows": {},
+                    }
                 }
             }
         )
@@ -146,17 +130,12 @@ class TestNotifyDevicesProperty:
 
         service = self._create_service(
             {
-                DATA_ALEXAMEDIA: {
-                    "accounts": {
-                        "user1@example.com": {
-                            "entities": {"media_player": {"serial1": mock_player_1}}
-                        },
-                        "user2@example.com": {
-                            "entities": {"media_player": {"serial2": mock_player_2}}
-                        },
-                    },
-                    "config_flows": {},
-                }
+                "user1@example.com": {
+                    "entities": {"media_player": {"serial1": mock_player_1}}
+                },
+                "user2@example.com": {
+                    "entities": {"media_player": {"serial2": mock_player_2}}
+                },
             }
         )
 
@@ -202,16 +181,14 @@ class TestAsyncSendMessageGroupExpansion:
             hass.states.get().
         """
         hass = MagicMock()
-        hass.data = {
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    "test@example.com": {
-                        "entities": {"media_player": {}},
-                        "options": {},
-                    }
-                }
-            }
-        }
+        install_account(
+            hass,
+            "test@example.com",
+            {
+                "entities": {"media_player": {}},
+                "options": {},
+            },
+        )
 
         def _states_get(entity_id):
             if states and entity_id in states:
@@ -629,3 +606,66 @@ class TestAsyncSendMessageGroupExpansion:
         assert "Living Room Echo" in expanded  # plain target
         assert "media_player.echo_group" not in expanded
         assert "group.echo_players" not in expanded
+
+
+@pytest.mark.asyncio
+async def test_unload_keeps_shared_service_for_the_same_email():
+    """Unloading one marketplace entry must not tear down the other's service."""
+    hass = MagicMock()
+    notify_service = MagicMock()
+    hass.data = {DATA_ALEXAMEDIA: {"notify_service": notify_service}}
+    first = install_account(hass, "same@example.com", {})
+    first["entities"]["media_player"]["SERIAL1"] = MagicMock(
+        entity_id="media_player.kitchen"
+    )
+    second = install_account(hass, "same@example.com", {}, url="amazon.co.uk")
+    second["entities"]["media_player"]["SERIAL2"] = MagicMock(
+        entity_id="media_player.office"
+    )
+
+    assert await notify_module.async_unload_entry(hass, first.config_entry)
+
+    hass.services.async_remove.assert_called_once_with(
+        SERVICE_NOTIFY, f"{DOMAIN}_kitchen"
+    )
+    assert hass.data[DATA_ALEXAMEDIA]["notify_service"] is notify_service
+
+    hass.services.async_remove.reset_mock()
+    remove_account(hass, "same@example.com", "amazon.com")
+    assert await notify_module.async_unload_entry(hass, second.config_entry)
+
+    hass.services.async_remove.assert_any_call(SERVICE_NOTIFY, f"{DOMAIN}_office")
+    hass.services.async_remove.assert_any_call(SERVICE_NOTIFY, DOMAIN)
+    assert "notify_service" not in hass.data[DATA_ALEXAMEDIA]
+
+
+@pytest.mark.asyncio
+async def test_last_called_targets_do_not_collide_for_a_shared_email():
+    """Two marketplaces with the same email keep separate last-called targets."""
+    hass = MagicMock()
+    for url, entity_id, unique_id in (
+        ("amazon.com", "media_player.kitchen_2", "uid-kitchen"),
+        ("amazon.co.uk", "media_player.office_3", "uid-office"),
+    ):
+        entity = MagicMock(
+            entity_id=entity_id,
+            unique_id=unique_id,
+            extra_state_attributes={
+                "last_called": True,
+                "last_called_timestamp": 1,
+            },
+        )
+        install_account(
+            hass,
+            "same@example.com",
+            {
+                "login_obj": MagicMock(email="same@example.com", url=url),
+                "entities": {"media_player": {unique_id: entity}},
+            },
+            url=url,
+        )
+
+    targets = AlexaNotificationService(hass).targets
+
+    assert targets["last_called_same@example.com_amazon.com"] == "uid-kitchen"
+    assert targets["last_called_same@example.com_amazon.co.uk"] == "uid-office"

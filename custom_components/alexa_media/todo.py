@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+import contextlib
 from dataclasses import dataclass, replace
 from datetime import timedelta
 import logging
+import time
 from typing import Any
 
 from aiohttp import ClientError
@@ -29,7 +31,7 @@ from homeassistant.components.todo import (
     TodoListEntity,
     TodoListEntityFeature,
 )
-from homeassistant.const import CONF_EMAIL
+from homeassistant.const import CONF_EMAIL, CONF_URL
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -41,8 +43,12 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from . import account_device_identifier
-from .const import DATA_ALEXAMEDIA, DOMAIN
-from .helpers import is_http2_enabled, report_relogin_required
+from .const import DOMAIN
+from .helpers import (
+    get_account_for_entry_or_email,
+    is_http2_enabled,
+    report_relogin_required,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -54,6 +60,8 @@ LISTS_SCAN_INTERVAL = timedelta(minutes=15)
 LISTS_SCAN_INTERVAL_WITHOUT_PUSH = timedelta(minutes=5)
 # Coalesce the burst of push events that one spoken request can cause.
 LISTS_REFRESH_COOLDOWN = 3.0
+# Seconds a renewal of the OAuth access token may take (it holds the OAuth lock)
+TOKEN_RENEWAL_TIMEOUT = 30
 
 # The account dict key of the coordinator; the HTTP2 push handler refreshes it.
 ACCOUNT_KEY = "alexa_lists"
@@ -125,6 +133,55 @@ def _version(record: dict[str, Any], action: str) -> str | int:
     return version
 
 
+def _access_token_usable(login) -> bool:
+    """Return whether the login holds an OAuth access token that has not run out.
+
+    The list API refuses the request without one ("List API requires an active
+    OAuth session"), even when the cookies of the login are still valid.
+    """
+    token = getattr(login, "access_token", None)
+    expires = getattr(login, "expires_in", None)
+    if not isinstance(token, str) or not token:
+        return False
+    return not (
+        isinstance(expires, (int, float))
+        and not isinstance(expires, bool)
+        and expires
+        and expires <= time.time()
+    )
+
+
+def _token_replaces(login, rejected: str | None) -> bool:
+    """Return whether the login holds a usable access token other than the refused one."""
+    return (
+        _access_token_usable(login) and getattr(login, "access_token", None) != rejected
+    )
+
+
+async def _async_renew_access_token(login, rejected: str | None) -> bool:
+    """Replace the access token the list API refused, under the login's OAuth lock.
+
+    The list API also refuses a token that has not run out yet, so the refused
+    token is renewed whatever its expiry says. test_loggedin() holds the OAuth
+    lock while it validates a copy of the login and then adopts the copy's OAuth
+    state; a renewal outside the lock could be overwritten by such a copy with
+    the old token. Under the lock the token is checked again: another request
+    may have replaced it in the meantime. Waiting for the lock and the renewal
+    together are bounded, so neither can hold up the read or the write for long.
+
+    Return whether the login now holds a usable token other than the refused one.
+    """
+    if not getattr(login, "refresh_token", None):
+        return False
+    lock = getattr(login, "_oauth_lock", None)  # pylint: disable=protected-access
+    async with asyncio.timeout(TOKEN_RENEWAL_TIMEOUT):
+        async with lock if isinstance(lock, asyncio.Lock) else contextlib.nullcontext():
+            if _token_replaces(login, rejected):
+                return True
+            await login.refresh_access_token()
+    return _token_replaces(login, rejected)
+
+
 class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
     """Read the lists of one Alexa account and their items."""
 
@@ -143,6 +200,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         self._fetch_lock = asyncio.Lock()
         # Set while an authentication failure of the list API is reported.
         self._relogin_reported = False
+        self._renewed_token: str | None = None
         # A requested read that has not started yet, and the task that runs it.
         self._read_requested = False
         self._request_task: asyncio.Task | None = None
@@ -150,10 +208,11 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
     @property
     def login(self):
         """Return the current login of the account, which a relogin replaces."""
-        account = (
-            self.hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {}).get(self.email)
-        )
-        login = account.get("login_obj") if isinstance(account, dict) else None
+        try:
+            account = get_account_for_entry_or_email(self.hass, self.config_entry)
+        except KeyError as err:
+            raise HomeAssistantError("The Alexa account is not loaded") from err
+        login = account.get("login_obj") if account is not None else None
         if login is None:
             raise HomeAssistantError("The Alexa account is not loaded")
         return login
@@ -187,7 +246,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             try:
                 records = await AlexaAPI.get_lists(login)
             except AlexapyLoginError as err:
-                self.report_login_error(login)
+                await self.async_report_login_error(login)
                 return self._keep_or_fail(f"Unable to read the Alexa lists: {err}")
             except (AlexapyError, ClientError, ValueError) as err:
                 # ValueError: AlexaPy rejected the account's retail endpoints.
@@ -195,6 +254,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             if not isinstance(records, list):
                 return self._keep_or_fail("Alexa returned no list data")
             self._relogin_reported = False
+            self._renewed_token = None
 
             previous = self.data or {}
             lists: dict[str, AlexaList] = {}
@@ -254,7 +314,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             login = self.login
             result = await self._read_item_pages(login, list_id)
         except AlexapyLoginError as err:
-            self.report_login_error(login)
+            await self.async_report_login_error(login)
             _LOGGER.debug(
                 "%s: Unable to read the items of Alexa list %s: %s",
                 hide_email(self.email),
@@ -312,13 +372,68 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 return items, True
             seen.add(token)
 
-    def report_login_error(self, login) -> None:
+    async def async_report_login_error(self, login) -> None:
         """Report an authentication failure of the list API once per episode.
 
         The episode ends with the next successful read of the lists.
+
+        The list API needs a valid OAuth access token, which runs out while
+        Home Assistant is stopped, and it can also refuse a token that has not
+        run out yet. Like the rest of the integration, test the login first;
+        test_loggedin() is satisfied by valid cookies alone and then leaves the
+        access token as it is, so the refused token is renewed as well. No
+        relogin is reported only when the login works and holds a usable token
+        other than the refused one: the next read uses it. A renewed token that
+        the list API refuses again within the same episode is not renewed again
+        while it has not run out; that ends in a relogin.
         """
         if self._relogin_reported:
             return
+        if login is not None:
+            rejected = getattr(login, "access_token", None)
+            replaced = False
+            try:
+                logged_in = await login.test_loggedin()
+                if logged_in:
+                    if _token_replaces(login, rejected):
+                        replaced = True  # test_loggedin() renewed the token
+                    elif (
+                        rejected is None
+                        or rejected != self._renewed_token
+                        or not _access_token_usable(login)
+                    ):
+                        # A token renewed in this episode is not renewed again
+                        # when the list API refuses it, unless it has run out.
+                        replaced = await _async_renew_access_token(login, rejected)
+            except (
+                AlexapyError,
+                ClientError,
+                TimeoutError,
+                ValueError,
+                TypeError,
+                AttributeError,
+            ) as err:
+                # AlexaPy does not wrap every renewal failure: a request timeout,
+                # a closed session (ValueError), an answer without a usable
+                # expires_in (TypeError/ValueError) or an answer that is not a
+                # JSON object (AttributeError) count as a failed renewal.
+                _LOGGER.debug(
+                    "%s: Unable to test the login or renew the access token: %s",
+                    hide_email(self.email),
+                    err,
+                )
+                logged_in = False
+            if self._relogin_reported:
+                # Another read reported it while this one was testing the login.
+                return
+            if logged_in and replaced:
+                self._renewed_token = getattr(login, "access_token", None)
+                _LOGGER.debug(
+                    "%s: The list API refused the access token; reading again "
+                    "with a renewed one",
+                    hide_email(self.email),
+                )
+                return
         if report_relogin_required(self.hass, login, self.email, require_status=False):
             self._relogin_reported = True
 
@@ -326,7 +441,9 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         """Poll less often while the HTTP2 push connection is up."""
         self.update_interval = (
             LISTS_SCAN_INTERVAL
-            if is_http2_enabled(self.hass, self.email)
+            if is_http2_enabled(
+                self.hass, self.email, self.config_entry.data.get(CONF_URL)
+            )
             else LISTS_SCAN_INTERVAL_WITHOUT_PUSH
         )
 
@@ -396,7 +513,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities) -> bool:
     does not delay the setup of the account. The entities appear once the
     lists are read. Home Assistant cancels the task when the entry unloads.
     """
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][config_entry.data[CONF_EMAIL]]
+    account = get_account_for_entry_or_email(hass, config_entry)
     coordinator = AlexaListsCoordinator(hass, config_entry)
     account[ACCOUNT_KEY] = coordinator
 
@@ -525,7 +642,7 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
         try:
             result = await request(login)
         except AlexapyLoginError as err:
-            self.coordinator.report_login_error(login)
+            await self.coordinator.async_report_login_error(login)
             raise HomeAssistantError(f"Unable to {action}: {err}") from err
         except (AlexapyError, ClientError, ValueError) as err:
             raise HomeAssistantError(f"Unable to {action}: {err}") from err

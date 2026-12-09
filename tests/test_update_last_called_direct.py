@@ -181,3 +181,32 @@ async def test_rate_limited_direct_refresh_schedules_a_backed_off_retry():
     assert account["last_called_probe_next_allowed"] >= before + 30.0
     trigger.assert_called_once_with("GLOBAL_REFRESH", None)
     assert account["last_called"]["serialNumber"] == "ECHO_A"
+
+
+@pytest.mark.asyncio
+async def test_direct_refresh_rechecks_the_cooldown_after_waiting_for_the_lock():
+    """A 429 the worker gets while the action waits for the lock still applies."""
+    trigger = MagicMock()
+    hass = _hass(trigger)
+    account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+    lock = account["last_called_api_lock"]
+
+    with patch.object(
+        alexa_media.AlexaAPI, "get_last_device_serial", AsyncMock()
+    ) as history:
+        # The worker holds the lock when the action starts.
+        await lock.acquire()
+        task = asyncio.create_task(
+            alexa_media._async_update_last_called_global(
+                hass, _login(), EMAIL, direct=True
+            )
+        )
+        await asyncio.sleep(0)
+        # The worker's read was rate limited before it let go of the lock.
+        account["last_called_probe_backoff_s"] = 30.0
+        account["last_called_probe_next_allowed"] = alexa_media.time.monotonic() + 30.0
+        lock.release()
+        await task
+
+    history.assert_not_awaited()
+    trigger.assert_called_once_with("GLOBAL_REFRESH", None)

@@ -908,6 +908,24 @@ def _in_last_called_429_cooldown(account: dict | None) -> bool:
     return time.monotonic() < next_allowed
 
 
+def _defer_direct_refresh_during_429(account: dict | None, email: str) -> bool:
+    """Hand a direct refresh to the worker while a 429 cooldown runs.
+
+    Returns True when the worker took it over.
+    """
+    if not _in_last_called_429_cooldown(account):
+        return False
+    trigger = account.get("last_called_probe_trigger")
+    if not callable(trigger):
+        return False
+    _LOGGER.debug(
+        "%s: last_called rate-limit cooldown; worker will refresh",
+        hide_email(email),
+    )
+    trigger("GLOBAL_REFRESH", None)
+    return True
+
+
 async def _async_update_last_called_global(
     hass: HomeAssistant,
     login_obj,
@@ -944,15 +962,8 @@ async def _async_update_last_called_global(
 
     # A direct refresh skips debounce and success pacing, but not a 429 cooldown:
     # the worker reads history once the cooldown ends.
-    if direct and _in_last_called_429_cooldown(account):
-        trigger = account.get("last_called_probe_trigger")
-        if callable(trigger):
-            _LOGGER.debug(
-                "%s: last_called rate-limit cooldown; worker will refresh",
-                hide_email(email),
-            )
-            trigger("GLOBAL_REFRESH", None)
-            return
+    if direct and _defer_direct_refresh_during_429(account, email):
+        return
 
     if not isinstance(last_called, dict) or not last_called.get("summary"):
         try:
@@ -965,6 +976,10 @@ async def _async_update_last_called_global(
                 last_called = await AlexaAPI.get_last_device_serial(login_obj)
             else:
                 async with api_lock:
+                    # The worker may have been rate limited while this call
+                    # waited for the lock.
+                    if direct and _defer_direct_refresh_during_429(account, email):
+                        return
                     last_called = await AlexaAPI.get_last_device_serial(login_obj)
         except asyncio.CancelledError:
             # Task cancelled during unload/shutdown; propagate cancellation.

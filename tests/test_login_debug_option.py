@@ -119,7 +119,7 @@ async def test_replacement_login_uses_effective_debug_option(
 
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+    account = entry.runtime_data
     assert login_factory.call_args.kwargs["debug"] is expected
 
     account["login_obj"] = None
@@ -149,7 +149,7 @@ async def test_startup_authenticates_with_one_login_call(hass, login_factory, sa
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    client = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["login_obj"]
+    client = entry.runtime_data["login_obj"]
     client.login.assert_awaited_once_with(cookies=saved)
     client.test_loggedin.assert_not_called()
     session.get.assert_not_called()

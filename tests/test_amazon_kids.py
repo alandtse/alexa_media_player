@@ -5,6 +5,7 @@ import socket
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.amazon_kids import (
     KIDS_SCAN_INTERVAL,
@@ -311,7 +312,6 @@ async def test_switch_setup_does_not_wait_for_profiles(kids, tmp_path):
     """Home Assistant startup and switch setup finish during a blocked lookup."""
     from homeassistant.core import HomeAssistant
 
-    from custom_components.alexa_media.const import DATA_ALEXAMEDIA
     from custom_components.alexa_media.switch import async_setup_platform
 
     state, api, _ = kids
@@ -339,7 +339,7 @@ async def test_switch_setup_does_not_wait_for_profiles(kids, tmp_path):
         "login_obj": state.login,
         "amazon_kids": state,
     }
-    hass.data[DATA_ALEXAMEDIA] = {"accounts": {"test@example.com": account}}
+    install_account(hass, "test@example.com", account)
     add = MagicMock()
     try:
         assert (
@@ -490,7 +490,6 @@ async def test_select_setup_skips_marketplace_without_dashboard(kids, tmp_path):
     """Without a parent dashboard the select platform adds no entities."""
     from homeassistant.core import HomeAssistant
 
-    from custom_components.alexa_media.const import DATA_ALEXAMEDIA
     from custom_components.alexa_media.select import async_setup_platform
 
     state, api, _ = kids
@@ -508,7 +507,7 @@ async def test_select_setup_skips_marketplace_without_dashboard(kids, tmp_path):
         "login_obj": state.login,
         "amazon_kids": state,
     }
-    hass.data[DATA_ALEXAMEDIA] = {"accounts": {"test@example.com": account}}
+    install_account(hass, "test@example.com", account)
     try:
         with patch(
             "custom_components.alexa_media.select.add_devices",
@@ -535,7 +534,6 @@ async def test_select_setup_reports_and_retries_failed_add(kids, tmp_path):
     """A failed add fails setup, is retried and lists each select only once."""
     from homeassistant.core import HomeAssistant
 
-    from custom_components.alexa_media.const import DATA_ALEXAMEDIA
     from custom_components.alexa_media.select import async_setup_platform
 
     state, _, _ = kids
@@ -552,7 +550,7 @@ async def test_select_setup_reports_and_retries_failed_add(kids, tmp_path):
         "login_obj": state.login,
         "amazon_kids": state,
     }
-    hass.data[DATA_ALEXAMEDIA] = {"accounts": {"test@example.com": account}}
+    install_account(hass, "test@example.com", account)
     await state.async_refresh()
     assert state.dashboard_available is True
     try:

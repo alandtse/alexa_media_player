@@ -16,7 +16,12 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.const import PERCENTAGE, UnitOfTemperature, __version__ as HA_VERSION
+from homeassistant.const import (
+    CONF_URL,
+    PERCENTAGE,
+    UnitOfTemperature,
+    __version__ as HA_VERSION,
+)
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryNotReady, NoEntitySpecifiedError
 from homeassistant.helpers import device_registry as dr
@@ -31,7 +36,6 @@ from . import (
     CONF_EMAIL,
     CONF_EXCLUDE_DEVICES,
     CONF_INCLUDE_DEVICES,
-    DATA_ALEXAMEDIA,
     DOMAIN as ALEXA_DOMAIN,
     account_device_identifier,
     hide_email,
@@ -59,6 +63,8 @@ from .helpers import (
     add_devices,
     alarm_just_dismissed,
     config_entry_config,
+    get_account,
+    get_account_for_entry_or_email,
     is_http2_enabled,
     safe_get,
 )
@@ -90,10 +96,12 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
     debug = bool(config.get(CONF_DEBUG, False))
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account(hass, account, (config or {}).get(CONF_URL))
     _LOGGER.debug("%s: Loading sensors", hide_email(account))
     if "sensor" not in account_dict["entities"]:
-        hass.data[DATA_ALEXAMEDIA]["accounts"][account]["entities"]["sensor"] = {}
+        get_account(hass, account, (config or {}).get(CONF_URL))["entities"][
+            "sensor"
+        ] = {}
     for key, device in account_dict["devices"]["media_player"].items():
         if key not in account_dict["entities"]["media_player"]:
             _LOGGER.debug(
@@ -182,7 +190,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
     )
     if not result:
         return False
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][config_entry.data[CONF_EMAIL]]
+    account = get_account_for_entry_or_email(hass, config_entry)
     account["sensor_add_devices"] = async_add_devices
     if not account.get("account_sensor_forwarded"):
         async_add_devices([AlexaAccountAuthenticationSensor(account, config_entry)])
@@ -192,8 +200,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
 
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
-    account = entry.data[CONF_EMAIL]
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account_for_entry_or_email(hass, entry)
     _LOGGER.debug("Attempting to unload sensors")
 
     for key, sensors in list(account_dict["entities"]["sensor"].items()):
@@ -1180,7 +1187,11 @@ class AlexaMediaNotificationSensor(SensorEntity):
     @property
     def should_poll(self):
         """Return the polling state."""
-        return not is_http2_enabled(self.hass, self._account)
+        return not is_http2_enabled(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        )
 
     def _process_state(self, value) -> Optional[datetime.datetime]:
         return dt.as_local(value[self._sensor_property]) if value else None
@@ -1192,7 +1203,11 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 return
         except AttributeError:
             pass
-        account_dict = self.hass.data[DATA_ALEXAMEDIA]["accounts"][self._account]
+        account_dict = get_account(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        )
         notifications = account_dict.get("notifications")
         if notifications is None:
             _LOGGER.debug(

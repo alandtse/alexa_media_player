@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.const import CONF_EMAIL
 import pytest
+from runtime_test_helpers import install_account
 
 import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
@@ -63,7 +64,7 @@ async def probe(hass):
         "devices": {"media_player": {}},
         "http2": None,
     }
-    hass.data[DATA_ALEXAMEDIA] = {"accounts": {EMAIL: account}}
+    install_account(hass, EMAIL, account)
 
     entry = MagicMock()
     entry.data = {CONF_EMAIL: EMAIL}

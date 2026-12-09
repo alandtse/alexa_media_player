@@ -7,9 +7,11 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from alexapy import AlexaAPI, AlexapyLoginError, hide_serial
 from homeassistant.exceptions import HomeAssistantError
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.display import (
+    _DISPLAY_RELOAD_BUDGET,
     DISPLAY_FAILURE_LIMIT,
     DISPLAY_PROBE_ATTEMPTS,
     DISPLAY_PROBE_CONCURRENCY,
@@ -34,6 +36,7 @@ from custom_components.alexa_media.display import (
     async_set_device_setting,
     can_probe_display,
 )
+from custom_components.alexa_media.runtime_data import AlexaRuntimeData
 
 EMAIL = "test@example.com"  # noqa: S105
 SERIAL = "G090XXXXXXXXXXXX"
@@ -44,6 +47,24 @@ SHOW_15_GEN2 = "AQ24620N8QD5Q"  # Echo Show 15 (Gen2)
 DOT_CLOCK_TYPE = "A2H4LV5GIZ1JFT"  # Echo Dot Clock (Gen4)
 DOT_TYPE = "A3S5BH2HU6VAYF"  # Echo Dot (Gen2)
 UNKNOWN_TYPE = "A0UNKNOWNMODEL"  # Any model not in MODEL_IDS
+
+
+@pytest.fixture(autouse=True)
+def _clear_display_recovery_caches():
+    """Keep the cross-reload display caches isolated between tests."""
+    from custom_components.alexa_media.display import (
+        _DISPLAY_PENDING,
+        _DISPLAY_RELOAD_BUDGET,
+        _DISPLAY_RELOGIN_REPORTED,
+    )
+
+    _DISPLAY_PENDING.clear()
+    _DISPLAY_RELOAD_BUDGET.clear()
+    _DISPLAY_RELOGIN_REPORTED.clear()
+    yield
+    _DISPLAY_PENDING.clear()
+    _DISPLAY_RELOAD_BUDGET.clear()
+    _DISPLAY_RELOGIN_REPORTED.clear()
 
 
 class _TrackingLock(asyncio.Lock):
@@ -556,6 +577,9 @@ def test_display_reload_callback_reloads_entry():
         "config_entry": MagicMock(entry_id="entry"),
         "display_probe_pending": {"serial"},
     }
+    from custom_components.alexa_media.display import _DISPLAY_RELOAD_BUDGET
+
+    _DISPLAY_RELOAD_BUDGET.clear()
     hass = MagicMock()
     reload_entry = MagicMock(disabled_by=None)
     hass.config_entries.async_get_entry.return_value = reload_entry
@@ -575,17 +599,20 @@ def test_display_reload_callback_refunds_disabled_entry():
         "config_entry": MagicMock(entry_id="entry"),
         "display_probe_pending": {"serial"},
     }
+    from custom_components.alexa_media.display import _DISPLAY_RELOAD_BUDGET
+
+    _DISPLAY_RELOAD_BUDGET.clear()
     hass = MagicMock()
     hass.config_entries.async_get_entry.return_value = MagicMock(disabled_by="user")
 
     with patch("custom_components.alexa_media.display.async_call_later") as later:
         _schedule_display_reload(hass, account_dict)
-        assert account_dict["_display_reload_budget"]["entry"] == 1
+        assert _DISPLAY_RELOAD_BUDGET["entry"] == 1
         callback = later.call_args.args[2]
         callback(None)
 
     hass.config_entries.async_schedule_reload.assert_not_called()
-    assert "entry" not in account_dict["_display_reload_budget"]
+    assert "entry" not in _DISPLAY_RELOAD_BUDGET
 
 
 def test_display_reload_callback_skips_removed_entry():
@@ -594,6 +621,9 @@ def test_display_reload_callback_skips_removed_entry():
         "config_entry": MagicMock(entry_id="entry"),
         "display_probe_pending": {"serial"},
     }
+    from custom_components.alexa_media.display import _DISPLAY_RELOAD_BUDGET
+
+    _DISPLAY_RELOAD_BUDGET.clear()
     hass = MagicMock()
     hass.config_entries.async_get_entry.return_value = None
 
@@ -1142,7 +1172,7 @@ async def test_switch_setup_creates_display_entities():
     }
     hass = MagicMock()
     hass.config.as_dict.return_value = {"components": set()}
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
+    install_account(hass, EMAIL, account_dict)
 
     add = MagicMock()
     with patch(
@@ -1205,7 +1235,7 @@ async def test_switch_setup_skips_unsupported_display(device_type):
     }
     hass = MagicMock()
     hass.config.as_dict.return_value = {"components": set()}
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
+    install_account(hass, EMAIL, account_dict)
 
     with (
         patch(
@@ -1261,11 +1291,10 @@ async def test_switch_setup_partial_probe_adds_confirmed_switch_once():
         "options": {},
         "coordinator": MagicMock(),
         "login_obj": MagicMock(),
-        "config_entry": MagicMock(entry_id="entry"),
     }
     hass = MagicMock()
     hass.config.as_dict.return_value = {"components": set()}
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
+    account_dict = install_account(hass, EMAIL, account_dict)
     submitted = []
 
     async def _add(_account, entities, add_callback, *_args):
@@ -1334,7 +1363,7 @@ async def test_number_setup_creates_display_brightness():
         "login_obj": MagicMock(),
     }
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
+    install_account(hass, EMAIL, account_dict)
     callback = MagicMock()
     submitted = []
 
@@ -1394,7 +1423,7 @@ async def test_number_setup_skips_unsupported_display():
         "login_obj": MagicMock(),
     }
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
+    install_account(hass, EMAIL, account_dict)
 
     with (
         patch(
@@ -1452,7 +1481,7 @@ async def test_number_setup_skips_missing_client_without_blocking_volumes():
         "login_obj": MagicMock(),
     }
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
+    install_account(hass, EMAIL, account_dict)
     submitted = []
 
     async def _add(_account, entities, add_callback, *_args):
@@ -1504,7 +1533,7 @@ async def test_number_setup_ignores_retired_display_state():
         "display_states": {},
     }
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
+    install_account(hass, EMAIL, account_dict)
     state = DisplayState(
         MagicMock(),
         MagicMock(),
@@ -1570,9 +1599,10 @@ async def test_display_retry_stops_when_entry_is_unloaded(monkeypatch):
         data={"email": EMAIL}, options={}, async_on_unload=MagicMock()
     )
     account_dict["config_entry"] = entry
+    entry.runtime_data = account_dict
     hass = MagicMock()
     hass.config.as_dict.return_value = {"components": set()}
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
+    hass.config_entries.async_entries.return_value = [entry]
 
     rejected = asyncio.Event()
     attempts = 0
@@ -1685,10 +1715,12 @@ def _partial_probe_account(hass) -> dict:
     """Return an account dict wired for entry-scoped reload bookkeeping."""
     account_dict = {
         "display_states": {},
-        "config_entry": MagicMock(entry_id="entry"),
+        "devices": {"media_player": {SERIAL: _device()}},
+        "config_entry": MagicMock(
+            entry_id="entry", data={"email": EMAIL, "url": "amazon.com"}
+        ),
     }
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
-    return account_dict
+    return install_account(hass, EMAIL, account_dict)
 
 
 @pytest.mark.asyncio
@@ -1807,7 +1839,7 @@ async def test_partial_probe_recovers_after_reload():
     assert full.incomplete is False
     assert all(full.supports(setting) for setting in DISPLAY_SETTINGS)
     assert _display_pending(hass, account_dict) == set()
-    assert "entry" not in hass.data[DATA_ALEXAMEDIA]["display_reload_budget"]
+    assert "entry" not in _DISPLAY_RELOAD_BUDGET
 
 
 @pytest.mark.asyncio
@@ -2211,7 +2243,7 @@ async def test_display_state_keeps_setting_on_throttled_400():
 async def test_refresh_after_stop_does_not_report_relogin():
     """A refresh in flight during unload cannot report authentication failure."""
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {}}
+    install_account(hass, EMAIL)
     login = MagicMock(email=EMAIL)
     state = DisplayState(
         hass,
@@ -2273,9 +2305,11 @@ async def test_display_state_keeps_last_value_on_invalid_200():
 @pytest.mark.asyncio
 async def test_display_refresh_reports_relogin_on_login_error():
     """A persistent 401 reports reauthentication once per refresh."""
+    hass = MagicMock()
+    install_account(hass, EMAIL)
     state = DisplayState(
-        MagicMock(),
-        MagicMock(),
+        hass,
+        MagicMock(email=EMAIL),
         _device(),
         supported={SETTING_BRIGHTNESS: 40},
         probed=True,
@@ -2331,24 +2365,51 @@ async def test_display_refresh_skips_relogin_if_auth_recovered():
 
 def test_display_reload_budget_survives_account_recreation():
     """A recurring probe failure cannot reload the entry every cycle."""
+    from custom_components.alexa_media.display import _DISPLAY_RELOAD_BUDGET
+
+    _DISPLAY_RELOAD_BUDGET.clear()
     hass = MagicMock()
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "display_entry_states": {"entry": {"pending": {"serial"}}},
-        }
-    }
     first = {
         "config_entry": MagicMock(entry_id="entry"),
+        "display_probe_pending": {"serial"},
     }
     second = {
         "config_entry": MagicMock(entry_id="entry"),
+        "display_probe_pending": {"serial"},
     }
 
     with patch("custom_components.alexa_media.display.async_call_later") as later:
         _schedule_display_reload(hass, first)
+        # The budget is global across reloads, so a recreated record is blocked.
         _schedule_display_reload(hass, second)
 
     later.assert_called_once()
+    assert _DISPLAY_RELOAD_BUDGET["entry"] == 1
+
+
+def test_pending_serials_survive_runtime_recreation():
+    """Unresolved serials keep the budget until the device recovers."""
+    from custom_components.alexa_media.display import (
+        _DISPLAY_PENDING,
+        _DISPLAY_RELOAD_BUDGET,
+    )
+
+    _DISPLAY_RELOAD_BUDGET["entry"] = 1
+    hass = MagicMock()
+    first = {
+        "config_entry": MagicMock(entry_id="entry"),
+        "display_probe_pending": {"SERIAL"},
+    }
+    assert _display_pending(hass, first) == {"SERIAL"}
+
+    # A reload builds a fresh runtime record with no pending serials.
+    second = {
+        "config_entry": MagicMock(entry_id="entry"),
+        "display_probe_pending": set(),
+    }
+    assert _display_pending(hass, second) == {"SERIAL"}
+    assert _DISPLAY_PENDING["entry"] == {"SERIAL"}
+    assert _DISPLAY_RELOAD_BUDGET["entry"] == 1
 
 
 def test_schedule_display_reload_skips_without_pending_probe():
@@ -2546,7 +2607,7 @@ async def test_refresh_captures_concurrent_throttle_per_request():
 async def test_initial_probe_reports_relogin_once_and_resets_after_recovery():
     """A probe auth failure reports once and allows a later report."""
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {}}
+    install_account(hass, EMAIL)
     login = MagicMock(email=EMAIL)
 
     with (
@@ -2581,11 +2642,35 @@ async def test_initial_probe_reports_relogin_once_and_resets_after_recovery():
         assert report.call_count == 2
 
 
+def test_relogin_marker_survives_runtime_recreation():
+    """A reload must not report the same unresolved login error again."""
+    from custom_components.alexa_media.display import (
+        _DISPLAY_RELOGIN_REPORTED,
+        _report_display_relogin,
+    )
+
+    hass = MagicMock()
+    account = install_account(hass, EMAIL)
+    entry_id = account.get("config_entry").entry_id
+    account["display_relogin_reported"] = True
+    _DISPLAY_RELOGIN_REPORTED[entry_id] = True
+
+    # A reload builds a fresh runtime record for the same entry.
+    install_account(hass, EMAIL, {})
+    login = MagicMock(email=EMAIL, url="amazon.com")
+    with patch(
+        "custom_components.alexa_media.display.report_relogin_required"
+    ) as report:
+        _report_display_relogin(hass, login)
+
+    report.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_probe_skips_relogin_if_auth_recovered():
     """A probe batch does not report a stale 401 after auth recovered."""
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {}}
+    install_account(hass, EMAIL)
     login = MagicMock(email=EMAIL)
 
     async def _get(*_args, **_kwargs):
@@ -2612,7 +2697,7 @@ async def test_probe_skips_relogin_if_auth_recovered():
 async def test_refresh_does_not_duplicate_probe_relogin_report():
     """The refresh path shares the probe's once-per-account report."""
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {}}
+    install_account(hass, EMAIL)
     login = MagicMock(email=EMAIL)
 
     with (
@@ -2646,7 +2731,8 @@ async def test_refresh_does_not_duplicate_probe_relogin_report():
 async def test_transient_probe_failure_does_not_clear_relogin_marker():
     """A 503 is not a successful read and must keep the relogin report marker."""
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"display_relogin_reported": {EMAIL}}}
+    account = install_account(hass, EMAIL)
+    account["display_relogin_reported"] = True
     login = MagicMock(email=EMAIL)
 
     with patch(
@@ -2656,14 +2742,15 @@ async def test_transient_probe_failure_does_not_clear_relogin_marker():
     ):
         await async_probe_display_settings(hass, login, _device())
 
-    assert EMAIL in hass.data[DATA_ALEXAMEDIA]["display_relogin_reported"]
+    assert account["display_relogin_reported"] is True
 
 
 @pytest.mark.asyncio
 async def test_auth_recovery_clears_relogin_marker_on_probe():
     """A recovered account clears the marker even if display reads are 503."""
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"display_relogin_reported": {EMAIL}}}
+    account = install_account(hass, EMAIL)
+    account["display_relogin_reported"] = True
     login = MagicMock(email=EMAIL)
     login.status = {"login_successful": True}
 
@@ -2674,14 +2761,15 @@ async def test_auth_recovery_clears_relogin_marker_on_probe():
     ):
         await async_probe_display_settings(hass, login, _device())
 
-    assert EMAIL not in hass.data[DATA_ALEXAMEDIA]["display_relogin_reported"]
+    assert account["display_relogin_reported"] is False
 
 
 @pytest.mark.asyncio
 async def test_auth_recovery_clears_relogin_marker_on_refresh():
     """The refresh path also clears the marker after account recovery."""
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"display_relogin_reported": {EMAIL}}}
+    account = install_account(hass, EMAIL)
+    account["display_relogin_reported"] = True
     login = MagicMock(email=EMAIL)
     login.status = {"login_successful": True}
     state = DisplayState(
@@ -2700,14 +2788,15 @@ async def test_auth_recovery_clears_relogin_marker_on_refresh():
     ):
         await state.async_refresh()
 
-    assert EMAIL not in hass.data[DATA_ALEXAMEDIA]["display_relogin_reported"]
+    assert account["display_relogin_reported"] is False
 
 
 @pytest.mark.asyncio
 async def test_successful_probe_clears_relogin_marker():
     """A confirmed device response allows a later failure to report again."""
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"display_relogin_reported": {EMAIL}}}
+    account = install_account(hass, EMAIL)
+    account["display_relogin_reported"] = True
     login = MagicMock(email=EMAIL)
     login.status = {"login_successful": True}
 
@@ -2718,14 +2807,14 @@ async def test_successful_probe_clears_relogin_marker():
     ):
         await async_probe_display_settings(hass, login, _device())
 
-    assert EMAIL not in hass.data[DATA_ALEXAMEDIA]["display_relogin_reported"]
+    assert account["display_relogin_reported"] is False
 
 
 @pytest.mark.asyncio
 async def test_probe_reports_relogin_before_group_timeout():
     """A confirmed login failure is reported even if a sibling probe hangs."""
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {}}
+    install_account(hass, EMAIL)
     login = MagicMock(email=EMAIL)
 
     async def _get(_login, _account_id, setting):
@@ -2755,31 +2844,30 @@ async def test_probe_reports_relogin_before_group_timeout():
 
 def test_reload_budget_stays_consumed_until_all_devices_recover():
     """A successful device does not release the budget while another is pending."""
+    from custom_components.alexa_media.display import _DISPLAY_RELOAD_BUDGET
+
+    _DISPLAY_RELOAD_BUDGET.clear()
     hass = MagicMock()
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "display_entry_states": {"entry": {"pending": set()}},
-            "display_reload_budget": {},
-        }
+    account = {
+        "config_entry": MagicMock(entry_id="entry"),
+        "display_probe_pending": set(),
     }
-    entry_state = hass.data[DATA_ALEXAMEDIA]["display_entry_states"]["entry"]
-    budget = hass.data[DATA_ALEXAMEDIA]["display_reload_budget"]
-    first = {"config_entry": MagicMock(entry_id="entry")}
-    second = {"config_entry": MagicMock(entry_id="entry")}
 
     with patch("custom_components.alexa_media.display.async_call_later") as later:
-        entry_state["pending"].update({"A", "B"})
-        _schedule_display_reload(hass, first)
+        account["display_probe_pending"].update({"A", "B"})
+        _schedule_display_reload(hass, account)
         later.assert_called_once()
+        budget = _DISPLAY_RELOAD_BUDGET
         assert budget["entry"] == 1
 
-        entry_state["pending"].discard("B")
-        _clear_display_reload_budget(hass, second)
+        account["display_probe_pending"].discard("B")
+        _clear_display_reload_budget(hass, account)
         assert budget["entry"] == 1
 
-        entry_state["pending"].discard("A")
-        _clear_display_reload_budget(hass, second)
+        account["display_probe_pending"].discard("A")
+        _clear_display_reload_budget(hass, account)
         assert "entry" not in budget
+    _DISPLAY_RELOAD_BUDGET.clear()
 
 
 def test_report_display_relogin_ignores_missing_email():
@@ -2871,40 +2959,39 @@ async def test_probe_timeout_discards_partial_results():
 
 def test_stale_pending_serials_are_pruned():
     """Removed devices cannot keep the reload budget consumed forever."""
+    from custom_components.alexa_media.display import _DISPLAY_RELOAD_BUDGET
+
+    _DISPLAY_RELOAD_BUDGET.clear()
+    _DISPLAY_RELOAD_BUDGET["entry"] = 1
     hass = MagicMock()
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "display_entry_states": {"entry": {"pending": {"STALE"}}},
-            "display_reload_budget": {"entry": 1},
-        }
-    }
     account_dict = {
         "config_entry": MagicMock(entry_id="entry"),
         "devices": {"media_player": {SERIAL: _device()}},
+        "display_probe_pending": {"STALE"},
     }
 
     assert _display_pending(hass, account_dict) == set()
-    assert "entry" not in hass.data[DATA_ALEXAMEDIA]["display_reload_budget"]
+    assert "entry" not in _DISPLAY_RELOAD_BUDGET
 
 
 def test_stale_pending_pruning_keeps_live_devices():
     """Only removed serials are pruned; live recovery keeps the budget."""
+    from custom_components.alexa_media.display import _DISPLAY_RELOAD_BUDGET
+
+    _DISPLAY_RELOAD_BUDGET.clear()
+    _DISPLAY_RELOAD_BUDGET["entry"] = 1
     hass = MagicMock()
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "display_entry_states": {"entry": {"pending": {"STALE", SERIAL}}},
-            "display_reload_budget": {"entry": 1},
-        }
-    }
     account_dict = {
         "config_entry": MagicMock(entry_id="entry"),
         "devices": {"media_player": {SERIAL: _device()}},
+        "display_probe_pending": {"STALE", SERIAL},
     }
 
     assert _display_pending(hass, account_dict) == {SERIAL}
 
     _clear_display_reload_budget(hass, account_dict)
-    assert hass.data[DATA_ALEXAMEDIA]["display_reload_budget"]["entry"] == 1
+    assert _DISPLAY_RELOAD_BUDGET["entry"] == 1
+    _DISPLAY_RELOAD_BUDGET.clear()
 
 
 @pytest.mark.asyncio
@@ -2918,20 +3005,19 @@ async def test_unload_stops_display_recovery():
     setup_task = MagicMock()
     setup_task.done.return_value = False
     unsub = MagicMock()
-    account_dict = {
-        "display_states": {SERIAL: display_state},
-        "display_probes": {SERIAL: probe},
-        "display_setup_tasks": {setup_task},
-        "display_reload_unsub": unsub,
-    }
-    hass = MagicMock()
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "accounts": {EMAIL: account_dict},
-            "display_reload_budget": {"entry": 1},
-        }
-    }
     entry = MagicMock(data={"email": EMAIL}, entry_id="entry")
+    account_dict = AlexaRuntimeData(config_entry=entry)
+    account_dict["display_states"] = {SERIAL: display_state}
+    account_dict["display_probes"] = {SERIAL: probe}
+    account_dict["display_setup_tasks"] = {setup_task}
+    account_dict["display_reload_unsub"] = unsub
+    from custom_components.alexa_media.display import _DISPLAY_RELOAD_BUDGET
+
+    _DISPLAY_RELOAD_BUDGET.clear()
+    _DISPLAY_RELOAD_BUDGET["entry"] = 1
+    entry.runtime_data = account_dict
+    hass = MagicMock()
+    hass.data = {DATA_ALEXAMEDIA: {}}
 
     with (
         patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
@@ -2947,7 +3033,7 @@ async def test_unload_stops_display_recovery():
     probe.cancel.assert_called_once()
     setup_task.cancel.assert_called_once()
     unsub.assert_called_once()
-    assert "entry" not in hass.data[DATA_ALEXAMEDIA]["display_reload_budget"]
+    assert "entry" not in _DISPLAY_RELOAD_BUDGET
 
 
 @pytest.mark.asyncio
@@ -2956,7 +3042,7 @@ async def test_unload_missing_account_returns_true():
     from custom_components.alexa_media import async_unload_entry
 
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {}}}
-    entry = MagicMock(data={"email": EMAIL})
+    hass.data = {DATA_ALEXAMEDIA: {}}
+    entry = MagicMock(data={"email": EMAIL}, runtime_data=None)
 
     assert await async_unload_entry(hass, entry)

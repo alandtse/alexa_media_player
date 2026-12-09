@@ -2,6 +2,7 @@
 
 import datetime
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from alexapy import AlexaAPI, AlexapyLoginError
@@ -844,3 +845,127 @@ async def test_music_cache_ignores_corrupted_notification_entries():
     }
     result = services._cached_music_assets(login)
     assert result == {services._music_key("Amazon Music", "Enya"): MUSIC_ID}
+
+
+def test_create_schema_smart_alarm_fields():
+    data = CREATE_ALARM_SCHEMA(
+        {
+            "entity_id": ENTITY_ID,
+            "time": "06:30",
+            "smart_alarm_window": "35",
+            "wake_up_lights": True,
+        }
+    )
+    assert data["smart_alarm_window"] == 35
+    assert data["wake_up_lights"] is True
+    # The Alexa app offers 10 to 60 minutes in 5 minute steps.
+    for bad in (5, 65, 32):
+        with pytest.raises(vol.Invalid):
+            CREATE_ALARM_SCHEMA(
+                {"entity_id": ENTITY_ID, "time": "06:30", "smart_alarm_window": bad}
+            )
+
+
+async def _extension_create(**data):
+    """Create an alarm and return the call AlexaPy received."""
+    calls = []
+
+    async def create_alarm(
+        login,
+        serial,
+        device_type,
+        scheduled_time,
+        recurrence=None,
+        sound_id=None,
+        extensions=None,
+    ):
+        calls.append(
+            SimpleNamespace(
+                args=(login, serial, device_type, scheduled_time, recurrence, sound_id),
+                kwargs={"extensions": extensions},
+            )
+        )
+        return True
+
+    services, _, _ = make_services()
+    with patch.object(AlexaAPI, "create_alarm", new=create_alarm):
+        assert await services.create_alarm(
+            call(time=datetime.time(6, 30), days=[], **data)
+        )
+    assert len(calls) == 1
+    return calls[0]
+
+
+@pytest.mark.asyncio
+async def test_create_smart_alarm_sends_the_wake_window():
+    """The smart alarm is the SMART_SLEEP_ALARM extension the Alexa app sends (#3691)."""
+    args = await _extension_create(smart_alarm_window=35)
+
+    assert args.kwargs["extensions"] == [
+        {
+            "name": "SMART_SLEEP_ALARM",
+            "enablement": "ENABLED",
+            "properties": {"wakeWindowInMinutes": 35},
+        }
+    ]
+    assert args.args[3] == "2026-10-21T06:30:00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lights", "enablement"), [(True, "ENABLED"), (False, "DISABLED")]
+)
+async def test_create_alarm_sets_wake_up_lights(lights, enablement):
+    args = await _extension_create(wake_up_lights=lights)
+
+    assert args.kwargs["extensions"] == [
+        {"name": "WAKE_UP_LIGHTS", "enablement": enablement}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_create_alarm_sends_both_extensions():
+    args = await _extension_create(smart_alarm_window=60, wake_up_lights=True)
+
+    assert [ext["name"] for ext in args.kwargs["extensions"]] == [
+        "WAKE_UP_LIGHTS",
+        "SMART_SLEEP_ALARM",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_create_alarm_without_extensions_keeps_the_old_call():
+    """Plain alarms call AlexaPy exactly as before, so older AlexaPy keeps working."""
+    services, login, _ = make_services()
+    with patch.object(
+        AlexaAPI, "create_alarm", autospec=True, return_value=True
+    ) as create:
+        assert await services.create_alarm(call(time=datetime.time(6, 30), days=[]))
+
+    create.assert_awaited_once_with(
+        login, SERIAL, DEVICE_TYPE, "2026-10-21T06:30:00", None, None
+    )
+
+
+@pytest.mark.asyncio
+async def test_smart_alarm_needs_an_alexapy_that_sends_extensions():
+    """With an AlexaPy that can't send extensions, nothing is created."""
+
+    calls = []
+
+    async def old_create_alarm(
+        login, serial, device_type, scheduled_time, recurrence=None, sound_id=None
+    ):
+        calls.append(scheduled_time)
+        return True
+
+    services, _, schedule = make_services()
+    with (
+        patch.object(AlexaAPI, "create_alarm", new=old_create_alarm),
+        pytest.raises(ServiceValidationError, match="AlexaPy"),
+    ):
+        await services.create_alarm(
+            call(time=datetime.time(6, 30), days=[], smart_alarm_window=30)
+        )
+    assert calls == []
+    schedule.assert_not_called()

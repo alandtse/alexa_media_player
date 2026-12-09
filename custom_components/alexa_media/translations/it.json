@@ -223,6 +223,14 @@
         "time": {
           "description": "Quando suona la sveglia",
           "name": "Tempo"
+        },
+        "smart_alarm_window": {
+          "name": "Smart alarm wake-up window (experimental)",
+          "description": "Minutes before the alarm time in which the Echo may wake you, from 10 to 60 in steps of 5. Needs an Echo and account with Smart Alarm in the Alexa app. Leave empty for a normal alarm."
+        },
+        "wake_up_lights": {
+          "name": "Wake-up lights (experimental)",
+          "description": "Turn wake-up lighting on or off for this alarm. The lights and their timing are set in the Alexa app. Leave empty to keep the Alexa default."
         }
       },
       "name": "Creare allarme"

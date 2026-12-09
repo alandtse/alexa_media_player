@@ -39,11 +39,15 @@ from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.runtime_data import AlexaRuntimeData
 from custom_components.alexa_media.todo import (
     ACCOUNT_KEY,
+    ATTR_LAST_READ,
+    ATTR_LAST_READ_ITEMS,
+    ATTR_OLDER_COMPLETED_UNREAD,
     LISTS_DISCOVERY_RETRY_DELAYS,
     LISTS_REFRESH_COOLDOWN,
     LISTS_SCAN_INTERVAL,
     LISTS_SCAN_INTERVAL_WITHOUT_PUSH,
     AlexaListsCoordinator,
+    AlexaTodoList,
     _access_token_usable,
 )
 
@@ -1752,3 +1756,125 @@ async def test_a_renewed_token_that_ran_out_is_renewed_again(hass, api, entry, a
         assert login.refresh_access_token.await_count == 2
         assert login.access_token == "renewed again"  # nosec B105
         report.assert_not_called()
+
+
+async def test_last_read_attributes_follow_complete_reads(
+    hass, api, entry, account, freezer
+):
+    """A good read sets the read time and count; a failed read keeps both."""
+    freezer.move_to("2026-01-05 08:00:00+00:00")
+    first = dt_util.utcnow()
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    shop = _entity_id(hass, entry, "shop-1")
+    custom = _entity_id(hass, entry, "custom-1")
+
+    attributes = hass.states.get(shop).attributes
+    assert attributes[ATTR_LAST_READ] == first
+    assert attributes[ATTR_LAST_READ_ITEMS] == 2
+    assert attributes[ATTR_OLDER_COMPLETED_UNREAD] is False
+
+    # The items of one list cannot be read: its read time and count stay,
+    # while the other list moves on.
+    freezer.tick(timedelta(minutes=15))
+    second = dt_util.utcnow()
+    api.items["custom-1"].append(
+        {"itemId": "nails", "itemName": "nails", "itemStatus": "ACTIVE", "version": 1}
+    )
+    api.read_items.side_effect = lambda login, list_id, **kwargs: (
+        None if list_id == "shop-1" else deepcopy(api.items[list_id])
+    )
+    await coordinator.async_refresh()
+    assert hass.states.get(shop).attributes[ATTR_LAST_READ] == first
+    assert hass.states.get(shop).attributes[ATTR_LAST_READ_ITEMS] == 2
+    assert hass.states.get(custom).attributes[ATTR_LAST_READ] == second
+    assert hass.states.get(custom).attributes[ATTR_LAST_READ_ITEMS] == 2
+
+    # The whole read fails: every list keeps its read time.
+    freezer.tick(timedelta(minutes=15))
+    api.get_lists.side_effect = AlexapyConnectionError("down")
+    await coordinator.async_refresh()
+    assert hass.states.get(shop).attributes[ATTR_LAST_READ] == first
+    assert hass.states.get(custom).attributes[ATTR_LAST_READ] == second
+
+    # Recovery moves the read time on.
+    freezer.tick(timedelta(minutes=15))
+    third = dt_util.utcnow()
+    api.get_lists.side_effect = lambda login, **kwargs: deepcopy(LISTS)
+    api.read_items.side_effect = lambda login, list_id, **kwargs: deepcopy(
+        api.items[list_id]
+    )
+    await coordinator.async_refresh()
+    assert hass.states.get(shop).attributes[ATTR_LAST_READ] == third
+
+
+async def test_a_readback_after_a_write_sets_the_read_time(hass, api, entry, freezer):
+    """The read after a change counts as a complete read."""
+    freezer.move_to("2026-01-05 08:00:00+00:00")
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+
+    freezer.tick(timedelta(minutes=1))
+    api.items["shop-1"].append(
+        {"itemId": "bread", "itemName": "bread", "itemStatus": "ACTIVE", "version": 1}
+    )
+    await hass.services.async_call(
+        TODO_DOMAIN,
+        "add_item",
+        {"item": "bread"},
+        target={"entity_id": shop},
+        blocking=True,
+    )
+    attributes = hass.states.get(shop).attributes
+    assert attributes[ATTR_LAST_READ] == dt_util.utcnow()
+    assert attributes[ATTR_LAST_READ_ITEMS] == 3
+
+    # A readback that fails keeps the time of the read before it.
+    before = dt_util.utcnow()
+    freezer.tick(timedelta(minutes=1))
+    api.read_items.side_effect = AlexapyConnectionError("down")
+    await hass.services.async_call(
+        TODO_DOMAIN,
+        "add_item",
+        {"item": "jam"},
+        target={"entity_id": shop},
+        blocking=True,
+    )
+    assert hass.states.get(shop).attributes[ATTR_LAST_READ] == before
+
+
+async def test_last_read_attributes_report_unread_completed_items(hass, api, entry):
+    """A read that stops before older completed items says so."""
+    records = _records("ACTIVE", 16, "open") + _records("COMPLETE", 400, "done")
+    api.get_list_items_page.side_effect = _paged(records)
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+
+    attributes = hass.states.get(shop).attributes
+    # Two pages of 100: the open items and the newest completed ones.
+    assert attributes[ATTR_LAST_READ_ITEMS] == 200
+    assert attributes[ATTR_OLDER_COMPLETED_UNREAD] is True
+    assert hass.states.get(shop).state == "16"
+
+
+async def test_a_list_never_read_has_no_last_read_attributes(hass, api, entry):
+    """Without a complete read there is no read time to report."""
+    api.read_items.side_effect = lambda login, list_id, **kwargs: (
+        None if list_id == "shop-1" else deepcopy(api.items[list_id])
+    )
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    custom = _entity_id(hass, entry, "custom-1")
+
+    assert hass.states.get(shop).state == STATE_UNAVAILABLE
+    assert ATTR_LAST_READ not in hass.states.get(shop).attributes
+    assert ATTR_LAST_READ in hass.states.get(custom).attributes
+
+
+def test_last_read_attributes_are_not_recorded():
+    """The read time changes with every poll, so the recorder skips it."""
+    assert AlexaTodoList._unrecorded_attributes >= {
+        ATTR_LAST_READ,
+        ATTR_LAST_READ_ITEMS,
+        ATTR_OLDER_COMPLETED_UNREAD,
+    }

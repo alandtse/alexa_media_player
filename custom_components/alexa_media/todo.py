@@ -16,7 +16,7 @@ import asyncio
 from collections.abc import Callable
 import contextlib
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import logging
 import time
 from typing import Any
@@ -41,6 +41,7 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
+from homeassistant.util import dt as dt_util
 
 from . import account_device_identifier
 from .const import DOMAIN
@@ -78,6 +79,12 @@ LIST_DESCRIPTIONS = {
 }
 
 ITEM_COMPLETE = "COMPLETE"
+# State attributes of a list entity: when its items were last read completely,
+# how many items that read returned, and whether it left older completed items
+# unread.
+ATTR_LAST_READ = "last_read"
+ATTR_LAST_READ_ITEMS = "last_read_items"
+ATTR_OLDER_COMPLETED_UNREAD = "older_completed_unread"
 # The largest page the list API returns.
 ITEMS_PAGE_SIZE = 100
 # The account setup does not wait for the first read of the lists. A failed
@@ -93,6 +100,8 @@ class AlexaList:
     ``older_completed`` is True when the last read stopped before older
     completed items, which the entity does not show. ``confirmed`` is False
     while ``items`` are cached ones that the last read could not confirm.
+    ``read_at`` is when the items were last read completely, which a failed
+    read leaves as it is.
     """
 
     list_id: str
@@ -101,6 +110,7 @@ class AlexaList:
     items: dict[str, dict[str, Any]] | None
     older_completed: bool = False
     confirmed: bool = True
+    read_at: datetime | None = None
 
 
 def _unique_id(config_entry, list_id: str) -> str:
@@ -268,10 +278,13 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     if old
                     else (None, False, True)
                 )
+                read_at = old.read_at if old else None
                 if self._wanted(list_id):
                     items, older_completed, confirmed = await self._read_items(
                         list_id, old
                     )
+                    if confirmed:
+                        read_at = dt_util.utcnow()
                 lists[list_id] = AlexaList(
                     list_id=list_id,
                     list_type=str(record.get("listType") or ""),
@@ -279,6 +292,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     items=items,
                     older_completed=older_completed,
                     confirmed=confirmed,
+                    read_at=read_at,
                 )
         self._set_interval()
         return lists
@@ -475,6 +489,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 items=items,
                 older_completed=older_completed,
                 confirmed=confirmed,
+                read_at=dt_util.utcnow() if confirmed else current.read_at,
             )
             # Publish without async_set_updated_data, which would restart the
             # polling timer.
@@ -582,6 +597,10 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
         | TodoListEntityFeature.UPDATE_TODO_ITEM
         | TodoListEntityFeature.DELETE_TODO_ITEM
     )
+    # The read time changes with every poll; the recorder does not need it.
+    _unrecorded_attributes = frozenset(
+        {ATTR_LAST_READ, ATTR_LAST_READ_ITEMS, ATTR_OLDER_COMPLETED_UNREAD}
+    )
 
     def __init__(
         self, coordinator: AlexaListsCoordinator, config_entry, alexa_list: AlexaList
@@ -623,6 +642,23 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
             and alexa_list is not None
             and alexa_list.items is not None
         )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return when the items were last read completely, and what it found.
+
+        A failed read keeps the cached items and these values, so an
+        automation can tell items that are old from items that were just read.
+        Older completed items that the read left out are not counted.
+        """
+        alexa_list = self._list
+        if alexa_list is None or alexa_list.read_at is None:
+            return None
+        return {
+            ATTR_LAST_READ: alexa_list.read_at,
+            ATTR_LAST_READ_ITEMS: len(alexa_list.items or {}),
+            ATTR_OLDER_COMPLETED_UNREAD: alexa_list.older_completed,
+        }
 
     @property
     def todo_items(self) -> list[TodoItem] | None:

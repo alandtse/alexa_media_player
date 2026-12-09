@@ -50,6 +50,10 @@ Allows for control of Amazon Echo products as home assistant media devices with 
   entity to stop reading that list. Alexa keeps every completed item, and a list shows its open items
   and the newest completed ones: clearing the completed items removes those,
   and the next older ones show up afterwards.
+  Each list entity's `last_read` and `last_read_items` attributes give the time
+  and item count of the last complete read; a failed read leaves them as they
+  are. `older_completed_unread` is true when that read left older completed
+  items out.
 - Button for each enabled Alexa routine.
 
 # Services

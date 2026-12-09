@@ -203,6 +203,8 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
         self._sound_id: str | None = None
         self._sounds_retries = 0
         self._sounds_retry_unsub = None
+        # Home Assistant keeps self.hass after removal, so track it here.
+        self._removed = False
         self._attr_unique_id = f"{client.unique_id}_alarm_sound"
         self._attr_device_info = {"identifiers": {(ALEXA_DOMAIN, client.unique_id)}}
         super().__init__(client, client._login)
@@ -230,10 +232,12 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
 
     async def async_added_to_hass(self):
         """Read the sounds once the entity is added."""
+        self._removed = False
         self.async_schedule_update_ha_state(True)
 
     async def async_will_remove_from_hass(self):
         """Cancel a pending sound-list retry."""
+        self._removed = True
         self._cancel_sounds_retry()
 
     def _cancel_sounds_retry(self) -> None:
@@ -244,7 +248,42 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
     @callback
     def _async_retry_sounds(self, _now) -> None:
         self._sounds_retry_unsub = None
-        self.async_schedule_update_ha_state(True)
+        self.hass.async_create_task(
+            self._async_retry_sound_list(), f"{self.entity_id} alarm sound list"
+        )
+
+    @_catch_login_errors
+    async def _async_retry_sound_list(self) -> None:
+        """Read only the sound list; the default sound keeps the normal poll."""
+        if self._removed:
+            return
+        try:
+            await self._async_read_sound_list()
+        except Exception as ex:  # pylint: disable=broad-except
+            # Logged rather than raised: nothing awaits this task, and the
+            # next retry or the normal poll reads the list again.
+            _LOGGER.debug(
+                "%s: alarm sound list read failed: %s",
+                hide_email(self.email),
+                ex,
+            )
+        finally:
+            self._schedule_sounds_retry()
+        if self._sounds and not self._removed:
+            self.async_write_ha_state()
+
+    async def _async_read_sound_list(self) -> None:
+        device = self._device
+        sounds = await AlexaAPI.get_notification_sounds(
+            self._login,
+            self._client.device_serial_number,
+            device["deviceType"],
+            device.get("softwareVersion", ""),
+        )
+        for sound in sounds or []:
+            name = sound.get("displayName")
+            if sound.get("id") and name:
+                self._sounds[sound["id"]] = name
 
     def _schedule_sounds_retry(self) -> None:
         """Retry an empty sound list soon instead of at the next poll."""
@@ -253,6 +292,7 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
             return
         if (
             self.hass is None
+            or self._removed
             or self._sounds_retry_unsub
             or self._sounds_retries >= SOUNDS_MAX_RETRIES
         ):
@@ -268,16 +308,7 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
         device = self._device
         try:
             if not self._sounds:
-                sounds = await AlexaAPI.get_notification_sounds(
-                    self._login,
-                    self._client.device_serial_number,
-                    device["deviceType"],
-                    device.get("softwareVersion", ""),
-                )
-                for sound in sounds or []:
-                    name = sound.get("displayName")
-                    if sound.get("id") and name:
-                        self._sounds[sound["id"]] = name
+                await self._async_read_sound_list()
             sound = await AlexaAPI.get_default_notification_sound(
                 self._login, self._client.device_serial_number, device["deviceType"]
             )

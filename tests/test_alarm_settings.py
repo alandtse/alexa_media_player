@@ -274,31 +274,41 @@ def _sound_patches(sounds):
     )
 
 
+async def _run_retry(select, mock_later):
+    """Fire the pending retry timer and run the task it starts."""
+    select.hass.async_create_task = MagicMock(side_effect=lambda coro, *a, **k: coro)
+    mock_later.call_args.args[2](None)
+    select.hass.async_create_task.assert_called_once()
+    await select.hass.async_create_task.call_args.args[0]
+
+
 @pytest.mark.asyncio
 async def test_select_failed_first_sound_read_retries_soon(select):
     """A failed first sound-list read is retried in a minute, not at the next poll."""
     from custom_components.alexa_media.select import SOUNDS_RETRY_DELAY
 
-    select.async_schedule_update_ha_state = MagicMock()
     sounds_patch, default_patch, later_patch = _sound_patches([None, SOUNDS])
-    with sounds_patch as mock_sounds, default_patch, later_patch as mock_later:
+    with (
+        sounds_patch as mock_sounds,
+        default_patch as mock_default,
+        later_patch as mock_later,
+    ):
         await select.async_update()
         assert not select.available
         mock_later.assert_called_once()
-        hass, delay, retry = mock_later.call_args.args
+        hass, delay, _retry = mock_later.call_args.args
         assert hass is select.hass
         assert delay == SOUNDS_RETRY_DELAY
 
-        # The retry asks Home Assistant for a fresh update
-        retry(None)
-        select.async_schedule_update_ha_state.assert_called_once_with(True)
-
-        await select.async_update()
+        await _run_retry(select, mock_later)
 
     assert mock_sounds.await_count == 2
+    # The retry reads only the sound list; the default sound keeps the normal poll.
+    assert mock_default.await_count == 1
     assert select.available
     assert select.options == ["Simple Alarm", "Morning Bird"]
     assert select.current_option == "Simple Alarm"
+    select.async_write_ha_state.assert_called_once()
     # A successful read schedules no further retry
     mock_later.assert_called_once()
     assert select._sounds_retries == 0
@@ -316,11 +326,25 @@ async def test_select_sound_read_error_still_retries(select):
         assert not select.available
         mock_later.assert_called_once()
 
-        mock_later.call_args.args[2](None)
-        await select.async_update()
+        await _run_retry(select, mock_later)
 
     assert select.available
-    assert select.current_option == "Simple Alarm"
+    assert select.options == ["Simple Alarm", "Morning Bird"]
+
+
+@pytest.mark.asyncio
+async def test_select_retry_error_is_logged_and_retried(select):
+    """An error in a quick retry is logged, not raised, and the next retry is set."""
+    sounds_patch, default_patch, later_patch = _sound_patches(
+        [None, RuntimeError("network")]
+    )
+    with sounds_patch, default_patch, later_patch as mock_later:
+        await select.async_update()
+        await _run_retry(select, mock_later)
+
+    assert mock_later.call_count == 2
+    assert not select.available
+    select.async_write_ha_state.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -331,17 +355,17 @@ async def test_select_sound_retries_are_bounded(select):
     sounds_patch, default_patch, later_patch = _sound_patches(
         [[]] * (SOUNDS_MAX_RETRIES + 3)
     )
-    with sounds_patch, default_patch, later_patch as mock_later:
+    with sounds_patch, default_patch as mock_default, later_patch as mock_later:
         # Updates while a retry is pending don't add a second timer
         await select.async_update()
         await select.async_update()
         assert mock_later.call_count == 1
 
-        for _ in range(SOUNDS_MAX_RETRIES + 1):
-            mock_later.call_args.args[2](None)
-            await select.async_update()
+        for _ in range(SOUNDS_MAX_RETRIES - 1):
+            await _run_retry(select, mock_later)
 
     assert mock_later.call_count == SOUNDS_MAX_RETRIES
+    assert mock_default.await_count == 2
     assert not select.available
 
 
@@ -357,3 +381,32 @@ async def test_select_removal_cancels_sound_retry(select):
     unsub.assert_called_once()
     await select.async_will_remove_from_hass()
     unsub.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_select_removed_during_read_schedules_no_retry(select):
+    """A read that ends after the select was removed doesn't start a retry."""
+
+    async def _removed_mid_read(*_args):
+        await select.async_will_remove_from_hass()
+        return None
+
+    sounds_patch, default_patch, later_patch = _sound_patches(_removed_mid_read)
+    with sounds_patch, default_patch, later_patch as mock_later:
+        await select.async_update()
+
+    mock_later.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_select_readded_after_removal_retries_again(select):
+    """Adding the select back lets an empty sound list retry again."""
+    select.async_schedule_update_ha_state = MagicMock()
+    await select.async_will_remove_from_hass()
+    await select.async_added_to_hass()
+
+    sounds_patch, default_patch, later_patch = _sound_patches([None])
+    with sounds_patch, default_patch, later_patch as mock_later:
+        await select.async_update()
+
+    mock_later.assert_called_once()

@@ -76,6 +76,11 @@
         "name": "Volume d'alarme et de notification"
       }
     },
+    "select": {
+      "alarm_sound": {
+        "name": "Alarm sound"
+      }
+    },
     "sensor": {
       "air_quality": {
         "name": "Qualité de l'air"
@@ -115,6 +120,9 @@
       "adaptive_brightness": {
         "name": "Luminosité adaptative"
       },
+      "ascending_alarm": {
+        "name": "Ascending alarm"
+      },
       "display_power": {
         "name": "Affichage"
       },
@@ -126,6 +134,14 @@
       },
       "shuffle": {
         "name": "Mélanger"
+      }
+    },
+    "todo": {
+      "shopping_list": {
+        "name": "Shopping list"
+      },
+      "to_do_list": {
+        "name": "To-do list"
       }
     }
   },
@@ -211,6 +227,24 @@
       },
       "name": "Créer une alarme"
     },
+    "create_smart_home_group": {
+      "description": "Crée un groupe domotique (pièce) et renvoie son ID.",
+      "fields": {
+        "appliance_ids": {
+          "description": "Identifiants des appareils à ajouter au groupe.",
+          "name": "Identifiants des appareils"
+        },
+        "email": {
+          "description": "Compte Alexa à utiliser. Requis si plusieurs comptes sont configurés.",
+          "name": "Adresse e-mail du compte"
+        },
+        "name": {
+          "description": "Nom du nouveau groupe.",
+          "name": "Nom"
+        }
+      },
+      "name": "Créer un groupe de maison intelligente"
+    },
     "delete_alarm": {
       "description": "Supprime une alarme Echo.",
       "fields": {
@@ -225,6 +259,20 @@
       },
       "name": "Supprimer l'alarme"
     },
+    "delete_smart_home_group": {
+      "description": "Supprime un groupe domotique. Ses appareils restent associés au compte.",
+      "fields": {
+        "email": {
+          "description": "Compte Alexa à utiliser. Requis si plusieurs comptes sont configurés.",
+          "name": "Adresse e-mail du compte"
+        },
+        "group_id": {
+          "description": "ID du groupe, provenant de get_smart_home_groups.",
+          "name": "ID de groupe"
+        }
+      },
+      "name": "Supprimer le groupe maison connectée"
+    },
     "disable_alarm": {
       "description": "Désactive une alarme Echo sans la supprimer.",
       "fields": {
@@ -238,6 +286,16 @@
         }
       },
       "name": "Désactiver l'alarme"
+    },
+    "discover_smart_home_devices": {
+      "description": "Lance une recherche d'appareils connectés Alexa, comme dans l'application Alexa. Les appareils Echo avec un hub Zigbee sont également pris en charge ; vous pouvez donc ajouter de nouveaux appareils au compte sans créer de groupe.",
+      "fields": {
+        "email": {
+          "description": "Compte Alexa à utiliser. Requis si plusieurs comptes sont configurés.",
+          "name": "Adresse e-mail du compte"
+        }
+      },
+      "name": "Découvrez les appareils pour maison intelligente"
     },
     "enable_alarm": {
       "description": "Active une alarme Echo.",
@@ -273,6 +331,20 @@
       },
       "name": "Forcer la déconnexion"
     },
+    "forget_smart_home_device": {
+      "description": "Supprime un appareil connecté du compte Alexa. Il pourra être ajouté à nouveau lors d'une recherche ultérieure.",
+      "fields": {
+        "email": {
+          "description": "Compte Alexa à utiliser. Requis si plusieurs comptes sont configurés.",
+          "name": "Adresse e-mail du compte"
+        },
+        "endpoint_id": {
+          "description": "ID du point de terminaison de l'appareil, provenant de get_smart_home_groups.",
+          "name": "ID du point de terminaison"
+        }
+      },
+      "name": "Oubliez les appareils domotiques"
+    },
     "get_history_records": {
       "description": "Analyse les enregistrements d'historique pour l'appareil spécifié.",
       "fields": {
@@ -287,6 +359,16 @@
       },
       "name": "Obtenir les enregistrements d'historique"
     },
+    "get_smart_home_groups": {
+      "description": "Renvoie les groupes (pièces) domotiques d'un compte Alexa et ses appareils domotiques avec leurs identifiants de point de terminaison et d'appareil.",
+      "fields": {
+        "email": {
+          "description": "Compte Alexa à utiliser. Requis si plusieurs comptes sont configurés.",
+          "name": "Adresse e-mail du compte"
+        }
+      },
+      "name": "Rejoignez des groupes de maison intelligente"
+    },
     "list_alarms": {
       "description": "Returns cached alarm metadata for one Echo, including music station/provider.",
       "fields": {
@@ -295,6 +377,42 @@
         }
       },
       "name": "List alarms (experimental)"
+    },
+    "rename_smart_home_device": {
+      "description": "Renomme un appareil connecté dans le compte Alexa. Alexa n'accepte pas les noms contenant un trait de soulignement.",
+      "fields": {
+        "email": {
+          "description": "Compte Alexa à utiliser. Requis si plusieurs comptes sont configurés.",
+          "name": "Adresse e-mail du compte"
+        },
+        "endpoint_id": {
+          "description": "ID du point de terminaison de l'appareil, provenant de get_smart_home_groups.",
+          "name": "ID du point de terminaison"
+        },
+        "name": {
+          "description": "Nouveau nom de l'appareil.",
+          "name": "Nom"
+        }
+      },
+      "name": "Renommer l'appareil domotique"
+    },
+    "rename_smart_home_group": {
+      "description": "Renomme un groupe de maison connectée tout en conservant ses appareils.",
+      "fields": {
+        "email": {
+          "description": "Compte Alexa à utiliser. Requis si plusieurs comptes sont configurés.",
+          "name": "Adresse e-mail du compte"
+        },
+        "group_id": {
+          "description": "ID du groupe, provenant de get_smart_home_groups.",
+          "name": "ID de groupe"
+        },
+        "name": {
+          "description": "Nouveau nom du groupe.",
+          "name": "Nom"
+        }
+      },
+      "name": "Renommer le groupe de maison intelligente"
     },
     "repeat_last_message": {
       "description": "Sends the last TTS message or announcement sent to an Echo by the notify service again. Messages are kept until Home Assistant restarts or the integration reloads.",
@@ -315,6 +433,42 @@
         }
       },
       "name": "Restaurer le volume précédent"
+    },
+    "set_smart_home_device_enabled": {
+      "description": "Active ou désactive un appareil domotique dans le compte Alexa.",
+      "fields": {
+        "email": {
+          "description": "Compte Alexa à utiliser. Requis si plusieurs comptes sont configurés.",
+          "name": "Adresse e-mail du compte"
+        },
+        "enabled": {
+          "description": "Indique si l'appareil est activé.",
+          "name": "Activé"
+        },
+        "endpoint_id": {
+          "description": "ID du point de terminaison de l'appareil, provenant de get_smart_home_groups.",
+          "name": "ID du point de terminaison"
+        }
+      },
+      "name": "Activer ou désactiver l'appareil domotique"
+    },
+    "set_smart_home_group_members": {
+      "description": "Remplace les identifiants des appareils d'un groupe domotique. Récupérez les identifiants actuels avec la commande `get_smart_home_groups` et conservez ceux qui doivent rester. Les appareils Echo associés à une pièce conservent leur pièce.",
+      "fields": {
+        "appliance_ids": {
+          "description": "Identifiants des appareils que le groupe doit contenir. Les appareils Echo ne font pas partie de cette liste. Une liste vide exclut tous les appareils.",
+          "name": "Identifiants des appareils"
+        },
+        "email": {
+          "description": "Compte Alexa à utiliser. Requis si plusieurs comptes sont configurés.",
+          "name": "Adresse e-mail du compte"
+        },
+        "group_id": {
+          "description": "ID du groupe, provenant de get_smart_home_groups.",
+          "name": "ID de groupe"
+        }
+      },
+      "name": "Définir les membres du groupe de maison intelligente"
     },
     "skip_next_alarm": {
       "description": "Les requêtes ignorent la prochaine occurrence d'une alarme Echo récurrente active. Veuillez vérifier le prochain capteur d'alarme après son actualisation avant de rappeler.",

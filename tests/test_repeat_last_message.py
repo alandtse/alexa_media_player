@@ -1,7 +1,13 @@
 """Tests for the repeat_last_message service."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from alexapy.errors import (
+    AlexapyConnectionError,
+    AlexapyLoginError,
+    AlexapyTooManyRequestsError,
+)
 from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context
@@ -15,14 +21,17 @@ import pytest
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     MockEntityPlatform,
+    async_capture_events,
 )
+from runtime_test_helpers import attach_account, install_account, remove_account
 
 from custom_components.alexa_media.const import (
     CONF_QUEUE_DELAY,
-    DATA_ALEXAMEDIA,
     DOMAIN,
+    SERVICE_GET_HISTORY_RECORDS,
     SERVICE_REPEAT_LAST_MESSAGE,
 )
+from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.media_player import AlexaClient
 from custom_components.alexa_media.notify import AlexaNotificationService
 from custom_components.alexa_media.services import AlexaMediaServices
@@ -72,7 +81,7 @@ class TestRepeatLastMessage:
             "entities": {"media_player": {}},
             "devices": {"media_player": {}},
         }
-        hass.data[DATA_ALEXAMEDIA] = {"accounts": {EMAIL: account}}
+        attach_account(config_entry, account)
         platform = MockEntityPlatform(hass, domain="media_player", platform_name=DOMAIN)
         # Device names now supply the entity name. A config entry is required
         # for the platform to register those devices and generate named IDs.
@@ -240,10 +249,9 @@ class TestRepeatLastMessage:
         (kitchen,) = await self._setup(hass, "Kitchen")
         await self._notify(hass, "Dinner is ready", ["media_player.kitchen"])
         kitchen.alexa_api.send_tts.reset_mock()
-        accounts = hass.data[DATA_ALEXAMEDIA]["accounts"]
-        accounts["new@example.com"] = accounts.pop(EMAIL)
+        remove_account(hass, EMAIL)
 
-        with pytest.raises(ServiceValidationError, match="No account found"):
+        with pytest.raises(ServiceValidationError, match="No eligible Alexa Media"):
             await self._repeat(hass, "media_player.kitchen")
         kitchen.alexa_api.send_tts.assert_not_called()
 
@@ -279,6 +287,182 @@ class TestRepeatLastMessage:
 
         assert office.alexa_api.send_tts.await_args.args == ("Meeting in 5",)
 
+    @pytest.mark.parametrize(
+        "error",
+        [
+            AlexapyConnectionError,
+            AlexapyLoginError,
+            AlexapyTooManyRequestsError,
+            TimeoutError,
+        ],
+    )
+    @pytest.mark.parametrize("data", [None, {"type": "announce"}])
+    async def test_failed_request_fails_the_call(self, hass, data, error):
+        """A failed request is reported and the message can be repeated later."""
+        (kitchen,) = await self._setup(hass, "Kitchen")
+        await self._notify(hass, "Dinner is ready", ["media_player.kitchen"], data)
+        api = kitchen.alexa_api
+        send = api.send_announcement if data else api.send_tts
+        send.side_effect = error
+
+        with pytest.raises(
+            HomeAssistantError, match=rf"media_player\.kitchen: {error.__name__}"
+        ):
+            await self._repeat(hass, "media_player.kitchen")
+
+        send.side_effect = None
+        send.reset_mock()
+        await self._repeat(hass, "media_player.kitchen")
+        send.assert_awaited_once()
+
+    async def test_unexpected_error_is_not_swallowed(self, hass):
+        """An unknown exception still reaches the caller."""
+        (kitchen,) = await self._setup(hass, "Kitchen")
+        await self._notify(hass, "Dinner is ready", ["media_player.kitchen"])
+        kitchen.alexa_api.send_tts.side_effect = RuntimeError("boom")
+
+        with pytest.raises(RuntimeError, match="boom"):
+            await self._repeat(hass, "media_player.kitchen")
+
+    async def test_login_error_requests_relogin(self, hass):
+        """A login error asks the integration to log in again."""
+        (kitchen,) = await self._setup(hass, "Kitchen")
+        await self._notify(hass, "Dinner is ready", ["media_player.kitchen"])
+        kitchen.alexa_api.send_tts.side_effect = AlexapyLoginError
+        events = async_capture_events(hass, "alexa_media_relogin_required")
+
+        with pytest.raises(HomeAssistantError):
+            await self._repeat(hass, "media_player.kitchen")
+        await hass.async_block_till_done()
+
+        assert len(events) == 1
+
+    async def test_stale_login_error_does_not_request_relogin(self, hass):
+        """A login error from a replaced login leaves the new login alone."""
+        (kitchen,) = await self._setup(hass, "Kitchen")
+        await self._notify(hass, "Dinner is ready", ["media_player.kitchen"])
+        account = get_account(hass, EMAIL)
+        events = async_capture_events(hass, "alexa_media_relogin_required")
+
+        async def send(*args, **kwargs):
+            # The login is replaced while the request is still in flight
+            account["login_obj"] = MagicMock(email=EMAIL, url="amazon.com")
+            raise AlexapyLoginError
+
+        kitchen.alexa_api.send_tts.side_effect = send
+
+        with pytest.raises(HomeAssistantError):
+            await self._repeat(hass, "media_player.kitchen")
+        await hass.async_block_till_done()
+
+        assert not events
+
+    async def test_repeat_uses_replaced_login(self, hass):
+        """A login replaced since the last send is picked up before repeating."""
+        (kitchen,) = await self._setup(hass, "Kitchen")
+        await self._notify(hass, "Dinner is ready", ["media_player.kitchen"])
+        login = MagicMock(email=EMAIL, url="amazon.com")
+        get_account(hass, EMAIL)["login_obj"] = login
+
+        await self._repeat(hass, "media_player.kitchen")
+
+        kitchen.alexa_api.update_login.assert_called_with(login)
+
+    async def test_requests_are_sent_together(self, hass):
+        """Requests overlap so alexapy can queue them into one sequence."""
+        players = await self._setup(hass, "Kitchen", "Office")
+        entity_ids = ["media_player.kitchen", "media_player.office"]
+        await self._notify(hass, "Dinner is ready", entity_ids)
+        started = []
+        all_started = asyncio.Event()
+
+        async def send(*args, **kwargs):
+            started.append(args)
+            if len(started) == len(players):
+                all_started.set()
+            await all_started.wait()
+
+        for player in players:
+            player.alexa_api.send_tts.side_effect = send
+
+        async with asyncio.timeout(1):
+            await self._repeat(hass, entity_ids)
+
+    async def test_cancelled_call_still_reports_login_error(self, hass):
+        """A login error after cancelling the call still asks for a relogin."""
+        (kitchen,) = await self._setup(hass, "Kitchen")
+        await self._notify(hass, "Dinner is ready", ["media_player.kitchen"])
+        started, release = asyncio.Event(), asyncio.Event()
+        events = async_capture_events(hass, "alexa_media_relogin_required")
+
+        async def send(*args, **kwargs):
+            started.set()
+            await release.wait()
+            raise AlexapyLoginError
+
+        kitchen.alexa_api.send_tts.side_effect = send
+        call = asyncio.create_task(self._repeat(hass, "media_player.kitchen"))
+        async with asyncio.timeout(1):
+            await started.wait()
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            release.set()
+            await hass.async_block_till_done()
+
+        assert len(events) == 1
+
+    async def test_cancelled_call_still_sends(self, hass):
+        """Cancelling the call doesn't leave the message in alexapy's queue."""
+        (kitchen,) = await self._setup(hass, "Kitchen")
+        await self._notify(hass, "Dinner is ready", ["media_player.kitchen"])
+        started, release, sent = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def send(*args, **kwargs):
+            started.set()
+            await release.wait()
+            sent.set()
+
+        kitchen.alexa_api.send_tts.side_effect = send
+        call = asyncio.create_task(self._repeat(hass, "media_player.kitchen"))
+        async with asyncio.timeout(1):
+            await started.wait()
+            call.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await call
+            # Home Assistant still tracks the send, so shutdown waits for it
+            pending = asyncio.create_task(hass.async_block_till_done())
+            done, _ = await asyncio.wait([pending], timeout=0.05)
+            assert not done
+            release.set()
+            await pending
+        assert sent.is_set()
+
+    async def test_history_update_keeps_message_unrecorded(self, hass):
+        """Fetching history records keeps the message out of the recorder."""
+        await self._setup(hass, "Kitchen")
+        await self._notify(hass, "Dinner is ready", ["media_player.kitchen"])
+        record = {
+            "deviceSerialNumber": "SERIAL0",
+            "creationTimestamp": 1,
+            "description": {"summary": "what time is it"},
+        }
+
+        with patch(
+            "custom_components.alexa_media.services.AlexaAPI", autospec=True
+        ) as amazon:
+            amazon.get_customer_history_records.return_value = [record]
+            await hass.services.async_call(
+                DOMAIN,
+                SERVICE_GET_HISTORY_RECORDS,
+                {"entity_id": "media_player.kitchen"},
+                blocking=True,
+            )
+
+        state = hass.states.get("media_player.kitchen")
+        assert state.attributes["history_records"][0]["summary"] == "what time is it"
+        assert "last_message" in state.state_info["unrecorded_attributes"]
+
 
 @pytest.mark.parametrize("allowed", [True, False, None])
 async def test_repeat_checks_all_permissions_before_replay(hass, allowed):
@@ -287,15 +471,15 @@ async def test_repeat_checks_all_permissions_before_replay(hass, allowed):
     players = {entity_id: MagicMock(entity_id=entity_id) for entity_id in entity_ids}
     for player in players.values():
         player.async_repeat_last_message = AsyncMock()
-    hass.data[DATA_ALEXAMEDIA] = {
-        "accounts": {
-            EMAIL: {
-                "login_obj": MagicMock(),
-                "config_entry": MagicMock(state=ConfigEntryState.LOADED),
-                "entities": {"media_player": players},
-            }
-        }
-    }
+    install_account(
+        hass,
+        EMAIL,
+        {
+            "login_obj": MagicMock(),
+            "config_entry": MagicMock(state=ConfigEntryState.LOADED),
+            "entities": {"media_player": players},
+        },
+    )
     user = MagicMock()
     user.permissions.check_entity.side_effect = [True, allowed]
     call = MagicMock(data={"entity_id": entity_ids}, context=Context(user_id="caller"))

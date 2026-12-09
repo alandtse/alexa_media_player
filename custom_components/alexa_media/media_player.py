@@ -15,6 +15,7 @@ import subprocess
 from typing import Any, Optional
 import urllib.request
 
+from alexapy import AlexapyLoginError
 from homeassistant import util
 from homeassistant.components import media_source
 from homeassistant.components.media_player import MediaPlayerEntity as MediaPlayerDevice
@@ -29,7 +30,13 @@ from homeassistant.components.media_player.const import (
     MediaType,
     RepeatMode,
 )
-from homeassistant.const import CONF_EMAIL, CONF_NAME, CONF_PASSWORD, STATE_UNAVAILABLE
+from homeassistant.const import (
+    CONF_EMAIL,
+    CONF_NAME,
+    CONF_PASSWORD,
+    CONF_URL,
+    STATE_UNAVAILABLE,
+)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
@@ -67,7 +74,13 @@ from .helpers import (
     _catch_login_errors,
     add_devices,
     config_entry_config,
+    get_account,
+    get_account_for_entry_or_email,
+    get_account_or_none,
     is_http2_enabled,
+    iter_account_records,
+    last_called_target_key,
+    report_relogin_required,
     safe_get,
 )
 
@@ -134,7 +147,10 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account = safe_get(discovery_info, ["config", CONF_EMAIL])
     if account is None:
         raise ConfigEntryNotReady
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_url = (config or {}).get(CONF_URL)
+    if not account_url and discovery_info:
+        account_url = safe_get(discovery_info, ["config", CONF_URL])
+    account_dict = get_account(hass, account, account_url)
     entry_setup = len(account_dict["entities"]["media_player"])
     media_players = account_dict["devices"]["media_player"]
     alexa_client = None
@@ -152,15 +168,13 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
             alexa_client = AlexaClient(
                 device,
                 account_dict["login_obj"],
-                hass.data[DATA_ALEXAMEDIA]["accounts"][account]["second_account_index"],
+                get_account(hass, account, account_url)["second_account_index"],
             )
             await alexa_client.init(device)
             devices.append(alexa_client)
-            (
-                hass.data[DATA_ALEXAMEDIA]["accounts"][account]["entities"][
-                    "media_player"
-                ][key]
-            ) = alexa_client
+            get_account(hass, account, account_url)["entities"]["media_player"][
+                key
+            ] = alexa_client
         else:
             _LOGGER.debug(
                 "%s: Skipping already added device: %s:%s",
@@ -198,7 +212,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
         hass, config_entry_config(config_entry), async_add_devices, discovery_info=None
     ):
         account = config_entry.data[CONF_EMAIL]
-        account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+        account_dict = get_account_for_entry_or_email(hass, config_entry)
         for component in DEPENDENT_ALEXA_COMPONENTS:
             if component == "sensor" and account_dict.get("account_sensor_forwarded"):
                 continue
@@ -240,7 +254,7 @@ async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
     account = entry.data[CONF_EMAIL]
     _LOGGER.debug("%s: Attempting to unload media players", hide_email(account))
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account_for_entry_or_email(hass, entry)
     for device in account_dict["entities"]["media_player"].values():
         _LOGGER.debug("%s: Removing %s", hide_email(account), device)
         await device.async_remove()
@@ -334,6 +348,23 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         """Initialize."""
         await self.refresh(device, skip_api=True)
 
+    def _account_record(self):
+        """Return the runtime record that owns this entity."""
+        entry = getattr(getattr(self, "platform", None), "config_entry", None)
+        if entry is not None:
+            try:
+                return get_account_for_entry_or_email(
+                    self.hass,
+                    entry,
+                    self._login.email,
+                    getattr(self._login, "url", None),
+                )
+            except KeyError:
+                return None
+        return get_account_or_none(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        )
+
     async def async_added_to_hass(self):
         """Perform tasks after loading."""
         # Register event handler on bus
@@ -344,10 +375,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._handle_event,
         )
         # Register to coordinator:
-        email = self._login.email
-        coordinator = self.hass.data[DATA_ALEXAMEDIA]["accounts"][email].get(
-            "coordinator"
-        )
+        account = self._account_record()
+        coordinator = account.get("coordinator") if account is not None else None
         if coordinator:
             coordinator.async_add_listener(self.update)
 
@@ -355,10 +384,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         """Prepare to remove entity."""
         # Register event handler on bus
         self._listener()
-        email = self._login.email
-        coordinator = self.hass.data[DATA_ALEXAMEDIA]["accounts"][email].get(
-            "coordinator"
-        )
+        account = self._account_record()
+        coordinator = account.get("coordinator") if account is not None else None
         if coordinator:
             try:
                 coordinator.async_remove_listener(self.update)
@@ -386,11 +413,17 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         async def _refresh_if_no_audiopush(already_refreshed=False):
             email = self._login.email
             seen_commands = (
-                self.hass.data[DATA_ALEXAMEDIA]["accounts"][email][
+                get_account(self.hass, email, getattr(self._login, "url", None))[
                     "websocket_commands"
                 ].keys()
                 if "websocket_commands"
-                in (self.hass.data[DATA_ALEXAMEDIA]["accounts"][email])
+                in (
+                    get_account(
+                        self.hass,
+                        email,
+                        getattr(self._login, "url", None),
+                    )
+                )
                 else None
             )
             if (
@@ -516,9 +549,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         )
                     )
                 ):
-                    self._playing_parent = self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                        self._login.email
-                    ]["entities"]["media_player"].get(parentSerial)
+                    self._playing_parent = get_account(
+                        self.hass, self._login.email, getattr(self._login, "url", None)
+                    )["entities"]["media_player"].get(parentSerial)
                 else:
                     self._playing_parent = None
                 info_changed = True
@@ -554,11 +587,15 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             else:
                 self._last_called = False
             if self.hass and self.async_schedule_update_ha_state:
-                force_refresh = not is_http2_enabled(self.hass, self._login.email)
+                force_refresh = not is_http2_enabled(
+                    self.hass, self._login.email, getattr(self._login, "url", None)
+                )
                 _LOGGER.debug(
                     "%s: scheduling ha_state update(force_refresh: %s)",
                     hide_email(self._login.email),
-                    not is_http2_enabled(self.hass, self._login.email),
+                    not is_http2_enabled(
+                        self.hass, self._login.email, getattr(self._login, "url", None)
+                    ),
                 )
                 self.async_schedule_update_ha_state(force_refresh=force_refresh)
         elif "bluetooth_change" in event:
@@ -908,15 +945,13 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             new_last_called = self._get_last_called()
             if new_last_called and self._last_called != new_last_called:
                 self._last_called = new_last_called
-                self._last_called_timestamp = self.hass.data[DATA_ALEXAMEDIA][
-                    "accounts"
-                ][self._login.email]["last_called"]["timestamp"]
-                self._last_called_summary = self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                    self._login.email
-                ]["last_called"].get("summary")
-                self._last_called_response = self.hass.data[DATA_ALEXAMEDIA][
-                    "accounts"
-                ][self._login.email]["last_called"].get("response")
+                account_dict = get_account(
+                    self.hass, self._login.email, getattr(self._login, "url", None)
+                )
+                last_called = account_dict["last_called"]
+                self._last_called_timestamp = last_called["timestamp"]
+                self._last_called_summary = last_called.get("summary")
+                self._last_called_response = last_called.get("response")
                 _LOGGER.debug("[refresh] Updating notify targets")
                 await self._update_notify_targets()
             if skip_api and self.hass:
@@ -927,12 +962,16 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     playing_parents = list(
                         filter(
                             lambda x: (
-                                self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                                    self._login.email
-                                ]["entities"]["media_player"].get(x)
-                                and self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                                    self._login.email
-                                ]["entities"]["media_player"][x].state
+                                get_account(
+                                    self.hass,
+                                    self._login.email,
+                                    getattr(self._login, "url", None),
+                                )["entities"]["media_player"].get(x)
+                                and get_account(
+                                    self.hass,
+                                    self._login.email,
+                                    getattr(self._login, "url", None),
+                                )["entities"]["media_player"][x].state
                                 == MediaPlayerState.PLAYING
                             ),
                             self._parent_clusters,
@@ -946,9 +985,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         _LOGGER.warning(
                             "Found multiple playing parents please file an issue"
                         )
-                    parent = self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                        self._login.email
-                    ]["entities"]["media_player"][playing_parents[0]]
+                    parent = get_account(
+                        self.hass, self._login.email, getattr(self._login, "url", None)
+                    )["entities"]["media_player"][playing_parents[0]]
                     self._playing_parent = parent
                     parent_session = parent.session
                 if parent_session:
@@ -1049,7 +1088,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             if self._session.get("state"):
                 self._set_attrs(self._session)
                 # Safely access 'http2' setting
-                push_disabled = not is_http2_enabled(self.hass, self._login.email)
+                push_disabled = not is_http2_enabled(
+                    self.hass, self._login.email, getattr(self._login, "url", None)
+                )
                 if (
                     push_disabled
                     and self.hass
@@ -1058,18 +1099,24 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     asyncio.gather(
                         *map(
                             lambda x: (
-                                self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                                    self._login.email
-                                ]["entities"]["media_player"][x].async_update()
+                                get_account(
+                                    self.hass,
+                                    self._login.email,
+                                    getattr(self._login, "url", None),
+                                )["entities"]["media_player"][x].async_update()
                             ),
                             filter(
                                 lambda x: (
-                                    self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                                        self._login.email
-                                    ]["entities"]["media_player"].get(x)
-                                    and self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                                        self._login.email
-                                    ]["entities"]["media_player"][x].available
+                                    get_account(
+                                        self.hass,
+                                        self._login.email,
+                                        getattr(self._login, "url", None),
+                                    )["entities"]["media_player"].get(x)
+                                    and get_account(
+                                        self.hass,
+                                        self._login.email,
+                                        getattr(self._login, "url", None),
+                                    )["entities"]["media_player"][x].available
                                 ),
                                 self._cluster_members,
                             ),
@@ -1108,7 +1155,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         await self.alexa_api.set_bluetooth(devices["address"])
                     self._source = source
         # Safely access 'http2' setting
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     def _get_source(self):
@@ -1162,9 +1211,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 None
                 if self.hass is None
                 else (
-                    self.hass.data[DATA_ALEXAMEDIA]["accounts"][self._login.email][
-                        "last_called"
-                    ]["serialNumber"]
+                    get_account(
+                        self.hass, self._login.email, getattr(self._login, "url", None)
+                    )["last_called"]["serialNumber"]
                 )
             )
         except (TypeError, KeyError):
@@ -1285,17 +1334,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             seen.add(group.device_serial_number)
         if not group._is_active_group():
             return None
-        players = safe_get(
-            self.hass.data,
-            [
-                DATA_ALEXAMEDIA,
-                "accounts",
-                self._login.email,
-                "entities",
-                "media_player",
-            ],
-            {},
+        account_data = get_account(
+            self.hass, self._login.email, getattr(self._login, "url", None)
         )
+        players = safe_get(account_data, ["entities", "media_player"], {})
         members: list[str] = []
         visited = {group.device_serial_number}
         pending = [(serial, group) for serial in group.cluster_members]
@@ -1372,11 +1414,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             pass
         email = self._login.email
 
-        # Check if DATA_ALEXAMEDIA and 'accounts' exist
-        accounts_data = safe_get(self.hass.data, [DATA_ALEXAMEDIA, "accounts"], {})
+        account_data = get_account_or_none(
+            self.hass, email, getattr(self._login, "url", None)
+        )
         if (
             self.entity_id is None  # Device has not initialized yet
-            or email not in accounts_data
+            or account_data is None
             or self._login.session.closed
         ):
             self._assumed_state = True
@@ -1387,8 +1430,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         device = None
         if self.device_serial_number:
             device = safe_get(
-                accounts_data,
-                [email, "devices", "media_player", self.device_serial_number],
+                account_data,
+                ["devices", "media_player", self.device_serial_number],
             )
         if not device:
             _LOGGER.warning(
@@ -1401,15 +1444,17 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
         # Safely access websocket_commands
         seen_commands = (
-            accounts_data[email]["websocket_commands"].keys()
-            if "websocket_commands" in accounts_data[email]
+            account_data["websocket_commands"].keys()
+            if "websocket_commands" in account_data
             else None
         )
 
         await self.refresh(device, no_throttle=True)
 
         # Safely access 'http2' setting
-        push_enabled = is_http2_enabled(self.hass, self._login.email)
+        push_enabled = is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        )
 
         _LOGGER.debug("is push_enabled? %s", push_enabled)
 
@@ -1638,7 +1683,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._media_vol_level = volume
 
         # Let http2push update the new volume level
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             # Otherwise we do it ourselves
             await self.async_update()
 
@@ -1685,7 +1732,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self.hass.async_create_task(self.alexa_api.set_volume(volume))
             else:
                 await self.alexa_api.set_volume(volume)
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     def _get_session_parent(self) -> Optional["AlexaClient"]:
@@ -1708,9 +1757,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         )
         if not self.hass or parent_serial not in (self._parent_clusters or []):
             return None
-        parent = self.hass.data[DATA_ALEXAMEDIA]["accounts"][self._login.email][
-            "entities"
-        ]["media_player"].get(parent_serial)
+        parent = get_account(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        )["entities"]["media_player"].get(parent_serial)
         if parent and parent.state in (
             MediaPlayerState.PLAYING,
             MediaPlayerState.PAUSED,
@@ -1753,7 +1802,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self.device_name,
                 result,
             )
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     @_catch_login_errors
@@ -1771,7 +1822,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self.hass.async_create_task(self.alexa_api.pause())
             else:
                 await self.alexa_api.pause()
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     @_catch_login_errors
@@ -1786,19 +1839,25 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self.hass.async_create_task(
                     self.alexa_api.stop(
                         customer_id=self._customer_id,
-                        queue_delay=self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                            self.email
-                        ]["options"][CONF_QUEUE_DELAY],
+                        queue_delay=get_account(
+                            self.hass,
+                            self.email,
+                            getattr(getattr(self, "_login", None), "url", None),
+                        )["options"][CONF_QUEUE_DELAY],
                     )
                 )
             else:
                 await self.alexa_api.stop(
                     customer_id=self._customer_id,
-                    queue_delay=self.hass.data[DATA_ALEXAMEDIA]["accounts"][self.email][
-                        "options"
-                    ][CONF_QUEUE_DELAY],
+                    queue_delay=get_account(
+                        self.hass,
+                        self.email,
+                        getattr(getattr(self, "_login", None), "url", None),
+                    )["options"][CONF_QUEUE_DELAY],
                 )
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     @_catch_login_errors
@@ -1837,7 +1896,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self.hass.async_create_task(self.alexa_api.next())
             else:
                 await self.alexa_api.next()
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     @_catch_login_errors
@@ -1855,7 +1916,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self.hass.async_create_task(self.alexa_api.previous())
             else:
                 await self.alexa_api.previous()
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     @_catch_login_errors
@@ -1946,21 +2009,51 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             raise ServiceValidationError(
                 f"Can't repeat the last message, {self.entity_id} is unavailable"
             )
-        account = self.hass.data[DATA_ALEXAMEDIA].get("accounts", {}).get(self.email)
+        account = get_account_or_none(
+            self.hass, self.email, getattr(self._login, "url", None)
+        )
         if account is None:
             raise ServiceValidationError(f"No account found for {self.entity_id}")
         queue_delay = account["options"].get(CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY)
         message = self._last_message["message"]
+        # The async_send_* methods don't wait for the request, so call alexapy
+        self.check_login_changes()
         if self._last_message["type"] == "announce":
-            await self.async_send_announcement(
+            send = self.alexa_api.send_announcement(
                 message,
+                customer_id=self._customer_id,
                 targets=[self.device_serial_number],
                 title=self._last_message["title"],
                 method=self._last_message["method"],
                 queue_delay=queue_delay,
             )
         else:
-            await self.async_send_tts(message, queue_delay=queue_delay)
+            send = self.alexa_api.send_tts(
+                message, customer_id=self._customer_id, queue_delay=queue_delay
+            )
+
+        login = self._login
+
+        async def _send() -> None:
+            """Report a login error even when the caller is cancelled."""
+            nonlocal login_error
+            try:
+                await send
+            except AlexapyLoginError as err:
+                account = get_account_or_none(
+                    self.hass, self.email, getattr(self._login, "url", None)
+                )
+                current = (account or {}).get("login_obj")
+                # A replaced login's failure must not reset its replacement
+                if current is login:
+                    report_relogin_required(self.hass, login, self.email)
+                login_error = err
+
+        login_error: AlexapyLoginError | None = None
+        # Cancelling alexapy mid-queue would send the message with a later one
+        await asyncio.shield(self.hass.async_create_task(_send()))
+        if login_error is not None:
+            raise login_error
 
     @_catch_login_errors
     async def async_play_tts_cloud_say(self, public_url, media_id, **kwargs):
@@ -2027,12 +2120,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     async def async_play_media(self, media_type, media_id, enqueue=None, **kwargs):
         # pylint: disable=unused-argument,too-many-branches
         """Send the play_media command to the media player."""
-        queue_delay = self.hass.data[DATA_ALEXAMEDIA]["accounts"][self.email][
-            "options"
-        ].get(CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY)
-        public_url = self.hass.data[DATA_ALEXAMEDIA]["accounts"][self.email][
-            "options"
-        ].get(CONF_PUBLIC_URL, DEFAULT_PUBLIC_URL)
+        queue_delay = get_account(
+            self.hass, self.email, getattr(getattr(self, "_login", None), "url", None)
+        )["options"].get(CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY)
+        public_url = get_account(
+            self.hass, self.email, getattr(getattr(self, "_login", None), "url", None)
+        )["options"].get(CONF_PUBLIC_URL, DEFAULT_PUBLIC_URL)
         if media_type == "music":
             if public_url:
                 # Handle TTS playback
@@ -2201,7 +2294,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     timer=timer,
                     **kwargs,
                 )
-        if not is_http2_enabled(self.hass, self._login.email):
+        if not is_http2_enabled(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        ):
             await self.async_update()
 
     @property
@@ -2307,10 +2402,23 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         targets = notify.targets
 
         entity_name = (self.entity_id or "").split(".", 1)[-1]
-        suffix = (
-            f"_{self._login.email}" if entity_name and entity_name[-1].isdigit() else ""
+        account = self._account_record()
+        entry = getattr(account, "config_entry", None) if account is not None else None
+        duplicate = (
+            sum(
+                1
+                for _entry, email, _runtime in iter_account_records(self.hass)
+                if email == self._login.email
+            )
+            > 1
         )
-        last_called_key = f"last_called{suffix}"
+        last_called_key = last_called_target_key(
+            self._login.email,
+            entity_name,
+            getattr(self._login, "url", None),
+            entry_id=getattr(entry, "entry_id", None),
+            duplicate=duplicate,
+        )
         last_called_uid = targets.get(last_called_key)
 
         _LOGGER.debug(

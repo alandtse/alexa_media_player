@@ -61,7 +61,7 @@ body:
     id: alexa-media-version
     attributes:
       label: Alexa Media Player Version
-      description: alexa_media version (from `const.py` or HA startup log)
+      description: alexa_media integration version (Settings > Devices & services > Alexa Media Player, or the startup log) — not an Echo's software version
       placeholder: 5.16.1
     validations:
       required: true

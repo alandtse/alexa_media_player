@@ -33,7 +33,9 @@ Allows for control of Amazon Echo products as home assistant media devices with 
   notifications through `notify.alexa_media`.
 - Run Alexa routines, skills, sounds and text commands from `play_media`.
 - Next alarm, timer and reminder sensors with dismissal events.
+- A switch for each repeating alarm.
 - Do Not Disturb, shuffle and repeat switches; alarm and notification volume.
+- Ascending alarm switch and alarm sound select.
 - Echo temperature, Amazon Indoor Air Quality Monitor sensors and Alexa Guard.
 - Amazon Kids child-mode switch, select and binary sensor.
 - Optional extended discovery of lights, smart plugs/switches, contact sensors
@@ -43,10 +45,12 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 - Restart button for Echo devices that support remote reboot.
 - Alexa shopping, to-do and custom lists as to-do lists on the Alexa Account
   device: add, rename, check off and delete items. Changes made by voice or in
-  the Alexa app arrive through push; disable a list entity to stop reading
-  that list. Alexa keeps every completed item, and a list shows its open items
+  the Alexa app arrive through push while the HTTP2 push connection is up;
+  without it they show up with the next poll, within 5 minutes. Disable a list
+  entity to stop reading that list. Alexa keeps every completed item, and a list shows its open items
   and the newest completed ones: clearing the completed items removes those,
   and the next older ones show up afterwards.
+- Button for each enabled Alexa routine.
 
 # Services
 
@@ -75,6 +79,13 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.set_smart_home_device_enabled` | Enable or disable a smart-home device.                  |
 | `alexa_media.forget_smart_home_device`      | Remove a smart-home device from the Alexa account.      |
 | `alexa_media.discover_smart_home_devices`   | Start an Alexa smart-home device search.                |
+
+`alexa_media.update_last_called` waits for a direct history refresh attempt for
+each selected account. An active rate-limit cooldown skips the attempt. Amazon
+may still return the previous voice interaction because the latest record is
+not yet available in Alexa Voice History. Home Assistant can deliver state and
+event updates after the action returns. An unchanged result emits no Last Called
+change event.
 
 ## Smart-home groups and devices
 
@@ -110,10 +121,6 @@ Alexa does not accept device names with an underscore.
 `discover_smart_home_devices` works like the device search in the Alexa app:
 Echo devices with a Zigbee hub search as well, so it can add new devices to the
 account.
-
-`alexa_media.update_last_called` waits for the refresh attempt for every selected
-account. Amazon history can still be stale or unavailable. Home Assistant may
-deliver downstream events and update entity state after the action returns.
 
 # Events
 
@@ -164,6 +171,15 @@ the integration (with the account name obscured). The `force_logout` action mark
 accounts for reauthentication; it does not delete their cookie files. Cookie
 files contain authentication credentials and should not be shared or attached to
 issues.
+
+# Quality scale
+
+This integration declares the Home Assistant **Bronze** quality scale. The
+status of every rule is tracked in
+[`quality_scale.yaml`](custom_components/alexa_media/quality_scale.yaml), so the
+remaining Silver, Gold and Platinum work stays visible. See the
+[Home Assistant quality scale](https://developers.home-assistant.io/docs/core/integration-quality-scale/)
+for what each tier requires.
 
 # Further Documentation
 

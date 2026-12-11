@@ -15,7 +15,7 @@ import subprocess
 from typing import Any, Optional
 import urllib.request
 
-from alexapy import AlexapyLoginError
+from alexapy import AlexaAPI, AlexapyLoginError
 from homeassistant import util
 from homeassistant.components import media_source
 from homeassistant.components.media_player import MediaPlayerEntity as MediaPlayerDevice
@@ -38,7 +38,11 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
 )
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
+from homeassistant.exceptions import (
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    ServiceValidationError,
+)
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.discovery import async_load_platform
 from homeassistant.helpers.dispatcher import (
@@ -59,7 +63,7 @@ from . import (
     hide_serial,
 )
 from .alexa_media import AlexaMedia
-from .bluetooth import LOCAL_SPEAKER
+from .bluetooth import LOCAL_SPEAKER, bluetooth_connected_name
 from .const import (
     DEPENDENT_ALEXA_COMPONENTS,
     MIN_TIME_BETWEEN_FORCED_SCANS,
@@ -112,6 +116,9 @@ TRANSPORT_FEATURES: dict[str, MediaPlayerEntityFeature] = {
 }
 
 _LOGGER = logging.getLogger(__name__)
+
+BLUETOOTH_CONFIRM_ATTEMPTS = 3
+BLUETOOTH_CONFIRM_DELAY = 1.0
 
 DEPENDENCIES = [ALEXA_DOMAIN]
 
@@ -1143,17 +1150,17 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
     def _bluetooth_name_for_address(self, address: str) -> str | None:
         """Return the friendly name of a paired Bluetooth address."""
-        devices = (self._bluetooth_state or {}).get("pairedDeviceList") or []
+        devices = (self._bluetooth_state or {}).get("pairedDeviceList")
+        if not isinstance(devices, list):
+            return None
         for device in devices:
-            if device.get("address") == address:
+            if isinstance(device, dict) and device.get("address") == address:
                 return device.get("friendlyName")
         return None
 
     def _remember_bluetooth_source(self) -> None:
-        """Remember the connected source for a later reconnect."""
-        if not self._has_connected_bluetooth_source:
-            return
-        connected = self._get_connected_bluetooth()
+        """Remember the connected usable source for a later reconnect."""
+        connected = bluetooth_connected_name(self)
         if connected:
             self._last_bluetooth_source = connected
 
@@ -1167,22 +1174,87 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             {"bluetooth_source": self._source},
         )
 
+    async def _read_bluetooth_state(self) -> dict | None:
+        """Read this device's fresh Bluetooth state."""
+        state = await AlexaAPI.get_bluetooth(self._login)
+        if not isinstance(state, dict):
+            return None
+        entries = state.get("bluetoothStates")
+        if not isinstance(entries, list):
+            return None
+        for entry in entries:
+            if (
+                isinstance(entry, dict)
+                and entry.get("deviceSerialNumber") == self.device_serial_number
+            ):
+                return entry
+        return None
+
+    async def _confirm_bluetooth_connected(self, address: str) -> bool:
+        """Confirm Amazon reports the requested peer as connected."""
+        for attempt in range(BLUETOOTH_CONFIRM_ATTEMPTS):
+            state = await self._read_bluetooth_state()
+            if state is not None:
+                self._bluetooth_state = state
+                paired = state.get("pairedDeviceList")
+                if not isinstance(paired, list):
+                    paired = []
+                if any(
+                    isinstance(device, dict)
+                    and device.get("address") == address
+                    and device.get("connected") is True
+                    for device in paired
+                ):
+                    return True
+            if attempt + 1 < BLUETOOTH_CONFIRM_ATTEMPTS:
+                await asyncio.sleep(BLUETOOTH_CONFIRM_DELAY)
+        return False
+
+    async def _confirm_bluetooth_disconnected(self) -> bool:
+        """Confirm Amazon reports no usable Bluetooth source connected."""
+        for attempt in range(BLUETOOTH_CONFIRM_ATTEMPTS):
+            state = await self._read_bluetooth_state()
+            if state is not None:
+                self._bluetooth_state = state
+                paired = state.get("pairedDeviceList")
+                if not isinstance(paired, list):
+                    paired = []
+                if not any(
+                    isinstance(device, dict)
+                    and device.get("connected") is True
+                    and "A2DP-SOURCE" in (device.get("profiles") or [])
+                    for device in paired
+                ):
+                    return True
+            if attempt + 1 < BLUETOOTH_CONFIRM_ATTEMPTS:
+                await asyncio.sleep(BLUETOOTH_CONFIRM_DELAY)
+        return False
+
+    @_catch_login_errors
     async def async_connect_bluetooth(
         self, address: str, source: str | None = None
     ) -> None:
         """Connect a paired Bluetooth source and commit state after success."""
         await self.alexa_api.set_bluetooth(address)
+        if not await self._confirm_bluetooth_connected(address):
+            raise HomeAssistantError("Alexa did not confirm the Bluetooth connection")
         resolved = source or self._bluetooth_name_for_address(address)
         if resolved:
             self._source = resolved
             self._connected_bluetooth = resolved
             self._last_bluetooth_source = resolved
+        self._source_list = self._get_source_list()
         self.schedule_update_ha_state()
         self._notify_bluetooth_source()
 
+    @_catch_login_errors
     async def async_disconnect_bluetooth(self) -> None:
         """Disconnect the current Bluetooth source."""
         await self.alexa_api.disconnect_bluetooth()
+        if not await self._confirm_bluetooth_disconnected():
+            raise HomeAssistantError(
+                "Alexa did not confirm the Bluetooth disconnection"
+            )
         self._source = LOCAL_SPEAKER
         self._connected_bluetooth = None
         self.schedule_update_ha_state()

@@ -9,7 +9,9 @@ BLUETOOTH_A2DP_SOURCE = "A2DP-SOURCE"
 def paired_bluetooth_devices(client) -> list[dict]:
     """Return the paired Bluetooth devices reported for an Echo."""
     state = getattr(client, "_bluetooth_state", None) or {}
-    devices = state.get("pairedDeviceList") or []
+    devices = state.get("pairedDeviceList")
+    if not isinstance(devices, list):
+        return []
     return [device for device in devices if isinstance(device, dict)]
 
 
@@ -97,20 +99,17 @@ def bluetooth_current_source(client) -> str | None:
 
 
 def bluetooth_is_on(client) -> bool:
-    """Return whether a Bluetooth audio source is selected."""
+    """Return whether a usable Bluetooth audio source is selected."""
+    names = bluetooth_source_names(client)
     source = getattr(client, "_source", None)
     remembered = getattr(client, "_connected_bluetooth", None)
     if (
         source == LOCAL_SPEAKER
-        and not remembered
+        and remembered not in names
         and bluetooth_connected_name(client) != LOCAL_SPEAKER
     ):
         return False
-    return bool(
-        bluetooth_connected(client)
-        or remembered
-        or bluetooth_current_source(client) is not None
-    )
+    return bluetooth_current_source(client) is not None
 
 
 def bluetooth_target_device(client) -> dict | None:

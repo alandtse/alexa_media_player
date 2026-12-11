@@ -43,6 +43,13 @@ from .alexa_entity import (
 from .alexa_media import AlexaMedia
 from .amazon_kids import KIDS_CAPABLE_FAMILIES, async_get_state
 from .aqm_led import resolve_endpoint_id, set_led_state
+from .bluetooth import (
+    LOCAL_SPEAKER,
+    bluetooth_connected,
+    bluetooth_connected_name,
+    bluetooth_source_names,
+    bluetooth_target_source,
+)
 from .const import (
     ATTR_ALARM_ID,
     ATTR_ENTITY_ID,
@@ -172,6 +179,11 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
                 "ascending_alarm",
                 AscendingAlarmSwitch,
                 "ASCENDING_ALARM_VOLUME" in device.get("capabilities", []),
+            ),
+            (
+                "bluetooth",
+                BluetoothSwitch,
+                "PAIR_BT_SOURCE" in device.get("capabilities", []),
             ),
         )
         for kind, switch_class, supported in switch_types:
@@ -561,6 +573,106 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
 
     def _icon(self, on=None, off=None):  # pylint: disable=invalid-name
         return on if self.is_on else off
+
+
+class BluetoothSwitch(SwitchDevice, AlexaMedia):
+    """Connect or disconnect the Echo's Bluetooth audio source."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "bluetooth"
+    _attr_should_poll = True
+
+    def __init__(self, client):
+        """Initialize the Bluetooth switch."""
+        self._client = client
+        self._attr_unique_id = f"{client.unique_id}_bluetooth"
+        self._attr_device_info = {
+            "identifiers": {(ALEXA_DOMAIN, client.unique_id)},
+        }
+        super().__init__(client, client._login)
+
+    async def async_added_to_hass(self):
+        """Follow Bluetooth and availability events from the media player."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                f"{ALEXA_DOMAIN}_{hide_email(self.email)}"[0:32],
+                self._handle_event,
+            )
+        )
+
+    @callback
+    def _handle_event(self, event):
+        """Refresh the switch after an account event."""
+        try:
+            self.schedule_update_ha_state()
+        except NoEntitySpecifiedError:
+            pass
+
+    async def async_update(self):
+        """Publish the state already read by the media player."""
+        try:
+            self.schedule_update_ha_state()
+        except NoEntitySpecifiedError:
+            pass
+
+    @property
+    def available(self):
+        """Return whether the Bluetooth state is known and the Echo is up."""
+        return bool(
+            self._client.available
+            and getattr(self._client, "_bluetooth_state", None) is not None
+        )
+
+    @property
+    def is_on(self):
+        """Return whether a Bluetooth audio source is connected."""
+        source = getattr(self._client, "_source", None)
+        if source in bluetooth_source_names(self._client):
+            return True
+        if source == LOCAL_SPEAKER:
+            return False
+        return bluetooth_connected(self._client)
+
+    @property
+    def assumed_state(self):
+        """Return whether the state is assumed."""
+        return self._client.assumed_state
+
+    @property
+    def icon(self):
+        """Return a Bluetooth icon matching the state."""
+        return "mdi:bluetooth" if self.is_on else "mdi:bluetooth-off"
+
+    @property
+    def extra_state_attributes(self):
+        """Return the connected and paired Bluetooth devices."""
+        return {
+            "connected_device": bluetooth_connected_name(self._client),
+            "paired_devices": bluetooth_source_names(self._client),
+            "last_device": getattr(self._client, "_last_bluetooth_source", None),
+        }
+
+    async def async_turn_on(self, **kwargs):
+        """Connect the last used, or the only, Bluetooth source."""
+        if self.is_on:
+            return
+        target = bluetooth_target_source(self._client)
+        if target is None:
+            raise HomeAssistantError(
+                f"No paired Bluetooth audio source is available for "
+                f"{self._client.device_name}"
+            )
+        await self._client.async_select_source(target)
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs):
+        """Disconnect the current Bluetooth source."""
+        if not self.is_on and getattr(self._client, "_source", None) == LOCAL_SPEAKER:
+            return
+        await self._client.async_select_source(LOCAL_SPEAKER)
+        self.async_write_ha_state()
 
 
 class DNDSwitch(AlexaMediaSwitch):

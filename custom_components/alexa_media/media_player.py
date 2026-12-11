@@ -314,6 +314,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._source_list = []
         self._connected_bluetooth = None
         self._bluetooth_list = []
+        # Remember the last Bluetooth source so a switch can reconnect to it
+        # after the user disconnects or the Echo goes idle.
+        self._last_bluetooth_source = None
         self._history_records = []
         self._shuffle = None
         self._repeat = None
@@ -1144,16 +1147,21 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             else:
                 await self.alexa_api.disconnect_bluetooth()
             self._source = "Local Speaker"
-        elif self._bluetooth_state.get("pairedDeviceList"):
-            for devices in self._bluetooth_state["pairedDeviceList"]:
-                if devices["friendlyName"] == source:
-                    if self.hass:
-                        self.hass.async_create_task(
-                            self.alexa_api.set_bluetooth(devices["address"])
-                        )
-                    else:
-                        await self.alexa_api.set_bluetooth(devices["address"])
-                    self._source = source
+            self._connected_bluetooth = None
+        elif paired_devices := (self._bluetooth_state or {}).get("pairedDeviceList"):
+            for device in paired_devices:
+                if device.get("friendlyName") == source:
+                    if address := device.get("address"):
+                        if self.hass:
+                            self.hass.async_create_task(
+                                self.alexa_api.set_bluetooth(address)
+                            )
+                        else:
+                            await self.alexa_api.set_bluetooth(address)
+                        self._source = source
+                        self._connected_bluetooth = source
+                        self._last_bluetooth_source = source
+                    break
         # Safely access 'http2' setting
         if not is_http2_enabled(
             self.hass, self._login.email, getattr(self._login, "url", None)

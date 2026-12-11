@@ -209,12 +209,20 @@ async def test_unload_removes_every_switch(mock_hass):
     dnd.async_remove = AsyncMock()
     shuffle = MagicMock()
     shuffle.async_remove = AsyncMock()
+    bluetooth = MagicMock()
+    bluetooth.async_remove = AsyncMock()
     install_account(
         mock_hass,
         email,
         {
             "entities": {
-                "switch": {"serial-1": {"dnd": dnd, "shuffle": shuffle}},
+                "switch": {
+                    "serial-1": {
+                        "dnd": dnd,
+                        "shuffle": shuffle,
+                        "bluetooth": bluetooth,
+                    }
+                },
                 "amazon_kids_switch": [],
             }
         },
@@ -228,6 +236,7 @@ async def test_unload_removes_every_switch(mock_hass):
     assert await async_unload_entry(mock_hass, entry)
     dnd.async_remove.assert_awaited_once()
     shuffle.async_remove.assert_awaited_once()
+    bluetooth.async_remove.assert_awaited_once()
 
 
 class TestHueEmulatedDetection:

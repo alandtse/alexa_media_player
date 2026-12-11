@@ -100,6 +100,9 @@
     "select": {
       "alarm_sound": {
         "name": "Alarm sound"
+      },
+      "bluetooth_source": {
+        "name": "Bluetooth source"
       }
     },
     "sensor": {
@@ -143,6 +146,9 @@
       },
       "ascending_alarm": {
         "name": "Ascending alarm"
+      },
+      "bluetooth": {
+        "name": "Bluetooth"
       },
       "display_power": {
         "name": "Display"

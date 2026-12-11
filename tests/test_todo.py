@@ -559,7 +559,6 @@ async def test_rejected_retail_endpoints_keep_the_cached_lists(
     assert hass.states.get(shop).state == "1"
 
 
-<<<<<<< HEAD
 async def test_failed_read_without_push_polls_at_the_shorter_interval(
     hass, api, entry, account
 ):
@@ -577,7 +576,6 @@ async def test_failed_read_without_push_polls_at_the_shorter_interval(
     assert coordinator.update_interval == LISTS_SCAN_INTERVAL_WITHOUT_PUSH
     assert hass.states.get(shop).state == "1"
 
-=======
 async def test_interval_uses_the_entry_marketplace(hass, api, entry, account):
     """The polling interval resolves HTTP/2 for this entry's marketplace."""
     await _load(hass, entry)
@@ -591,7 +589,6 @@ async def test_interval_uses_the_entry_marketplace(hass, api, entry, account):
 
     assert coordinator.update_interval == LISTS_SCAN_INTERVAL
 
->>>>>>> origin/dev
 
 async def test_polling_and_push_refresh(hass, api, entry, account):
     """Poll slowly while push is up, faster without it; push asks for a read."""

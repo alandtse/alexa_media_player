@@ -14,12 +14,14 @@ from pytest_homeassistant_custom_component.common import (
 )
 
 import custom_components.alexa_media as alexa_media
-from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
+from custom_components.alexa_media.const import DOMAIN
 from custom_components.alexa_media.todo import (
     LISTS_SCAN_INTERVAL,
     LISTS_SCAN_INTERVAL_WITHOUT_PUSH,
     AlexaListsCoordinator,
 )
+
+from runtime_test_helpers import install_account
 
 EMAIL = "user@example.com"
 
@@ -44,7 +46,7 @@ async def push(hass):
         "http2error": 0,
         "http2_lastattempt": 0,
     }
-    hass.data[DATA_ALEXAMEDIA] = {"accounts": {EMAIL: account}}
+    install_account(hass, EMAIL, account)
 
     entry = MagicMock()
     entry.data = {CONF_EMAIL: EMAIL}

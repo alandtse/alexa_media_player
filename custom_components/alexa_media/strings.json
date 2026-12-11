@@ -262,7 +262,7 @@
     },
     "delete_alarm": {
       "name": "Delete alarm",
-      "description": "Deletes an Echo alarm.",
+      "description": "Deletes an Echo alarm or timer.",
       "fields": {
         "entity_id": {
           "name": "Select media player:",

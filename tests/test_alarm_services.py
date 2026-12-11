@@ -844,3 +844,43 @@ async def test_music_cache_ignores_corrupted_notification_entries():
     }
     result = services._cached_music_assets(login)
     assert result == {services._music_key("Amazon Music", "Enya"): MUSIC_ID}
+
+
+TIMER = {"id": "timer-1", "type": "Timer", "status": "ON", "remainingTime": 60000}
+
+
+def add_timer(services):
+    get_account(services.hass, EMAIL)["notifications"][SERIAL]["Timer"] = {
+        "timer-idx": TIMER
+    }
+
+
+@pytest.mark.asyncio
+async def test_delete_alarm_deletes_a_timer():
+    """delete_alarm finds a timer too, the way the Alexa app deletes one."""
+    services, login, schedule = make_services()
+    add_timer(services)
+    with patch.object(
+        AlexaAPI, "delete_notification", autospec=True, return_value=True
+    ) as delete:
+        assert await services.delete_alarm(call(alarm_id="timer-1"))
+
+    assert delete.call_args.args[0] is login
+    assert delete.call_args.args[1] == TIMER
+    schedule.assert_called_once_with(
+        services.hass, EMAIL, device_serial=SERIAL, reason="delete_alarm"
+    )
+
+
+@pytest.mark.asyncio
+async def test_other_alarm_services_never_find_a_timer():
+    """Only delete_alarm looks at timers; disabling one is still refused."""
+    services, _, schedule = make_services()
+    add_timer(services)
+    with (
+        patch.object(AlexaAPI, "disable_alarm", autospec=True) as disable,
+        pytest.raises(ServiceValidationError),
+    ):
+        await services.disable_alarm(call(alarm_id="timer-1"))
+    disable.assert_not_awaited()
+    schedule.assert_not_called()

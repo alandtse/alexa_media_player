@@ -13,7 +13,7 @@ from typing import Optional
 
 from alexapy import hide_email, hide_serial
 from homeassistant.components.alarm_control_panel import AlarmControlPanelEntity
-from homeassistant.const import CONF_EMAIL, STATE_UNAVAILABLE
+from homeassistant.const import CONF_EMAIL, CONF_URL, STATE_UNAVAILABLE
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
@@ -23,11 +23,17 @@ from .const import (
     CONF_EXCLUDE_DEVICES,
     CONF_INCLUDE_DEVICES,
     CONF_QUEUE_DELAY,
-    DATA_ALEXAMEDIA,
     DEFAULT_QUEUE_DELAY,
     DOMAIN as ALEXA_DOMAIN,
 )
-from .helpers import _catch_login_errors, add_devices, config_entry_config, safe_get
+from .helpers import (
+    _catch_login_errors,
+    add_devices,
+    config_entry_config,
+    get_account,
+    get_account_for_entry_or_email,
+    safe_get,
+)
 
 try:
     from homeassistant.components.alarm_control_panel import AlarmControlPanelState
@@ -55,7 +61,7 @@ async def async_setup_platform(
         raise ConfigEntryNotReady
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account(hass, account, (config or {}).get(CONF_URL))
     guard_media_players = {}
     for key, device in account_dict["devices"]["media_player"].items():
         if key not in account_dict["entities"]["media_player"]:
@@ -68,11 +74,9 @@ async def async_setup_platform(
         if "GUARD_EARCON" in device["capabilities"]:
             guard_media_players[key] = account_dict["entities"]["media_player"][key]
     if "alarm_control_panel" not in (account_dict["entities"]):
-        (
-            hass.data[DATA_ALEXAMEDIA]["accounts"][account]["entities"][
-                "alarm_control_panel"
-            ]
-        ) = {}
+        get_account(hass, account, (config or {}).get(CONF_URL))["entities"][
+            "alarm_control_panel"
+        ] = {}
     alexa_client: Optional[AlexaAlarmControlPanel] = None
     guard_entities = safe_get(account_dict, ["devices", "guard"], [])
     if guard_entities:
@@ -95,7 +99,7 @@ async def async_setup_platform(
     ):
         devices.append(alexa_client)
         (
-            hass.data[DATA_ALEXAMEDIA]["accounts"][account]["entities"][
+            get_account(hass, account, (config or {}).get(CONF_URL))["entities"][
                 "alarm_control_panel"
             ][alexa_client.unique_id]
         ) = alexa_client
@@ -121,9 +125,8 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
 
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
-    account = entry.data[CONF_EMAIL]
     _LOGGER.debug("Attempting to unload alarm control panel")
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account_for_entry_or_email(hass, entry)
     for device in account_dict["entities"]["alarm_control_panel"].values():
         _LOGGER.debug("Removing %s", device)
         await device.async_remove()
@@ -187,9 +190,11 @@ class AlexaAlarmControlPanel(AlarmControlPanelEntity, AlexaMedia, CoordinatorEnt
             await available_media_players[0].alexa_api.set_guard_state(
                 appliance_id,
                 command_map[command],
-                queue_delay=self.hass.data[DATA_ALEXAMEDIA]["accounts"][self.email][
-                    "options"
-                ].get(CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY),
+                queue_delay=get_account(
+                    self.hass,
+                    self.email,
+                    getattr(getattr(self, "_login", None), "url", None),
+                )["options"].get(CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY),
             )
             await sleep(2)  # delay
         else:

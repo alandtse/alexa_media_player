@@ -59,6 +59,7 @@ from . import (
     hide_serial,
 )
 from .alexa_media import AlexaMedia
+from .bluetooth import LOCAL_SPEAKER
 from .const import (
     DEPENDENT_ALEXA_COMPONENTS,
     MIN_TIME_BETWEEN_FORCED_SCANS,
@@ -607,6 +608,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self._source = self._get_source()
                 self._source_list = self._get_source_list()
                 self._connected_bluetooth = self._get_connected_bluetooth()
+                self._remember_bluetooth_source()
                 self._bluetooth_list = self._get_bluetooth_list()
                 streaming_state = self._bluetooth_state.get("streamingState")
                 _LOGGER.debug(
@@ -944,6 +946,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self._source = self._get_source()
                 self._source_list = self._get_source_list()
                 self._connected_bluetooth = self._get_connected_bluetooth()
+                self._remember_bluetooth_source()
                 self._bluetooth_list = self._get_bluetooth_list()
             new_last_called = self._get_last_called()
             if new_last_called and self._last_called != new_last_called:
@@ -1138,29 +1141,63 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         """List of available input sources."""
         return self._source_list
 
+    def _bluetooth_name_for_address(self, address: str) -> str | None:
+        """Return the friendly name of a paired Bluetooth address."""
+        devices = (self._bluetooth_state or {}).get("pairedDeviceList") or []
+        for device in devices:
+            if device.get("address") == address:
+                return device.get("friendlyName")
+        return None
+
+    def _remember_bluetooth_source(self) -> None:
+        """Remember the connected source for a later reconnect."""
+        if not self._has_connected_bluetooth_source:
+            return
+        connected = self._get_connected_bluetooth()
+        if connected:
+            self._last_bluetooth_source = connected
+
+    def _notify_bluetooth_source(self) -> None:
+        """Ask dependent controls to republish their Bluetooth state."""
+        if not self.hass:
+            return
+        async_dispatcher_send(
+            self.hass,
+            f"{ALEXA_DOMAIN}_{hide_email(self._login.email)}"[0:32],
+            {"bluetooth_source": self._source},
+        )
+
+    async def async_connect_bluetooth(
+        self, address: str, source: str | None = None
+    ) -> None:
+        """Connect a paired Bluetooth source and commit state after success."""
+        await self.alexa_api.set_bluetooth(address)
+        resolved = source or self._bluetooth_name_for_address(address)
+        if resolved:
+            self._source = resolved
+            self._connected_bluetooth = resolved
+            self._last_bluetooth_source = resolved
+        self.schedule_update_ha_state()
+        self._notify_bluetooth_source()
+
+    async def async_disconnect_bluetooth(self) -> None:
+        """Disconnect the current Bluetooth source."""
+        await self.alexa_api.disconnect_bluetooth()
+        self._source = LOCAL_SPEAKER
+        self._connected_bluetooth = None
+        self.schedule_update_ha_state()
+        self._notify_bluetooth_source()
+
     @_catch_login_errors
     async def async_select_source(self, source):
         """Select input source."""
-        if source == "Local Speaker":
-            if self.hass:
-                self.hass.async_create_task(self.alexa_api.disconnect_bluetooth())
-            else:
-                await self.alexa_api.disconnect_bluetooth()
-            self._source = "Local Speaker"
-            self._connected_bluetooth = None
+        if source == LOCAL_SPEAKER:
+            await self.async_disconnect_bluetooth()
         elif paired_devices := (self._bluetooth_state or {}).get("pairedDeviceList"):
             for device in paired_devices:
                 if device.get("friendlyName") == source:
                     if address := device.get("address"):
-                        if self.hass:
-                            self.hass.async_create_task(
-                                self.alexa_api.set_bluetooth(address)
-                            )
-                        else:
-                            await self.alexa_api.set_bluetooth(address)
-                        self._source = source
-                        self._connected_bluetooth = source
-                        self._last_bluetooth_source = source
+                        await self.async_connect_bluetooth(address, source)
                     break
         # Safely access 'http2' setting
         if not is_http2_enabled(

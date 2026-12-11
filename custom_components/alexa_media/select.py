@@ -27,10 +27,11 @@ from . import CONF_EMAIL, DATA_ALEXAMEDIA, DOMAIN as ALEXA_DOMAIN, hide_email
 from .alexa_media import AlexaMedia
 from .amazon_kids import KIDS_CAPABLE_FAMILIES, OPTION_NONE, async_get_state
 from .bluetooth import (
-    bluetooth_connected,
     bluetooth_connected_name,
     bluetooth_current_source,
-    bluetooth_source_names,
+    bluetooth_is_on,
+    bluetooth_option_devices,
+    bluetooth_option_for_source,
 )
 from .helpers import (
     _catch_login_errors,
@@ -318,23 +319,19 @@ class BluetoothSourceSelect(SelectEntity, AlexaMedia):
     @property
     def options(self) -> list[str]:
         """Return the paired Bluetooth audio sources."""
-        return bluetooth_source_names(self._client)
+        return list(bluetooth_option_devices(self._client))
 
     @property
     def current_option(self) -> str | None:
         """Return the source the player is using, if any."""
-        return bluetooth_current_source(self._client)
+        return bluetooth_option_for_source(
+            self._client, bluetooth_current_source(self._client)
+        )
 
     @property
     def available(self) -> bool:
         """Only offer the list while Bluetooth is actually on."""
-        return bool(
-            self._client.available
-            and (
-                bluetooth_connected(self._client)
-                or bluetooth_current_source(self._client) is not None
-            )
-        )
+        return bool(self._client.available and bluetooth_is_on(self._client))
 
     @property
     def assumed_state(self) -> bool:
@@ -346,7 +343,7 @@ class BluetoothSourceSelect(SelectEntity, AlexaMedia):
         """Return the connected and paired devices."""
         return {
             "connected_device": bluetooth_connected_name(self._client),
-            "paired_devices": bluetooth_source_names(self._client),
+            "paired_devices": list(bluetooth_option_devices(self._client)),
         }
 
     async def async_added_to_hass(self) -> None:
@@ -378,7 +375,10 @@ class BluetoothSourceSelect(SelectEntity, AlexaMedia):
     @_catch_login_errors
     async def async_select_option(self, option: str) -> None:
         """Connect the Echo to the chosen Bluetooth source."""
-        if option not in self.options:
+        device = bluetooth_option_devices(self._client).get(option)
+        if device is None:
             raise HomeAssistantError(f"Unknown Bluetooth source: {option}")
-        await self._client.async_select_source(option)
+        await self._client.async_connect_bluetooth(
+            device["address"], str(device["friendlyName"])
+        )
         self.async_write_ha_state()

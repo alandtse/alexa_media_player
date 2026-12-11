@@ -45,10 +45,10 @@ from .amazon_kids import KIDS_CAPABLE_FAMILIES, async_get_state
 from .aqm_led import resolve_endpoint_id, set_led_state
 from .bluetooth import (
     LOCAL_SPEAKER,
-    bluetooth_connected,
     bluetooth_connected_name,
+    bluetooth_is_on,
     bluetooth_source_names,
-    bluetooth_target_source,
+    bluetooth_target_device,
 )
 from .const import (
     ATTR_ALARM_ID,
@@ -628,12 +628,7 @@ class BluetoothSwitch(SwitchDevice, AlexaMedia):
     @property
     def is_on(self):
         """Return whether a Bluetooth audio source is connected."""
-        source = getattr(self._client, "_source", None)
-        if source in bluetooth_source_names(self._client):
-            return True
-        if source == LOCAL_SPEAKER:
-            return False
-        return bluetooth_connected(self._client)
+        return bluetooth_is_on(self._client)
 
     @property
     def assumed_state(self):
@@ -658,20 +653,22 @@ class BluetoothSwitch(SwitchDevice, AlexaMedia):
         """Connect the last used, or the only, Bluetooth source."""
         if self.is_on:
             return
-        target = bluetooth_target_source(self._client)
+        target = bluetooth_target_device(self._client)
         if target is None:
             raise HomeAssistantError(
                 f"No paired Bluetooth audio source is available for "
                 f"{self._client.device_name}"
             )
-        await self._client.async_select_source(target)
+        await self._client.async_connect_bluetooth(
+            target["address"], str(target["friendlyName"])
+        )
         self.async_write_ha_state()
 
     async def async_turn_off(self, **kwargs):
         """Disconnect the current Bluetooth source."""
         if not self.is_on and getattr(self._client, "_source", None) == LOCAL_SPEAKER:
             return
-        await self._client.async_select_source(LOCAL_SPEAKER)
+        await self._client.async_disconnect_bluetooth()
         self.async_write_ha_state()
 
 

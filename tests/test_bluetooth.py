@@ -8,12 +8,17 @@ import pytest
 from runtime_test_helpers import install_account
 
 from custom_components.alexa_media import (
+    media_player as media_player_platform,
     select as select_platform,
     switch as switch_platform,
 )
 from custom_components.alexa_media.bluetooth import (
     bluetooth_connected,
     bluetooth_connected_name,
+    bluetooth_current_source,
+    bluetooth_is_on,
+    bluetooth_option_devices,
+    bluetooth_option_for_source,
     bluetooth_source_names,
     bluetooth_target_source,
 )
@@ -39,13 +44,21 @@ def _login():
 
 
 LOGIN = _login()
+PHONE_ADDRESS = "AA:BB:CC:DD:EE:01"
+TABLET_ADDRESS = "AA:BB:CC:DD:EE:02"
+HEADSET_ADDRESS = "AA:BB:CC:DD:EE:03"
 
 
-def _device(name, address="AA:BB:CC:DD:EE:FF", connected=False, profiles=None):
+def _device(name, address=None, connected=False, profiles=None):
     """Return one paired Bluetooth device."""
+    addresses = {
+        "Phone": PHONE_ADDRESS,
+        "Tablet": TABLET_ADDRESS,
+        "Headset": HEADSET_ADDRESS,
+    }
     return {
         "friendlyName": name,
-        "address": address,
+        "address": address if address is not None else addresses.get(name, ""),
         "connected": connected,
         "profiles": profiles if profiles is not None else ["A2DP-SOURCE"],
     }
@@ -75,11 +88,29 @@ def _client(
         schedule_update_ha_state=MagicMock(),
     )
 
-    async def _select(selected):
-        client._source = selected
-        client._connected_bluetooth = None if selected == "Local Speaker" else selected
+    async def _connect(address, selected=None):
+        resolved = selected or next(
+            (
+                device["friendlyName"]
+                for device in (client._bluetooth_state or {}).get(
+                    "pairedDeviceList", []
+                )
+                if device.get("address") == address
+            ),
+            None,
+        )
+        if resolved:
+            client._source = resolved
+            client._connected_bluetooth = resolved
+            client._last_bluetooth_source = resolved
 
-    client.async_select_source = AsyncMock(side_effect=_select)
+    async def _disconnect():
+        client._source = "Local Speaker"
+        client._connected_bluetooth = None
+
+    client.async_connect_bluetooth = AsyncMock(side_effect=_connect)
+    client.async_disconnect_bluetooth = AsyncMock(side_effect=_disconnect)
+    client.async_select_source = AsyncMock()
     return client
 
 
@@ -197,6 +228,32 @@ def test_target_ignores_a_last_source_that_is_no_longer_paired():
     assert bluetooth_target_source(client) == "Phone"
 
 
+def test_duplicate_peer_names_get_distinct_option_labels():
+    """Two peers with the same name and address suffix still get unique labels."""
+    device = _device("Phone", address="AA:BB:CC:DD:EE:01")
+    client = _client([device, dict(device), dict(device)])
+
+    options = bluetooth_option_devices(client)
+
+    suffix = device["address"][-5:]
+    assert len(options) == 3
+    assert len(set(options)) == 3
+    assert "Phone" in options
+    assert f"Phone ({suffix})" in options
+    assert f"Phone ({suffix}-2)" in options
+
+
+def test_option_for_source_and_current_source_fallbacks():
+    """The option mapping and remembered source handle unmatched values."""
+    client = _client([_device("Phone", address="AA:BB:CC:DD:EE:01")])
+    assert bluetooth_option_for_source(client, "Missing") is None
+    assert bluetooth_option_for_source(client, None) is None
+
+    client._source = "Local Speaker"
+    client._connected_bluetooth = "Phone"
+    assert bluetooth_current_source(client) == "Phone"
+
+
 # ---------------------------------------------------------------------------
 # Entity state
 # ---------------------------------------------------------------------------
@@ -212,6 +269,7 @@ def test_state_uses_current_source_and_connected_fallback():
     assert entity.is_on is True
 
     client._source = "Local Speaker"
+    client._bluetooth_state = {"pairedDeviceList": [_device("Phone")]}
     assert entity.is_on is False
 
     client._source = None
@@ -256,6 +314,7 @@ def test_attributes_and_icon_describe_the_current_connection():
     assert entity.icon == "mdi:bluetooth"
 
     client._source = "Local Speaker"
+    client._bluetooth_state = {"pairedDeviceList": [_device("Phone")]}
     assert entity.icon == "mdi:bluetooth-off"
 
     client._last_bluetooth_source = None
@@ -287,7 +346,7 @@ async def test_turn_on_uses_the_last_source():
 
     await entity.async_turn_on()
 
-    client.async_select_source.assert_awaited_once_with("Tablet")
+    client.async_connect_bluetooth.assert_awaited_once_with(TABLET_ADDRESS, "Tablet")
     assert client._source == "Tablet"
     assert entity.is_on is True
     entity.async_write_ha_state.assert_called_once()
@@ -301,7 +360,7 @@ async def test_turn_on_uses_the_only_source():
 
     await entity.async_turn_on()
 
-    client.async_select_source.assert_awaited_once_with("Phone")
+    client.async_connect_bluetooth.assert_awaited_once_with(PHONE_ADDRESS, "Phone")
     assert entity.is_on is True
 
 
@@ -313,7 +372,7 @@ async def test_turn_on_does_nothing_when_already_connected():
 
     await entity.async_turn_on()
 
-    client.async_select_source.assert_not_awaited()
+    client.async_connect_bluetooth.assert_not_awaited()
     entity.async_write_ha_state.assert_not_called()
 
 
@@ -326,7 +385,7 @@ async def test_turn_on_without_paired_source_raises():
     with pytest.raises(HomeAssistantError, match="No paired Bluetooth"):
         await entity.async_turn_on()
 
-    client.async_select_source.assert_not_awaited()
+    client.async_connect_bluetooth.assert_not_awaited()
     entity.async_write_ha_state.assert_not_called()
 
 
@@ -338,7 +397,7 @@ async def test_turn_on_with_several_sources_uses_the_first():
 
     await entity.async_turn_on()
 
-    client.async_select_source.assert_awaited_once_with("Phone")
+    client.async_connect_bluetooth.assert_awaited_once_with(PHONE_ADDRESS, "Phone")
     assert entity.is_on is True
 
 
@@ -350,7 +409,7 @@ async def test_turn_on_falls_back_to_single_source_after_stale_last_source():
 
     await entity.async_turn_on()
 
-    client.async_select_source.assert_awaited_once_with("Phone")
+    client.async_connect_bluetooth.assert_awaited_once_with(PHONE_ADDRESS, "Phone")
 
 
 @pytest.mark.asyncio
@@ -361,7 +420,7 @@ async def test_turn_off_disconnects_and_returns_to_the_local_speaker():
 
     await entity.async_turn_off()
 
-    client.async_select_source.assert_awaited_once_with("Local Speaker")
+    client.async_disconnect_bluetooth.assert_awaited_once()
     assert client._source == "Local Speaker"
     assert entity.is_on is False
     entity.async_write_ha_state.assert_called_once()
@@ -375,7 +434,7 @@ async def test_turn_off_is_a_noop_when_already_local():
 
     await entity.async_turn_off()
 
-    client.async_select_source.assert_not_awaited()
+    client.async_disconnect_bluetooth.assert_not_awaited()
     entity.async_write_ha_state.assert_not_called()
 
 
@@ -388,7 +447,7 @@ async def test_turn_off_still_disconnects_when_state_is_unknown():
 
     await entity.async_turn_off()
 
-    client.async_select_source.assert_awaited_once_with("Local Speaker")
+    client.async_disconnect_bluetooth.assert_awaited_once()
 
 
 # ---------------------------------------------------------------------------
@@ -523,7 +582,7 @@ async def test_select_source_remembers_the_last_bluetooth_source():
 
     await client.async_select_source("Tablet")
 
-    client.alexa_api.set_bluetooth.assert_awaited_once_with("AA:BB:CC:DD:EE:FF")
+    client.alexa_api.set_bluetooth.assert_awaited_once_with(TABLET_ADDRESS)
     assert client._source == "Tablet"
     assert client._connected_bluetooth == "Tablet"
     assert client._last_bluetooth_source == "Tablet"
@@ -602,30 +661,113 @@ def test_source_helpers_expose_only_a2dp_devices():
 
 
 @pytest.mark.asyncio
-async def test_select_source_with_hass_schedules_the_api_task():
-    """Home Assistant owns the API task when the client has a hass."""
+async def test_select_source_awaits_the_api_before_committing():
+    """A connection is awaited and only then reflected in local state."""
     client = _real_client([_device("Phone")])
     client.hass = MagicMock()
-    client.hass.async_create_task = MagicMock(side_effect=lambda coro: coro.close())
+    client.hass.async_create_task = MagicMock()
 
-    await client.async_select_source("Phone")
+    with patch.object(media_player_platform, "async_dispatcher_send") as dispatch:
+        await client.async_select_source("Phone")
 
-    client.hass.async_create_task.assert_called_once()
+    client.alexa_api.set_bluetooth.assert_awaited_once_with(PHONE_ADDRESS)
+    client.hass.async_create_task.assert_not_called()
+    assert client._source == "Phone"
+    assert client._last_bluetooth_source == "Phone"
+    dispatch.assert_called_once()
+    assert dispatch.call_args.args[2] == {"bluetooth_source": "Phone"}
+
+
+@pytest.mark.asyncio
+async def test_connection_failure_keeps_state_and_allows_retry():
+    """A failed request does not report success or suppress a retry."""
+    client = _real_client([_device("Phone")])
+    client.alexa_api.set_bluetooth.side_effect = RuntimeError("connection failed")
+
+    with pytest.raises(RuntimeError, match="connection failed"):
+        await client.async_connect_bluetooth(PHONE_ADDRESS, "Phone")
+
+    assert client._source == "Local Speaker"
+    assert client._last_bluetooth_source is None
+
+    client.alexa_api.set_bluetooth = AsyncMock()
+    await client.async_connect_bluetooth(PHONE_ADDRESS, "Phone")
+
     assert client._source == "Phone"
     assert client._last_bluetooth_source == "Phone"
 
 
 @pytest.mark.asyncio
-async def test_disconnect_with_hass_schedules_the_api_task():
-    """Disconnecting is also scheduled through hass when available."""
+async def test_disconnect_with_hass_awaits_the_api():
+    """Disconnecting is awaited even when a hass is available."""
     client = _real_client([_device("Phone", connected=True)])
     client.hass = MagicMock()
-    client.hass.async_create_task = MagicMock(side_effect=lambda coro: coro.close())
+    client.hass.async_create_task = MagicMock()
 
-    await client.async_select_source("Local Speaker")
+    with patch.object(media_player_platform, "async_dispatcher_send"):
+        await client.async_select_source("Local Speaker")
 
-    client.hass.async_create_task.assert_called_once()
+    client.alexa_api.disconnect_bluetooth.assert_awaited_once()
+    client.hass.async_create_task.assert_not_called()
     assert client._source == "Local Speaker"
+
+
+@pytest.mark.asyncio
+async def test_observed_connection_is_remembered_for_reconnect():
+    """A source connected outside HA is retained for the next switch-on."""
+    client = _real_client([_device("Phone"), _device("Tablet", connected=True)])
+    client._source = "Local Speaker"
+    client._connected_bluetooth = "Tablet"
+
+    client._remember_bluetooth_source()
+
+    assert client._last_bluetooth_source == "Tablet"
+
+
+def test_peer_named_local_speaker_gets_a_distinct_select_label():
+    """A real peer named Local Speaker is selectable, not a disconnect."""
+    client = _client(
+        [_device("Local Speaker", address="AA:BB:CC:DD:EE:09", connected=True)],
+        source="Local Speaker",
+    )
+    entity = _select_entity(client)
+    label = entity.options[0]
+
+    assert label != "Local Speaker"
+    assert label.startswith("Local Speaker (")
+    assert entity.current_option == label
+
+
+@pytest.mark.asyncio
+async def test_peer_named_local_speaker_connects_by_address():
+    """Selecting the colliding peer connects it instead of disconnecting."""
+    address = "AA:BB:CC:DD:EE:09"
+    client = _client(
+        [_device("Local Speaker", address=address, connected=True)],
+        source="Local Speaker",
+    )
+    entity = _select_entity(client)
+    label = entity.options[0]
+
+    await entity.async_select_option(label)
+
+    client.async_connect_bluetooth.assert_awaited_once_with(address, "Local Speaker")
+    client.async_disconnect_bluetooth.assert_not_awaited()
+
+
+def test_switch_reports_a_peer_named_local_speaker_as_on():
+    """The reserved name does not hide a real connected peer."""
+    client = _client(
+        [_device("Local Speaker", address="AA:BB:CC:DD:EE:09", connected=True)],
+        source="Local Speaker",
+    )
+    assert bluetooth_is_on(client) is True
+
+    client._connected_bluetooth = "Local Speaker"
+    entity = _entity(client)
+
+    assert entity.is_on is True
+    assert bluetooth_is_on(client) is True
 
 
 # ---------------------------------------------------------------------------
@@ -723,6 +865,7 @@ def test_select_available_only_while_bluetooth_is_on():
     assert entity.available is True
 
     client._source = "Local Speaker"
+    client._connected_bluetooth = "Phone"
     client._bluetooth_state = {"pairedDeviceList": [_device("Phone", connected=True)]}
     assert entity.available is True
 
@@ -755,7 +898,7 @@ async def test_select_option_connects_and_updates_the_player():
 
     await entity.async_select_option("Tablet")
 
-    client.async_select_source.assert_awaited_once_with("Tablet")
+    client.async_connect_bluetooth.assert_awaited_once_with(TABLET_ADDRESS, "Tablet")
     assert client._source == "Tablet"
     assert entity.current_option == "Tablet"
     entity.async_write_ha_state.assert_called_once()
@@ -770,7 +913,7 @@ async def test_select_unknown_option_raises():
     with pytest.raises(HomeAssistantError, match="Unknown Bluetooth source"):
         await entity.async_select_option("Missing")
 
-    client.async_select_source.assert_not_awaited()
+    client.async_connect_bluetooth.assert_not_awaited()
     entity.async_write_ha_state.assert_not_called()
 
 

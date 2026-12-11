@@ -576,6 +576,7 @@ async def test_failed_read_without_push_polls_at_the_shorter_interval(
     assert coordinator.update_interval == LISTS_SCAN_INTERVAL_WITHOUT_PUSH
     assert hass.states.get(shop).state == "1"
 
+
 async def test_interval_uses_the_entry_marketplace(hass, api, entry, account):
     """The polling interval resolves HTTP/2 for this entry's marketplace."""
     await _load(hass, entry)

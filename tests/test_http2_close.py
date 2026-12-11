@@ -12,6 +12,7 @@ from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
 )
+from runtime_test_helpers import install_account
 
 import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media.const import DOMAIN
@@ -20,8 +21,6 @@ from custom_components.alexa_media.todo import (
     LISTS_SCAN_INTERVAL_WITHOUT_PUSH,
     AlexaListsCoordinator,
 )
-
-from runtime_test_helpers import install_account
 
 EMAIL = "user@example.com"
 

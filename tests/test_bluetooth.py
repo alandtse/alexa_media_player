@@ -239,6 +239,34 @@ async def test_switch_connects_before_the_connection_snapshot_updates():
     assert entity.is_on is True
 
 
+@pytest.mark.asyncio
+async def test_switch_retries_a_connection_that_did_not_take_effect():
+    client = _client(sync_connection=False)
+    entity = _switch(client)
+
+    await entity.async_turn_on()
+    await entity.async_turn_on()
+
+    assert [call.args[0] for call in client.async_select_source.await_args_list] == [
+        "Phone",
+        "Phone",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_switch_retries_a_disconnect_that_did_not_take_effect():
+    client = _client(source="Phone", connected=True, sync_connection=False)
+    entity = _switch(client)
+
+    await entity.async_turn_off()
+    await entity.async_turn_off()
+
+    assert [call.args[0] for call in client.async_select_source.await_args_list] == [
+        "Local Speaker",
+        "Local Speaker",
+    ]
+
+
 def test_switch_does_not_report_a_connected_peer_that_is_not_a_source():
     client = _client(source="Local Speaker", connected=True)
     client._connected_bluetooth = "Headset"

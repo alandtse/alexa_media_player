@@ -99,14 +99,21 @@ async def test_relogin_events_only_reach_their_site(hass, fake_login, event) -> 
 async def test_removing_one_site_keeps_the_others_recovery(hass, fake_login) -> None:
     """Removal drops neither the sibling's listeners nor the shared cookie."""
     us, uk = await _setup_both(hass, fake_login)
-    listeners = uk.runtime_data["relogin_unsubs"]
-
     with patch.object(alexa_media, "AlexaLogin") as cleanup_login:
         assert await hass.config_entries.async_remove(us.entry_id)
         await hass.async_block_till_done()
 
     cleanup_login.assert_not_called()
-    assert uk.runtime_data["relogin_unsubs"] == listeners
+
+    setup = alexa_media.setup_alexa
+    setup.reset_mock()
+    hass.bus.async_fire(
+        "alexa_media_relogin_required",
+        {"email": hide_email(EMAIL), "url": "amazon.co.uk"},
+    )
+    await hass.async_block_till_done()
+
+    assert [call.args[1] for call in setup.await_args_list] == [uk]
 
 
 @pytest.mark.asyncio

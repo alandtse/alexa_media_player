@@ -539,6 +539,28 @@ async def test_test_login_success_pops_ephemeral_fields():
 
 
 @pytest.mark.asyncio
+async def test_reauth_success_applies_otp_removal_to_a_borrowed_login():
+    """A login borrowed from setup loses its generator once it authenticates."""
+    flow = _flow()
+    flow.login = _login({"login_successful": True})
+    flow._loaded_login = flow.login
+    flow.explicitly_removed.add(CONF_OTPSECRET)
+    existing = MagicMock(entry_id="entry", data={CONF_EMAIL: EMAIL}, options={})
+    flow.reauth_entry = existing
+    flow.config = {CONF_EMAIL: EMAIL}
+    flow.hass.config_entries.async_reload = AsyncMock()
+    flow.hass.config_entries.async_entries.return_value = []
+    flow.hass.bus.async_fire = MagicMock()
+
+    with patch(
+        "custom_components.alexa_media.config_flow.async_dismiss_persistent_notification"
+    ):
+        await flow._test_login()
+
+    flow.login.set_totp.assert_called_once_with("")
+
+
+@pytest.mark.asyncio
 async def test_test_login_reauth_account_ownership_and_email_move():
     """Reauth rejects a runtime account owned by another entry and moves email."""
     flow = _flow()

@@ -960,7 +960,11 @@ class AlexaMediaServices:
         schedule_refresh = self._functions.get("schedule_notifications_refresh")
         if callable(schedule_refresh):
             schedule_refresh(
-                self.hass, login_obj.email, device_serial=serial, reason=service
+                self.hass,
+                login_obj.email,
+                device_serial=serial,
+                reason=service,
+                url=getattr(login_obj, "url", None),
             )
         return True
 

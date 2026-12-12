@@ -774,10 +774,10 @@ async def async_setup(hass, config):
             )
 
         def _service_schedule_notifications_refresh(
-            hass, email, device_serial=None, reason=""
+            hass, email, device_serial=None, reason="", url=None
         ):
             """Route refreshes to the requested account's setup-local worker."""
-            account = get_account_or_none(hass, email)
+            account = get_account_or_none(hass, email, url)
             if account is None:
                 return
             schedule = account.get("schedule_notifications_refresh")
@@ -1082,6 +1082,15 @@ async def async_setup_entry(hass, config_entry):
             _LOGGER.debug("Refreshing notify targets")
             await notify.async_register_services()
 
+    def _event_is_for_entry(event) -> bool:
+        """Match a relogin event to this entry's email and Amazon site."""
+        if hide_email(email) != event.data.get("email"):
+            return False
+        return event.data.get("url") in (None, url)
+
+    def _relogin_event_data() -> dict[str, Any]:
+        return {"email": hide_email(email), "url": url}
+
     def _defer_relogin(account_data) -> bool:
         """Record a request while another task owns the login."""
         if account_data.get("login_in_progress"):
@@ -1095,7 +1104,7 @@ async def async_setup_entry(hass, config_entry):
 
     async def relogin(event=None) -> None:
         """Relogin to Alexa."""
-        if hide_email(email) == event.data.get("email"):
+        if _event_is_for_entry(event):
             account_data = get_account_for_entry_or_email(hass, config_entry)
             if _defer_relogin(account_data):
                 return
@@ -1142,12 +1151,12 @@ async def async_setup_entry(hass, config_entry):
                 account_data["login_in_progress"] = False
                 if account_data.pop("relogin_pending", False):
                     hass.bus.async_fire(
-                        "alexa_media_relogin_required", {"email": hide_email(email)}
+                        "alexa_media_relogin_required", _relogin_event_data()
                     )
 
     async def login_success(event=None) -> None:
         """Relogin to Alexa."""
-        if hide_email(email) == event.data.get("email"):
+        if _event_is_for_entry(event):
             _LOGGER.debug("Received Login success: %s", event)
             account_data = get_account_for_entry_or_email(hass, config_entry)
             login_obj: AlexaLogin = account_data.get("login_obj")
@@ -1199,9 +1208,7 @@ async def async_setup_entry(hass, config_entry):
                 account_data["relogin_pending"] = True
                 return
             _LOGGER.debug("%s: Running deferred relogin request", hide_email(email))
-            hass.bus.async_fire(
-                "alexa_media_relogin_required", {"email": hide_email(email)}
-            )
+            hass.bus.async_fire("alexa_media_relogin_required", _relogin_event_data())
 
         with contextlib.suppress(RuntimeError):
             hass.loop.call_soon(_fire)
@@ -1214,7 +1221,7 @@ async def async_setup_entry(hass, config_entry):
         _stop_display_recovery(hass, email, config_entry)
         account = getattr(config_entry, "runtime_data", None)
         if account is None:
-            account = get_account_or_none(hass, email)
+            account = get_account_or_none(hass, email, url)
         if account is not None:
             _drop_listeners(account.pop("relogin_unsubs", ()))
             account.pop("relogin_pending", None)
@@ -1384,6 +1391,18 @@ async def async_setup_entry(hass, config_entry):
             _schedule_pending_relogin()
 
 
+async def _async_get_devices(hass, login):
+    """Fetch devices without AlexaPy's email-keyed fallback crossing accounts."""
+    if sum(1 for email, _ in iter_accounts(hass) if email == login.email) < 2:
+        return await AlexaAPI.get_devices(login)
+    locks = hass.data[DATA_ALEXAMEDIA].setdefault("device_fetch_locks", {})
+    async with locks.setdefault(login.email, asyncio.Lock()):
+        # The fallback list may belong to the other entry; drop it so an
+        # unusable response yields no devices instead of the wrong ones.
+        AlexaAPI.devices.pop(login.email, None)
+        return await AlexaAPI.get_devices(login)
+
+
 async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # pylint: disable=too-many-statements,too-many-locals
     """Set up a alexa api based on host parameter."""
@@ -1395,6 +1414,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     email = login_obj.email
     account_data = get_account_for_entry_or_email(hass, config_entry)
     _register_account_device(hass, config_entry)
+
+    def _owned_account():
+        """Return the runtime record for this login's email and Amazon site.
+
+        Another entry can share the email on a different site, so an email
+        lookup alone cannot tell which account a closure belongs to.
+        """
+        return get_account_or_none(hass, email, getattr(login_obj, "url", None))
+
     if metrics:
         metrics.record_boot_stage(f"setup_alexa_start_{hide_email(email)}")
 
@@ -1452,7 +1480,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         poll_sequence = entity_poll_sequence
         entity_poll_started = time.monotonic()
         email = config.get(CONF_EMAIL)
-        account = get_account_or_none(hass, email)
+        account = _owned_account()
         if not account:
             return None
 
@@ -1544,7 +1572,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             ]
         else:
             tasks = [
-                AlexaAPI.get_devices(login_obj),
+                _async_get_devices(hass, login_obj),
                 _timed(AlexaAPI.get_bluetooth(login_obj), {}, "get_bluetooth"),
                 _timed(
                     AlexaAPI.get_device_preferences(login_obj),
@@ -2179,7 +2207,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             skip_debounce = False
             try:
                 while True:
-                    account_live = get_account_or_none(hass, email)
+                    account_live = _owned_account()
                     if not account_live:
                         return
 
@@ -2610,7 +2638,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             trigger_command: str, trigger_ts_ms: int | None
         ) -> None:
             """Record newest trigger + wake worker. Does NOT cancel running worker."""
-            account_live = get_account_or_none(hass, email)
+            account_live = _owned_account()
             if not account_live:
                 return
 
@@ -2676,7 +2704,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if not isinstance(last_called, dict) or not last_called.get("summary"):
             try:
                 # Serialize calls per account to avoid parallel rate-limited requests.
-                account = get_account_or_none(hass, email)
+                account = _owned_account()
                 if account is None:
                     last_called = await AlexaAPI.get_last_device_serial(login_obj)
                 else:
@@ -2817,7 +2845,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     pending_dnd_updates[email] = False
                     scheduled_dnd_tasks.pop(email, None)
 
-                account = get_account_or_none(hass, email)
+                account = _owned_account()
                 login_obj = account.get("login_obj") if account else None
                 if not login_obj:
                     _LOGGER.debug(
@@ -2913,7 +2941,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         we always refresh the full notifications payload once.
         """
 
-        account = get_account_or_none(hass, email)
+        account = _owned_account()
         if not account:
             return
 
@@ -2948,7 +2976,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         - Retries a few times if we only get None (cooldown/throttle)
         - Clears notifications_pending when successful or when we give up
         """
-        account = get_account_or_none(hass, email)
+        account = _owned_account()
         if not account:
             return
         login = account.get("login_obj")
@@ -3710,7 +3738,7 @@ async def async_unload_entry(hass, entry) -> bool:
     _LOGGER.debug("Unloading entry: %s", hide_email(email))
     account = getattr(entry, "runtime_data", None)
     if account is None:
-        account = get_account_or_none(hass, email)
+        account = get_account_or_none(hass, email, entry.data.get(CONF_URL))
     if account is None:
         # A failed setup may have left no runtime record for this entry.
         return True
@@ -3927,10 +3955,21 @@ async def async_remove_entry(hass, entry) -> bool:
     email = entry.data["email"]
     obfuscated_email = hide_email(email)
     account = getattr(entry, "runtime_data", None)
-    _pop_relogin_listeners(hass, email, account)
+    if account is not None:
+        _pop_relogin_listeners(hass, email, account)
     _stop_display_recovery(hass, email, entry, clear_caches=True)
     await _retire_runtime_account(hass, email, entry)
     _LOGGER.debug("Removing config entry: %s", hide_email(email))
+    config_entries = getattr(hass, "config_entries", None)
+    if config_entries is not None and any(
+        other.entry_id != entry.entry_id and other.data.get(CONF_EMAIL) == email
+        for other in config_entries.async_entries(DOMAIN)
+    ):
+        # AlexaPy names the cookie file by email, so the other entry uses it.
+        _LOGGER.debug(
+            "%s: Keeping the cookie file used by another entry", hide_email(email)
+        )
+        return True
     login_obj = AlexaLogin(
         url="",
         email=email,

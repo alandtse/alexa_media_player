@@ -80,12 +80,19 @@ def bluetooth_option_devices(client) -> dict[str, dict]:
     return options
 
 
-def bluetooth_option_for_source(client, source: str | None) -> str | None:
-    """Return the display label for a connected source name."""
+def bluetooth_option_for_source(
+    client, source: str | None, address: str | None = None
+) -> str | None:
+    """Return the display label for a connected source.
+
+    The address disambiguates peers that share a friendly name.
+    """
     if not source:
         return None
     for label, device in bluetooth_option_devices(client).items():
-        if device.get("friendlyName") == source:
+        if device.get("friendlyName") != source:
+            continue
+        if address is None or device.get("address") == address:
             return label
     return None
 
@@ -119,6 +126,30 @@ def bluetooth_current_source(client) -> str | None:
     return bluetooth_connected_name(client)
 
 
+def bluetooth_current_address(client) -> str | None:
+    """Return the address of the current usable Bluetooth source."""
+    sources = bluetooth_sources(client)
+    source = bluetooth_current_source(client)
+    if source:
+        address = getattr(client, "_connected_bluetooth_address", None)
+        if address:
+            for device in sources:
+                if (
+                    device.get("address") == address
+                    and device.get("friendlyName") == source
+                ):
+                    return str(address)
+        matches = [device for device in sources if device.get("friendlyName") == source]
+        if len(matches) == 1:
+            address = matches[0].get("address")
+            return str(address) if address else None
+    for device in sources:
+        if device.get("connected") is True:
+            address = device.get("address")
+            return str(address) if address else None
+    return None
+
+
 def bluetooth_is_on(client) -> bool:
     """Return whether a usable Bluetooth audio source is selected."""
     names = bluetooth_source_names(client)
@@ -143,6 +174,12 @@ def bluetooth_target_device(client) -> dict | None:
     sources = bluetooth_sources(client)
     if not sources:
         return None
+    for attribute in ("_last_bluetooth_address", "_connected_bluetooth_address"):
+        address = getattr(client, attribute, None)
+        if address:
+            for device in sources:
+                if device.get("address") == address:
+                    return device
     for attribute in ("_last_bluetooth_source", "_source"):
         source = getattr(client, attribute, None)
         for device in sources:

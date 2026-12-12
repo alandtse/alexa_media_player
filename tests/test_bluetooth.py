@@ -15,11 +15,13 @@ from custom_components.alexa_media import (
 from custom_components.alexa_media.bluetooth import (
     bluetooth_connected,
     bluetooth_connected_name,
+    bluetooth_current_address,
     bluetooth_current_source,
     bluetooth_is_on,
     bluetooth_option_devices,
     bluetooth_option_for_source,
     bluetooth_source_names,
+    bluetooth_target_device,
     bluetooth_target_source,
     is_valid_bluetooth_state,
 )
@@ -84,7 +86,9 @@ def _client(
         _source=source,
         _source_list=["Local Speaker", "Phone", "Tablet"],
         _connected_bluetooth=None,
+        _connected_bluetooth_address=None,
         _last_bluetooth_source=last_source,
+        _last_bluetooth_address=None,
         _bluetooth_state={"pairedDeviceList": paired or []},
         schedule_update_ha_state=MagicMock(),
     )
@@ -103,11 +107,22 @@ def _client(
         if resolved:
             client._source = resolved
             client._connected_bluetooth = resolved
+            client._connected_bluetooth_address = address
             client._last_bluetooth_source = resolved
+            client._last_bluetooth_address = address
+            client._bluetooth_state = {
+                "pairedDeviceList": [
+                    {**device, "connected": device.get("address") == address}
+                    for device in (client._bluetooth_state or {}).get(
+                        "pairedDeviceList", []
+                    )
+                ]
+            }
 
     async def _disconnect():
         client._source = "Local Speaker"
         client._connected_bluetooth = None
+        client._connected_bluetooth_address = None
         client._bluetooth_state = {
             "pairedDeviceList": [
                 {**device, "connected": False}
@@ -291,6 +306,51 @@ def test_malformed_paired_list_is_ignored():
     assert bluetooth_connected(client) is False
 
 
+def test_duplicate_peer_names_resolve_by_address():
+    """The connected address, not just the name, selects the right label."""
+    first = _device("Phone", address=PHONE_ADDRESS)
+    second = _device("Phone", address=TABLET_ADDRESS, connected=True)
+    client = _client([first, second], source="Phone")
+    client._connected_bluetooth = "Phone"
+    client._connected_bluetooth_address = TABLET_ADDRESS
+    entity = _select_entity(client)
+
+    labels = entity.options
+    assert entity.current_option == labels[1]
+    assert entity.current_option != labels[0]
+
+    client._last_bluetooth_source = "Phone"
+    client._last_bluetooth_address = TABLET_ADDRESS
+    assert bluetooth_target_device(client)["address"] == TABLET_ADDRESS
+
+
+@pytest.mark.asyncio
+async def test_duplicate_peer_names_connect_the_chosen_address():
+    """Choosing the second same-named peer connects its address."""
+    first = _device("Phone", address=PHONE_ADDRESS)
+    second = _device("Phone", address=TABLET_ADDRESS)
+    client = _client([first, second])
+    entity = _select_entity(client)
+    second_label = entity.options[1]
+
+    await entity.async_select_option(second_label)
+
+    client.async_connect_bluetooth.assert_awaited_once_with(TABLET_ADDRESS, "Phone")
+
+
+def test_current_address_falls_back_to_the_connected_peer():
+    """With an ambiguous name, the connected A2DP address is reported."""
+    client = _client(
+        [
+            _device("Phone", address=PHONE_ADDRESS, connected=True),
+            _device("Phone", address=TABLET_ADDRESS),
+        ],
+        source="Phone",
+    )
+
+    assert bluetooth_current_address(client) == PHONE_ADDRESS
+
+
 def test_option_for_source_and_current_source_fallbacks():
     """The option mapping and remembered source handle unmatched values."""
     client = _client([_device("Phone", address="AA:BB:CC:DD:EE:01")])
@@ -367,6 +427,7 @@ def test_remembered_source_uses_the_first_usable_a2dp_peer():
     client._remember_bluetooth_source()
 
     assert client._last_bluetooth_source == "Phone"
+    assert client._last_bluetooth_address == PHONE_ADDRESS
 
 
 def test_available_requires_the_echo_and_a_known_bluetooth_state():
@@ -653,7 +714,9 @@ def _real_client(paired):
     client._source = "Local Speaker"
     client._source_list = ["Local Speaker", "Phone", "Tablet"]
     client._connected_bluetooth = None
+    client._connected_bluetooth_address = None
     client._last_bluetooth_source = None
+    client._last_bluetooth_address = None
     client.async_update = AsyncMock()
     client.alexa_api.set_bluetooth = AsyncMock()
     client.alexa_api.disconnect_bluetooth = AsyncMock()
@@ -673,7 +736,9 @@ async def test_select_source_remembers_the_last_bluetooth_source():
     client.alexa_api.set_bluetooth.assert_awaited_once_with(TABLET_ADDRESS)
     assert client._source == "Tablet"
     assert client._connected_bluetooth == "Tablet"
+    assert client._connected_bluetooth_address == TABLET_ADDRESS
     assert client._last_bluetooth_source == "Tablet"
+    assert client._last_bluetooth_address == TABLET_ADDRESS
 
 
 @pytest.mark.asyncio
@@ -682,13 +747,16 @@ async def test_select_source_local_keeps_the_last_bluetooth_source():
     client = _real_client([_device("Phone", connected=True)])
     client._source = "Phone"
     client._last_bluetooth_source = "Phone"
+    client._last_bluetooth_address = PHONE_ADDRESS
 
     await client.async_select_source("Local Speaker")
 
     client.alexa_api.disconnect_bluetooth.assert_awaited_once()
     assert client._source == "Local Speaker"
     assert client._connected_bluetooth is None
+    assert client._connected_bluetooth_address is None
     assert client._last_bluetooth_source == "Phone"
+    assert client._last_bluetooth_address == PHONE_ADDRESS
 
 
 @pytest.mark.asyncio
@@ -823,6 +891,7 @@ async def test_observed_connection_is_remembered_for_reconnect():
     client._remember_bluetooth_source()
 
     assert client._last_bluetooth_source == "Tablet"
+    assert client._last_bluetooth_address == TABLET_ADDRESS
 
 
 @pytest.mark.asyncio
@@ -850,7 +919,9 @@ async def test_connect_is_only_committed_after_amazon_confirms(monkeypatch):
         await client.async_connect_bluetooth(PHONE_ADDRESS, "Phone")
 
     assert client._source == "Phone"
+    assert client._connected_bluetooth_address == PHONE_ADDRESS
     assert client._last_bluetooth_source == "Phone"
+    assert client._last_bluetooth_address == PHONE_ADDRESS
 
 
 @pytest.mark.asyncio
@@ -1109,6 +1180,7 @@ async def test_disconnect_is_only_committed_after_amazon_confirms(monkeypatch):
 
     assert client._source == "Local Speaker"
     assert client._connected_bluetooth is None
+    assert client._connected_bluetooth_address is None
     assert client._last_bluetooth_source == "Phone"
 
 

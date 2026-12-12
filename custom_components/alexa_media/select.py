@@ -28,6 +28,7 @@ from .alexa_media import AlexaMedia
 from .amazon_kids import KIDS_CAPABLE_FAMILIES, OPTION_NONE, async_get_state
 from .bluetooth import (
     bluetooth_connected_name,
+    bluetooth_current_address,
     bluetooth_current_source,
     bluetooth_is_on,
     bluetooth_option_devices,
@@ -325,7 +326,9 @@ class BluetoothSourceSelect(SelectEntity, AlexaMedia):
     def current_option(self) -> str | None:
         """Return the source the player is using, if any."""
         return bluetooth_option_for_source(
-            self._client, bluetooth_current_source(self._client)
+            self._client,
+            bluetooth_current_source(self._client),
+            bluetooth_current_address(self._client),
         )
 
     @property

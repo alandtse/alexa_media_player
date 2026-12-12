@@ -321,10 +321,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._source = None
         self._source_list = []
         self._connected_bluetooth = None
+        self._connected_bluetooth_address = None
         self._bluetooth_list = []
         # Remember the last Bluetooth source so a switch can reconnect to it
         # after the user disconnects or the Echo goes idle.
         self._last_bluetooth_source = None
+        self._last_bluetooth_address = None
         self._history_records = []
         self._shuffle = None
         self._repeat = None
@@ -615,6 +617,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self._source = self._get_source()
                 self._source_list = self._get_source_list()
                 self._connected_bluetooth = self._get_connected_bluetooth()
+                self._connected_bluetooth_address = (
+                    self._get_connected_bluetooth_address()
+                )
                 self._remember_bluetooth_source()
                 self._bluetooth_list = self._get_bluetooth_list()
                 streaming_state = self._bluetooth_state.get("streamingState")
@@ -953,6 +958,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self._source = self._get_source()
                 self._source_list = self._get_source_list()
                 self._connected_bluetooth = self._get_connected_bluetooth()
+                self._connected_bluetooth_address = (
+                    self._get_connected_bluetooth_address()
+                )
                 self._remember_bluetooth_source()
                 self._bluetooth_list = self._get_bluetooth_list()
             new_last_called = self._get_last_called()
@@ -1163,6 +1171,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         connected = bluetooth_connected_name(self)
         if connected:
             self._last_bluetooth_source = connected
+            self._last_bluetooth_address = self._get_connected_bluetooth_address()
 
     def _notify_bluetooth_source(self) -> None:
         """Ask dependent controls to republish their Bluetooth state."""
@@ -1234,7 +1243,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         if resolved:
             self._source = resolved
             self._connected_bluetooth = resolved
+            self._connected_bluetooth_address = address
             self._last_bluetooth_source = resolved
+            self._last_bluetooth_address = address
         self._source_list = source_list
         self.schedule_update_ha_state()
         self._notify_bluetooth_source()
@@ -1249,6 +1260,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             )
         self._source = LOCAL_SPEAKER
         self._connected_bluetooth = None
+        self._connected_bluetooth_address = None
         self.schedule_update_ha_state()
         self._notify_bluetooth_source()
 
@@ -1303,6 +1315,19 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             for device in devices:
                 if isinstance(device, dict) and device.get("connected") is True:
                     return device.get("friendlyName")
+        return None
+
+    def _get_connected_bluetooth_address(self) -> str | None:
+        devices = (self._bluetooth_state or {}).get("pairedDeviceList")
+        if isinstance(devices, list):
+            for device in devices:
+                if (
+                    isinstance(device, dict)
+                    and device.get("connected") is True
+                    and "A2DP-SOURCE" in (device.get("profiles") or [])
+                ):
+                    address = device.get("address")
+                    return str(address) if address else None
         return None
 
     @property

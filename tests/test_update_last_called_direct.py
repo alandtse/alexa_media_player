@@ -66,6 +66,27 @@ async def test_direct_refresh_keeps_change_only_dispatch(last_called_account):
 
 
 @pytest.mark.asyncio
+async def test_direct_refresh_runs_the_dnd_follow_up(last_called_account):
+    """A direct read hands its result to the account's DND refresh."""
+    hass, login, account = last_called_account
+    refresh_dnd = AsyncMock()
+    account["refresh_dnd_for_last_called"] = refresh_dnd
+    with (
+        patch.object(
+            alexa_media.AlexaAPI,
+            "get_last_device_serial",
+            AsyncMock(return_value=LATEST),
+        ),
+        patch.object(alexa_media, "async_dispatcher_send"),
+    ):
+        await alexa_media._async_update_last_called_global(
+            hass, login, EMAIL, direct=True
+        )
+
+    refresh_dnd.assert_awaited_once_with(login, LATEST)
+
+
+@pytest.mark.asyncio
 async def test_automatic_refresh_still_uses_probe(last_called_account):
     """Automatic refreshes still go through the existing probe scheduler."""
     hass, login, account = last_called_account

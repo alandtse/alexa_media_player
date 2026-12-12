@@ -1053,6 +1053,11 @@ async def _async_update_last_called_global(
     _store_and_dispatch_last_called(
         hass, email, last_called, force, account, advance_watermark=not direct
     )
+    # The probe worker refreshes DND itself; a direct read bypasses the worker.
+    if direct and account is not None:
+        refresh_dnd = account.get("refresh_dnd_for_last_called")
+        if callable(refresh_dnd):
+            await refresh_dnd(login_obj, last_called)
 
 
 # @retry_async(limit=5, delay=5, catch_exceptions=True)
@@ -2768,7 +2773,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             "%s: Updated last_called: %s", hide_email(email), hide_serial(last_called)
         )
         _store_and_dispatch_last_called(hass, email, last_called, force, account_data)
+        await _refresh_dnd_for_last_called(login_obj, last_called)
 
+    async def _refresh_dnd_for_last_called(login_obj, last_called: dict) -> None:
+        """Refresh DND state when the last voice command toggled it."""
         if _is_dnd_voice_toggle(last_called):
             _LOGGER.debug(
                 "%s: last_called indicates DND voice toggle", hide_email(email)
@@ -3700,6 +3708,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
     # Services are registered once in async_setup; attach the setup-local callback.
     account_data["schedule_notifications_refresh"] = _schedule_notifications_refresh
+    account_data["refresh_dnd_for_last_called"] = _refresh_dnd_for_last_called
 
     # Update last_called in background to avoid blocking
     _LOGGER.debug("%s: setup_alexa: Scheduling last_called update", hide_email(email))

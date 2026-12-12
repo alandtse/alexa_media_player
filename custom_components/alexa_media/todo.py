@@ -243,6 +243,8 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 )
                 self.unsupported = True
                 return {}
+            # Before the read, so a failed read also sets the next poll.
+            self._set_interval()
             try:
                 records = await AlexaAPI.get_lists(login)
             except AlexapyLoginError as err:
@@ -280,7 +282,6 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     older_completed=older_completed,
                     confirmed=confirmed,
                 )
-        self._set_interval()
         return lists
 
     def _keep_or_fail(self, message: str) -> dict[str, AlexaList]:
@@ -446,6 +447,17 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             )
             else LISTS_SCAN_INTERVAL_WITHOUT_PUSH
         )
+
+    @callback
+    def async_push_closed(self) -> None:
+        """Poll at the interval without push from now on, without reading."""
+        previous = self.update_interval
+        self._set_interval()
+        # The scheduled poll still uses the interval with push; schedule it
+        # again, as Home Assistant does only while entities listen. An
+        # unchanged interval keeps its poll, so a flapping push can't delay it.
+        if self.update_interval != previous and self._listeners:
+            self._schedule_refresh()
 
     async def async_refresh_list(self, list_id: str) -> None:
         """Read the items of one list again after a change from Home Assistant."""

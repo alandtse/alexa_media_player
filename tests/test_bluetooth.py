@@ -764,6 +764,13 @@ def test_event_ignores_unrelated_and_other_device_events():
     )
     entity._handle_event({"bluetooth_change": {"deviceSerialNumber": "OTHER"}})
     entity._handle_event({"bluetooth_source": "Phone", "bluetooth_serial": "OTHER"})
+    entity._handle_event(
+        {
+            "bluetooth_source": "Phone",
+            "bluetooth_serial": SERIAL,
+            "url": "amazon.co.uk",
+        }
+    )
     entity.schedule_update_ha_state.assert_not_called()
 
     entity._handle_event(
@@ -1016,6 +1023,7 @@ async def test_select_source_awaits_the_api_before_committing():
     assert dispatch.call_args.args[2] == {
         "bluetooth_source": "Phone",
         "bluetooth_serial": SERIAL,
+        "url": "amazon.com",
     }
 
 
@@ -1913,6 +1921,13 @@ def test_select_event_ignores_unrelated_and_other_device_events():
     entity._handle_event({"player_state": {"dopplerId": {"deviceSerialNumber": "X"}}})
     entity._handle_event({"bluetooth_change": {"deviceSerialNumber": "OTHER"}})
     entity._handle_event({"bluetooth_source": "Phone", "bluetooth_serial": "OTHER"})
+    entity._handle_event(
+        {
+            "bluetooth_source": "Phone",
+            "bluetooth_serial": SERIAL,
+            "url": "amazon.co.uk",
+        }
+    )
     entity.schedule_update_ha_state.assert_not_called()
 
     entity._handle_event({"bluetooth_change": {"deviceSerialNumber": SERIAL}})

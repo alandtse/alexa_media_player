@@ -193,9 +193,11 @@ def bluetooth_target_device(client) -> dict | None:
     return sources[0]
 
 
-def bluetooth_event_applies(event, serial: str) -> bool:
+def bluetooth_event_applies(event, serial: str, url: str | None = None) -> bool:
     """Return whether an account dispatcher event affects this Echo."""
     if not isinstance(event, dict):
+        return False
+    if event.get("url") not in (None, url):
         return False
     change = event.get("bluetooth_change")
     if change is not None:

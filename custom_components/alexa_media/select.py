@@ -367,7 +367,11 @@ class BluetoothSourceSelect(SelectEntity, AlexaMedia):
     @callback
     def _handle_event(self, event) -> None:
         """Refresh the select after a relevant account event."""
-        if not bluetooth_event_applies(event, self._client.device_serial_number):
+        if not bluetooth_event_applies(
+            event,
+            self._client.device_serial_number,
+            getattr(self._client._login, "url", None),
+        ):
             return
         try:
             self.schedule_update_ha_state()

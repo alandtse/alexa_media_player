@@ -1202,6 +1202,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             {
                 "bluetooth_source": self._source,
                 "bluetooth_serial": self.device_serial_number,
+                "url": getattr(self._login, "url", None),
             },
         )
 

@@ -14,9 +14,10 @@ from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     MockEntityPlatform,
 )
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media import switch
-from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
+from custom_components.alexa_media.const import DOMAIN
 from custom_components.alexa_media.services import AlexaMediaServices
 
 EMAIL = "test@example.com"
@@ -63,7 +64,7 @@ def account_dict(hass):
         _login=SimpleNamespace(email=EMAIL),
     )
     account = {"entities": {"media_player": {SERIAL: client}}, "notifications": {}}
-    hass.data[DATA_ALEXAMEDIA] = {"accounts": {EMAIL: account}}
+    install_account(hass, EMAIL, account)
     return account
 
 

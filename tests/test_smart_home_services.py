@@ -20,6 +20,7 @@ from homeassistant.exceptions import (
     UnknownUser,
 )
 import pytest
+from runtime_test_helpers import install_account
 import voluptuous as vol
 
 from custom_components import alexa_media
@@ -135,8 +136,9 @@ def _account(state=ConfigEntryState.LOADED, email=EMAIL):
 @pytest.fixture
 def accounts(hass):
     """Provide one loaded account and register the services."""
-    hass.data[DATA_ALEXAMEDIA] = {"accounts": {EMAIL: _account()}}
-    return hass.data[DATA_ALEXAMEDIA]["accounts"]
+    account = _account()
+    install_account(hass, EMAIL, account)
+    return {EMAIL: account}
 
 
 @pytest.fixture
@@ -373,9 +375,10 @@ async def test_creations_on_one_account_do_not_overlap(call, amazon):
     assert second["appliance_ids"] == ["A2"]
 
 
-async def test_creation_lock_is_per_account(call, amazon, accounts):
+async def test_creation_lock_is_per_account(hass, call, amazon, accounts):
     """A creation on one account does not wait for another account."""
     accounts[OTHER_EMAIL] = _account(email=OTHER_EMAIL)
+    install_account(hass, OTHER_EMAIL, accounts[OTHER_EMAIL])
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -440,6 +443,7 @@ async def test_rename_smart_home_device_rejects_underscore(call, amazon):
 async def test_email_selects_account(hass, call, amazon, accounts, service):
     """With several accounts, email picks the one the request uses."""
     accounts[OTHER_EMAIL] = _account(email=OTHER_EMAIL)
+    install_account(hass, OTHER_EMAIL, accounts[OTHER_EMAIL])
     data = DATA[service]
 
     await call(service, {**data, "email": OTHER_EMAIL})
@@ -453,9 +457,10 @@ async def test_email_selects_account(hass, call, amazon, accounts, service):
 
 
 @pytest.mark.parametrize("service", SERVICES)
-async def test_several_accounts_need_email(call, amazon, accounts, service):
+async def test_several_accounts_need_email(hass, call, amazon, accounts, service):
     """Without email, a call never guesses between accounts."""
     accounts[OTHER_EMAIL] = _account(email=OTHER_EMAIL)
+    install_account(hass, OTHER_EMAIL, accounts[OTHER_EMAIL])
     data = DATA[service]
 
     with pytest.raises(ServiceValidationError, match="set email"):
@@ -484,9 +489,10 @@ async def test_unavailable_account_is_rejected(call, amazon, accounts, email):
     assert amazon.mock_calls == []
 
 
-async def test_no_loaded_account_is_rejected(call, amazon, accounts):
+async def test_no_loaded_account_is_rejected(hass, call, amazon, accounts):
     """The services explain when no account can be used."""
     accounts[EMAIL] = _account(ConfigEntryState.SETUP_RETRY)
+    install_account(hass, EMAIL, accounts[EMAIL])
 
     with pytest.raises(ServiceValidationError, match="No eligible"):
         await call("get_smart_home_groups")

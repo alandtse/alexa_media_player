@@ -153,3 +153,31 @@ async def test_native_commands_share_switch_state(client, value, mode):
     assert client.repeat_state is value
     assert client.repeat == mode
     assert client.shuffle is value
+
+
+@pytest.mark.parametrize("pushed", ["DISABLED", "HIDDEN", "ENABLED"])
+async def test_poll_keeps_push_derived_features(client, pushed):
+    """A poll must not re-advertise shuffle/repeat that the last push removed.
+
+    Alternating push (clears) and poll (re-adds) made supported_features flap
+    every minute while playing, and HA saves the entity registry on each change.
+    """
+    client._player_info = {
+        "state": "PLAYING",
+        "transport": {"repeat": pushed, "shuffle": pushed},
+    }
+    await client.refresh(no_throttle=True)
+    after_push = client.supported_features
+
+    client._player_info = None
+    client._api_get_state = AsyncMock(
+        return_value={
+            "playerInfo": {
+                "state": "PLAYING",
+                "transport": {"repeat": "ENABLED", "shuffle": "ENABLED"},
+            }
+        }
+    )
+    await client.refresh(no_throttle=True)
+
+    assert client.supported_features == after_push

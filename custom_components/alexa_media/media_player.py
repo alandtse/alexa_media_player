@@ -1025,6 +1025,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                             #     self if device is None else self._device_name,
                             # )
                             return
+        # Polled transport flags for shuffle/repeat are unreliable (see below), so a
+        # poll keeps the last push-derived shuffle/repeat feature bits. Capture them
+        # before _clear_media_details() resets supported_features.
+        previous_features = self._attr_supported_features
         self._clear_media_details()
         # update the session if it exists
         self._session = session.get("playerInfo") if session else None
@@ -1074,7 +1078,14 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self._attr_supported_features = SUPPORT_ALEXA
                 for transport_key, feature in TRANSPORT_FEATURES.items():
                     if api_call and transport_key in ("shuffle", "repeat"):
-                        # API calls do not return correct values for "shuffle" and "repeat"
+                        # API calls do not return correct values for "shuffle" and
+                        # "repeat": keep the last known bit instead of re-advertising
+                        # it. Re-adding it here and dropping it on the next push made
+                        # supported_features flap every poll, and HA rewrites the
+                        # whole entity registry on each change.
+                        self._attr_supported_features = (
+                            self._attr_supported_features & ~feature
+                        ) | (previous_features & feature)
                         continue
                     if _transport.get(transport_key) in (
                         "DISABLED",

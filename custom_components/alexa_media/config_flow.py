@@ -847,6 +847,11 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                         )
                         return self.async_abort(reason="already_configured")
 
+                # Authentication has succeeded, so a requested removal can now
+                # reach a login that setup borrowed from the runtime record.
+                if CONF_OTPSECRET in self.explicitly_removed:
+                    self.login.set_totp("")
+
                 runtime_data = getattr(existing_entry, "runtime_data", None)
                 if runtime_data is not None:
                     runtime_data["config_entry"] = existing_entry

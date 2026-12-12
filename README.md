@@ -81,6 +81,13 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.forget_smart_home_device`      | Remove a smart-home device from the Alexa account.      |
 | `alexa_media.discover_smart_home_devices`   | Start an Alexa smart-home device search.                |
 
+`alexa_media.update_last_called` waits for a direct history refresh attempt for
+each selected account. An active rate-limit cooldown skips the attempt. Amazon
+may still return the previous voice interaction because the latest record is
+not yet available in Alexa Voice History. Home Assistant can deliver state and
+event updates after the action returns. An unchanged result emits no Last Called
+change event.
+
 ## Smart-home groups and devices
 
 The smart-home services change the Alexa account itself, so a call made by a

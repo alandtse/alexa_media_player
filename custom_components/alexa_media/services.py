@@ -637,12 +637,21 @@ class AlexaMediaServices:
         accounts = self._get_accounts()
         self._validate_requested_emails(requested_emails, accounts)
 
-        for account_key, account_dict in accounts.items():
+        tasks = []
+        for account_dict in accounts.values():
             email = getattr(account_dict, "email", "")
             if requested_emails and email not in requested_emails:
                 continue
+            if account_dict.get("last_called_service_unloading"):
+                continue
 
             login_obj = account_dict["login_obj"]
+            existing_task = account_dict.get("service_update_last_called_task")
+            if existing_task and not existing_task.done():
+                if account_dict.get("service_update_last_called_login") is login_obj:
+                    tasks.append(existing_task)
+                    continue
+                existing_task.cancel()
 
             async def _run_update_last_called(email: str, login_obj) -> None:
                 try:
@@ -673,11 +682,7 @@ class AlexaMediaServices:
                         is asyncio.current_task()
                     ):
                         account.pop("service_update_last_called_task", None)
-
-            # Cancel any existing task for this account before creating a new one
-            existing_task = account_dict.get("service_update_last_called_task")
-            if existing_task and not existing_task.done():
-                existing_task.cancel()
+                        account.pop("service_update_last_called_login", None)
 
             # Store task handle for proper cleanup on unload
             task = self.hass.async_create_task(
@@ -685,6 +690,14 @@ class AlexaMediaServices:
                 name=f"alexa_media.update_last_called.{hide_email(email)}",
             )
             account_dict["service_update_last_called_task"] = task
+            account_dict["service_update_last_called_login"] = login_obj
+            tasks.append(task)
+
+        # Unload can cancel one account without ending the wait for the others.
+        # Cancelling this caller must leave work shared with other callers running.
+        await asyncio.gather(
+            *(asyncio.shield(task) for task in tasks), return_exceptions=True
+        )
 
     async def _check_entity_permissions(
         self, call: ServiceCall, entity_ids: Sequence[str], permission: str
@@ -947,7 +960,11 @@ class AlexaMediaServices:
         schedule_refresh = self._functions.get("schedule_notifications_refresh")
         if callable(schedule_refresh):
             schedule_refresh(
-                self.hass, login_obj.email, device_serial=serial, reason=service
+                self.hass,
+                login_obj.email,
+                device_serial=serial,
+                reason=service,
+                url=getattr(login_obj, "url", None),
             )
         return True
 

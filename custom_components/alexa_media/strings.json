@@ -449,11 +449,17 @@
     "select": {
       "alarm_sound": {
         "name": "Alarm sound"
+      },
+      "bluetooth_source": {
+        "name": "Bluetooth source"
       }
     },
     "switch": {
       "ascending_alarm": {
         "name": "Ascending alarm"
+      },
+      "bluetooth": {
+        "name": "Bluetooth"
       },
       "do_not_disturb": {
         "name": "Do not disturb"

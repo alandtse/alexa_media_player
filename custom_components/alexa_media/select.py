@@ -14,7 +14,13 @@ import logging
 
 from alexapy import AlexaAPI
 from homeassistant.components.select import SelectEntity
-from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.core import callback
+from homeassistant.exceptions import (
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    NoEntitySpecifiedError,
+)
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import EntityCategory
 
 from . import CONF_EMAIL, DATA_ALEXAMEDIA, DOMAIN as ALEXA_DOMAIN, hide_email
@@ -84,6 +90,21 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         ):
             return False
         account_dict["entities"]["select"].extend(sound_devices)
+
+    bluetooth_selects: list[SelectEntity] = []
+    for key, device in account_dict["devices"]["media_player"].items():
+        client = media_players.get(key)
+        if client is None or "PAIR_BT_SOURCE" not in device.get("capabilities", []):
+            continue
+        bluetooth_select = BluetoothSourceSelect(client)
+        if bluetooth_select.unique_id not in listed:
+            bluetooth_selects.append(bluetooth_select)
+    if bluetooth_selects:
+        if not await add_devices(
+            hide_email(account), bluetooth_selects, add_devices_callback
+        ):
+            return False
+        account_dict["entities"]["select"].extend(bluetooth_selects)
 
     if not devices:
         return True
@@ -271,4 +292,91 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
                 f"Could not set the alarm sound of {self._client.device_name}"
             )
         self._sound_id = sound_id
+        self.async_write_ha_state()
+
+
+class BluetoothSourceSelect(SelectEntity, AlexaMedia):
+    """Choose which paired Bluetooth device the Echo is connected to."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "bluetooth_source"
+    _attr_icon = "mdi:bluetooth-connect"
+    _attr_should_poll = False
+
+    def __init__(self, client) -> None:
+        """Initialize the Bluetooth source select."""
+        self._client = client
+        self._attr_unique_id = f"{client.unique_id}_bluetooth_source"
+        self._attr_device_info = {
+            "identifiers": {(ALEXA_DOMAIN, client.unique_id)},
+        }
+        super().__init__(client, client._login)
+
+    @property
+    def options(self) -> list[str]:
+        """Return the paired Bluetooth audio sources."""
+        return [s for s in self._client.source_list if s != "Local Speaker"]
+
+    @property
+    def current_option(self) -> str | None:
+        """Return the source the player is using, if any."""
+        return self._client.source if self._client.source in self.options else None
+
+    @property
+    def available(self) -> bool:
+        """Only offer the list while the player is using Bluetooth."""
+        return bool(
+            self._client.available
+            and self._client.source not in (None, "Local Speaker")
+        )
+
+    @property
+    def assumed_state(self) -> bool:
+        """Return whether the state is assumed."""
+        return self._client.assumed_state
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        """Return the connected and paired devices."""
+        return {
+            "connected_device": self._client.source if self.current_option else None,
+            "paired_devices": self.options,
+        }
+
+    async def async_added_to_hass(self) -> None:
+        """Follow the media player's source and availability."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                f"{ALEXA_DOMAIN}_{hide_email(self.email)}"[0:32],
+                self._handle_event,
+            )
+        )
+
+    @callback
+    def _handle_event(self, event) -> None:
+        """Refresh the select after a media or availability event."""
+        change = event.get("bluetooth_change")
+        if isinstance(change, dict) and change.get("deviceSerialNumber") not in (
+            None,
+            self._client.device_serial_number,
+        ):
+            return
+        if not any(
+            key in event
+            for key in ("bluetooth_change", "player_state", "availability_update")
+        ):
+            return
+        try:
+            self.schedule_update_ha_state()
+        except NoEntitySpecifiedError:
+            pass
+
+    @_catch_login_errors
+    async def async_select_option(self, option: str) -> None:
+        """Connect the Echo to the chosen Bluetooth source."""
+        if option not in self.options:
+            raise HomeAssistantError(f"Unknown Bluetooth source: {option}")
+        await self._client.async_select_source(option)
         self.async_write_ha_state()

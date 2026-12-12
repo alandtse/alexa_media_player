@@ -910,16 +910,21 @@ class AlexaMediaServices:
         time_zone = dt_util.get_time_zone(time_zone_id) if time_zone_id else None
         return login_obj, serial, device_type, time_zone
 
-    def _resolve_alarm(self, entity_id, alarm_id):
-        """Resolve a media_player entity_id and alarm id to (login_obj, serial, alarm, time_zone)."""
+    def _resolve_alarm(self, entity_id, alarm_id, kinds=("Alarm",)):
+        """Resolve a media_player entity_id and alarm id to (login_obj, serial, alarm, time_zone).
+
+        kinds are the notification types searched, in order: delete_alarm also
+        finds a timer, since Amazon deletes any notification the same way.
+        """
         login_obj, serial, _, time_zone = self._resolve_alarm_device(entity_id)
         account = get_account_or_none(
             self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
-        alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
-        for index, alarm in alarms.items():
-            if alarm_id in (index, alarm.get("id")):
-                return login_obj, serial, alarm, time_zone
+        for kind in kinds:
+            alarms = safe_get(account, ["notifications", serial, kind], {})
+            for index, alarm in alarms.items():
+                if alarm_id in (index, alarm.get("id")):
+                    return login_obj, serial, alarm, time_zone
         raise ServiceValidationError(f"Alarm {alarm_id} not found on {entity_id}")
 
     async def _change_alarm(
@@ -1159,17 +1164,17 @@ class AlexaMediaServices:
         )
 
     async def delete_alarm(self, call: ServiceCall) -> bool:
-        """Delete an alarm.
+        """Delete an alarm or a timer.
 
         Arguments:
             call.ATTR_ENTITY_ID {str} -- Alexa Media Player entity.
-            call.ATTR_ALARM_ID {str} -- Alarm id or notificationIndex.
+            call.ATTR_ALARM_ID {str} -- Alarm or timer id, or notificationIndex.
 
         """
         entity_id = call.data.get(ATTR_ENTITY_ID)
         await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
         login_obj, serial, alarm, _ = self._resolve_alarm(
-            entity_id, call.data.get(ATTR_ALARM_ID)
+            entity_id, call.data.get(ATTR_ALARM_ID), kinds=("Alarm", "Timer")
         )
         # Send Amazon's own fields back. date_time is ours, and the sensors turn
         # a snoozed alarm's snoozedToTime into a datetime, which isn't JSON.

@@ -142,7 +142,14 @@ async def test_async_setup_registers_services_once():
     metrics_cls.assert_called_with(hass)
     services_cls.assert_called_once()
     callbacks = services_cls.call_args.kwargs["functions"]
-    assert callable(callbacks["update_last_called"])
+    login = MagicMock(email=EMAIL)
+    with patch(
+        "custom_components.alexa_media._async_update_last_called_global",
+        new_callable=AsyncMock,
+    ) as refresh:
+        await callbacks["update_last_called"](login)
+    refresh.assert_awaited_once_with(hass, login, EMAIL, direct=True)
+
     schedule = MagicMock()
     other_schedule = MagicMock()
     install_account(hass, EMAIL, {"schedule_notifications_refresh": schedule})
@@ -241,63 +248,79 @@ async def test_update_last_called_service_uses_registered_callback():
             "service_update_last_called_task": None,
         },
     )
-    tasks = []
-
-    def _create_task(coro, name=None):
-        task = asyncio.create_task(coro)
-        tasks.append(task)
-        return task
-
-    hass.async_create_task.side_effect = _create_task
+    hass.async_create_task.side_effect = asyncio.create_task
     services = AlexaMediaServices(hass, functions={"update_last_called": callback})
     call = MagicMock()
     call.data = {"email": [EMAIL]}
 
     await services.last_call_handler(call)
-    await asyncio.gather(*tasks)
-
     callback.assert_awaited_once_with(login)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reload_account", [False, True])
-async def test_cancelled_last_called_task_preserves_replacement(reload_account):
-    """A cancelled request cannot hide the task that unload still needs to cancel."""
+async def test_overlapping_last_called_requests_share_work_after_caller_cancellation():
+    """Each caller waits, and cancelling one caller preserves the shared task."""
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def callback(login):
+    async def refresh(_login):
         started.set()
         await release.wait()
 
-    def account():
-        return {
-            "login_obj": MagicMock(email=EMAIL),
-            "config_entry": MagicMock(state=ConfigEntryState.LOADED),
-        }
-
+    callback = AsyncMock(side_effect=refresh)
+    login = MagicMock(email=EMAIL)
     hass = MagicMock()
-    acct = install_account(hass, EMAIL, account())
-    hass.async_create_task.side_effect = lambda coro, **kwargs: asyncio.create_task(
-        coro
-    )
+    account = install_account(hass, EMAIL, {"login_obj": login})
+    hass.async_create_task.side_effect = asyncio.create_task
     services = AlexaMediaServices(hass, functions={"update_last_called": callback})
     call = MagicMock(data={"email": [EMAIL]})
-    await services.last_call_handler(call)
-    old = acct["service_update_last_called_task"]
+
+    first = asyncio.create_task(services.last_call_handler(call))
     await started.wait()
-    if reload_account:
-        old.cancel()
-        acct = install_account(hass, EMAIL, account())
-    await services.last_call_handler(call)
-    new = acct["service_update_last_called_task"]
+    second = asyncio.create_task(services.last_call_handler(call))
+    await asyncio.sleep(0)
     try:
-        await asyncio.gather(old, return_exceptions=True)
-        assert acct.get("service_update_last_called_task") is new
+        assert not first.done()
+        assert not second.done()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert not account["service_update_last_called_task"].done()
     finally:
         release.set()
-        await asyncio.gather(old, new, return_exceptions=True)
-    assert "service_update_last_called_task" not in acct
+        await asyncio.gather(first, second, return_exceptions=True)
+
+    callback.assert_awaited_once_with(login)
+    assert "service_update_last_called_task" not in account
+
+
+@pytest.mark.asyncio
+async def test_unloading_one_last_called_account_keeps_waiting_for_the_other():
+    """Unload can cancel its own refresh while the action awaits other accounts."""
+    email_other = "other@example.com"
+    started = {email: asyncio.Event() for email in (EMAIL, email_other)}
+    release = asyncio.Event()
+
+    async def refresh(login):
+        started[login.email].set()
+        await release.wait()
+
+    hass = MagicMock()
+    first = install_account(hass, EMAIL, {"login_obj": MagicMock(email=EMAIL)})
+    install_account(hass, email_other, {"login_obj": MagicMock(email=email_other)})
+    hass.async_create_task.side_effect = asyncio.create_task
+    services = AlexaMediaServices(hass, functions={"update_last_called": refresh})
+    task = asyncio.create_task(services.last_call_handler(MagicMock(data={})))
+    await asyncio.gather(*(event.wait() for event in started.values()))
+    try:
+        refresh_task = first["service_update_last_called_task"]
+        refresh_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await refresh_task
+        assert not task.done()
+    finally:
+        release.set()
+        await task
 
 
 @pytest.mark.asyncio

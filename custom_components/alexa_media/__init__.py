@@ -3508,6 +3508,20 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         account_data["http2error"] = 0  # set errors to 0
         account_data["http2_lastattempt"] = time.time()
 
+    def _reconnect_allowed() -> bool:
+        """Return whether HTTP2 reconnect retries may proceed for this entry."""
+        if login_obj.close_requested:
+            return False
+        if account_data.get("login_obj") is not login_obj:
+            return False
+        if getattr(config_entry, "runtime_data", None) is not account_data:
+            return False
+        return True
+
+    def _log_reconnect_stopped(email: str, reason: str) -> None:
+        """Log why reconnect retries are stopping."""
+        _LOGGER.debug("%s: Stopping http2 reconnect; %s", hide_email(email), reason)
+
     @callback
     async def http2_close_handler():
         """Handle http2 close.
@@ -3515,12 +3529,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         This should attempt to reconnect up to 5 times
         """
         email: str = login_obj.email
-        account_data["http2"] = None
         if login_obj.close_requested:
             _LOGGER.debug(
                 "%s: Close requested; will not reconnect http2", hide_email(email)
             )
             return
+        if not _reconnect_allowed():
+            _log_reconnect_stopped(email, "owning login or runtime detached")
+            return
+        account_data["http2"] = None
         if not login_obj.status.get("login_successful"):
             _LOGGER.debug(
                 "%s: Login error; will not reconnect http2", hide_email(email)
@@ -3535,6 +3552,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         http2_client = account_data["http2"]
         http2_enabled = bool(http2_client)
         while errors < 5 and not (http2_enabled):
+            if not _reconnect_allowed():
+                _log_reconnect_stopped(email, "owning login or runtime detached")
+                return
             _LOGGER.debug(
                 "%s: HTTP2 push closed; reconnect #%i in %is",
                 hide_email(email),
@@ -3542,7 +3562,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 delay,
             )
             account_data["http2_lastattempt"] = time.time()
+            if not _reconnect_allowed():
+                _log_reconnect_stopped(email, "owning login or runtime detached")
+                return
             http2_client = await http2_connect()
+            if not _reconnect_allowed():
+                _log_reconnect_stopped(email, "owning login or runtime detached")
+                return
             account_data["http2"] = http2_client
             http2_enabled = bool(http2_client)
             if http2_enabled:
@@ -3551,6 +3577,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             delay = 5 * 2**errors
             errors = account_data["http2error"]
             await asyncio.sleep(delay)
+            if not _reconnect_allowed():
+                _log_reconnect_stopped(email, "owning login or runtime detached")
+                return
         if not http2_enabled:
             _LOGGER.debug(
                 "%s: HTTP2Push connection closed; retries exceeded; polling",
@@ -3558,6 +3587,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             )
         coordinator = account_data.get("coordinator")
         if coordinator:
+            if not _reconnect_allowed():
+                _log_reconnect_stopped(email, "owning login or runtime detached")
+                return
             coordinator.update_interval = timedelta(
                 seconds=scan_interval * 10 if http2_enabled else scan_interval
             )
@@ -3566,6 +3598,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 http2_enabled,
                 coordinator.update_interval,
             )
+            if not _reconnect_allowed():
+                _log_reconnect_stopped(email, "owning login or runtime detached")
+                return
             await coordinator.async_request_refresh()
 
     @callback

@@ -594,6 +594,9 @@ class DNDSwitch(AlexaMediaSwitch):
         except AttributeError:
             pass
         if "dnd_update" in event:
+            url = event.get("url")
+            if url and url != getattr(self._client._login, "url", url):
+                return
             result = list(
                 filter(
                     lambda x: x["deviceSerialNumber"]

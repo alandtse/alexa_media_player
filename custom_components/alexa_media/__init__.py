@@ -1398,13 +1398,13 @@ async def async_setup_entry(hass, config_entry):
 
 async def _async_get_devices(hass, login):
     """Fetch devices without AlexaPy's email-keyed fallback crossing accounts."""
-    if sum(1 for email, _ in iter_accounts(hass) if email == login.email) < 2:
-        return await AlexaAPI.get_devices(login)
     locks = hass.data[DATA_ALEXAMEDIA].setdefault("device_fetch_locks", {})
     async with locks.setdefault(login.email, asyncio.Lock()):
-        # The fallback list may belong to the other entry; drop it so an
-        # unusable response yields no devices instead of the wrong ones.
-        AlexaAPI.devices.pop(login.email, None)
+        # Every fetch takes the lock, so none can refill the cache after a
+        # clear. With a shared email the fallback list may belong to the other
+        # entry; drop it so an unusable response yields no devices.
+        if sum(1 for email, _ in iter_accounts(hass) if email == login.email) > 1:
+            AlexaAPI.devices.pop(login.email, None)
         return await AlexaAPI.get_devices(login)
 
 
@@ -2931,7 +2931,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             async_dispatcher_send(
                 hass,
                 f"{DOMAIN}_{hide_email(email)}"[0:32],
-                {"dnd_update": dnd["doNotDisturbDeviceStatusList"]},
+                {
+                    "dnd_update": dnd["doNotDisturbDeviceStatusList"],
+                    # The signal name carries only the email; name the site too.
+                    "url": getattr(login_obj, "url", None),
+                },
             )
             return
 

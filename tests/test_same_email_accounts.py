@@ -161,3 +161,26 @@ async def test_announcement_stays_on_the_targeted_account() -> None:
 
     players[0].async_send_announcement.assert_awaited_once()
     players[1].async_send_announcement.assert_not_awaited()
+
+
+@pytest.mark.parametrize("site", SITES)
+def test_dnd_update_only_reaches_its_site(site) -> None:
+    """The same serial on another site keeps its own DND state."""
+    switch_entity = object.__new__(switch.DNDSwitch)
+    switch_entity._client = MagicMock(
+        device_serial_number="SERIAL", dnd_state=False, **{"_login.url": SITES[0]}
+    )
+    switch_entity._switch_property = "dnd_state"
+    switch_entity.schedule_update_ha_state = MagicMock()
+    with (
+        patch.object(switch.DNDSwitch, "enabled", True, create=True),
+        patch.object(switch.DNDSwitch, "is_on", False, create=True),
+    ):
+        switch_entity._handle_event(
+            {
+                "dnd_update": [{"deviceSerialNumber": "SERIAL", "enabled": True}],
+                "url": site,
+            }
+        )
+
+    assert switch_entity._client.dnd_state is (site == SITES[0])

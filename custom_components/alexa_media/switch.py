@@ -614,7 +614,9 @@ class BluetoothSwitch(SwitchDevice, AlexaMedia):
         source = self._client.source
         if source not in (None, "Local Speaker"):
             return source
-        return self._client._connected_bluetooth
+        connected = self._client._connected_bluetooth
+        sources = [s for s in self._client.source_list if s != "Local Speaker"]
+        return connected if connected in sources else None
 
     @property
     def extra_state_attributes(self):
@@ -627,7 +629,9 @@ class BluetoothSwitch(SwitchDevice, AlexaMedia):
 
     async def async_turn_on(self, **kwargs):
         """Connect the first paired Bluetooth source."""
-        if self.is_on:
+        # Use the pending source, not the connection snapshot: the snapshot only
+        # catches up when the next Bluetooth event arrives.
+        if self._client.source not in (None, "Local Speaker"):
             return
         sources = [s for s in self._client.source_list if s != "Local Speaker"]
         if not sources:
@@ -640,7 +644,12 @@ class BluetoothSwitch(SwitchDevice, AlexaMedia):
 
     async def async_turn_off(self, **kwargs):
         """Disconnect the current Bluetooth source."""
-        if not self.is_on:
+        # A pending source change must still issue the disconnect before the
+        # connection snapshot reflects it.
+        if (
+            self._client.source in (None, "Local Speaker")
+            and not self._client._has_connected_bluetooth_source
+        ):
             return
         await self._client.async_select_source("Local Speaker")
         self.schedule_update_ha_state()

@@ -35,7 +35,9 @@ def _login():
 LOGIN = _login()
 
 
-def _client(*, source="Local Speaker", connected=False, available=True):
+def _client(
+    *, source="Local Speaker", connected=False, available=True, sync_connection=True
+):
     """Return a media player client with a paired phone and tablet."""
     client = SimpleNamespace(
         unique_id=SERIAL,
@@ -50,12 +52,15 @@ def _client(*, source="Local Speaker", connected=False, available=True):
         _connected_bluetooth=(
             source if connected and source != "Local Speaker" else None
         ),
+        _sync_connection=sync_connection,
         schedule_update_ha_state=MagicMock(),
         async_update=AsyncMock(),
     )
 
     async def _select(selected):
         client.source = selected
+        if not client._sync_connection:
+            return
         client._has_connected_bluetooth_source = selected != "Local Speaker"
         client._connected_bluetooth = selected if selected != "Local Speaker" else None
 
@@ -203,6 +208,44 @@ async def test_switch_turns_off_the_current_source():
     client.async_select_source.assert_awaited_once_with("Local Speaker")
     assert entity.is_on is False
     entity.schedule_update_ha_state.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_switch_disconnects_before_the_connection_snapshot_updates():
+    client = _client(sync_connection=False)
+    entity = _switch(client)
+
+    await entity.async_turn_on()
+    assert client.source == "Phone"
+    assert entity.is_on is False
+
+    await entity.async_turn_off()
+
+    assert [call.args[0] for call in client.async_select_source.await_args_list] == [
+        "Phone",
+        "Local Speaker",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_switch_connects_before_the_connection_snapshot_updates():
+    client = _client(source="Phone", connected=True, sync_connection=False)
+    client.source = "Local Speaker"
+    entity = _switch(client)
+
+    await entity.async_turn_on()
+
+    client.async_select_source.assert_awaited_once_with("Phone")
+    assert entity.is_on is True
+
+
+def test_switch_does_not_report_a_connected_peer_that_is_not_a_source():
+    client = _client(source="Local Speaker", connected=True)
+    client._connected_bluetooth = "Headset"
+    entity = _switch(client)
+
+    assert entity.is_on is True
+    assert entity.extra_state_attributes["connected_device"] is None
 
 
 @pytest.mark.asyncio

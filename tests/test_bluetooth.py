@@ -47,6 +47,9 @@ def _client(*, source="Local Speaker", connected=False, available=True):
         source=source,
         source_list=["Local Speaker", "Phone", "Tablet"],
         _has_connected_bluetooth_source=connected,
+        _connected_bluetooth=(
+            source if connected and source != "Local Speaker" else None
+        ),
         schedule_update_ha_state=MagicMock(),
         async_update=AsyncMock(),
     )
@@ -54,6 +57,7 @@ def _client(*, source="Local Speaker", connected=False, available=True):
     async def _select(selected):
         client.source = selected
         client._has_connected_bluetooth_source = selected != "Local Speaker"
+        client._connected_bluetooth = selected if selected != "Local Speaker" else None
 
     client.async_select_source = AsyncMock(side_effect=_select)
     return client
@@ -123,7 +127,7 @@ def _entry():
 # ---------------------------------------------------------------------------
 
 
-def test_switch_state_follows_the_media_player_source():
+def test_switch_state_follows_the_bluetooth_connection():
     client = _client(source="Phone", connected=True)
     entity = _switch(client)
 
@@ -136,9 +140,20 @@ def test_switch_state_follows_the_media_player_source():
     }
 
     client.source = "Local Speaker"
+    client._has_connected_bluetooth_source = False
+    client._connected_bluetooth = None
     assert entity.is_on is False
     assert entity.icon == "mdi:bluetooth-off"
     assert entity.extra_state_attributes["connected_device"] is None
+
+
+def test_switch_uses_the_connection_snapshot_for_a_newly_paired_source():
+    client = _client(source="Local Speaker", connected=True)
+    client._connected_bluetooth = "Phone"
+    entity = _switch(client)
+
+    assert entity.is_on is True
+    assert entity.extra_state_attributes["connected_device"] == "Phone"
 
 
 def test_switch_unavailable_with_the_echo():
@@ -245,9 +260,12 @@ def test_select_options_and_current_option_follow_the_player():
     assert entity.available is True
 
     client.source = "Tablet"
+    client._connected_bluetooth = "Tablet"
     assert entity.current_option == "Tablet"
 
     client.source = "Local Speaker"
+    client._has_connected_bluetooth_source = False
+    client._connected_bluetooth = None
     assert entity.current_option is None
 
 
@@ -256,11 +274,31 @@ def test_select_is_unavailable_while_bluetooth_is_off():
     entity = _select(client)
     assert entity.available is False
 
-    client.source = "Phone"
+    client._has_connected_bluetooth_source = True
     assert entity.available is True
 
     client.available = False
     assert entity.available is False
+
+
+def test_select_uses_the_connection_snapshot_for_a_newly_paired_source():
+    client = _client(source="Local Speaker", connected=True)
+    client._connected_bluetooth = "Phone"
+    entity = _select(client)
+
+    assert entity.available is True
+    assert entity.current_option == "Phone"
+    assert entity.extra_state_attributes["connected_device"] == "Phone"
+
+
+def test_select_ignores_a_connected_peer_that_is_not_paired():
+    client = _client(source="Local Speaker", connected=True)
+    client._connected_bluetooth = "Headset"
+    entity = _select(client)
+
+    assert entity.available is True
+    assert entity.current_option is None
+    assert entity.extra_state_attributes["connected_device"] is None
 
 
 def test_select_attributes_and_assumed_state():

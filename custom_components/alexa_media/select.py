@@ -319,15 +319,18 @@ class BluetoothSourceSelect(SelectEntity, AlexaMedia):
 
     @property
     def current_option(self) -> str | None:
-        """Return the source the player is using, if any."""
-        return self._client.source if self._client.source in self.options else None
+        """Return the connected source, if it is still paired."""
+        source = self._client.source
+        if source in self.options:
+            return source
+        connected = self._client._connected_bluetooth
+        return connected if connected in self.options else None
 
     @property
     def available(self) -> bool:
-        """Only offer the list while the player is using Bluetooth."""
+        """Only offer the list while a Bluetooth source is connected."""
         return bool(
-            self._client.available
-            and self._client.source not in (None, "Local Speaker")
+            self._client.available and self._client._has_connected_bluetooth_source
         )
 
     @property
@@ -339,7 +342,7 @@ class BluetoothSourceSelect(SelectEntity, AlexaMedia):
     def extra_state_attributes(self) -> dict:
         """Return the connected and paired devices."""
         return {
-            "connected_device": self._client.source if self.current_option else None,
+            "connected_device": self.current_option,
             "paired_devices": self.options,
         }
 

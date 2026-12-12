@@ -593,8 +593,8 @@ class BluetoothSwitch(SwitchDevice, AlexaMedia):
 
     @property
     def is_on(self):
-        """Return whether the media player is using a Bluetooth source."""
-        return self._client.source not in (None, "Local Speaker")
+        """Return whether a Bluetooth audio source is connected."""
+        return self._client._has_connected_bluetooth_source
 
     @property
     def assumed_state(self):
@@ -607,11 +607,21 @@ class BluetoothSwitch(SwitchDevice, AlexaMedia):
         return "mdi:bluetooth" if self.is_on else "mdi:bluetooth-off"
 
     @property
+    def _connected_source(self):
+        """Return the connected source from the latest Bluetooth snapshot."""
+        if not self.is_on:
+            return None
+        source = self._client.source
+        if source not in (None, "Local Speaker"):
+            return source
+        return self._client._connected_bluetooth
+
+    @property
     def extra_state_attributes(self):
         """Return the connected and paired Bluetooth devices."""
         sources = [s for s in self._client.source_list if s != "Local Speaker"]
         return {
-            "connected_device": self._client.source if self.is_on else None,
+            "connected_device": self._connected_source,
             "paired_devices": sources,
         }
 

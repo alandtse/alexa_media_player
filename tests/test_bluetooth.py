@@ -21,6 +21,7 @@ from custom_components.alexa_media.bluetooth import (
     bluetooth_option_for_source,
     bluetooth_source_names,
     bluetooth_target_source,
+    is_valid_bluetooth_state,
 )
 from custom_components.alexa_media.media_player import AlexaClient
 from custom_components.alexa_media.select import BluetoothSourceSelect
@@ -107,6 +108,14 @@ def _client(
     async def _disconnect():
         client._source = "Local Speaker"
         client._connected_bluetooth = None
+        client._bluetooth_state = {
+            "pairedDeviceList": [
+                {**device, "connected": False}
+                for device in (client._bluetooth_state or {}).get(
+                    "pairedDeviceList", []
+                )
+            ]
+        }
 
     client.async_connect_bluetooth = AsyncMock(side_effect=_connect)
     client.async_disconnect_bluetooth = AsyncMock(side_effect=_disconnect)
@@ -243,6 +252,36 @@ def test_duplicate_peer_names_get_distinct_option_labels():
     assert f"Phone ({suffix}-2)" in options
 
 
+@pytest.mark.parametrize(
+    "state",
+    [
+        None,
+        {},
+        {"pairedDeviceList": None},
+        {"pairedDeviceList": ["not a device"]},
+        {"pairedDeviceList": [{}]},
+        {"pairedDeviceList": [{"friendlyName": "Phone"}]},
+        {
+            "pairedDeviceList": [
+                {
+                    "friendlyName": "Phone",
+                    "connected": True,
+                    "profiles": "A2DP-SOURCE",
+                }
+            ]
+        },
+    ],
+)
+def test_invalid_bluetooth_state_shapes_are_rejected(state):
+    """Every shape used by the readers is validated before caching."""
+    assert is_valid_bluetooth_state(state) is False
+
+
+def test_valid_empty_bluetooth_state_is_accepted():
+    """An empty paired list is valid and means no paired devices."""
+    assert is_valid_bluetooth_state({"pairedDeviceList": []}) is True
+
+
 def test_malformed_paired_list_is_ignored():
     """A non-list pairedDeviceList is treated as no Bluetooth devices."""
     client = _client([])
@@ -300,6 +339,20 @@ def test_real_client_ignores_hfp_only_remembered_device():
 
     assert client._connected_bluetooth == "Headset"
     assert bluetooth_is_on(client) is False
+
+
+def test_hfp_remembered_device_does_not_hide_connected_a2dp_peer():
+    """A stale HFP name must not turn off a real connected A2DP source."""
+    client = _client(
+        [
+            _device("Headset", connected=True, profiles=["HFP"]),
+            _device("Phone", connected=True),
+        ],
+        source="Local Speaker",
+    )
+    client._connected_bluetooth = "Headset"
+
+    assert bluetooth_is_on(client) is True
 
 
 def test_remembered_source_uses_the_first_usable_a2dp_peer():
@@ -676,6 +729,19 @@ async def test_select_source_without_bluetooth_state_does_not_crash():
     assert client._source == "Local Speaker"
 
 
+def test_source_helpers_tolerate_malformed_entries():
+    """A malformed cached entry cannot break the source properties."""
+    client = _real_client([])
+    client._bluetooth_state = {
+        "pairedDeviceList": [{}, "not a device", {"friendlyName": None}]
+    }
+
+    assert client._get_source() == "Local Speaker"
+    assert client._get_source_list() == ["Local Speaker"]
+    assert client._get_connected_bluetooth() is None
+    assert client._get_bluetooth_list() == []
+
+
 def test_source_helpers_expose_only_a2dp_devices():
     """The media player source helpers keep the existing Bluetooth filtering."""
     client = _real_client(
@@ -852,6 +918,124 @@ async def test_read_bluetooth_state_handles_bad_or_foreign_payloads():
     ):
         assert await client._read_bluetooth_state() is None
 
+    with patch.object(
+        media_player_platform.AlexaAPI,
+        "get_bluetooth",
+        new_callable=AsyncMock,
+        return_value={
+            "bluetoothStates": [
+                {"deviceSerialNumber": SERIAL, "pairedDeviceList": None}
+            ]
+        },
+    ):
+        assert await client._read_bluetooth_state() is None
+
+    with patch.object(
+        media_player_platform.AlexaAPI,
+        "get_bluetooth",
+        new_callable=AsyncMock,
+        return_value={
+            "bluetoothStates": [
+                {"deviceSerialNumber": SERIAL, "pairedDeviceList": [{}]}
+            ]
+        },
+    ):
+        assert await client._read_bluetooth_state() is None
+
+    with patch.object(
+        media_player_platform.AlexaAPI,
+        "get_bluetooth",
+        new_callable=AsyncMock,
+        return_value={
+            "bluetoothStates": [{"deviceSerialNumber": SERIAL, "pairedDeviceList": []}]
+        },
+    ):
+        assert await client._read_bluetooth_state() == {
+            "deviceSerialNumber": SERIAL,
+            "pairedDeviceList": [],
+        }
+
+
+@pytest.mark.asyncio
+async def test_malformed_readback_is_not_cached_and_allows_retry(monkeypatch):
+    """An invalid readback does not poison the cache or block a retry."""
+    client = _real_client([_device("Phone")])
+    del client._confirm_bluetooth_connected
+    monkeypatch.setattr(media_player_platform, "BLUETOOTH_CONFIRM_ATTEMPTS", 1)
+    monkeypatch.setattr(media_player_platform, "BLUETOOTH_CONFIRM_DELAY", 0)
+    original = client._bluetooth_state
+    malformed = {
+        "bluetoothStates": [
+            {"deviceSerialNumber": SERIAL, "pairedDeviceList": "not a list"}
+        ]
+    }
+
+    with (
+        patch.object(
+            media_player_platform.AlexaAPI,
+            "get_bluetooth",
+            new_callable=AsyncMock,
+            return_value=malformed,
+        ),
+        pytest.raises(HomeAssistantError, match="did not confirm"),
+    ):
+        await client.async_connect_bluetooth(PHONE_ADDRESS, "Phone")
+
+    assert client._bluetooth_state is original
+    assert client._source == "Local Speaker"
+
+    connected = {
+        "bluetoothStates": [
+            {
+                "deviceSerialNumber": SERIAL,
+                "pairedDeviceList": [_device("Phone", connected=True)],
+            }
+        ]
+    }
+    with patch.object(
+        media_player_platform.AlexaAPI,
+        "get_bluetooth",
+        new_callable=AsyncMock,
+        return_value=connected,
+    ):
+        await client.async_connect_bluetooth(PHONE_ADDRESS, "Phone")
+
+    assert client._source == "Phone"
+
+
+@pytest.mark.asyncio
+async def test_disconnect_requires_a_valid_paired_list(monkeypatch):
+    """A missing paired list is a failed read, while [] confirms success."""
+    client = _real_client([_device("Phone", connected=True)])
+    del client._confirm_bluetooth_disconnected
+    monkeypatch.setattr(media_player_platform, "BLUETOOTH_CONFIRM_ATTEMPTS", 1)
+    monkeypatch.setattr(media_player_platform, "BLUETOOTH_CONFIRM_DELAY", 0)
+    missing = {"bluetoothStates": [{"deviceSerialNumber": SERIAL}]}
+
+    with (
+        patch.object(
+            media_player_platform.AlexaAPI,
+            "get_bluetooth",
+            new_callable=AsyncMock,
+            return_value=missing,
+        ),
+        pytest.raises(HomeAssistantError, match="did not confirm"),
+    ):
+        await client.async_disconnect_bluetooth()
+
+    empty = {
+        "bluetoothStates": [{"deviceSerialNumber": SERIAL, "pairedDeviceList": []}]
+    }
+    with patch.object(
+        media_player_platform.AlexaAPI,
+        "get_bluetooth",
+        new_callable=AsyncMock,
+        return_value=empty,
+    ):
+        await client.async_disconnect_bluetooth()
+
+    assert client._source == "Local Speaker"
+
 
 @pytest.mark.asyncio
 async def test_connect_confirmation_retries_until_the_peer_appears(monkeypatch):
@@ -926,6 +1110,41 @@ async def test_disconnect_is_only_committed_after_amazon_confirms(monkeypatch):
     assert client._source == "Local Speaker"
     assert client._connected_bluetooth is None
     assert client._last_bluetooth_source == "Phone"
+
+
+@pytest.mark.asyncio
+async def test_disconnect_is_not_confirmed_while_any_peer_remains(monkeypatch):
+    """A headset still connected means the disconnect did not take effect."""
+    client = _real_client([_device("Phone", connected=True)])
+    client._source = "Phone"
+    client._connected_bluetooth = "Phone"
+    del client._confirm_bluetooth_disconnected
+    monkeypatch.setattr(media_player_platform, "BLUETOOTH_CONFIRM_ATTEMPTS", 1)
+    monkeypatch.setattr(media_player_platform, "BLUETOOTH_CONFIRM_DELAY", 0)
+    state = {
+        "bluetoothStates": [
+            {
+                "deviceSerialNumber": SERIAL,
+                "pairedDeviceList": [
+                    _device("Phone", connected=False),
+                    _device("Headset", connected=True, profiles=["HFP"]),
+                ],
+            }
+        ]
+    }
+
+    with (
+        patch.object(
+            media_player_platform.AlexaAPI,
+            "get_bluetooth",
+            new_callable=AsyncMock,
+            return_value=state,
+        ),
+        pytest.raises(HomeAssistantError, match="did not confirm"),
+    ):
+        await client.async_disconnect_bluetooth()
+
+    assert client._source == "Phone"
 
 
 @pytest.mark.asyncio

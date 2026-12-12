@@ -6,6 +6,27 @@ LOCAL_SPEAKER = "Local Speaker"
 BLUETOOTH_A2DP_SOURCE = "A2DP-SOURCE"
 
 
+def is_valid_bluetooth_state(state) -> bool:
+    """Return whether a readback has the shape the players rely on."""
+    if not isinstance(state, dict):
+        return False
+    devices = state.get("pairedDeviceList")
+    if not isinstance(devices, list):
+        return False
+    for device in devices:
+        if not isinstance(device, dict):
+            return False
+        if not isinstance(device.get("friendlyName"), str):
+            return False
+        if not isinstance(device.get("connected"), bool):
+            return False
+        if "profiles" not in device or (
+            device["profiles"] is not None and not isinstance(device["profiles"], list)
+        ):
+            return False
+    return True
+
+
 def paired_bluetooth_devices(client) -> list[dict]:
     """Return the paired Bluetooth devices reported for an Echo."""
     state = getattr(client, "_bluetooth_state", None) or {}
@@ -106,7 +127,7 @@ def bluetooth_is_on(client) -> bool:
     if (
         source == LOCAL_SPEAKER
         and remembered not in names
-        and bluetooth_connected_name(client) != LOCAL_SPEAKER
+        and bluetooth_connected_name(client) is None
     ):
         return False
     return bluetooth_current_source(client) is not None

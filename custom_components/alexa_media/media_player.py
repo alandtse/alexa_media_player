@@ -63,7 +63,7 @@ from . import (
     hide_serial,
 )
 from .alexa_media import AlexaMedia
-from .bluetooth import LOCAL_SPEAKER, bluetooth_connected_name
+from .bluetooth import LOCAL_SPEAKER, bluetooth_connected_name, is_valid_bluetooth_state
 from .const import (
     DEPENDENT_ALEXA_COMPONENTS,
     MIN_TIME_BETWEEN_FORCED_SCANS,
@@ -1186,6 +1186,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             if (
                 isinstance(entry, dict)
                 and entry.get("deviceSerialNumber") == self.device_serial_number
+                and is_valid_bluetooth_state(entry)
             ):
                 return entry
         return None
@@ -1196,14 +1197,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             state = await self._read_bluetooth_state()
             if state is not None:
                 self._bluetooth_state = state
-                paired = state.get("pairedDeviceList")
-                if not isinstance(paired, list):
-                    paired = []
                 if any(
-                    isinstance(device, dict)
-                    and device.get("address") == address
-                    and device.get("connected") is True
-                    for device in paired
+                    device.get("address") == address and device.get("connected") is True
+                    for device in state["pairedDeviceList"]
                 ):
                     return True
             if attempt + 1 < BLUETOOTH_CONFIRM_ATTEMPTS:
@@ -1211,19 +1207,14 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         return False
 
     async def _confirm_bluetooth_disconnected(self) -> bool:
-        """Confirm Amazon reports no usable Bluetooth source connected."""
+        """Confirm Amazon reports no Bluetooth peer connected."""
         for attempt in range(BLUETOOTH_CONFIRM_ATTEMPTS):
             state = await self._read_bluetooth_state()
             if state is not None:
                 self._bluetooth_state = state
-                paired = state.get("pairedDeviceList")
-                if not isinstance(paired, list):
-                    paired = []
                 if not any(
-                    isinstance(device, dict)
-                    and device.get("connected") is True
-                    and "A2DP-SOURCE" in (device.get("profiles") or [])
-                    for device in paired
+                    device.get("connected") is True
+                    for device in state["pairedDeviceList"]
                 ):
                     return True
             if attempt + 1 < BLUETOOTH_CONFIRM_ATTEMPTS:
@@ -1239,11 +1230,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         if not await self._confirm_bluetooth_connected(address):
             raise HomeAssistantError("Alexa did not confirm the Bluetooth connection")
         resolved = source or self._bluetooth_name_for_address(address)
+        source_list = self._get_source_list()
         if resolved:
             self._source = resolved
             self._connected_bluetooth = resolved
             self._last_bluetooth_source = resolved
-        self._source_list = self._get_source_list()
+        self._source_list = source_list
         self.schedule_update_ha_state()
         self._notify_bluetooth_source()
 
@@ -1279,30 +1271,39 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
     def _get_source(self):
         source = "Local Speaker"
-        if self._bluetooth_state.get("pairedDeviceList"):
-            for device in self._bluetooth_state["pairedDeviceList"]:
+        devices = (self._bluetooth_state or {}).get("pairedDeviceList")
+        if isinstance(devices, list):
+            for device in devices:
+                if not isinstance(device, dict):
+                    continue
                 if (
-                    device["connected"] is True
-                    and device["friendlyName"] in self.source_list
+                    device.get("connected") is True
+                    and device.get("friendlyName") in self.source_list
                 ):
-                    return device["friendlyName"]
+                    return device.get("friendlyName")
         return source
 
     def _get_source_list(self):
         sources = []
-        if self._bluetooth_state.get("pairedDeviceList"):
-            for devices in self._bluetooth_state["pairedDeviceList"]:
-                if devices["profiles"] and "A2DP-SOURCE" in devices["profiles"]:
-                    sources.append(devices["friendlyName"])
+        devices = (self._bluetooth_state or {}).get("pairedDeviceList")
+        if isinstance(devices, list):
+            for device in devices:
+                if not isinstance(device, dict):
+                    continue
+                profiles = device.get("profiles")
+                if profiles and "A2DP-SOURCE" in profiles:
+                    name = device.get("friendlyName")
+                    if name:
+                        sources.append(name)
         return ["Local Speaker"] + sources
 
     def _get_connected_bluetooth(self):
-        source = None
-        if self._bluetooth_state.get("pairedDeviceList"):
-            for device in self._bluetooth_state["pairedDeviceList"]:
-                if device["connected"] is True:
-                    return device["friendlyName"]
-        return source
+        devices = (self._bluetooth_state or {}).get("pairedDeviceList")
+        if isinstance(devices, list):
+            for device in devices:
+                if isinstance(device, dict) and device.get("connected") is True:
+                    return device.get("friendlyName")
+        return None
 
     @property
     def _has_connected_bluetooth_source(self) -> bool:
@@ -1317,9 +1318,11 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
     def _get_bluetooth_list(self):
         sources = []
-        if self._bluetooth_state.get("pairedDeviceList"):
-            for devices in self._bluetooth_state["pairedDeviceList"]:
-                sources.append(devices["friendlyName"])
+        devices = (self._bluetooth_state or {}).get("pairedDeviceList")
+        if isinstance(devices, list):
+            for device in devices:
+                if isinstance(device, dict) and device.get("friendlyName"):
+                    sources.append(device["friendlyName"])
         return sources
 
     def _get_last_called(self):

@@ -16,7 +16,7 @@ import logging
 import os
 import random
 import time
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
 
 from alexapy import (

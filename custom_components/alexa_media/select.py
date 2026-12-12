@@ -30,6 +30,7 @@ from .bluetooth import (
     bluetooth_connected_name,
     bluetooth_current_address,
     bluetooth_current_source,
+    bluetooth_event_applies,
     bluetooth_is_on,
     bluetooth_option_devices,
     bluetooth_option_for_source,
@@ -306,7 +307,7 @@ class BluetoothSourceSelect(SelectEntity, AlexaMedia):
     _attr_has_entity_name = True
     _attr_translation_key = "bluetooth_source"
     _attr_icon = "mdi:bluetooth-connect"
-    _attr_should_poll = True
+    _attr_should_poll = False
 
     def __init__(self, client) -> None:
         """Initialize the Bluetooth source select."""
@@ -362,14 +363,9 @@ class BluetoothSourceSelect(SelectEntity, AlexaMedia):
 
     @callback
     def _handle_event(self, event) -> None:
-        """Refresh the select after an account event."""
-        try:
-            self.schedule_update_ha_state()
-        except NoEntitySpecifiedError:
-            pass
-
-    async def async_update(self) -> None:
-        """Publish the source already read by the media player."""
+        """Refresh the select after a relevant account event."""
+        if not bluetooth_event_applies(event, self._client.device_serial_number):
+            return
         try:
             self.schedule_update_ha_state()
         except NoEntitySpecifiedError:
@@ -381,7 +377,8 @@ class BluetoothSourceSelect(SelectEntity, AlexaMedia):
         device = bluetooth_option_devices(self._client).get(option)
         if device is None:
             raise HomeAssistantError(f"Unknown Bluetooth source: {option}")
-        await self._client.async_connect_bluetooth(
+        if not await self._client.async_connect_bluetooth(
             device["address"], str(device["friendlyName"])
-        )
+        ):
+            raise HomeAssistantError("Alexa did not confirm the Bluetooth connection")
         self.async_write_ha_state()

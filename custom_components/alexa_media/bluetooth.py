@@ -20,7 +20,7 @@ def is_valid_bluetooth_state(state) -> bool:
             return False
         if not isinstance(device.get("connected"), bool):
             return False
-        if "profiles" not in device or (
+        if "profiles" in device and (
             device["profiles"] is not None and not isinstance(device["profiles"], list)
         ):
             return False
@@ -30,6 +30,8 @@ def is_valid_bluetooth_state(state) -> bool:
 def paired_bluetooth_devices(client) -> list[dict]:
     """Return the paired Bluetooth devices reported for an Echo."""
     state = getattr(client, "_bluetooth_state", None) or {}
+    if not isinstance(state, dict):
+        return []
     devices = state.get("pairedDeviceList")
     if not isinstance(devices, list):
         return []
@@ -64,11 +66,17 @@ def bluetooth_option_devices(client) -> dict[str, dict]:
     selectable without colliding with the disconnect action. Duplicate
     friendly names get the same treatment.
     """
+    sources = bluetooth_sources(client)
+    counts: dict[str, int] = {}
+    for device in sources:
+        name = str(device["friendlyName"])
+        counts[name] = counts.get(name, 0) + 1
+
     options: dict[str, dict] = {}
-    for device in bluetooth_sources(client):
+    for device in sources:
         name = str(device["friendlyName"])
         label = name
-        if label == LOCAL_SPEAKER or label in options:
+        if label == LOCAL_SPEAKER or counts[name] > 1:
             address = str(device.get("address") or "")
             suffix = address[-5:] if address else str(len(options) + 1)
             label = f"{name} ({suffix})"
@@ -89,11 +97,17 @@ def bluetooth_option_for_source(
     """
     if not source:
         return None
-    for label, device in bluetooth_option_devices(client).items():
-        if device.get("friendlyName") != source:
-            continue
-        if address is None or device.get("address") == address:
-            return label
+    candidates = [
+        (label, device)
+        for label, device in bluetooth_option_devices(client).items()
+        if device.get("friendlyName") == source
+    ]
+    if address is not None:
+        for label, device in candidates:
+            if device.get("address") == address:
+                return label
+    if len(candidates) == 1:
+        return candidates[0][0]
     return None
 
 
@@ -151,17 +165,8 @@ def bluetooth_current_address(client) -> str | None:
 
 
 def bluetooth_is_on(client) -> bool:
-    """Return whether a usable Bluetooth audio source is selected."""
-    names = bluetooth_source_names(client)
-    source = getattr(client, "_source", None)
-    remembered = getattr(client, "_connected_bluetooth", None)
-    if (
-        source == LOCAL_SPEAKER
-        and remembered not in names
-        and bluetooth_connected_name(client) is None
-    ):
-        return False
-    return bluetooth_current_source(client) is not None
+    """Return whether a usable Bluetooth audio source is connected."""
+    return bluetooth_connected(client)
 
 
 def bluetooth_target_device(client) -> dict | None:
@@ -188,7 +193,28 @@ def bluetooth_target_device(client) -> dict | None:
     return sources[0]
 
 
-def bluetooth_target_source(client) -> str | None:
-    """Return the friendly name of the source the switch should connect to."""
-    device = bluetooth_target_device(client)
-    return str(device["friendlyName"]) if device is not None else None
+def bluetooth_event_applies(event, serial: str) -> bool:
+    """Return whether an account dispatcher event affects this Echo."""
+    if not isinstance(event, dict):
+        return False
+    change = event.get("bluetooth_change")
+    if change is not None:
+        return not isinstance(change, dict) or change.get("deviceSerialNumber") in (
+            None,
+            serial,
+        )
+    if "bluetooth_source" in event:
+        return event.get("bluetooth_serial") in (None, serial)
+    if "availability_update" in event:
+        return True
+    player_state = event.get("player_state")
+    if (
+        not isinstance(player_state, dict)
+        or "dopplerConnectionState" not in player_state
+    ):
+        return False
+    doppler = player_state.get("dopplerId")
+    event_serial = (
+        doppler.get("deviceSerialNumber") if isinstance(doppler, dict) else None
+    )
+    return event_serial in (None, serial)

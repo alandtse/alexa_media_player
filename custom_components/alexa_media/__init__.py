@@ -2321,6 +2321,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     skip_debounce = True
                                     account_live["last_called_probe_event"].set()
                                     break
+                                if _owned_account() is not account_live:
+                                    return
                                 queue_snapshot = _snapshot_last_called_activity_queue(
                                     account_live
                                 )
@@ -2335,6 +2337,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                                 login_live, items=LAST_CALLED_ITEMS
                                             )
                                         )
+                                        if _owned_account() is not account_live:
+                                            return
                                         if isinstance(
                                             last_called, dict
                                         ) and _valid_voice_summary(
@@ -2377,6 +2381,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                             max_record_size=max_record_size,
                                         )
                                     )
+                                    if _owned_account() is not account_live:
+                                        return
                                 except TypeError as exc:
                                     # A serialization TypeError (e.g. a None header key
                                     # when the login is half-torn-down) is not transient

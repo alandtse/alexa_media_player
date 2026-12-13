@@ -284,3 +284,64 @@ async def test_worker_stays_on_its_marketplace_across_sibling_changes(hass):
     assert history.await_count >= 2
     assert stored.call_args.args[4] is runtime
     assert stored.call_args.args[2]["serialNumber"] == ECHO
+
+
+@pytest.mark.asyncio
+async def test_poll_refresh_does_not_publish_after_its_entry_is_removed(hass):
+    """A runtime retired during the history read does not receive the result."""
+    login = MagicMock()
+    login.email = EMAIL
+    login.url = "amazon.com"
+    login.close_requested = False
+    login.session.closed = False
+    login.status = {"login_successful": True}
+
+    account = {
+        "entities": {"media_player": {ECHO: MagicMock()}},
+        "devices": {"media_player": {}},
+        "http2": None,
+    }
+    install_account(hass, EMAIL, account, url="amazon.com")
+
+    entry = MagicMock()
+    entry.data = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
+    entry.options = {}
+
+    async def _read(*_args, **_kwargs):
+        remove_account(hass, EMAIL, "amazon.com")
+        return {"summary": "hello", "timestamp": 1, "serialNumber": ECHO}
+
+    last_device = AsyncMock(side_effect=_read)
+    task = None
+    try:
+        with (
+            patch.object(alexa_media, "_register_account_device"),
+            patch.object(alexa_media, "get_metrics", return_value=None),
+            patch.object(alexa_media, "publish_authentication"),
+            patch.object(alexa_media, "HTTP2EchoClient", side_effect=RuntimeError),
+            patch.object(alexa_media, "AlexaMediaCoordinator", side_effect=_StopSetup),
+            patch.object(alexa_media, "LAST_CALLED_DEBOUNCE_S", 0.0),
+            patch.object(alexa_media, "LAST_CALLED_RETRY_DELAY_S", 0.0),
+            patch.object(alexa_media, "LAST_CALLED_SUCCESS_PACE_S", 0.0),
+            patch.object(
+                alexa_media.AlexaAPI,
+                "get_customer_history_records",
+                AsyncMock(return_value=[]),
+            ),
+            patch.object(alexa_media.AlexaAPI, "get_last_device_serial", last_device),
+            patch.object(alexa_media, "_store_and_dispatch_last_called") as stored,
+        ):
+            with pytest.raises(_StopSetup):
+                await alexa_media.setup_alexa(hass, entry, login)
+
+            account["last_called_probe_trigger"]("POLL_REFRESH", None)
+            await _wait_for(lambda: last_device.await_count == 1)
+            await asyncio.sleep(0.1)
+    finally:
+        task = account.get("last_called_probe_task")
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    stored.assert_not_called()

@@ -1528,60 +1528,19 @@ class AlexaMediaServices:
             )
 
     async def set_smart_home_group_members(self, call: ServiceCall) -> None:
-        """Replace the members of a smart-home group."""
+        """Replace the listed members of a smart-home group.
+
+        AlexaPy keeps members that are not appliance IDs in the group it writes.
+        """
         await self._require_admin(call)
         group_id = call.data[ATTR_GROUP_ID]
         async with self._smart_home_group_lock(group_id):
-            await self._refuse_unlisted_members(call, group_id)
             await self._change_smart_home(
                 call,
                 f"change the members of the smart-home group {group_id}",
                 AlexaAPI.set_appliance_group_members,
                 group_id,
                 call.data[ATTR_APPLIANCE_IDS],
-            )
-
-    async def _refuse_unlisted_members(self, call: ServiceCall, group_id: str) -> None:
-        """Refuse a member change that would drop members the service cannot list.
-
-        The response lists appliance IDs (strings) only, and the replacement
-        writes the whole applianceIds list. A member Alexa stores in another
-        form could therefore not be carried forward and would be removed. If
-        the group cannot be checked, nothing is written either.
-        """
-        email, login_obj = await self._smart_home_account(call)
-        groups = await self._smart_home_request(
-            email,
-            login_obj,
-            f"read the smart-home group {group_id}",
-            AlexaAPI.get_appliance_groups,
-        )
-        if not isinstance(groups, list):
-            raise HomeAssistantError(
-                f"Unable to read the smart-home group {group_id}, "
-                "so its members were not changed"
-            )
-        group = next(
-            (
-                group
-                for group in groups
-                if isinstance(group, dict) and group.get("groupId") == group_id
-            ),
-            None,
-        )
-        if group is None:
-            raise ServiceValidationError(
-                f"Alexa has no smart-home group {group_id}; "
-                "check the IDs with get_smart_home_groups"
-            )
-        if any(
-            member is not None and not isinstance(member, str)
-            for member in group.get("applianceIds") or []
-        ):
-            raise ServiceValidationError(
-                f"The smart-home group {group_id} has members that "
-                "get_smart_home_groups cannot list; change its members in the "
-                "Alexa app so they are not removed"
             )
 
     async def delete_smart_home_group(self, call: ServiceCall) -> None:

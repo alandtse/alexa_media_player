@@ -353,6 +353,82 @@ async def test_close_handler_clears_http2_before_stopping(
     assert _reconnect_tasks(account) == set()
 
 
+async def test_replaced_login_close_keeps_replacement_client(http2_reconnect):
+    """A close from the replaced login must not clear the replacement client.
+
+    After reauth, ``setup_alexa`` stores the new login's client while an old
+    reconnect attempt may still close. That close callback belongs to the old
+    login and must leave the shared slot alone.
+    """
+    account = http2_reconnect.account
+    login = http2_reconnect.login
+    coordinator = http2_reconnect.coordinator
+    connections = http2_reconnect.connections
+    http2_reconnect.reset_retry()
+
+    replacement_login = MagicMock()
+    replacement_login.email = EMAIL
+    replacement_client = SimpleNamespace(name="replacement-client")
+    account["login_obj"] = replacement_login
+    account["http2"] = replacement_client
+
+    await http2_reconnect.close_callback()
+    for reconnect in _reconnect_tasks(account):
+        await reconnect
+
+    assert login.close_requested is False
+    assert account["login_obj"] is replacement_login
+    assert account["http2"] is replacement_client
+    assert len(connections) == 0
+    assert coordinator.async_request_refresh.await_count == 0
+
+
+async def test_close_callback_during_unload_starts_no_reconnect_handler(
+    hass,
+    http2_reconnect,
+):
+    """A close racing with unload must not spawn a handler after the snapshot.
+
+    Unload takes its reconnect-task snapshot and then awaits the platform
+    unload. A stream that closes during that await used to schedule a new
+    handler that was absent from the snapshot and could survive unload.
+    """
+    account = http2_reconnect.account
+    login = http2_reconnect.login
+    connections = http2_reconnect.connections
+    entry = http2_reconnect.entry
+    http2_reconnect.reset_retry()
+
+    live_client = SimpleNamespace(name="live-client")
+    account["http2"] = live_client
+    fired = False
+
+    async def close_during_unload():
+        nonlocal fired
+        fired = True
+        await http2_reconnect.close_callback()
+
+    async def fake_sleep(delay):
+        return None
+
+    login.save_cookiefile.side_effect = close_during_unload
+
+    with patch.object(alexa_media, "_retry_sleep", fake_sleep):
+        await _unload_entry(hass, entry, login)
+
+        assert fired is True
+        assert account["http2_reconnect_stopped"] is True
+        assert _reconnect_tasks(account) == set()
+        assert len(connections) == 0
+        assert account["http2"] is live_client
+
+        # A late close callback after unload returns is ignored as well.
+        await http2_reconnect.close_callback()
+        await asyncio.sleep(0)
+        assert _reconnect_tasks(account) == set()
+        assert len(connections) == 0
+
+
 @pytest.mark.parametrize(
     "detach",
     ["login_obj_replaced", "runtime_data_detached"],
@@ -605,6 +681,7 @@ async def test_unload_during_http2_connect_cancels_without_retry(
         await scheduled
 
     assert len(clients) == 1
+    assert clients[0].on_close.call_count == 1
     assert sleeps == []
     assert account["http2error"] == 0
     assert coordinator.async_request_refresh.await_count == 0

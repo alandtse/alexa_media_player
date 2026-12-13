@@ -184,14 +184,18 @@ The converted audio is cached in the local media folder
 gets a signed link, `<public_url>media/local/alexa_tts/<file>?authSig=...`,
 which expires after 5 minutes. Earlier versions cached the audio in
 `<config>/www/alexa_tts`, which Home Assistant serves at `/local/` without login.
-Those cached files are deleted on startup.
+Those cached files are deleted on startup, unless an account still uses that
+folder (see below).
 
 If a reverse proxy exposes only `/local/alexa_tts` to the internet, allow
 `/media/local/alexa_tts` instead. Or turn on **Keep TTS audio in www/alexa_tts
 (deprecated)** in the integration options to keep the old behaviour for now.
-That option will be removed in a future release. If the `media_source`
-integration (part of `default_config`) isn't loaded, the integration falls back
-to the old folder and logs a warning.
+That option will be removed in a future release.
+
+If the `media_source` integration (part of `default_config`) isn't loaded, or
+the media folder can't be written to, the integration logs a warning and falls
+back to the old folder. Those announcements use an unsigned `/local/alexa_tts`
+link, which works without login and doesn't expire.
 
 # Quality scale
 

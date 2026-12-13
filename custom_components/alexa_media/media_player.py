@@ -85,10 +85,10 @@ from .helpers import (
     safe_get,
 )
 from .tts_cache import (
-    ensure_cache_dir,
+    async_prepare_cache_location,
+    legacy_cache_in_use,
     remove_legacy_cache,
     tts_audio_url,
-    tts_cache_location,
 )
 
 SUPPORT_ALEXA = (
@@ -132,13 +132,21 @@ def _remove_file(path: str) -> None:
         _LOGGER.debug("Could not remove %s: %s", path, err)
 
 
-async def prepare_tts_cache(hass: HomeAssistant, options: dict) -> None:
-    """Create the cloud_say audio cache, and clear the old public one."""
-    location = tts_cache_location(
-        hass, options.get(CONF_LEGACY_TTS_WWW, DEFAULT_LEGACY_TTS_WWW)
-    )
-    await hass.async_add_executor_job(ensure_cache_dir, location)
-    if location.signed:
+async def prepare_tts_cache(hass: HomeAssistant, account: Any) -> None:
+    """Create the cloud_say audio cache, and clear the old public one.
+
+    Never raises: without a cache only announcements fail, so the media players
+    must still be set up.
+    """
+    options = account.get("options") or {}
+    try:
+        location = await async_prepare_cache_location(
+            hass, options.get(CONF_LEGACY_TTS_WWW, DEFAULT_LEGACY_TTS_WWW)
+        )
+    except OSError as err:
+        _LOGGER.warning("Could not create the Alexa TTS cache: %s", err)
+        return
+    if location.signed and not legacy_cache_in_use(hass):
         await hass.async_add_executor_job(remove_legacy_cache, hass)
 
 
@@ -157,7 +165,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if not account_url and discovery_info:
         account_url = safe_get(discovery_info, ["config", CONF_URL])
     account_dict = get_account(hass, account, account_url)
-    await prepare_tts_cache(hass, account_dict.get("options", {}))
+    await prepare_tts_cache(hass, account_dict)
     entry_setup = len(account_dict["entities"]["media_player"])
     media_players = account_dict["devices"]["media_player"]
     alexa_client = None
@@ -2078,11 +2086,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self.email,
                 getattr(getattr(self, "_login", None), "url", None),
             )["options"]
-            location = tts_cache_location(
+            location = await async_prepare_cache_location(
                 self.hass,
                 options.get(CONF_LEGACY_TTS_WWW, DEFAULT_LEGACY_TTS_WWW),
             )
-            await self.hass.async_add_executor_job(ensure_cache_dir, location)
             file_name = file_name.lstrip("/")
             input_file_path = str(location.directory / f"{file_name}_input.mp3")
             output_file_name = f"{file_name}_output.mp3"

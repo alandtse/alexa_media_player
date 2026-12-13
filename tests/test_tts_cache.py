@@ -1,24 +1,33 @@
 """Tests for where cloud_say audio is cached and how Amazon is sent to it."""
 
 from contextlib import contextmanager
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from homeassistant.components.http.auth import STORAGE_KEY
+from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.setup import async_setup_component
 import jwt
 import pytest
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.config_flow import OptionsFlowHandler
 from custom_components.alexa_media.const import (
     CONF_LEGACY_TTS_WWW,
     CONF_PUBLIC_URL,
+    DOMAIN,
     TTS_SIGNED_URL_TTL,
 )
-from custom_components.alexa_media.media_player import AlexaClient, prepare_tts_cache
+from custom_components.alexa_media.media_player import (
+    AlexaClient,
+    async_setup_platform,
+    prepare_tts_cache,
+)
 from custom_components.alexa_media.tts_cache import (
     TtsCacheLocation,
+    async_prepare_cache_location,
     remove_legacy_cache,
     tts_audio_url,
     tts_cache_location,
@@ -58,6 +67,29 @@ def media_dir(hass, tmp_path):
 
 def _legacy_dir(hass) -> Path:
     return Path(hass.config.path("www/alexa_tts"))
+
+
+def _old_audio(hass) -> Path:
+    """An announcement cached in www/ by an earlier version."""
+    legacy = _legacy_dir(hass)
+    legacy.mkdir(parents=True)
+    audio = legacy / "old_output.mp3"
+    audio.write_bytes(b"x")
+    return audio
+
+
+@pytest.fixture
+def read_only_media(media_dir):
+    """Make the media dir unwritable. Patched, because root ignores modes."""
+    real_mkdir = Path.mkdir
+
+    def _mkdir(self, *args, **kwargs):
+        if self.is_relative_to(media_dir):
+            raise OSError(30, "Read-only file system", str(self))
+        return real_mkdir(self, *args, **kwargs)
+
+    with patch.object(Path, "mkdir", _mkdir):
+        yield media_dir
 
 
 class TestTtsCacheLocation:
@@ -176,28 +208,149 @@ class TestRemoveLegacyCache:
         assert "Could not remove" in caplog.text
 
 
+class TestAsyncPrepareCacheLocation:
+    """Falling back when the chosen directory can't be used."""
+
+    async def test_read_only_media_dir_falls_back(self, hass, read_only_media, caplog):
+        location = await async_prepare_cache_location(hass, legacy=False)
+
+        assert location.directory == _legacy_dir(hass)
+        assert location.url_path == "/local/alexa_tts"
+        assert location.signed is False
+        assert _legacy_dir(hass).is_dir()
+        assert "Read-only file system" in caplog.text
+
+        await async_prepare_cache_location(hass, legacy=False)
+        assert caplog.text.count("serves publicly") == 1
+
+    async def test_existing_cache_dir_on_read_only_mount_falls_back(
+        self, hass, media_dir, caplog
+    ):
+        """mkdir succeeds on a directory left from an earlier run."""
+        cache = media_dir / "alexa_tts"
+        cache.mkdir()
+
+        with patch(
+            "custom_components.alexa_media.tts_cache.os.access",
+            side_effect=lambda path, mode: Path(path) != cache,
+        ):
+            location = await async_prepare_cache_location(hass, legacy=False)
+
+        assert location.directory == _legacy_dir(hass)
+        assert "is not writable" in caplog.text
+
+    async def test_uses_media_dir_again_once_writable(self, hass, media_dir):
+        with patch(
+            "custom_components.alexa_media.tts_cache.os.access",
+            side_effect=lambda path, mode: media_dir not in Path(path).parents,
+        ):
+            assert not (await async_prepare_cache_location(hass, False)).signed
+
+        assert (await async_prepare_cache_location(hass, False)).signed
+
+    async def test_unusable_legacy_dir_raises(self, hass):
+        with (
+            patch.object(Path, "mkdir", side_effect=PermissionError("denied")),
+            pytest.raises(PermissionError),
+        ):
+            await async_prepare_cache_location(hass, legacy=True)
+
+
 class TestPrepareTtsCache:
     """Platform setup creates the cache and clears the public one."""
 
     async def test_creates_media_cache_and_clears_www(self, hass, media_dir):
-        legacy = _legacy_dir(hass)
-        legacy.mkdir(parents=True)
-        (legacy / "old_output.mp3").write_bytes(b"x")
+        _old_audio(hass)
 
         await prepare_tts_cache(hass, {})
 
         assert (media_dir / "alexa_tts").is_dir()
-        assert not legacy.exists()
+        assert not _legacy_dir(hass).exists()
 
     async def test_legacy_option_keeps_www_cache(self, hass, media_dir):
-        legacy = _legacy_dir(hass)
-        legacy.mkdir(parents=True)
-        (legacy / "old_output.mp3").write_bytes(b"x")
+        audio = _old_audio(hass)
 
-        await prepare_tts_cache(hass, {CONF_LEGACY_TTS_WWW: True})
+        await prepare_tts_cache(hass, {"options": {CONF_LEGACY_TTS_WWW: True}})
 
-        assert (legacy / "old_output.mp3").exists()
+        assert audio.exists()
         assert not (media_dir / "alexa_tts").exists()
+
+    @pytest.mark.parametrize("loaded", [True, False])
+    async def test_keeps_www_cache_another_account_uses(self, hass, media_dir, loaded):
+        """Setting up a default account must not delete a legacy account's audio."""
+        audio = _old_audio(hass)
+        other = MockConfigEntry(
+            domain=DOMAIN,
+            data={"email": "legacy@example.com", "url": "amazon.com"},
+            options={CONF_LEGACY_TTS_WWW: True},
+            unique_id="legacy@example.com - amazon.com",
+        )
+        other.add_to_hass(hass)
+        if loaded:
+            install_account(hass, "legacy@example.com", {"options": other.options})
+        account = install_account(hass, EMAIL, {"options": {}})
+
+        await prepare_tts_cache(hass, account)
+
+        assert audio.exists()
+        assert (media_dir / "alexa_tts").is_dir()
+
+        # Once the other account stops using it, the next setup clears it.
+        hass.config_entries.async_update_entry(
+            other, options={CONF_LEGACY_TTS_WWW: False}
+        )
+        await prepare_tts_cache(hass, account)
+        assert not audio.exists()
+
+    async def test_disabled_legacy_account_does_not_block_cleanup(
+        self, hass, media_dir
+    ):
+        audio = _old_audio(hass)
+        MockConfigEntry(
+            domain=DOMAIN,
+            options={CONF_LEGACY_TTS_WWW: True},
+            disabled_by=ConfigEntryDisabler.USER,
+        ).add_to_hass(hass)
+
+        await prepare_tts_cache(hass, {})
+
+        assert not audio.exists()
+
+    async def test_fallback_keeps_www_cache(self, hass, read_only_media):
+        audio = _old_audio(hass)
+
+        await prepare_tts_cache(hass, {})
+
+        assert audio.exists()
+
+    async def test_platform_setup_survives_unusable_cache(
+        self, hass, media_dir, caplog
+    ):
+        """No usable cache at all must not cost the user their media players."""
+        install_account(hass, EMAIL, {"options": {}})
+        add_devices = MagicMock()
+
+        with (
+            patch.object(Path, "mkdir", side_effect=PermissionError("denied")),
+            patch(
+                "custom_components.alexa_media.media_player.add_devices",
+                return_value=True,
+            ) as add,
+        ):
+            assert await async_setup_platform(
+                hass, {"email": EMAIL, "url": "amazon.com"}, add_devices
+            )
+
+        add.assert_called_once()
+        assert "Could not create the Alexa TTS cache: denied" in caplog.text
+
+
+def test_manifest_sets_up_media_source_first():
+    """Without this ordering the public folder can be chosen during startup."""
+    manifest = json.loads(
+        Path("custom_components/alexa_media/manifest.json").read_text(encoding="utf-8")
+    )
+    assert "media_source" in manifest["after_dependencies"]
 
 
 def _client(hass, options) -> AlexaClient:
@@ -302,6 +455,22 @@ class TestCloudSay:
         resolved = MagicMock(url="/api/tts_proxy/abc123.mp3")
 
         with _resolves_to(resolved.url):
+            await client.async_play_tts_cloud_say(
+                PUBLIC_URL, "media-source://tts/x", announce=True
+            )
+
+        assert (_legacy_dir(hass) / "abc123_output.mp3").exists()
+        assert client.sent == (
+            "<audio src='https://ha.example.com/local/alexa_tts/abc123_output.mp3' />"
+        )
+
+    async def test_read_only_media_dir_writes_and_links_to_www(
+        self, hass, read_only_media
+    ):
+        """The file and the URL both move to the fallback location."""
+        client = _client(hass, {})
+
+        with _resolves_to("/api/tts_proxy/abc123.mp3"):
             await client.async_play_tts_cloud_say(
                 PUBLIC_URL, "media-source://tts/x", announce=True
             )

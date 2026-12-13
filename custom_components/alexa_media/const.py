@@ -315,7 +315,8 @@ AMAZON_DOMAINS = {
 # Converted cloud_say audio is cached in the local media directory and handed to
 # Amazon as a short-lived signed URL. UPLOAD_PATH is the old location under
 # www/, which Home Assistant serves at /local/ without authentication; it is
-# only used when the legacy_tts_www option is on, and will be removed.
+# only used when the legacy_tts_www option is on or no media directory is
+# usable, and will be removed.
 TTS_CACHE_SUBDIR = "alexa_tts"
 TTS_SIGNED_URL_TTL = timedelta(minutes=5)
 UPLOAD_PATH = "www/alexa_tts"

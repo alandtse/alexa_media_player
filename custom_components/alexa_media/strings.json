@@ -105,7 +105,7 @@
           "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
           "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
           "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
-          "legacy_tts_www": "Announcements are now cached in the media folder and sent to Amazon as a link that expires after 5 minutes. Turn this on only if your reverse proxy exposes just /local/alexa_tts to the internet. The old folder is served without login, and this option will be removed in a future release.",
+          "legacy_tts_www": "Announcements are cached in the media folder and sent to Amazon as a signed link that expires after 5 minutes. If no writable media folder is available, they are kept in www/alexa_tts instead and sent as an unsigned /local/alexa_tts link, which works without login and does not expire. Turn this on to always use that folder, only if your reverse proxy exposes just /local/alexa_tts to the internet. This option will be removed in a future release.",
           "public_url": "External URL shared with external services. Leave empty to keep it unset.",
           "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
           "should_get_network": "Run Alexa network discovery during setup to find devices on the local network."

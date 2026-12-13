@@ -626,7 +626,7 @@ def test_runtime_mapping_keys_are_unique():
     assert dict(runtime)["login_obj"] is runtime.login_obj
     pairs = list(runtime.items())
     assert [key for key, _ in pairs] == keys
-    assert len(pairs) == len(set(key for key, _ in pairs))
+    assert len(pairs) == len({key for key, _ in pairs})
     items = dict(pairs)
     assert items["login_obj"] is runtime.login_obj
     assert items["platform_value"] == 1

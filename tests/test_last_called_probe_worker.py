@@ -64,7 +64,7 @@ async def probe(hass):
         "devices": {"media_player": {}},
         "http2": None,
     }
-    install_account(hass, EMAIL, account)
+    account = install_account(hass, EMAIL, account)
 
     entry = MagicMock()
     entry.data = {CONF_EMAIL: EMAIL}

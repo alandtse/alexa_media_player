@@ -13,6 +13,7 @@ from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_URL
 from homeassistant.exceptions import ServiceValidationError
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
+from runtime_test_helpers import install_account
 
 import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media.const import (
@@ -663,3 +664,24 @@ def test_runtime_mapping_removal_is_consistent():
     # Defaults that were never removed still read normally.
     assert runtime["coordinator"] is None
     assert "coordinator" in runtime
+
+
+def test_installed_account_keeps_typed_fields_and_extra_in_sync():
+    """Typed keys live on the dataclass; extra only holds untyped keys."""
+    hass = MagicMock()
+    source = {"http2": "client", "platform_value": 1}
+    runtime = install_account(hass, EMAIL, source)
+
+    assert runtime.http2 == "client"
+    assert runtime["http2"] == "client"
+    assert runtime["platform_value"] == 1
+    assert runtime.extra == {"platform_value": 1}
+
+    # The helper no longer keeps the caller's dictionary as an alias.
+    source["http2"] = "detached"
+    assert runtime.http2 == "client"
+    assert runtime["http2"] == "client"
+
+    runtime["http2"] = None
+    assert runtime.http2 is None
+    assert runtime["http2"] is None

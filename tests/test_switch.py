@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from homeassistant.exceptions import PlatformNotReady
 import pytest
+from runtime_test_helpers import install_account, remove_account
 
 from custom_components.alexa_media import switch as switch_platform
 from custom_components.alexa_media.const import (
@@ -91,7 +92,7 @@ class TestHueEmulatedEnabledVariable:
         hue_emulated_enabled was used but never defined.
         """
         email = "test@example.com"  # noqa: S105
-        mock_hass.data = {DATA_ALEXAMEDIA: {"accounts": {email: mock_account_dict}}}
+        install_account(mock_hass, email, mock_account_dict)
 
         # This should not raise NameError: name 'hue_emulated_enabled' is not defined
         config = {"email": email}
@@ -119,9 +120,7 @@ class TestSmartSwitchCreation:
         mock_account_dict["devices"]["smart_switch"] = [
             {"id": "switch1", "name": "Smart Plug 1", "is_hue_v1": False}
         ]
-        mock_hass_with_emulated_hue.data = {
-            DATA_ALEXAMEDIA: {"accounts": {email: mock_account_dict}}
-        }
+        install_account(mock_hass_with_emulated_hue, email, mock_account_dict)
 
         config = {"email": email}
         await switch_platform.async_setup_platform(
@@ -146,9 +145,7 @@ class TestSmartSwitchCreation:
         mock_account_dict["devices"]["smart_switch"] = [
             {"id": "switch2", "name": "Hue Plug", "is_hue_v1": True}
         ]
-        mock_hass_with_emulated_hue.data = {
-            DATA_ALEXAMEDIA: {"accounts": {email: mock_account_dict}}
-        }
+        install_account(mock_hass_with_emulated_hue, email, mock_account_dict)
 
         config = {"email": email}
         await switch_platform.async_setup_platform(
@@ -172,7 +169,7 @@ class TestSmartSwitchCreation:
         mock_account_dict["devices"]["smart_switch"] = [
             {"id": "switch2", "name": "Hue Plug", "is_hue_v1": True}
         ]
-        mock_hass.data = {DATA_ALEXAMEDIA: {"accounts": {email: mock_account_dict}}}
+        install_account(mock_hass, email, mock_account_dict)
 
         config = {"email": email}
         await switch_platform.async_setup_platform(
@@ -193,7 +190,7 @@ class TestSmartSwitchCreation:
         """
         email = "test@example.com"  # noqa: S105
         mock_account_dict["options"][CONF_EXTENDED_ENTITY_DISCOVERY] = False
-        mock_hass.data = {DATA_ALEXAMEDIA: {"accounts": {email: mock_account_dict}}}
+        install_account(mock_hass, email, mock_account_dict)
 
         config = {"email": email}
         await switch_platform.async_setup_platform(
@@ -212,20 +209,19 @@ async def test_unload_removes_every_switch(mock_hass):
     dnd.async_remove = AsyncMock()
     shuffle = MagicMock()
     shuffle.async_remove = AsyncMock()
-    mock_hass.data = {
-        DATA_ALEXAMEDIA: {
-            "accounts": {
-                email: {
-                    "entities": {
-                        "switch": {"serial-1": {"dnd": dnd, "shuffle": shuffle}},
-                        "amazon_kids_switch": [],
-                    }
-                }
+    install_account(
+        mock_hass,
+        email,
+        {
+            "entities": {
+                "switch": {"serial-1": {"dnd": dnd, "shuffle": shuffle}},
+                "amazon_kids_switch": [],
             }
-        }
-    }
+        },
+    )
     entry = MagicMock()
     entry.data = {"email": email}
+    entry.runtime_data = None
 
     from custom_components.alexa_media.switch import async_unload_entry
 
@@ -288,7 +284,7 @@ def switch_setup(monkeypatch, mock_hass, mock_account_dict):
     ]
     client = SimpleNamespace(device_serial_number="echo")
     account["entities"]["media_player"] = {"echo": client}
-    mock_hass.data = {DATA_ALEXAMEDIA: {"accounts": {"test@example.com": account}}}
+    install_account(mock_hass, "test@example.com", account)
     entry = SimpleNamespace(
         data={"email": "test@example.com"}, options={}, async_on_unload=MagicMock()
     )
@@ -442,7 +438,7 @@ async def test_reload_resubmits_after_scheduled_add_fails(mock_hass, switch_setu
             "amazon_kids_switch": [],
         },
     }
-    mock_hass.data[DATA_ALEXAMEDIA]["accounts"][entry.data["email"]] = reloaded
+    install_account(mock_hass, entry.data["email"], reloaded)
     queued.clear()
     await switch_platform.async_setup_entry(mock_hass, entry, schedule)
 
@@ -643,7 +639,7 @@ async def test_late_display_registration_dropped_after_removal(
     await switch_platform.async_setup_entry(mock_hass, entry, add)
     await asyncio.wait_for(started.wait(), timeout=1)
     # Removal retires the runtime account record.
-    mock_hass.data[DATA_ALEXAMEDIA]["accounts"].pop("test@example.com")
+    remove_account(mock_hass, "test@example.com")
     add.reset_mock()
 
     release.set()

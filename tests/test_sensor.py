@@ -5,15 +5,31 @@ Tests the sensor functionality using pytest-homeassistant-custom-component.
 
 import datetime
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.sensor import (
     AlarmSensor,
     AlexaMediaNotificationSensor,
     TemperatureSensor,
 )
+
+
+def test_notification_sensor_uses_its_client_marketplace_for_polling():
+    """A shared email must resolve HTTP/2 through this sensor's client."""
+    hass = MagicMock()
+    install_account(hass, "same@example.com", {"http2": None}, url="amazon.com")
+    install_account(
+        hass, "same@example.com", {"http2": MagicMock()}, url="amazon.co.uk"
+    )
+    sensor = object.__new__(AlexaMediaNotificationSensor)
+    sensor.hass = hass
+    sensor._account = "same@example.com"
+    sensor._client = SimpleNamespace(_login=SimpleNamespace(url="amazon.co.uk"))
+
+    assert sensor.should_poll is False
 
 
 class TestUpdateRecurringAlarm:

@@ -6,8 +6,10 @@ from importlib import import_module
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import CONF_SCAN_INTERVAL
 from homeassistant.exceptions import ServiceValidationError
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media import test_login_status as check_login_status
 from custom_components.alexa_media.config_flow import (
@@ -55,23 +57,25 @@ async def test_registered_force_logout_allows_recovery(state, targeted):
     hass = MagicMock()
     login = MagicMock(email=EMAIL)
     other_login = MagicMock(email=OTHER_EMAIL)
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "accounts": {
-                EMAIL: {
-                    "login_obj": login,
-                    "config_entry": MagicMock(state=state),
-                    "relogin_unsubs": (MagicMock(),),
-                },
-                OTHER_EMAIL: {
-                    "login_obj": other_login,
-                    "config_entry": MagicMock(state=ConfigEntryState.LOADED),
-                    "relogin_unsubs": (MagicMock(),),
-                },
-                "incomplete@example.com": {},
-            }
-        }
-    }
+    install_account(
+        hass,
+        EMAIL,
+        {
+            "login_obj": login,
+            "config_entry": MagicMock(state=state),
+            "relogin_unsubs": (MagicMock(),),
+        },
+    )
+    install_account(
+        hass,
+        OTHER_EMAIL,
+        {
+            "login_obj": other_login,
+            "config_entry": MagicMock(state=ConfigEntryState.LOADED),
+            "relogin_unsubs": (MagicMock(),),
+        },
+    )
+    install_account(hass, "incomplete@example.com", {})
     services = AlexaMediaServices(hass)
     await services.register()
     registration = next(
@@ -113,7 +117,9 @@ async def test_registered_force_logout_allows_recovery(state, targeted):
 )
 async def test_force_logout_without_login_raises(accounts):
     """An absent login or handler produces a service error, not a false success."""
-    hass = MagicMock(data={DATA_ALEXAMEDIA: {"accounts": accounts}})
+    hass = MagicMock()
+    for email, account in accounts.items():
+        install_account(hass, email, account)
     with pytest.raises(ServiceValidationError):
         await AlexaMediaServices(hass).force_logout(MagicMock(data={}))
 
@@ -121,18 +127,15 @@ async def test_force_logout_without_login_raises(accounts):
 @pytest.mark.asyncio
 async def test_force_logout_validates_all_targets_before_reporting():
     """A mixed valid/invalid request must not partially log out accounts."""
-    hass = MagicMock(
-        data={
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    EMAIL: {
-                        "login_obj": MagicMock(),
-                        "relogin_unsubs": (MagicMock(),),
-                        "config_entry": MagicMock(state=ConfigEntryState.LOADED),
-                    }
-                }
-            }
-        }
+    hass = MagicMock()
+    install_account(
+        hass,
+        EMAIL,
+        {
+            "login_obj": MagicMock(),
+            "relogin_unsubs": (MagicMock(),),
+            "config_entry": MagicMock(state=ConfigEntryState.LOADED),
+        },
     )
     services = AlexaMediaServices(hass)
     with patch(
@@ -147,17 +150,14 @@ async def test_force_logout_validates_all_targets_before_reporting():
 async def test_last_called_still_requires_loaded_account():
     """The recovery exception must not relax ordinary account service checks."""
     callback = AsyncMock()
-    hass = MagicMock(
-        data={
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    EMAIL: {
-                        "login_obj": MagicMock(email=EMAIL),
-                        "config_entry": MagicMock(state=ConfigEntryState.SETUP_RETRY),
-                    }
-                }
-            }
-        }
+    hass = MagicMock()
+    install_account(
+        hass,
+        EMAIL,
+        {
+            "login_obj": MagicMock(email=EMAIL),
+            "config_entry": MagicMock(state=ConfigEntryState.SETUP_RETRY),
+        },
     )
     services = AlexaMediaServices(hass, functions={"update_last_called": callback})
     with pytest.raises(ServiceValidationError):
@@ -175,7 +175,7 @@ def _reauth_flow(data, options):
     )
     flow = AlexaMediaFlowHandler()
     flow.hass = MagicMock()
-    flow.hass.data = {DATA_ALEXAMEDIA: {"accounts": {}, "config_flows": {}}}
+    flow.hass.data = {DATA_ALEXAMEDIA: {"config_flows": {}}}
     flow.hass.config_entries.async_get_entry.return_value = entry
     flow.hass.config_entries.async_entries.return_value = [entry]
     flow.hass.config_entries.async_reload = AsyncMock()
@@ -206,6 +206,9 @@ async def test_reauth_shows_effective_options_and_saves_edits(options):
         }  # nosec B105: dummy form input
     )
     for key in CONFIG_ENTRY_OPTION_KEYS:
+        if key == CONF_SCAN_INTERVAL:
+            assert key not in form_defaults
+            continue
         assert form_defaults[key] == options.get(key, legacy[key])
 
     # Include empty/False/zero values: they are deliberate edits, not missing keys.
@@ -269,6 +272,34 @@ async def test_reauth_otp_secret_removal_is_respected(cleared):
         assert CONF_OTPSECRET not in updated["options"]
     else:
         assert updated["data"][CONF_OTPSECRET] == "OLD-SECRET"
+
+
+@pytest.mark.asyncio
+async def test_options_flow_preserves_hidden_polling_interval():
+    """Saving the options form keeps a polling interval stored by an old entry."""
+    entry = MagicMock(
+        entry_id="entry-id",
+        data={"email": EMAIL},
+        options={CONF_SCAN_INTERVAL: 90},
+    )
+    flow = OptionsFlowHandler(entry)
+    flow.hass = MagicMock()
+    flow.handler = entry.entry_id
+    flow._config_entry = entry
+    flow.hass.config_entries.async_get_known_entry.return_value = entry
+    flow.async_show_form = MagicMock(side_effect=lambda **kw: {"type": "form", **kw})
+    flow.async_create_entry = MagicMock(
+        side_effect=lambda **kw: {"type": "create_entry", **kw}
+    )
+
+    form = await flow.async_step_init()
+    defaults = form["data_schema"]({})
+    assert CONF_SCAN_INTERVAL not in defaults
+
+    result = await flow.async_step_init({**defaults, "include_devices": "Kitchen"})
+
+    assert result["data"]["scan_interval"] == 90
+    assert result["data"]["include_devices"] == "Kitchen"
 
 
 @pytest.mark.asyncio
@@ -337,7 +368,8 @@ async def test_options_form_uses_precedence_and_returns_normalized_settings():
 
     form = await flow.async_step_init()
     defaults = form["data_schema"]({})
-    assert defaults == {**SETTINGS, "include_devices": "Office"}
+    expected = {k: v for k, v in SETTINGS.items() if k != "scan_interval"}
+    assert defaults == {**expected, "include_devices": "Office"}
     result = await flow.async_step_init(
         {
             **defaults,
@@ -346,9 +378,10 @@ async def test_options_form_uses_precedence_and_returns_normalized_settings():
         }
     )
     assert result["data"] == {
-        **SETTINGS,
+        **expected,
         "include_devices": "Kitchen",
         "public_url": "https://new.example/",
+        "scan_interval": 90,
     }
     flow.hass.config_entries.async_update_entry.assert_not_called()
     assert entry.data["email"] == EMAIL
@@ -377,7 +410,8 @@ async def test_platform_setup_receives_effective_settings(platform):
     # Unknown option keys must not replace credentials or account identity.
     options = {**SETTINGS, "email": OTHER_EMAIL, "password": object()}
     entry = MagicMock(data=data, options=options)
-    hass = MagicMock(data={DATA_ALEXAMEDIA: {"accounts": {EMAIL: {"entities": {}}}}})
+    hass = MagicMock()
+    install_account(hass, EMAIL, {"entities": {}})
     add_entities = MagicMock()
     module = import_module(f"custom_components.alexa_media.{platform}")
     context = (
@@ -414,18 +448,15 @@ def test_effective_config_keeps_legacy_fallback_and_does_not_mutate_entry():
 @pytest.mark.asyncio
 async def test_force_logout_does_not_report_success_without_an_event():
     """The service cannot claim recovery when the handler was not notified."""
-    hass = MagicMock(
-        data={
-            DATA_ALEXAMEDIA: {
-                "accounts": {
-                    EMAIL: {
-                        "login_obj": MagicMock(),
-                        "relogin_unsubs": (MagicMock(),),
-                        "config_entry": MagicMock(state=ConfigEntryState.LOADED),
-                    }
-                }
-            }
-        }
+    hass = MagicMock()
+    install_account(
+        hass,
+        EMAIL,
+        {
+            "login_obj": MagicMock(),
+            "relogin_unsubs": (MagicMock(),),
+            "config_entry": MagicMock(state=ConfigEntryState.LOADED),
+        },
     )
     services = AlexaMediaServices(hass)
     with patch(

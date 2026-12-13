@@ -1,7 +1,8 @@
-"""Runtime data for Alexa Media Player integration.
+"""Runtime data for the Alexa Media Player integration.
 
-This module implements the Platinum architecture using entry.runtime_data
-instead of the legacy hass.data[DOMAIN] pattern.
+The integration keeps every per-entry value in :class:`AlexaRuntimeData`, which
+Home Assistant exposes as ``ConfigEntry.runtime_data``. Nothing in this module
+reads or writes ``hass.data``.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import logging
 from typing import TYPE_CHECKING, Any, Callable
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.const import CONF_EMAIL, CONF_URL
 
 from .const import (
     DEFAULT_EXTENDED_ENTITY_DISCOVERY,
@@ -27,23 +28,28 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 
+_MISSING = object()
+
 
 @dataclass
 class AlexaRuntimeData:
-    """Runtime data for Alexa Media Player.
+    """Runtime state owned by one config entry.
 
-    This replaces the legacy dict-based storage in hass.data[DATA_ALEXAMEDIA]["accounts"][email].
-    All fields are type-safe and properly initialized.
+    The typed fields cover the values shared by several platforms. Values that
+    only one platform uses are still accepted through the mapping helpers
+    (``data["key"]``, ``data.get``, ``data.setdefault`` and friends) so a
+    platform can keep its own bookkeeping without a shared dictionary.
     """
 
     # Core components (optional to support partial initialisation)
     login_obj: AlexaLogin | None = None
     config_entry: ConfigEntry | None = None
     coordinator: AlexaMediaCoordinator | None = None
+    setup_alexa: Callable | None = None
 
     # HTTP2 Push connection
     http2: HTTP2EchoClient | None = None
-    http2_error: int = 0
+    http2error: int = 0
     http2_lastattempt: float = 0.0
     http2_commands: dict[str, float] = field(default_factory=dict)
     http2_activity: dict[str, Any] = field(
@@ -55,6 +61,7 @@ class AlexaRuntimeData:
         default_factory=lambda: {
             "media_player": {},
             "switch": {},
+            "number": {},
             "guard": [],
             "light": [],
             "binary_sensor": [],
@@ -66,6 +73,9 @@ class AlexaRuntimeData:
         default_factory=lambda: {
             "media_player": {},
             "switch": {},
+            "number": {},
+            "amazon_kids_switch": [],
+            "select": [],
             "sensor": {},
             "light": [],
             "binary_sensor": [],
@@ -81,6 +91,8 @@ class AlexaRuntimeData:
     auth_info: dict[str, Any] | None = None
     should_get_network: bool = True
     second_account_index: int = 0
+    first_run: bool = True
+    display_states: dict[str, Any] = field(default_factory=dict)
 
     # Notifications
     notifications: dict[str, Any] = field(default_factory=dict)
@@ -103,8 +115,13 @@ class AlexaRuntimeData:
     # Listeners for cleanup
     listeners: list[Callable] = field(default_factory=list)
 
+    # Platform-owned bookkeeping that has no dedicated typed field yet.
+    extra: dict[str, Any] = field(default_factory=dict, repr=False)
+
     def __post_init__(self):
         """Initialize computed fields after dataclass creation."""
+        # Keys removed through the mapping facade stay absent until set again.
+        self._removed: set[str] = set()
         # Initialize options from config_entry if available
         if self.config_entry:
             from .const import (
@@ -145,14 +162,164 @@ class AlexaRuntimeData:
 
     @property
     def email(self) -> str:
-        """Return account email."""
-        return self.login_obj.email if self.login_obj else ""
+        """Return the stored account email.
+
+        The config entry is authoritative: a reauth can temporarily change the
+        shared login email before it succeeds, and lookups must keep using the
+        stored email until the entry itself is updated.
+        """
+        if self.config_entry is not None:
+            email = self.config_entry.data.get(CONF_EMAIL)
+            if isinstance(email, str) and email:
+                return email
+        login = self.get("login_obj")
+        if login is not None:
+            return login.email or ""
+        return ""
 
     @property
     def url(self) -> str:
-        """Return account URL."""
-        return self.login_obj.url if self.login_obj else ""
+        """Return the account URL, even before the login object exists."""
+        login = self.get("login_obj")
+        if login is not None:
+            return login.url or ""
+        if self.config_entry is not None:
+            return self.config_entry.data.get(CONF_URL, "")
+        return ""
 
+    # ------------------------------------------------------------------
+    # Legacy mapping access
+    # ------------------------------------------------------------------
+    def _known_field(self, key: str) -> Any:
+        """Return a typed field value or ``_MISSING``."""
+        if key in self.__dataclass_fields__ and key != "extra":
+            return getattr(self, key)
+        return _MISSING
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Keep the mapping view in sync with a direct field assignment."""
+        object.__setattr__(self, name, value)
+        extra = self.__dict__.get("extra")
+        if extra is not None and name in extra:
+            extra[name] = value
+        removed = self.__dict__.get("_removed")
+        if removed is not None:
+            removed.discard(name)
+
+    def _drop_field(self, key: str) -> None:
+        """Clear a typed field and remember that it was removed."""
+        object.__setattr__(self, key, None)
+        self.extra.pop(key, None)
+        self._removed.add(key)
+
+    def __getitem__(self, key: str) -> Any:
+        """Return a runtime value by its legacy dictionary key."""
+        if key in self.extra:
+            return self.extra[key]
+        if key in self._removed:
+            raise KeyError(key)
+        value = self._known_field(key)
+        if value is not _MISSING:
+            return value
+        raise KeyError(key)
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        """Store a runtime value under its legacy dictionary key."""
+        if key in self.__dataclass_fields__ and key != "extra":
+            setattr(self, key, value)
+        self.extra[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        """Delete a runtime value by its legacy dictionary key."""
+        is_field = key in self.__dataclass_fields__ and key != "extra"
+        if key in self.extra:
+            del self.extra[key]
+        elif not is_field or key in self._removed:
+            raise KeyError(key)
+        if is_field:
+            self._drop_field(key)
+
+    def __contains__(self, key: object) -> bool:
+        """Return whether a legacy key is present."""
+        if not isinstance(key, str) or key in self._removed:
+            return False
+        if key in self.extra:
+            return True
+        return key in self.__dataclass_fields__ and key != "extra"
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """Return a runtime value by key, or ``default`` when absent."""
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def pop(self, key: str, default: Any = _MISSING) -> Any:
+        """Remove and return a legacy key."""
+        is_field = key in self.__dataclass_fields__ and key != "extra"
+        if key in self._removed:
+            if default is _MISSING:
+                raise KeyError(key)
+            return default
+        if key in self.extra:
+            value = self.extra[key]
+        elif is_field:
+            value = getattr(self, key)
+        elif default is _MISSING:
+            raise KeyError(key)
+        else:
+            return default
+        if is_field:
+            self._drop_field(key)
+        else:
+            del self.extra[key]
+        return value
+
+    def setdefault(self, key: str, default: Any = None) -> Any:
+        """Return a legacy key, creating it with ``default`` when absent."""
+        try:
+            value = self[key]
+        except KeyError:
+            self[key] = default
+            return default
+        if key in self.__dataclass_fields__ and key != "extra":
+            self.extra.setdefault(key, value)
+        return value
+
+    def update(self, values: dict[str, Any]) -> None:
+        """Apply several legacy keys at once."""
+        for key, value in values.items():
+            self[key] = value
+
+    def keys(self):
+        """Return the legacy keys once each, so ``dict(account)`` works."""
+        keys = [
+            key
+            for key in self.__dataclass_fields__
+            if key != "extra" and key not in self._removed
+        ]
+        for key in self.extra:
+            if key not in keys and key not in self._removed:
+                keys.append(key)
+        return keys
+
+    def items(self):
+        """Return legacy key/value pairs."""
+        for key in self.keys():
+            yield key, self[key]
+
+    def values(self):
+        """Return legacy values."""
+        for key in self.keys():
+            yield self[key]
+
+    def __iter__(self):
+        """Iterate over legacy keys."""
+        return iter(self.keys())
+
+    # ------------------------------------------------------------------
+    # Entity helpers
+    # ------------------------------------------------------------------
     def get_device(self, device_type: str, serial: str) -> Any | None:
         """Get a device by type and serial."""
         devices = self.devices.get(device_type, {})

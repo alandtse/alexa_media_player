@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.const import EntityCategory
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.binary_sensor import (
     EchoConnectivitySensor,
@@ -139,7 +140,7 @@ async def test_discovery_disabled_player_cleanup_zero_requests(family):
     """Inventory discovery honors filtered devices without needing a player."""
     data = account()
     hass = MagicMock()
-    hass.data = {DOMAIN: {"accounts": {"one@example.com": data}}}
+    install_account(hass, "one@example.com", data)
     data["devices"]["media_player"]["A"]["deviceFamily"] = family
     added = MagicMock()
     with (
@@ -263,7 +264,7 @@ async def test_account_unload_removes_discovery_before_platform_reset(registered
     if registered:
         data["connectivity_discovery_unsub"] = state.add_listener(listener)
     hass = MagicMock()
-    hass.data = {DOMAIN: {"accounts": {"one@example.com": data}}}
+    install_account(hass, "one@example.com", data)
 
     async def unload_platform(entry, component):
         # Forwarded unload resets the platform without calling its unload hook.
@@ -320,7 +321,7 @@ async def test_unload_removes_all_added_connectivity_sensors():
     data = account()
     data["devices"]["media_player"]["B"] = {"deviceFamily": "ECHO"}
     hass = MagicMock()
-    hass.data = {DOMAIN: {"accounts": {"one@example.com": data}}}
+    install_account(hass, "one@example.com", data)
     sensors = []
     for serial in ("A", "B"):
         sensor = EchoConnectivitySensor(

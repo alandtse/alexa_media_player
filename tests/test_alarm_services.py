@@ -11,9 +11,11 @@ from homeassistant.core import Context
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.util import dt as dt_util
 import pytest
+from runtime_test_helpers import install_account
 import voluptuous as vol
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
+from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.services import (
     CREATE_ALARM_SCHEMA,
     AlexaMediaServices,
@@ -49,13 +51,9 @@ def frozen_now():
 def make_services(alarm=ALARM):
     login = MagicMock(email=EMAIL)
     hass = MagicMock()
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "accounts": {
-                EMAIL: {"notifications": {SERIAL: {"Alarm": {"idx-1": alarm}}}}
-            }
-        }
-    }
+    install_account(
+        hass, EMAIL, {"notifications": {SERIAL: {"Alarm": {"idx-1": alarm}}}}
+    )
     schedule = MagicMock()
     services = AlexaMediaServices(
         hass, functions={"schedule_notifications_refresh": schedule}
@@ -86,10 +84,12 @@ async def test_skip_next_alarm_registered(alarm_id):
     """Verify both alarm ID formats through the registered service."""
     services, login, schedule = make_services(RECURRING_ALARM.copy())
     del services._resolve_device
-    services.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["login_obj"] = login
-    services.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["config_entry"] = MagicMock(
-        state=ConfigEntryState.LOADED
-    )
+    login.url = "amazon.com"
+    account = get_account(services.hass, EMAIL)
+    account["login_obj"] = login
+    account["config_entry"] = MagicMock(state=ConfigEntryState.LOADED)
+    account["entities"]["media_player"][SERIAL] = MagicMock(unique_id=SERIAL)
+    account["devices"]["media_player"][SERIAL] = {"deviceType": DEVICE_TYPE}
     await services.register()
     registered = {
         args[1]: (args[2], kwargs["schema"])
@@ -98,11 +98,6 @@ async def test_skip_next_alarm_registered(alarm_id):
     handler, schema = registered["skip_next_alarm"]
     with (
         patch("custom_components.alexa_media.services.er.async_get") as registry,
-        patch.object(
-            AlexaAPI,
-            "devices",
-            {EMAIL: [{"serialNumber": SERIAL, "deviceType": DEVICE_TYPE}]},
-        ),
         patch.object(
             AlexaAPI, "skip_next_alarm", autospec=True, return_value=True
         ) as skip,
@@ -117,7 +112,11 @@ async def test_skip_next_alarm_registered(alarm_id):
     registry.return_value.async_get.assert_called_once_with(ENTITY_ID)
     skip.assert_awaited_once_with(login, "idx-1")
     schedule.assert_called_once_with(
-        services.hass, EMAIL, device_serial=SERIAL, reason="skip_next_alarm"
+        services.hass,
+        EMAIL,
+        device_serial=SERIAL,
+        reason="skip_next_alarm",
+        url=login.url,
     )
 
 
@@ -207,7 +206,11 @@ async def test_create_alarm(days, when, recurrence):
 
     create.assert_awaited_once_with(login, SERIAL, DEVICE_TYPE, when, recurrence, None)
     schedule.assert_called_once_with(
-        services.hass, EMAIL, device_serial=SERIAL, reason="create_alarm"
+        services.hass,
+        EMAIL,
+        device_serial=SERIAL,
+        reason="create_alarm",
+        url=login.url,
     )
 
 
@@ -262,7 +265,11 @@ async def test_enable_alarm(changes, when, sound_id):
 
     enable.assert_awaited_once_with(login, "idx-1", when, sound_id)
     schedule.assert_called_once_with(
-        services.hass, EMAIL, device_serial=SERIAL, reason="enable_alarm"
+        services.hass,
+        EMAIL,
+        device_serial=SERIAL,
+        reason="enable_alarm",
+        url=login.url,
     )
 
 
@@ -320,7 +327,11 @@ async def test_delete_alarm_drops_date_time(date_time):
     assert "date_time" not in sent
     assert sent["id"] == ALARM["id"]
     schedule.assert_called_once_with(
-        services.hass, EMAIL, device_serial=SERIAL, reason="delete_alarm"
+        services.hass,
+        EMAIL,
+        device_serial=SERIAL,
+        reason="delete_alarm",
+        url=login.url,
     )
 
 
@@ -347,7 +358,7 @@ async def test_delete_snoozed_alarm():
 async def test_create_alarm_uses_echo_time_zone():
     """The next ring is worked out in the Echo's time zone, not HA's."""
     services, login, _ = make_services()
-    services.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["devices"] = {
+    get_account(services.hass, EMAIL)["devices"] = {
         "media_player": {SERIAL: {"timeZoneId": "Asia/Tokyo"}}
     }
     tokyo = dt_util.get_time_zone("Asia/Tokyo")
@@ -597,9 +608,7 @@ async def test_music_alarm_not_persisted_across_notification_removal():
         ]
         == MUSIC_ID
     )
-    services.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["notifications"][SERIAL][
-        "Alarm"
-    ] = {}
+    get_account(services.hass, EMAIL)["notifications"][SERIAL]["Alarm"] = {}
     with (
         patch.object(AlexaAPI, "create_alarm", autospec=True) as create,
         pytest.raises(ServiceValidationError, match="No cached Alexa music alarm"),
@@ -644,9 +653,7 @@ async def test_list_alarms_unknown_entity_raises():
 @pytest.mark.asyncio
 async def test_list_alarms_empty_cache():
     services, _, _ = make_services()
-    services.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["notifications"][SERIAL][
-        "Alarm"
-    ] = {}
+    get_account(services.hass, EMAIL)["notifications"][SERIAL]["Alarm"] = {}
     result = await services.list_alarms(call())
     assert result == {"entity_id": ENTITY_ID, "alarms": [], "count": 0}
 
@@ -654,9 +661,7 @@ async def test_list_alarms_empty_cache():
 @pytest.mark.asyncio
 async def test_list_alarms_sorted_by_date_then_time():
     services, _, _ = make_services()
-    services.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["notifications"][SERIAL][
-        "Alarm"
-    ] = {
+    get_account(services.hass, EMAIL)["notifications"][SERIAL]["Alarm"] = {
         "a": {**ALARM, "originalDate": "2026-10-22", "originalTime": "06:00:00"},
         "b": {**ALARM, "originalDate": "2026-10-21", "originalTime": "09:00:00"},
         "c": {**ALARM, "originalDate": "2026-10-21", "originalTime": "07:00:00"},
@@ -792,9 +797,9 @@ async def test_music_selection_is_isolated_between_alexa_accounts():
     )
     other_email = "another@example.com"
     other_login = MagicMock(email=other_email)
-    services.hass.data[DATA_ALEXAMEDIA]["accounts"][other_email] = {
-        "notifications": {SERIAL: {"Alarm": {}}}
-    }
+    install_account(
+        services.hass, other_email, {"notifications": {SERIAL: {"Alarm": {}}}}
+    )
     services._resolve_device.return_value = (other_login, SERIAL, DEVICE_TYPE)
     with (
         patch.object(AlexaAPI, "create_alarm", autospec=True) as create,
@@ -835,7 +840,7 @@ async def test_music_alarm_required_arguments():
 async def test_music_cache_ignores_corrupted_notification_entries():
     """Malformed cache records should never generate or persist an identifier."""
     services, login, _ = make_services()
-    services.hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["notifications"] = {
+    get_account(services.hass, EMAIL)["notifications"] = {
         SERIAL: {
             "Alarm": {
                 "bad-shape": ["not", "an", "alarm"],

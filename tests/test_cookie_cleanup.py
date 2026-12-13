@@ -33,6 +33,10 @@ def removal_context(tmp_path):
         # calls this helper when an entry is removed.
         "_pop_relogin_listeners": lambda *_: None,
         "_retire_runtime_account": AsyncMock(),
+        "AlexaRuntimeData": dict,
+        "_DISPLAY_RELOAD_BUDGET": {"entry": 1},
+        "_DISPLAY_PENDING": {"entry": {"SERIAL"}},
+        "_DISPLAY_RELOGIN_REPORTED": {"entry": True},
     }
     namespace["AlexaLogin"].delete_cookiefile = AsyncMock()
     exec(  # nosec B102: execute only the repository hook to isolate HA imports
@@ -137,22 +141,14 @@ async def test_alexapy_deletes_current_cookie_file(tmp_path):
 async def test_remove_leaves_other_entry_display_state(removal_context):
     """Removing one entry must not stop another entry's display recovery."""
     namespace, hass, entry, cookie = removal_context
-    namespace["DATA_ALEXAMEDIA"] = "alexa_media"
     entry.entry_id = "entry"
     other = SimpleNamespace(entry_id="other")
     display_state = Mock()
     unsub = Mock()
-    hass.data = {
-        "alexa_media": {
-            "accounts": {
-                "test@example.com": {
-                    "config_entry": other,
-                    "display_states": {"SERIAL": display_state},
-                    "display_reload_unsub": unsub,
-                }
-            },
-            "display_relogin_reported": {"test@example.com"},
-        }
+    entry.runtime_data = {
+        "config_entry": other,
+        "display_states": {"SERIAL": display_state},
+        "display_reload_unsub": unsub,
     }
     delete = namespace["AlexaLogin"].return_value.delete_cookiefile
     delete.side_effect = lambda: cookie.unlink()
@@ -161,14 +157,13 @@ async def test_remove_leaves_other_entry_display_state(removal_context):
 
     display_state.async_stop.assert_not_called()
     unsub.assert_not_called()
-    assert "test@example.com" in hass.data["alexa_media"]["display_relogin_reported"]
+    assert entry.runtime_data is not None
 
 
 @pytest.mark.asyncio
 async def test_remove_clears_display_recovery_state(removal_context):
     """Removing an entry stops display polling and drops its recovery state."""
     namespace, hass, entry, cookie = removal_context
-    namespace["DATA_ALEXAMEDIA"] = "alexa_media"
     entry.entry_id = "entry"
     display_state = Mock()
     probe = Mock()
@@ -176,21 +171,13 @@ async def test_remove_clears_display_recovery_state(removal_context):
     setup_task = Mock()
     setup_task.done.return_value = False
     unsub = Mock()
-    hass.data = {
-        "alexa_media": {
-            "accounts": {
-                "test@example.com": {
-                    "config_entry": entry,
-                    "display_states": {"SERIAL": display_state},
-                    "display_probes": {"SERIAL": probe},
-                    "display_setup_tasks": {setup_task},
-                    "display_reload_unsub": unsub,
-                }
-            },
-            "display_entry_states": {"entry": {"pending": {"SERIAL"}}},
-            "display_reload_budget": {"entry": 1},
-            "display_relogin_reported": {"test@example.com"},
-        }
+    entry.runtime_data = {
+        "config_entry": entry,
+        "display_states": {"SERIAL": display_state},
+        "display_probes": {"SERIAL": probe},
+        "display_setup_tasks": {setup_task},
+        "display_reload_unsub": unsub,
+        "display_probe_pending": {"SERIAL"},
     }
     delete = namespace["AlexaLogin"].return_value.delete_cookiefile
     delete.side_effect = lambda: cookie.unlink()
@@ -201,7 +188,6 @@ async def test_remove_clears_display_recovery_state(removal_context):
     probe.cancel.assert_called_once()
     setup_task.cancel.assert_called_once()
     unsub.assert_called_once()
-    integration_data = hass.data["alexa_media"]
-    assert "entry" not in integration_data["display_entry_states"]
-    assert "entry" not in integration_data["display_reload_budget"]
-    assert "test@example.com" not in integration_data["display_relogin_reported"]
+    assert "entry" not in namespace["_DISPLAY_RELOAD_BUDGET"]
+    assert "entry" not in namespace["_DISPLAY_PENDING"]
+    assert "entry" not in namespace["_DISPLAY_RELOGIN_REPORTED"]

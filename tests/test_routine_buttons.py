@@ -9,6 +9,7 @@ from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.button import (
     AlexaRoutineButton,
@@ -80,7 +81,7 @@ def mock_account_dict():
 def mock_hass(mock_account_dict):
     """Create a mock hass object."""
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: mock_account_dict}}}
+    install_account(hass, EMAIL, mock_account_dict)
     return hass
 
 

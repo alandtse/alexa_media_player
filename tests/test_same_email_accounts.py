@@ -485,6 +485,7 @@ async def test_unload_cancels_overlapping_dnd_refreshes(hass) -> None:
             await hook(login, payload)
             deferred = account["deferred_dnd_tasks"]
             assert len(deferred) >= 2
+            deferred_snapshot = list(deferred)
 
             entry.runtime_data = account
             with (
@@ -495,5 +496,6 @@ async def test_unload_cancels_overlapping_dnd_refreshes(hass) -> None:
                 assert await alexa_media.async_unload_entry(hass, entry)
 
             assert account["deferred_dnd_tasks"] == set()
+            assert all(task.cancelled() or task.done() for task in deferred_snapshot)
     finally:
         release.set()

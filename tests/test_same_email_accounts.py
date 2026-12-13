@@ -382,7 +382,7 @@ async def test_throttled_dnd_refresh_is_tracked_and_cancelled_on_unload(hass) ->
             assert await alexa_media.async_unload_entry(hass, entry)
 
     assert not account["deferred_dnd_tasks"]
-    assert all(task.done() for task in deferred)
+    assert all(task.cancelled() for task in deferred)
 
 
 @pytest.mark.asyncio
@@ -414,7 +414,7 @@ async def test_unload_cancels_every_deferred_dnd_refresh() -> None:
     ):
         assert await alexa_media.async_unload_entry(hass, entry)
 
-    assert all(task.cancelled() or task.done() for task in tasks)
+    assert all(task.cancelled() for task in tasks)
     assert account["deferred_dnd_tasks"] == set()
 
 
@@ -496,6 +496,6 @@ async def test_unload_cancels_overlapping_dnd_refreshes(hass) -> None:
                 assert await alexa_media.async_unload_entry(hass, entry)
 
             assert account["deferred_dnd_tasks"] == set()
-            assert all(task.cancelled() or task.done() for task in deferred_snapshot)
+            assert all(task.cancelled() for task in deferred_snapshot)
     finally:
         release.set()

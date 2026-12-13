@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_URL
 import pytest
-from runtime_test_helpers import install_account
+from runtime_test_helpers import install_account, remove_account
 from test_runtime_data import _entry, auto_enable_custom_integrations, fake_login
 
 import custom_components.alexa_media as alexa_media
@@ -191,3 +191,63 @@ def test_dnd_update_only_reaches_its_site(site) -> None:
         )
 
     assert switch_entity._client.dnd_state is (site == SITES[0])
+
+
+def _active_login(url):
+    login = MagicMock(email=EMAIL, url=url, close_requested=False)
+    login.session.closed = False
+    login.status = {"login_successful": True}
+    return login
+
+
+@pytest.mark.asyncio
+async def test_global_last_called_update_does_not_use_a_sibling() -> None:
+    """A refresh of a removed entry is not stored on the other marketplace (#3824)."""
+    hass = MagicMock()
+    us_login = _active_login("amazon.com")
+    install_account(hass, EMAIL, {"login_obj": us_login}, url="amazon.com")
+    uk = install_account(
+        hass, EMAIL, {"login_obj": _active_login("amazon.co.uk")}, url="amazon.co.uk"
+    )
+    remove_account(hass, EMAIL, "amazon.com")
+
+    last_called = {"summary": "hello", "timestamp": 1, "serialNumber": "SERIAL"}
+    with (
+        patch.object(
+            alexa_media.AlexaAPI,
+            "get_last_device_serial",
+            AsyncMock(return_value=last_called),
+        ),
+        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+    ):
+        await alexa_media._async_update_last_called_global(hass, us_login, EMAIL)
+
+    assert uk.get("last_called") is None
+    dispatch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_global_last_called_update_discards_a_replaced_runtime() -> None:
+    """A runtime detached during the read does not receive the result (#3824)."""
+    hass = MagicMock()
+    us_login = _active_login("amazon.com")
+    us = install_account(hass, EMAIL, {"login_obj": us_login}, url="amazon.com")
+    last_called = {"summary": "hello", "timestamp": 1, "serialNumber": "SERIAL"}
+
+    async def _read(_login):
+        # The entry is unloaded or replaced while the history read is in flight.
+        us.config_entry.runtime_data = None
+        return last_called
+
+    with (
+        patch.object(
+            alexa_media.AlexaAPI,
+            "get_last_device_serial",
+            AsyncMock(side_effect=_read),
+        ),
+        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+    ):
+        await alexa_media._async_update_last_called_global(hass, us_login, EMAIL)
+
+    assert us.get("last_called") is None
+    dispatch.assert_not_called()

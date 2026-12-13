@@ -833,6 +833,7 @@ def _store_and_dispatch_last_called(
     force: bool = False,
     account=None,
     *,
+    url: str | None = None,
     advance_watermark: bool = True,
 ) -> None:
     """Store last_called data and dispatch change event if needed.
@@ -840,7 +841,9 @@ def _store_and_dispatch_last_called(
     Shared helper used by both the closure-based update_last_called
     and the module-level _async_update_last_called_global.
     """
-    stored_data = account if account is not None else get_account_or_none(hass, email)
+    stored_data = (
+        account if account is not None else get_account_or_none(hass, email, url)
+    )
     if stored_data is None:
         _LOGGER.debug("%s: Account removed during update, skipping", hide_email(email))
         return
@@ -1045,13 +1048,29 @@ async def _async_update_last_called_global(
         )
         return
 
+    if direct and not _direct_account_is_current():
+        return
+    if (
+        account is not None
+        and get_account_or_none(hass, email, getattr(login_obj, "url", None))
+        is not account
+    ):
+        _LOGGER.debug(
+            "%s: Account replaced during last_called update, skipping",
+            hide_email(email),
+        )
+        return
     _LOGGER.debug(
         "%s: Updated last_called: %s", hide_email(email), hide_serial(last_called)
     )
-    if direct and not _direct_account_is_current():
-        return
     _store_and_dispatch_last_called(
-        hass, email, last_called, force, account, advance_watermark=not direct
+        hass,
+        email,
+        last_called,
+        force,
+        account,
+        url=getattr(login_obj, "url", None),
+        advance_watermark=not direct,
     )
     # The probe worker refreshes DND itself; a direct read bypasses the worker.
     if direct and account is not None:
@@ -2291,6 +2310,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     for attempt in range(LAST_CALLED_RETRY_LIMIT + 1):
                         if account_live["last_called_probe_event"].is_set():
                             break
+                        if _owned_account() is not account_live:
+                            return
 
                         try:
                             async with _last_called_history_request(

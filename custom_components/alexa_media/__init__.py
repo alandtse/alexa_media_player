@@ -74,6 +74,7 @@ from .const import (
     CONF_DEBUG,
     CONF_EXCLUDE_DEVICES,
     CONF_EXTENDED_ENTITY_DISCOVERY,
+    CONF_INCLUDE_ALEXA_LISTS,
     CONF_INCLUDE_DEVICES,
     CONF_OAUTH,
     CONF_OTPSECRET,
@@ -83,6 +84,7 @@ from .const import (
     DATA_ALEXAMEDIA,
     DEFAULT_DEBUG,
     DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+    DEFAULT_INCLUDE_ALEXA_LISTS,
     DEFAULT_PUBLIC_URL,
     DEFAULT_QUEUE_DELAY,
     DEFAULT_SCAN_INTERVAL,
@@ -151,6 +153,9 @@ ACCOUNT_CONFIG_SCHEMA = vol.Schema(
         vol.Optional(CONF_SCAN_INTERVAL, default=SCAN_INTERVAL): cv.time_period,
         vol.Optional(CONF_QUEUE_DELAY, default=DEFAULT_QUEUE_DELAY): cv.positive_float,
         vol.Optional(CONF_EXTENDED_ENTITY_DISCOVERY, default=False): cv.boolean,
+        vol.Optional(
+            CONF_INCLUDE_ALEXA_LISTS, default=DEFAULT_INCLUDE_ALEXA_LISTS
+        ): cv.boolean,
         vol.Optional(CONF_DEBUG, default=False): cv.boolean,
     }
 )
@@ -1258,6 +1263,9 @@ async def async_setup_entry(hass, config_entry):
             config_entry,
             CONF_EXTENDED_ENTITY_DISCOVERY,
             DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+        ),
+        CONF_INCLUDE_ALEXA_LISTS: config_entry_option(
+            config_entry, CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
         ),
         CONF_DEBUG: config_entry_option(config_entry, CONF_DEBUG, DEFAULT_DEBUG),
     }
@@ -3706,7 +3714,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     if not account_data.get("account_sensor_forwarded"):
         await hass.config_entries.async_forward_entry_setups(config_entry, ["sensor"])
     # The Alexa lists belong to the account as well, not to an Echo.
-    if not account_data.get("todo_forwarded"):
+    if (
+        account_data["options"].get(
+            CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
+        )
+        and not account_data.get("todo_forwarded")
+    ):
         await hass.config_entries.async_forward_entry_setups(config_entry, ["todo"])
         account_data["todo_forwarded"] = True
 
@@ -4135,7 +4148,10 @@ async def test_login_status(hass, config_entry, login) -> bool:
             CONF_EMAIL: account[CONF_EMAIL],
             CONF_PASSWORD: account[CONF_PASSWORD],
             CONF_URL: account[CONF_URL],
-            CONF_DEBUG: config_entry_option(config_entry, CONF_DEBUG, DEFAULT_DEBUG),
+            CONF_INCLUDE_ALEXA_LISTS: config_entry_option(
+            config_entry, CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
+        ),
+        CONF_DEBUG: config_entry_option(config_entry, CONF_DEBUG, DEFAULT_DEBUG),
             CONF_INCLUDE_DEVICES: config_entry_option(
                 config_entry, CONF_INCLUDE_DEVICES, ""
             ),

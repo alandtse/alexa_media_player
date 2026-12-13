@@ -398,3 +398,107 @@ async def test_unload_keeps_config_flows_for_another_account():
     assert "config_flows" in hass.data[DATA_ALEXAMEDIA]
     assert first.runtime_data is not None
     assert second.runtime_data is not None
+
+
+@pytest.mark.asyncio
+async def test_unload_aborts_only_reauth_flows_owned_by_the_entry():
+    """A same-email sibling keeps its reauth flow when one entry unloads."""
+    hass = MagicMock()
+    install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.com")
+    install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.co.uk")
+    first, second = hass._runtime_test_entries
+    hass.data = {
+        DATA_ALEXAMEDIA: {
+            "services": MagicMock(),
+            "config_flows": {
+                # The entry owns this flow even though the key is stale, for
+                # example after a domain-mismatch reauth changed CONF_URL.
+                f"{EMAIL} - amazon.com.br": {
+                    "flow_id": "us-flow",
+                    "context": {"entry_id": first.entry_id},
+                },
+                f"{EMAIL} - amazon.co.uk": {
+                    "flow_id": "uk-flow",
+                    "context": {"entry_id": second.entry_id},
+                },
+            },
+        }
+    }
+
+    with (
+        patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
+        patch("custom_components.alexa_media.DEPENDENT_ALEXA_COMPONENTS", []),
+        patch(
+            "custom_components.alexa_media.close_connections", new_callable=AsyncMock
+        ),
+    ):
+        assert await async_unload_entry(hass, first)
+
+    hass.config_entries.flow.async_abort.assert_called_once_with("us-flow")
+    flows = hass.data[DATA_ALEXAMEDIA]["config_flows"]
+    assert f"{EMAIL} - amazon.com.br" not in flows
+    assert f"{EMAIL} - amazon.co.uk" in flows
+
+
+@pytest.mark.asyncio
+async def test_unload_aborts_a_legacy_flow_only_for_its_marketplace_key():
+    """A stored flow without an owner entry matches its exact marketplace key."""
+    hass = MagicMock()
+    install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.com")
+    install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.co.uk")
+    first, _second = hass._runtime_test_entries
+    hass.data = {
+        DATA_ALEXAMEDIA: {
+            "services": MagicMock(),
+            "config_flows": {
+                f"{EMAIL} - amazon.com": {"flow_id": "us-flow"},
+                f"{EMAIL} - amazon.co.uk": {"flow_id": "uk-flow"},
+            },
+        }
+    }
+
+    with (
+        patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
+        patch("custom_components.alexa_media.DEPENDENT_ALEXA_COMPONENTS", []),
+        patch(
+            "custom_components.alexa_media.close_connections", new_callable=AsyncMock
+        ),
+    ):
+        assert await async_unload_entry(hass, first)
+
+    hass.config_entries.flow.async_abort.assert_called_once_with("us-flow")
+    flows = hass.data[DATA_ALEXAMEDIA]["config_flows"]
+    assert f"{EMAIL} - amazon.com" not in flows
+    assert f"{EMAIL} - amazon.co.uk" in flows
+
+
+@pytest.mark.asyncio
+async def test_unload_prunes_a_completed_flow_placeholder_for_its_marketplace():
+    """A completed reauth placeholder is dropped only for the unloading entry."""
+    hass = MagicMock()
+    install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.com")
+    install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.co.uk")
+    first, _second = hass._runtime_test_entries
+    hass.data = {
+        DATA_ALEXAMEDIA: {
+            "services": MagicMock(),
+            "config_flows": {
+                f"{EMAIL} - amazon.com": None,
+                f"{EMAIL} - amazon.co.uk": None,
+            },
+        }
+    }
+
+    with (
+        patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
+        patch("custom_components.alexa_media.DEPENDENT_ALEXA_COMPONENTS", []),
+        patch(
+            "custom_components.alexa_media.close_connections", new_callable=AsyncMock
+        ),
+    ):
+        assert await async_unload_entry(hass, first)
+
+    hass.config_entries.flow.async_abort.assert_not_called()
+    flows = hass.data[DATA_ALEXAMEDIA]["config_flows"]
+    assert f"{EMAIL} - amazon.com" not in flows
+    assert f"{EMAIL} - amazon.co.uk" in flows

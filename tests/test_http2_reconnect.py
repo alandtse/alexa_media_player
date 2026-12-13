@@ -60,6 +60,7 @@ async def http2_reconnect(hass):
     def fake_http2(*args, **kwargs):
         connections.append(kwargs)
         captured["close_callback"] = kwargs["close_callback"]
+        captured["error_callback"] = kwargs["error_callback"]
 
         async def async_run():
             raise RuntimeError("offline")
@@ -77,6 +78,7 @@ async def http2_reconnect(hass):
             await alexa_media.setup_alexa(hass, entry, login)
 
         close_callback = captured["close_callback"]
+        error_callback = captured["error_callback"]
         connections.clear()
 
         coordinator = MagicMock()
@@ -90,6 +92,7 @@ async def http2_reconnect(hass):
             account["http2_reconnect_tasks"] = set()
             account["coordinator"] = coordinator
             account["login_obj"] = login
+            account.pop("http2_reconnect_stopped", None)
             entry.runtime_data = account
             login.close_requested = False
             login.session.closed = False
@@ -102,6 +105,7 @@ async def http2_reconnect(hass):
             coordinator=coordinator,
             connections=connections,
             close_callback=close_callback,
+            error_callback=error_callback,
             reset_retry=reset_retry,
         )
 
@@ -383,6 +387,123 @@ async def test_replaced_login_close_keeps_replacement_client(http2_reconnect):
     assert coordinator.async_request_refresh.await_count == 0
 
 
+async def test_delayed_handler_keeps_newer_same_login_client(
+    hass,
+    http2_reconnect,
+):
+    """A delayed callback must not clear a newer client for the same login.
+
+    The handler captured the closed client when its callback was scheduled;
+    a concurrent handler stores a newer live client before the delayed
+    handler runs. Clearing then would drop the newer client's reference.
+    """
+    account = http2_reconnect.account
+    coordinator = http2_reconnect.coordinator
+    connections = http2_reconnect.connections
+    http2_reconnect.reset_retry()
+
+    closed_client = SimpleNamespace(name="closed-client")
+    newer_client = SimpleNamespace(name="newer-client")
+    account["http2"] = closed_client
+
+    release = asyncio.Event()
+    real_create_task = hass.async_create_task
+
+    def gated_create_task(coro, *args, **kwargs):
+        async def gate():
+            await release.wait()
+            return await coro
+
+        return real_create_task(gate())
+
+    with patch.object(hass, "async_create_task", gated_create_task):
+        await http2_reconnect.close_callback()
+    handler = _single_reconnect_task(account)
+    assert not handler.done()
+
+    account["http2"] = newer_client
+    release.set()
+    await handler
+
+    assert account["http2"] is newer_client
+    assert len(connections) == 0
+    assert coordinator.async_request_refresh.await_count == 1
+
+
+async def test_error_from_replaced_login_keeps_replacement_client(
+    http2_reconnect,
+):
+    """A late error from the replaced login leaves the replacement untouched.
+
+    It must not clear the replacement client slot or increment the shared
+    error count that now belongs to the replacement login.
+    """
+    account = http2_reconnect.account
+    http2_reconnect.reset_retry()
+
+    own_client = SimpleNamespace(name="own-client")
+    account["http2"] = own_client
+    account["http2error"] = 1
+    await http2_reconnect.error_callback("boom")
+    assert account["http2"] is None
+    assert account["http2error"] == 2
+
+    replacement_login = MagicMock()
+    replacement_login.email = EMAIL
+    replacement_client = SimpleNamespace(name="replacement-client")
+    account["login_obj"] = replacement_login
+    account["http2"] = replacement_client
+    account["http2error"] = 2
+
+    await http2_reconnect.error_callback("boom")
+
+    assert account["login_obj"] is replacement_login
+    assert account["http2"] is replacement_client
+    assert account["http2error"] == 2
+
+
+async def test_close_callback_during_retire_starts_no_reconnect_handler(
+    hass,
+    http2_reconnect,
+):
+    """A close racing with entry removal must not spawn a handler.
+
+    ``_retire_runtime_account`` snapshots its reconnect tasks before
+    awaiting ``login.close()``; a stream closing during that await must be
+    blocked by the same stopped flag unload sets, not scheduled after the
+    snapshot.
+    """
+    account = http2_reconnect.account
+    login = http2_reconnect.login
+    connections = http2_reconnect.connections
+    entry = http2_reconnect.entry
+    http2_reconnect.reset_retry()
+
+    live_client = SimpleNamespace(name="live-client")
+    account["http2"] = live_client
+    fired = False
+
+    async def close_during_retire():
+        nonlocal fired
+        fired = True
+        await http2_reconnect.close_callback()
+
+    login.close.side_effect = close_during_retire
+
+    await alexa_media._retire_runtime_account(hass, EMAIL, entry)
+
+    assert fired is True
+    assert entry.runtime_data is None
+    assert account["http2_reconnect_stopped"] is True
+    assert _reconnect_tasks(account) == set()
+    assert len(connections) == 0
+
+    await http2_reconnect.close_callback()
+    await asyncio.sleep(0)
+    assert _reconnect_tasks(account) == set()
+    assert len(connections) == 0
+
+
 async def test_close_callback_during_unload_starts_no_reconnect_handler(
     hass,
     http2_reconnect,
@@ -656,7 +777,12 @@ async def test_unload_during_http2_connect_cancels_without_retry(
             run_started.set()
             await asyncio.Event().wait()
 
-        client = SimpleNamespace(async_run=async_run, on_close=MagicMock())
+        # A cleanup failure (e.g. a closing loop) must not mask the
+        # cancellation being propagated to the handler task.
+        client = SimpleNamespace(
+            async_run=async_run,
+            on_close=MagicMock(side_effect=RuntimeError("loop closed")),
+        )
         clients.append(client)
         return client
 

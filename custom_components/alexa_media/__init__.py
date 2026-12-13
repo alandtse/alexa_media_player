@@ -3095,7 +3095,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 # survive the cancellation. Close the client before
                 # propagating; on_close() is idempotent and its close
                 # callback is stopped by the unload/ownership checks.
-                http2.on_close()
+                # Suppress cleanup errors (e.g. a closing loop) so they
+                # cannot mask the cancellation being propagated.
+                with contextlib.suppress(Exception):
+                    http2.on_close()
             raise
         except AlexapyLoginError as exception_:
             _LOGGER.debug(
@@ -3582,17 +3585,23 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         _LOGGER.debug("%s: Stopping http2 reconnect; %s", hide_email(email), reason)
 
     @callback
-    async def http2_close_handler():
+    async def http2_close_handler(closing_client):
         """Handle http2 close.
 
         This should attempt to reconnect up to 5 times
         """
         email: str = login_obj.email
-        if account_data.get("login_obj") is login_obj:
-            # Only the owning login may clear the shared slot. After a
-            # reauth, a rejected attempt from the replaced login can close
-            # while the replacement client is already stored; clearing then
-            # would drop the live client's only reference.
+        if (
+            account_data.get("login_obj") is login_obj
+            and account_data.get("http2") is closing_client
+        ):
+            # Only the owning login may clear the shared slot, and only
+            # when it still holds the client that closed. After a reauth,
+            # a rejected attempt from the replaced login can close while
+            # the replacement client is already stored; likewise a delayed
+            # callback for an earlier client must not clear a newer client
+            # stored by a concurrent handler for the same login. Clearing
+            # either would drop the live client's only reference.
             account_data["http2"] = None
         if login_obj.close_requested:
             _LOGGER.debug(
@@ -3700,7 +3709,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 hide_email(login_obj.email),
             )
             return
-        task = hass.async_create_task(http2_close_handler())
+        # Remember which client this callback belongs to so the handler
+        # only clears the slot if that same client is still stored.
+        closing_client = account_data.get("http2")
+        task = hass.async_create_task(http2_close_handler(closing_client))
         account_data.setdefault("http2_reconnect_tasks", set()).add(task)
         task.add_done_callback(_clear_http2_reconnect_task)
 
@@ -3720,6 +3732,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             message,
             type(message),
         )
+        if account_data.get("login_obj") is not login_obj:
+            # A replaced login's late error must not clear the replacement
+            # login's client slot, corrupt its error count, or fire a
+            # spurious relogin for the current entry.
+            _LOGGER.debug(
+                "%s: Ignoring http2push error from replaced login",
+                hide_email(email),
+            )
+            return
         account_data["http2"] = None
         if not login_obj.close_requested and (
             login_obj.session.closed or isinstance(message, AlexapyLoginError)
@@ -4045,6 +4066,10 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
         return
     # Detach the record before awaiting so nothing can re-home it mid-close.
     entry.runtime_data = None
+    # Block new HTTP2 reconnect handlers before the snapshot below, as
+    # async_unload_entry does, so a close callback racing with the awaits
+    # here cannot start a handler that is absent from the snapshot.
+    account["http2_reconnect_stopped"] = True
     # Home Assistant also skips unload here, so cancel every pending HTTP2
     # reconnect task instead of leaving its closure alive after removal.
     # Snapshot before cancelling: done callbacks discard tasks from the set.

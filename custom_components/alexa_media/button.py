@@ -12,7 +12,7 @@ from copy import deepcopy
 import logging
 
 from aiohttp import ClientError
-from alexapy import AlexaAPI, AlexapyConnectionError, AlexapyLoginError
+from alexapy import AlexapyConnectionError, AlexapyLoginError
 from alexapy.const import DEFAULT_LOCALE
 from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.components.button import ButtonDeviceClass, ButtonEntity
@@ -35,6 +35,7 @@ from .helpers import (
     report_relogin_required,
     safe_get,
 )
+from .routines_empty import async_get_routines
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -89,7 +90,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     login_obj = account_dict["login_obj"]
     try:
         async with asyncio.timeout(ROUTINES_TIMEOUT):
-            automations = await AlexaAPI.get_automations(login_obj)
+            automations = await async_get_routines(login_obj)
     except AlexapyLoginError:
         report_relogin_required(hass, login_obj, account)
         automations = None
@@ -261,7 +262,7 @@ class AlexaRoutineButton(ButtonEntity):
     async def _run(self, client) -> None:
         """Run the routine on client."""
         async with asyncio.timeout(ROUTINES_TIMEOUT):
-            automations = await AlexaAPI.get_automations(client._login)
+            automations = await async_get_routines(client._login)
         if automations is None:
             raise HomeAssistantError("Unable to fetch Alexa routines")
         automations = [

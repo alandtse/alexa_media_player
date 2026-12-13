@@ -3847,18 +3847,31 @@ async def async_unload_entry(hass, entry) -> bool:
         except Exception:
             _LOGGER.error("Error unloading: %s", component)
     await close_connections(hass, email, account)
-    # Clean up config flows in progress
+    # Clean up config flows in progress. Another entry can share the email on a
+    # different Amazon site, so match the owning entry instead of the email.
     integration_data = hass.data.get(DATA_ALEXAMEDIA, {})
+    flow_key = f"{email} - {entry.data.get(CONF_URL)}"
     flows_to_remove = []
     if integration_data.get("config_flows"):
         for key, flow in integration_data["config_flows"].items():
-            if key.startswith(email) and flow:
-                _LOGGER.debug("Aborting flow %s %s", key, flow)
-                flows_to_remove.append(key)
-                try:
-                    hass.config_entries.flow.async_abort(flow.get("flow_id"))
-                except UnknownFlow:
-                    pass
+            if not flow:
+                # A completed reauth leaves a placeholder under its own key.
+                if key == flow_key:
+                    flows_to_remove.append(key)
+                continue
+            context = flow.get("context") or {}
+            owner = context.get("entry_id")
+            if owner is not None:
+                if owner != entry.entry_id:
+                    continue
+            elif key != flow_key:
+                continue
+            _LOGGER.debug("Aborting config flow for %s: %s", hide_email(email), flow)
+            flows_to_remove.append(key)
+            try:
+                hass.config_entries.flow.async_abort(flow.get("flow_id"))
+            except UnknownFlow:
+                pass
         for flow in flows_to_remove:
             integration_data["config_flows"].pop(flow)
     # The domain-level collectors belong to the last loaded account. Keep the

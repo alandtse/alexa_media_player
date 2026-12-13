@@ -14,6 +14,14 @@ from custom_components.alexa_media.const import DOMAIN
 from custom_components.alexa_media.runtime_data import AlexaRuntimeData
 
 
+def _resolve_entry(hass, entry_id: str) -> Any | None:
+    """Return the installed fake entry with ``entry_id``, or ``None``."""
+    for entry in getattr(hass, "_runtime_test_entries", []):
+        if entry.entry_id == entry_id:
+            return entry
+    return None
+
+
 def _runtime_entry(hass, email: str, url: str):
     """Return the fake entry that owns ``email`` on a mocked hass."""
     entries = list(getattr(hass, "_runtime_test_entries", []))
@@ -42,6 +50,10 @@ def install_account(
 
     The same dictionary is stored on the entry, so a test can mutate the
     account it created and the production lookup sees the change.
+
+    On a mocked hass, ``async_get_entry`` now follows the fixture registry:
+    use ``remove_account`` (or clear its ``side_effect``) instead of setting
+    ``return_value`` to simulate a missing entry.
     """
     if isinstance(values, AlexaRuntimeData):
         runtime_data = values
@@ -84,7 +96,9 @@ def install_account(
         entry.runtime_data = runtime_data
         hass._runtime_test_entries = entries
         hass.config_entries.async_entries.return_value = entries
-        hass.config_entries.async_get_entry.return_value = entry
+        hass.config_entries.async_get_entry.side_effect = (
+            lambda entry_id: _resolve_entry(hass, entry_id)
+        )
 
     # Services resolve the owning entry from the runtime record. A test that
     # supplied its own entry (for example with a non-loaded state) keeps it.

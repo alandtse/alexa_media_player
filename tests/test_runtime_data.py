@@ -13,6 +13,7 @@ from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_URL
 from homeassistant.exceptions import ServiceValidationError
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
+from runtime_test_helpers import install_account, remove_account
 
 import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media.const import (
@@ -663,3 +664,38 @@ def test_runtime_mapping_removal_is_consistent():
     # Defaults that were never removed still read normally.
     assert runtime["coordinator"] is None
     assert "coordinator" in runtime
+
+
+def test_mocked_entry_lookup_returns_the_requested_entry():
+    """Each installed entry resolves by its own ID, not the latest one."""
+    hass = MagicMock()
+    us = install_account(hass, EMAIL, {}, url="amazon.com")
+    uk = install_account(hass, EMAIL, {}, url="amazon.co.uk")
+    us_entry = us.config_entry
+    uk_entry = uk.config_entry
+
+    assert hass.config_entries.async_get_entry(us_entry.entry_id) is us_entry
+    assert hass.config_entries.async_get_entry(uk_entry.entry_id) is uk_entry
+    assert hass.config_entries.async_get_entry("unknown") is None
+
+
+def test_mocked_entry_lookup_returns_none_after_removal():
+    """A removed entry is gone from both mock views of the registry."""
+    hass = MagicMock()
+    us = install_account(hass, EMAIL, {}, url="amazon.com")
+    uk = install_account(hass, EMAIL, {}, url="amazon.co.uk")
+    us_entry = us.config_entry
+    uk_entry = uk.config_entry
+
+    remove_account(hass, EMAIL, "amazon.com")
+
+    assert hass.config_entries.async_get_entry(us_entry.entry_id) is None
+    assert us_entry not in hass.config_entries.async_entries(DOMAIN)
+    assert hass.config_entries.async_get_entry(uk_entry.entry_id) is uk_entry
+
+    # The resolver reads the live registry, so reinstalling resolves again.
+    reinstall = install_account(hass, EMAIL, {}, url="amazon.com")
+    assert (
+        hass.config_entries.async_get_entry(reinstall.config_entry.entry_id)
+        is reinstall.config_entry
+    )

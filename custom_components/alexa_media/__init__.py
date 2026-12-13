@@ -1408,6 +1408,11 @@ async def _async_get_devices(hass, login):
         return await AlexaAPI.get_devices(login)
 
 
+async def _retry_sleep(delay: float) -> None:
+    """Wait before an HTTP2 reconnect retry (patched by tests)."""
+    await asyncio.sleep(delay)
+
+
 async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # pylint: disable=too-many-statements,too-many-locals
     """Set up a alexa api based on host parameter."""
@@ -3074,7 +3079,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 login_obj,
                 msg_callback=http2_handler,
                 open_callback=http2_open_handler,
-                close_callback=http2_close_handler,
+                close_callback=_schedule_http2_close_handler,
                 error_callback=http2_error_handler,
                 loop=hass.loop,
             )
@@ -3569,6 +3574,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         This should attempt to reconnect up to 5 times
         """
         email: str = login_obj.email
+        account_data["http2"] = None
         if login_obj.close_requested:
             _LOGGER.debug(
                 "%s: Close requested; will not reconnect http2", hide_email(email)
@@ -3577,7 +3583,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if not _reconnect_allowed():
             _log_reconnect_stopped(email, "owning login or runtime detached")
             return
-        account_data["http2"] = None
         if not login_obj.status.get("login_successful"):
             _LOGGER.debug(
                 "%s: Login error; will not reconnect http2", hide_email(email)
@@ -3616,7 +3621,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             errors = account_data["http2error"] = account_data["http2error"] + 1
             delay = 5 * 2**errors
             errors = account_data["http2error"]
-            await asyncio.sleep(delay)
+            await _retry_sleep(delay)
             if not _reconnect_allowed():
                 _log_reconnect_stopped(email, "owning login or runtime detached")
                 return
@@ -3642,6 +3647,23 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 _log_reconnect_stopped(email, "owning login or runtime detached")
                 return
             await coordinator.async_request_refresh()
+
+    def _clear_http2_reconnect_task(done_task: asyncio.Task) -> None:
+        """Forget a finished HTTP2 reconnect task."""
+        if account_data.get("http2_reconnect_task") is done_task:
+            account_data.pop("http2_reconnect_task", None)
+
+    async def _schedule_http2_close_handler():
+        """Schedule the HTTP2 close handler as a tracked task.
+
+        AlexaPy calls ``close_callback()`` expecting a coroutine and
+        schedules it itself, so this wrapper is async; it registers the
+        real handler task on the runtime record so unload can cancel the
+        backoff wait instead of leaving it running after unload.
+        """
+        task = hass.async_create_task(http2_close_handler())
+        account_data["http2_reconnect_task"] = task
+        task.add_done_callback(_clear_http2_reconnect_task)
 
     @callback
     async def http2_error_handler(message):
@@ -3834,6 +3856,7 @@ async def async_unload_entry(hass, entry) -> bool:
         "notifications_init_task",
         "last_called_init_task",
         "service_update_last_called_task",
+        "http2_reconnect_task",
     ):
         task = account.get(task_key)
         if task and not task.done():
@@ -3966,6 +3989,14 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
         return
     # Detach the record before awaiting so nothing can re-home it mid-close.
     entry.runtime_data = None
+    # Home Assistant also skips unload here, so cancel a pending HTTP2
+    # reconnect backoff instead of leaving its closure alive after removal.
+    reconnect_task = account.get("http2_reconnect_task")
+    if reconnect_task is not None and not reconnect_task.done():
+        reconnect_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reconnect_task
+    account["http2_reconnect_task"] = None
     login_obj = account.get("login_obj")
     if login_obj is not None:
         try:

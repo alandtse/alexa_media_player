@@ -28,7 +28,7 @@ class _StopSetup(BaseException):
 
 @pytest.fixture
 async def http2_reconnect(hass):
-    """Capture ``http2_close_handler`` from ``setup_alexa`` without Amazon calls."""
+    """Capture the HTTP2 close callback from ``setup_alexa`` without Amazon calls."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         data={
@@ -76,7 +76,7 @@ async def http2_reconnect(hass):
         with pytest.raises(_StopSetup):
             await alexa_media.setup_alexa(hass, entry, login)
 
-        close_handler = captured["close_callback"]
+        close_callback = captured["close_callback"]
         connections.clear()
 
         coordinator = MagicMock()
@@ -87,6 +87,7 @@ async def http2_reconnect(hass):
             account["http2"] = None
             account["http2error"] = 0
             account["http2_lastattempt"] = time.time() - 100
+            account["http2_reconnect_task"] = None
             account["coordinator"] = coordinator
             account["login_obj"] = login
             entry.runtime_data = account
@@ -100,7 +101,7 @@ async def http2_reconnect(hass):
             login=login,
             coordinator=coordinator,
             connections=connections,
-            close_handler=close_handler,
+            close_callback=close_callback,
             reset_retry=reset_retry,
         )
 
@@ -114,7 +115,7 @@ def _runtime_snapshot(account) -> dict:
 async def test_unload_while_reconnect_waiting_stops_later_retry_and_update(
     hass, http2_reconnect
 ):
-    """Unload during a backoff sleep prevents any later reconnect or update."""
+    """Unload during a backoff sleep cancels the tracked reconnect task."""
     account = http2_reconnect.account
     login = http2_reconnect.login
     coordinator = http2_reconnect.coordinator
@@ -129,9 +130,12 @@ async def test_unload_while_reconnect_waiting_stops_later_retry_and_update(
         sleep_started.set()
         await sleep_release.wait()
 
-    with patch.object(alexa_media, "asyncio", SimpleNamespace(sleep=fake_sleep)):
-        reconnect = asyncio.create_task(http2_reconnect.close_handler())
+    with patch.object(alexa_media, "_retry_sleep", fake_sleep):
+        scheduled = asyncio.create_task(http2_reconnect.close_callback())
         await sleep_started.wait()
+        reconnect = account.get("http2_reconnect_task")
+        assert reconnect is not None
+        assert account["http2_reconnect_task"] is reconnect
 
         connections_at_sleep = len(connections)
         assert connections_at_sleep == 1
@@ -158,13 +162,19 @@ async def test_unload_while_reconnect_waiting_stops_later_retry_and_update(
 
         entry.runtime_data = None
 
+        # Unload cancels the tracked task instead of leaving the backoff
+        # sleep running until the next ownership check.
+        assert reconnect.done()
+        assert reconnect.cancelled()
+        assert account.get("http2_reconnect_task") is None
+
         connections_at_unload = len(connections)
         runtime_at_unload = _runtime_snapshot(account)
         refresh_at_unload = coordinator.async_request_refresh.await_count
         update_interval_at_unload = coordinator.update_interval
 
         sleep_release.set()
-        await reconnect
+        await scheduled
 
     assert len(connections) == connections_at_unload
     assert _runtime_snapshot(account) == runtime_at_unload
@@ -202,9 +212,11 @@ async def test_detaching_ownership_during_backoff_stops_retry_and_update(
         sleep_started.set()
         await sleep_release.wait()
 
-    with patch.object(alexa_media, "asyncio", SimpleNamespace(sleep=fake_sleep)):
-        reconnect = asyncio.create_task(http2_reconnect.close_handler())
+    with patch.object(alexa_media, "_retry_sleep", fake_sleep):
+        scheduled = asyncio.create_task(http2_reconnect.close_callback())
         await sleep_started.wait()
+        reconnect = account.get("http2_reconnect_task")
+        assert reconnect is not None
         assert len(connections) == 1
 
         if detach == "login_obj_replaced":
@@ -224,6 +236,7 @@ async def test_detaching_ownership_during_backoff_stops_retry_and_update(
 
         sleep_release.set()
         await reconnect
+        await scheduled
 
     assert len(connections) == connections_at_detach
     assert _runtime_snapshot(account) == runtime_at_detach
@@ -245,9 +258,14 @@ async def test_reconnect_retries_continue_while_entry_remains_active(
     async def fake_sleep(delay):
         sleeps.append(delay)
 
-    with patch.object(alexa_media, "asyncio", SimpleNamespace(sleep=fake_sleep)):
-        await http2_reconnect.close_handler()
+    with patch.object(alexa_media, "_retry_sleep", fake_sleep):
+        await http2_reconnect.close_callback()
+        reconnect = account.get("http2_reconnect_task")
+        assert reconnect is not None
+        await reconnect
 
+    assert reconnect.done()
+    assert not reconnect.cancelled()
     assert len(sleeps) == 5
     assert len(connections) == 5
     assert account["http2error"] == 5
@@ -255,3 +273,40 @@ async def test_reconnect_retries_continue_while_entry_remains_active(
     assert coordinator.update_interval == timedelta(seconds=SCAN_INTERVAL)
     assert http2_reconnect.login.close_requested is False
     assert http2_reconnect.entry.runtime_data is account
+
+
+@pytest.mark.parametrize(
+    "stop_reason",
+    ["close_requested", "runtime_data_detached"],
+)
+async def test_close_handler_clears_http2_before_stopping(
+    http2_reconnect,
+    stop_reason,
+):
+    """The closed client is cleared even on the unload/detach early returns."""
+    account = http2_reconnect.account
+    login = http2_reconnect.login
+    coordinator = http2_reconnect.coordinator
+    connections = http2_reconnect.connections
+    entry = http2_reconnect.entry
+    http2_reconnect.reset_retry()
+
+    closed_client = SimpleNamespace(name="closed-client")
+    account["http2"] = closed_client
+    assert account["http2"] is closed_client
+
+    if stop_reason == "close_requested":
+        login.close_requested = True
+    else:
+        entry.runtime_data = None
+
+    await http2_reconnect.close_callback()
+    reconnect = account.get("http2_reconnect_task")
+    assert reconnect is not None
+    await reconnect
+
+    assert account["http2"] is None
+    assert len(connections) == 0
+    assert coordinator.async_request_refresh.await_count == 0
+    await asyncio.sleep(0)
+    assert account.get("http2_reconnect_task") is None

@@ -265,7 +265,7 @@ async def test_unload_cancels_a_deferred_dnd_refresh() -> None:
             raise
 
     task = asyncio.create_task(wait_forever())
-    account["deferred_dnd_task"] = task
+    account["deferred_dnd_tasks"] = {task}
     await started.wait()
 
     with (
@@ -278,7 +278,7 @@ async def test_unload_cancels_a_deferred_dnd_refresh() -> None:
         assert await alexa_media.async_unload_entry(hass, entry)
 
     assert cancelled.is_set()
-    assert account["deferred_dnd_task"] is None
+    assert not account["deferred_dnd_tasks"]
 
 
 @pytest.mark.asyncio
@@ -309,13 +309,13 @@ async def test_deferred_dnd_refresh_runs_for_the_originating_entry() -> None:
             refresh=refresh,
         )
     )
-    account["deferred_dnd_task"] = task
+    account["deferred_dnd_tasks"] = {task}
     await task
 
     assert refreshed == [account["login_obj"]]
     assert pending[EMAIL] is False
     assert EMAIL not in tasks
-    assert "deferred_dnd_task" not in account
+    assert not account["deferred_dnd_tasks"]
 
 
 class _StopSetup(BaseException):
@@ -369,8 +369,8 @@ async def test_throttled_dnd_refresh_is_tracked_and_cancelled_on_unload(hass) ->
         payload = {"summary": "turn off do not disturb", "response": ""}
         await hook(login, payload)
         await hook(login, payload)
-        deferred = account.get("deferred_dnd_task")
-        assert deferred is not None and not deferred.done()
+        deferred = account.get("deferred_dnd_tasks")
+        assert deferred and all(not task.done() for task in deferred)
 
         entry.runtime_data = account
         with (
@@ -381,5 +381,38 @@ async def test_throttled_dnd_refresh_is_tracked_and_cancelled_on_unload(hass) ->
             assert isinstance(alexa_media.close_connections, AsyncMock)
             assert await alexa_media.async_unload_entry(hass, entry)
 
-    assert account["deferred_dnd_task"] is None
-    assert deferred.cancelled() or deferred.done()
+    assert not account["deferred_dnd_tasks"]
+    assert all(task.done() for task in deferred)
+
+
+@pytest.mark.asyncio
+async def test_unload_cancels_every_deferred_dnd_refresh() -> None:
+    """A newer refresh must not hide an older in-flight one from cleanup."""
+    hass = MagicMock()
+    account = install_account(hass, EMAIL, {"login_obj": MagicMock()})
+    entry = account.config_entry
+    tasks = []
+
+    async def wait_forever():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise
+
+    for _ in range(2):
+        task = asyncio.create_task(wait_forever())
+        tasks.append(task)
+        account.setdefault("deferred_dnd_tasks", set()).add(task)
+    await asyncio.sleep(0)
+
+    with (
+        patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
+        patch("custom_components.alexa_media.DEPENDENT_ALEXA_COMPONENTS", []),
+        patch(
+            "custom_components.alexa_media.close_connections", new_callable=AsyncMock
+        ),
+    ):
+        assert await alexa_media.async_unload_entry(hass, entry)
+
+    assert all(task.cancelled() or task.done() for task in tasks)
+    assert account["deferred_dnd_tasks"] == set()

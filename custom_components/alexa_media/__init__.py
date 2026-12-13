@@ -1495,13 +1495,14 @@ async def _run_deferred_dnd_update(
         _LOGGER.debug("%s: Deferred DND update task cancelled", hide_email(email))
         raise
     finally:
-        # Plain dict cleanup: a second cancellation must not stop it, and the
-        # identity check keeps a newer task in place.
+        # Plain container cleanup: a second cancellation must not stop it, and
+        # the identity checks keep newer tasks in place.
         task = tasks.get(email)
         if task is asyncio.current_task():
             tasks.pop(email, None)
-        if account_data.get("deferred_dnd_task") is asyncio.current_task():
-            account_data.pop("deferred_dnd_task", None)
+        deferred_tasks = account_data.get("deferred_dnd_tasks")
+        if deferred_tasks is not None:
+            deferred_tasks.discard(asyncio.current_task())
 
 
 async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
@@ -2941,9 +2942,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         "%s: Throttling active; scheduling deferred DND update.",
                         hide_email(email),
                     )
-                    scheduled_dnd_tasks[email] = account_data["deferred_dnd_task"] = (
-                        asyncio.create_task(schedule_update_dnd_state(email))
+                    task = asyncio.create_task(schedule_update_dnd_state(email))
+                    scheduled_dnd_tasks[email] = task
+                    deferred_tasks = account_data.setdefault(
+                        "deferred_dnd_tasks", set()
                     )
+                    deferred_tasks.add(task)
+                    task.add_done_callback(deferred_tasks.discard)
                 else:
                     _LOGGER.debug(
                         "%s: Throttling active; deferred DND update already scheduled.",
@@ -3838,13 +3843,14 @@ async def async_unload_entry(hass, entry) -> bool:
         # entry can still make its one automatic retry.
         _DISPLAY_RELOAD_BUDGET.pop(entry.entry_id, None)
     account["dnd_updates_stopped"] = True
-    deferred_dnd = account.get("deferred_dnd_task")
-    if deferred_dnd is not None and not deferred_dnd.done():
-        deferred_dnd.cancel()
+    deferred_dnd_tasks = list(account.get("deferred_dnd_tasks") or ())
+    for task in deferred_dnd_tasks:
+        if not task.done():
+            task.cancel()
+    for task in deferred_dnd_tasks:
         with contextlib.suppress(asyncio.CancelledError):
-            await deferred_dnd
-    if account.get("deferred_dnd_task") is deferred_dnd:
-        account["deferred_dnd_task"] = None
+            await task
+    account["deferred_dnd_tasks"] = set()
     for task_key in (
         "notifications_refresh_task",
         "notifications_init_task",
@@ -3982,13 +3988,14 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
         return
     # Detach the record before awaiting so nothing can re-home it mid-close.
     account["dnd_updates_stopped"] = True
-    deferred_dnd = account.get("deferred_dnd_task")
-    if deferred_dnd is not None and not deferred_dnd.done():
-        deferred_dnd.cancel()
+    deferred_dnd_tasks = list(account.get("deferred_dnd_tasks") or ())
+    for task in deferred_dnd_tasks:
+        if not task.done():
+            task.cancel()
+    for task in deferred_dnd_tasks:
         with contextlib.suppress(asyncio.CancelledError):
-            await deferred_dnd
-    if account.get("deferred_dnd_task") is deferred_dnd:
-        account["deferred_dnd_task"] = None
+            await task
+    account["deferred_dnd_tasks"] = set()
     entry.runtime_data = None
     login_obj = account.get("login_obj")
     if login_obj is not None:

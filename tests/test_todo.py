@@ -1428,6 +1428,51 @@ async def test_a_relogin_is_reported_once_for_reads_at_the_same_time(
         report.assert_called_once_with(hass, login, EMAIL, require_status=False)
 
 
+async def test_a_replaced_login_does_not_report_a_relogin(hass, api, entry, account):
+    """A reauthentication during the login test keeps the old failure quiet.
+
+    The login test can wait on the network. When a reauthentication replaces
+    the account's login meanwhile, the old login's failure must not be reported:
+    the relogin handler would reset the replacement. The unchanged login still
+    reports.
+    """
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    old = account["login_obj"]
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def _slow_test():
+        started.set()
+        await release.wait()
+        return False
+
+    old.test_loggedin = AsyncMock(side_effect=_slow_test)
+    new = MagicMock(name="replacement login")
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        task = hass.async_create_task(coordinator.async_report_login_error(old))
+        await started.wait()
+        account["login_obj"] = new
+        release.set()
+        await task
+        report.assert_not_called()
+
+        # The current login still reports its own failure.
+        new.test_loggedin = AsyncMock(return_value=False)
+        await coordinator.async_report_login_error(new)
+        report.assert_called_once_with(hass, new, EMAIL, require_status=False)
+
+        # An account unloaded during the test has no login left to reset.
+        coordinator._relogin_reported = False  # pylint: disable=protected-access
+        report.reset_mock()
+        account["login_obj"] = None
+        await coordinator.async_report_login_error(new)
+        report.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("token", "expires_from_now", "usable"),
     [

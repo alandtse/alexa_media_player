@@ -1,7 +1,7 @@
 """Two entries sharing one email on different Amazon sites stay separate."""
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.config_entries import ConfigEntryState
@@ -416,3 +416,84 @@ async def test_unload_cancels_every_deferred_dnd_refresh() -> None:
 
     assert all(task.cancelled() or task.done() for task in tasks)
     assert account["deferred_dnd_tasks"] == set()
+
+
+@pytest.mark.asyncio
+async def test_unload_cancels_overlapping_dnd_refreshes(hass) -> None:
+    """A refresh blocked in its fetch and a newer one are both cancelled."""
+    login = MagicMock(email=EMAIL, url="amazon.com", close_requested=False)
+    login.session.closed = False
+    login.status = {"login_successful": True}
+    login.save_cookiefile = AsyncMock()
+    login.close = AsyncMock()
+    account = install_account(
+        hass, EMAIL, {"login_obj": login, "http2": None}, url="amazon.com"
+    )
+    entry = MagicMock()
+    entry.data = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
+    entry.options = {}
+    coordinator = MagicMock()
+    coordinator.async_config_entry_first_refresh = AsyncMock()
+    create_background = hass.async_create_background_task
+
+    def _stop_last_called(target, name, *args, **kwargs):
+        if name == f"{alexa_media.DOMAIN}_last_called_init":
+            target.close()
+            raise _StopSetup
+        return create_background(target, name, *args, **kwargs)
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    block = {"on": False}
+
+    async def _get_dnd(_login):
+        if block["on"]:
+            started.set()
+            await release.wait()
+        return {"doNotDisturbDeviceStatusList": []}
+
+    try:
+        with (
+            patch.object(alexa_media, "_register_account_device"),
+            patch.object(
+                hass.config_entries, "async_forward_entry_setups", AsyncMock()
+            ),
+            patch.object(alexa_media, "get_metrics", return_value=None),
+            patch.object(alexa_media, "publish_authentication"),
+            patch.object(alexa_media, "HTTP2EchoClient", side_effect=RuntimeError),
+            patch.object(
+                alexa_media, "AlexaMediaCoordinator", return_value=coordinator
+            ),
+            patch.object(
+                hass, "async_create_background_task", side_effect=_stop_last_called
+            ),
+            patch.object(alexa_media, "MIN_TIME_BETWEEN_SCANS", timedelta(seconds=1)),
+            patch.object(alexa_media.AlexaAPI, "get_dnd_state", side_effect=_get_dnd),
+        ):
+            with pytest.raises(_StopSetup):
+                await alexa_media.setup_alexa(hass, entry, login)
+
+            hook = account["refresh_dnd_for_last_called"]
+            payload = {"summary": "turn off do not disturb", "response": ""}
+            # The first refresh sets the cooldown; the second is deferred.
+            await hook(login, payload)
+            await hook(login, payload)
+            block["on"] = True
+            await asyncio.wait_for(started.wait(), timeout=3)
+
+            # A newer trigger while the first refresh is fetching.
+            await hook(login, payload)
+            deferred = account["deferred_dnd_tasks"]
+            assert len(deferred) >= 2
+
+            entry.runtime_data = account
+            with (
+                patch.object(alexa_media, "ALEXA_COMPONENTS", []),
+                patch.object(alexa_media, "DEPENDENT_ALEXA_COMPONENTS", []),
+                patch.object(alexa_media, "close_connections", AsyncMock()),
+            ):
+                assert await alexa_media.async_unload_entry(hass, entry)
+
+            assert account["deferred_dnd_tasks"] == set()
+    finally:
+        release.set()

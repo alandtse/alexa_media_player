@@ -3714,12 +3714,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     if not account_data.get("account_sensor_forwarded"):
         await hass.config_entries.async_forward_entry_setups(config_entry, ["sensor"])
     # The Alexa lists belong to the account as well, not to an Echo.
-    if (
-        account_data["options"].get(
-            CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
-        )
-        and not account_data.get("todo_forwarded")
-    ):
+    if account_data["options"].get(
+        CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
+    ) and not account_data.get("todo_forwarded"):
         await hass.config_entries.async_forward_entry_setups(config_entry, ["todo"])
         account_data["todo_forwarded"] = True
 

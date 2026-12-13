@@ -1408,6 +1408,102 @@ async def _async_get_devices(hass, login):
         return await AlexaAPI.get_devices(login)
 
 
+async def _run_deferred_dnd_update(
+    hass: HomeAssistant,
+    account_data,
+    email: str,
+    login_obj,
+    *,
+    lock: asyncio.Lock,
+    pending: dict[str, bool],
+    last_run_times: dict[str, datetime],
+    tasks: dict[str, asyncio.Task],
+    refresh,
+    sleep=asyncio.sleep,
+) -> None:
+    """Run one deferred DND refresh for the entry that scheduled it.
+
+    The task outlives the push event that started it, so it resolves the login
+    from its own runtime record and gives up if that record was unloaded or
+    replaced in the meantime.
+    """
+    try:
+        while True:
+            async with lock:
+                if not pending.get(email, False):
+                    tasks.pop(email, None)
+                    return
+
+                last_run = last_run_times.get(email)
+                now = datetime.utcnow()
+
+                remaining = 0.0
+                if last_run is not None:
+                    elapsed = now - last_run
+                    if elapsed < MIN_TIME_BETWEEN_SCANS:
+                        remaining = (MIN_TIME_BETWEEN_SCANS - elapsed).total_seconds()
+
+            if remaining > 0:
+                _LOGGER.debug(
+                    "%s: Deferred DND update sleeping %.3fs until cooldown expires",
+                    hide_email(email),
+                    remaining,
+                )
+                await sleep(remaining)
+
+            async with lock:
+                if not pending.get(email, False):
+                    tasks.pop(email, None)
+                    return
+
+                last_run = last_run_times.get(email)
+                now = datetime.utcnow()
+                if last_run is not None and (now - last_run) < MIN_TIME_BETWEEN_SCANS:
+                    # Another update snuck in or timing was slightly early; loop and re-evaluate.
+                    continue
+
+                pending[email] = False
+                tasks.pop(email, None)
+
+            entry = account_data.get("config_entry")
+            if (
+                entry is None
+                or getattr(entry, "runtime_data", None) is not account_data
+            ):
+                _LOGGER.debug(
+                    "%s: Skipping scheduled forced DND update: runtime detached",
+                    hide_email(email),
+                )
+                return
+
+            live_login = account_data.get("login_obj")
+            if not live_login:
+                _LOGGER.debug(
+                    "%s: Skipping scheduled forced DND update: login_obj missing",
+                    hide_email(email),
+                )
+                return
+
+            _LOGGER.debug(
+                "%s: Executing scheduled forced DND update",
+                hide_email(email),
+            )
+            await refresh(live_login)
+            return
+
+    except asyncio.CancelledError:
+        _LOGGER.debug("%s: Deferred DND update task cancelled", hide_email(email))
+        raise
+    finally:
+        # Plain dict cleanup: a second cancellation must not stop it, and the
+        # identity check keeps a newer task in place.
+        task = tasks.get(email)
+        if task is asyncio.current_task():
+            tasks.pop(email, None)
+        if account_data.get("deferred_dnd_task") is asyncio.current_task():
+            account_data.pop("deferred_dnd_task", None)
+
+
 async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # pylint: disable=too-many-statements,too-many-locals
     """Set up a alexa api based on host parameter."""
@@ -1433,6 +1529,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
     # Initialize throttling state and lock
     dnd_update_lock = asyncio.Lock()
+    account_data.setdefault("dnd_updates_stopped", False)
     last_dnd_update_times: dict[str, datetime] = {}
     pending_dnd_updates: dict[str, bool] = {}
     scheduled_dnd_tasks: dict[str, asyncio.Task] = {}
@@ -2810,77 +2907,23 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
     async def schedule_update_dnd_state(email: str) -> None:
         """Run one deferred DND refresh after the cooldown expires."""
-        try:
-            while True:
-                async with dnd_update_lock:
-                    if not pending_dnd_updates.get(email, False):
-                        scheduled_dnd_tasks.pop(email, None)
-                        return
-
-                    last_run = last_dnd_update_times.get(email)
-                    now = datetime.utcnow()
-
-                    remaining = 0.0
-                    if last_run is not None:
-                        elapsed = now - last_run
-                        if elapsed < MIN_TIME_BETWEEN_SCANS:
-                            remaining = (
-                                MIN_TIME_BETWEEN_SCANS - elapsed
-                            ).total_seconds()
-
-                if remaining > 0:
-                    _LOGGER.debug(
-                        "%s: Deferred DND update sleeping %.3fs until cooldown expires",
-                        hide_email(email),
-                        remaining,
-                    )
-                    await asyncio.sleep(remaining)
-
-                async with dnd_update_lock:
-                    if not pending_dnd_updates.get(email, False):
-                        scheduled_dnd_tasks.pop(email, None)
-                        return
-
-                    last_run = last_dnd_update_times.get(email)
-                    now = datetime.utcnow()
-                    if (
-                        last_run is not None
-                        and (now - last_run) < MIN_TIME_BETWEEN_SCANS
-                    ):
-                        # Another update snuck in or timing was slightly early; loop and re-evaluate.
-                        continue
-
-                    pending_dnd_updates[email] = False
-                    scheduled_dnd_tasks.pop(email, None)
-
-                account = _owned_account()
-                login_obj = account.get("login_obj") if account else None
-                if not login_obj:
-                    _LOGGER.debug(
-                        "%s: Skipping scheduled forced DND update: login_obj missing",
-                        hide_email(email),
-                    )
-                    return
-
-                _LOGGER.debug(
-                    "%s: Executing scheduled forced DND update",
-                    hide_email(email),
-                )
-                await update_dnd_state(login_obj)
-                return
-
-        except asyncio.CancelledError:
-            _LOGGER.debug("%s: Deferred DND update task cancelled", hide_email(email))
-            raise
-        finally:
-            async with dnd_update_lock:
-                task = scheduled_dnd_tasks.get(email)
-                if task is asyncio.current_task():
-                    scheduled_dnd_tasks.pop(email, None)
+        await _run_deferred_dnd_update(
+            hass,
+            account_data,
+            email,
+            login_obj,
+            lock=dnd_update_lock,
+            pending=pending_dnd_updates,
+            last_run_times=last_dnd_update_times,
+            tasks=scheduled_dnd_tasks,
+            refresh=update_dnd_state,
+        )
 
     @_catch_login_errors
     async def update_dnd_state(login_obj) -> None:
         """Update the DND state on websocket DND combo event."""
+        if account_data.get("dnd_updates_stopped"):
+            return
         email = login_obj.email
         now = datetime.utcnow()
 
@@ -2898,8 +2941,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         "%s: Throttling active; scheduling deferred DND update.",
                         hide_email(email),
                     )
-                    scheduled_dnd_tasks[email] = asyncio.create_task(
-                        schedule_update_dnd_state(email)
+                    scheduled_dnd_tasks[email] = account_data["deferred_dnd_task"] = (
+                        asyncio.create_task(schedule_update_dnd_state(email))
                     )
                 else:
                     _LOGGER.debug(
@@ -3794,6 +3837,14 @@ async def async_unload_entry(hass, entry) -> bool:
         # The timer never dispatched. Release the budget so re-enabling the
         # entry can still make its one automatic retry.
         _DISPLAY_RELOAD_BUDGET.pop(entry.entry_id, None)
+    account["dnd_updates_stopped"] = True
+    deferred_dnd = account.get("deferred_dnd_task")
+    if deferred_dnd is not None and not deferred_dnd.done():
+        deferred_dnd.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await deferred_dnd
+    if account.get("deferred_dnd_task") is deferred_dnd:
+        account["deferred_dnd_task"] = None
     for task_key in (
         "notifications_refresh_task",
         "notifications_init_task",
@@ -3930,6 +3981,14 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
     if account.get("config_entry") is not entry:
         return
     # Detach the record before awaiting so nothing can re-home it mid-close.
+    account["dnd_updates_stopped"] = True
+    deferred_dnd = account.get("deferred_dnd_task")
+    if deferred_dnd is not None and not deferred_dnd.done():
+        deferred_dnd.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await deferred_dnd
+    if account.get("deferred_dnd_task") is deferred_dnd:
+        account["deferred_dnd_task"] = None
     entry.runtime_data = None
     login_obj = account.get("login_obj")
     if login_obj is not None:

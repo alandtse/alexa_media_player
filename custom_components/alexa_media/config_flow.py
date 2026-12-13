@@ -151,12 +151,16 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         """Reload the entry and close the login the reauth displaced.
 
         The reload returns the result of the setup that follows the unload, so
-        a failed setup hides a successful unload. Only ``FAILED_UNLOAD`` keeps
-        the displaced login in use, because platforms loaded before the reauth
-        can still hold it; close it for every other outcome.
+        a failed setup hides a successful unload. A failed unload leaves the
+        entry ``LOADED`` on Home Assistant 2025.2 and ``FAILED_UNLOAD`` on
+        newer versions; both still use the displaced login, because platforms
+        loaded before the reauth can hold it. Close it for every other outcome.
         """
         reloaded = await self.hass.config_entries.async_reload(entry.entry_id)
-        if reloaded or entry.state is not config_entries.ConfigEntryState.FAILED_UNLOAD:
+        if reloaded or entry.state not in (
+            config_entries.ConfigEntryState.LOADED,
+            config_entries.ConfigEntryState.FAILED_UNLOAD,
+        ):
             if not reloaded:
                 _LOGGER.debug(
                     "Unload succeeded but the replacement setup failed; "

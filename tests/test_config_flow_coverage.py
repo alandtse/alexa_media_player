@@ -1677,3 +1677,22 @@ async def test_reauth_closes_the_displaced_login_when_reload_setup_fails():
     flow.hass.config_entries.async_reload.assert_awaited_once_with("entry")
     displaced.close.assert_awaited_once()
     flow.async_abort.assert_called_once_with(reason="reauth_successful")
+
+
+@pytest.mark.asyncio
+async def test_reload_keeps_the_displaced_login_loaded_by_older_home_assistant():
+    """On HA 2025.2 a failed unload leaves the entry LOADED and still in use."""
+    flow = _flow()
+    displaced = _login()
+    flow._displaced_login = displaced
+    flow.login = _login()
+    entry = MagicMock(
+        entry_id="entry",
+        state=config_entries.ConfigEntryState.LOADED,
+    )
+    flow.hass.config_entries.async_reload = AsyncMock(return_value=False)
+
+    assert await flow._reload_after_reauth(entry) is False
+
+    displaced.close.assert_not_awaited()
+    assert flow._displaced_login is displaced

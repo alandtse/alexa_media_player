@@ -4,8 +4,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.core import Context
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
+from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.services import AlexaMediaServices
 
 
@@ -17,17 +19,17 @@ def setup():
     kids_state = MagicMock(async_refresh=AsyncMock())
     other_state = MagicMock(async_refresh=AsyncMock())
     hass = MagicMock()
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "accounts": {
-                "other@example.com": {
-                    "login_obj": other_login,
-                    "amazon_kids": other_state,
-                },
-                "kids@example.com": {"login_obj": login, "amazon_kids": kids_state},
-            }
-        }
-    }
+    install_account(
+        hass,
+        "other@example.com",
+        {
+            "login_obj": other_login,
+            "amazon_kids": other_state,
+        },
+    )
+    install_account(
+        hass, "kids@example.com", {"login_obj": login, "amazon_kids": kids_state}
+    )
     services = AlexaMediaServices(hass, {})
     with (
         patch("custom_components.alexa_media.services.AlexaAPI") as api,
@@ -89,9 +91,7 @@ async def test_unknown_child_changes_and_refreshes_nothing(setup):
 async def test_service_works_before_kids_state_exists(setup):
     """Without Kids entities set up there is no shared state to refresh."""
     services, api, _login, _kids_state, _other_state = setup
-    services.hass.data[DATA_ALEXAMEDIA]["accounts"]["kids@example.com"][
-        "amazon_kids"
-    ] = None
+    get_account(services.hass, "kids@example.com")["amazon_kids"] = None
     call = MagicMock(context=Context(), data={"entity_id": "media_player.kids_room"})
 
     assert await services.amazon_kids_disable(call) is True

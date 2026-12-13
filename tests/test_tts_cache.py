@@ -8,12 +8,12 @@ from homeassistant.components.http.auth import STORAGE_KEY
 from homeassistant.setup import async_setup_component
 import jwt
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.config_flow import OptionsFlowHandler
 from custom_components.alexa_media.const import (
     CONF_LEGACY_TTS_WWW,
     CONF_PUBLIC_URL,
-    DATA_ALEXAMEDIA,
     TTS_SIGNED_URL_TTL,
 )
 from custom_components.alexa_media.media_player import AlexaClient, prepare_tts_cache
@@ -204,16 +204,14 @@ def _client(hass, options) -> AlexaClient:
     """An AlexaClient with just what async_play_tts_cloud_say touches."""
     client = AlexaClient.__new__(AlexaClient)
     client.hass = hass
-    client._login = MagicMock(email=EMAIL)
+    client._login = MagicMock(email=EMAIL, url="amazon.com")
     client.email = EMAIL
 
     async def _send(message):
         client.sent = message
 
     client.async_send_tts = _send
-    hass.data[DATA_ALEXAMEDIA] = {
-        "accounts": {EMAIL: {"options": {CONF_PUBLIC_URL: PUBLIC_URL, **options}}}
-    }
+    install_account(hass, EMAIL, {"options": {CONF_PUBLIC_URL: PUBLIC_URL, **options}})
     return client
 
 

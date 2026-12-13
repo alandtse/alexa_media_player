@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from alexapy import AlexapyLoginError
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.button import (
     AlexaRestartButton,
@@ -16,6 +17,17 @@ from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 EMAIL = "test@example.com"  # noqa: S105
 SERIAL = "G090XXXXXXXXXXXX"
 DEVICE_TYPE = "A3S5BH2HU6VAYF"
+
+
+@pytest.fixture(autouse=True)
+def no_routines():
+    """Leave routine buttons out of the restart button tests."""
+    with patch(
+        "custom_components.alexa_media.button.AlexaAPI.get_automations",
+        new_callable=AsyncMock,
+        return_value=[],
+    ):
+        yield
 
 
 @pytest.fixture
@@ -34,6 +46,7 @@ def mock_client():
 def mock_account_dict(mock_client):
     """Create a mock account dictionary with one restart-capable Echo."""
     return {
+        "login_obj": MagicMock(email=EMAIL),
         "devices": {
             "media_player": {
                 SERIAL: {
@@ -57,7 +70,7 @@ def mock_account_dict(mock_client):
 def mock_hass(mock_account_dict):
     """Create a mock hass object."""
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: mock_account_dict}}}
+    install_account(hass, EMAIL, mock_account_dict)
     return hass
 
 

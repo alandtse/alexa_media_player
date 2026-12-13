@@ -5,15 +5,31 @@ Tests the sensor functionality using pytest-homeassistant-custom-component.
 
 import datetime
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.sensor import (
     AlarmSensor,
     AlexaMediaNotificationSensor,
     TemperatureSensor,
 )
+
+
+def test_notification_sensor_uses_its_client_marketplace_for_polling():
+    """A shared email must resolve HTTP/2 through this sensor's client."""
+    hass = MagicMock()
+    install_account(hass, "same@example.com", {"http2": None}, url="amazon.com")
+    install_account(
+        hass, "same@example.com", {"http2": MagicMock()}, url="amazon.co.uk"
+    )
+    sensor = object.__new__(AlexaMediaNotificationSensor)
+    sensor.hass = hass
+    sensor._account = "same@example.com"
+    sensor._client = SimpleNamespace(_login=SimpleNamespace(url="amazon.co.uk"))
+
+    assert sensor.should_poll is False
 
 
 class TestUpdateRecurringAlarm:
@@ -339,6 +355,29 @@ class TestNotificationSensorAvailability:
             )
             sensor._handle_event({"player_state": None})
             mock_update.assert_not_called()
+
+
+def test_alarm_brief_lists_repeat_days() -> None:
+    """Each alarm in brief lists the days it repeats on."""
+    client = SimpleNamespace(unique_id="SERIAL123", assumed_state=False)
+    sensor = AlarmSensor(client, {}, "test@example.com")
+    sensor._all = [
+        # recurringPattern only names the first of several days.
+        (
+            "a",
+            {
+                "id": "a",
+                "recurringPattern": "XXXX-WXX-1",
+                "rRuleData": {"byWeekDays": ["MO", "WE"]},
+            },
+        ),
+        ("b", {"id": "b", "recurringPattern": "XXXX-WE"}),
+        ("c", {"id": "c", "recurringPattern": None}),
+    ]
+
+    brief = sensor.extra_state_attributes["brief"]["all"]
+
+    assert [entry["days"] for entry in brief] == [["mon", "wed"], ["sat", "sun"], []]
 
 
 @pytest.mark.parametrize(

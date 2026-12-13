@@ -1,16 +1,13 @@
 """Tests for the effective debug option passed to AlexaLogin."""
 
 from datetime import datetime
-import json
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
-from aiohttp import CookieJar
-from alexapy import hide_email
+from alexapy import AlexaLogin, hide_email
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_URL
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
-from yarl import URL
 
 from custom_components.alexa_media.const import CONF_DEBUG, DATA_ALEXAMEDIA, DOMAIN
 
@@ -122,7 +119,7 @@ async def test_replacement_login_uses_effective_debug_option(
 
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+    account = entry.runtime_data
     assert login_factory.call_args.kwargs["debug"] is expected
 
     account["login_obj"] = None
@@ -134,59 +131,16 @@ async def test_replacement_login_uses_effective_debug_option(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("adopts_cookies", [True, False])
-async def test_bootstrap_requires_cookie_adoption(hass, login_factory, adopts_cookies):
-    """A bootstrap hit must adopt API cookies or use the normal login path."""
-    api_url = URL("https://alexa.amazon.com/api/behaviors/preview")
-    saved = {"session-id": "saved-session", "csrf": "saved-csrf"}
-    jar = CookieJar()
-    headers = {}
-    if not adopts_cookies:
-        jar.update_cookies({"session-id": "previous-session"}, response_url=api_url)
-        headers["csrf"] = "previous-csrf"
-    response = MagicMock(status=200)
-    response.text = AsyncMock(
-        return_value=json.dumps(
-            {
-                "authentication": {
-                    "authenticated": True,
-                    "customerEmail": EMAIL,
-                    "customerId": "saved-customer",
-                }
-            }
-        )
-    )
+@pytest.mark.parametrize("saved", [{"session-id": "saved-session"}, None])
+async def test_startup_authenticates_with_one_login_call(hass, login_factory, saved):
+    """Startup hands the saved cookies to login() and probes nothing itself."""
     session = MagicMock(closed=False)
-    session.get.return_value.__aenter__.return_value = response
 
     def create_login(*args, **kwargs):
         client = FakeAlexaLogin(*args, **kwargs)
-        # The jar and the headers live on the client, so the assertions below
-        # observe the state the login paths actually changed.
-        client._session = session
-        session.cookie_jar = jar
-        client._headers = headers
-        client._ssl = True
+        client._session = client.session = session
         client.load_cookie.return_value = saved
-
-        async def adopt(**_kwargs):
-            if adopts_cookies:
-                assert not session.cookie_jar.filter_cookies(api_url)
-                session.cookie_jar.update_cookies(saved, response_url=api_url)
-                client._headers["csrf"] = saved["csrf"]
-            return adopts_cookies
-
-        async def normal_login(**_kwargs):
-            assert (
-                session.cookie_jar.filter_cookies(api_url)["session-id"].value
-                == "previous-session"
-            )
-            assert client._headers["csrf"] == "previous-csrf"
-
-        client.test_loggedin = AsyncMock(side_effect=adopt)
-        client.login = AsyncMock(side_effect=normal_login)
-        client.check_domain = AsyncMock()
-        client.finalize_login = AsyncMock()
+        client.test_loggedin = AsyncMock(return_value=True)
         return client
 
     login_factory.side_effect = create_login
@@ -195,17 +149,37 @@ async def test_bootstrap_requires_cookie_adoption(hass, login_factory, adopts_co
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
-    client = account["login_obj"]
-    assert session.get.call_args.kwargs["cookies"] is saved
-    client.test_loggedin.assert_awaited_once_with(cookies=saved, rebuild_session=False)
-    client.finalize_login.assert_not_awaited()
-    if adopts_cookies:
-        client.login.assert_not_awaited()
-        assert (
-            session.cookie_jar.filter_cookies(api_url)["session-id"].value
-            == saved["session-id"]
-        )
-        assert client._headers["csrf"] == saved["csrf"]
-    else:
-        client.login.assert_awaited_once_with(cookies=saved)
+    client = entry.runtime_data["login_obj"]
+    client.login.assert_awaited_once_with(cookies=saved)
+    client.test_loggedin.assert_not_called()
+    session.get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_login_validates_rejected_cookies_once_before_recovery(tmp_path):
+    """AlexaPy tries the saved cookies once, then refresh, then credentials."""
+    saved = {"session-id": "saved-session"}
+    client = AlexaLogin(
+        "amazon.com",
+        EMAIL,
+        PASSWORD,
+        lambda name: str(tmp_path / name),
+        uuid="test-uuid",
+        oauth_login=True,
+    )
+    client.refresh_token = "refresh-token"  # nosec B105  # noqa: S105
+    try:
+        with (
+            patch.object(
+                AlexaLogin, "_try_login", AsyncMock(return_value=False)
+            ) as try_login,
+            patch.object(AlexaLogin, "_login_with_credentials", AsyncMock()) as creds,
+        ):
+            await client.login(cookies=saved)
+        assert try_login.await_args_list == [
+            call(cookies=saved),
+            call(refresh=True),
+        ]
+        creds.assert_awaited_once_with({})
+    finally:
+        await client.close()

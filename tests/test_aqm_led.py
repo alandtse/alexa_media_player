@@ -4,12 +4,18 @@ from copy import deepcopy
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import ClientConnectionError, ClientPayloadError
+from alexapy import AlexaAPI
 from homeassistant.exceptions import HomeAssistantError
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.alexa_entity import (
+    get_entity_data,
     get_led_indicator_instance,
+    parse_air_quality_from_coordinator,
     parse_alexa_entities,
+    parse_temperature_from_coordinator,
+    sensor_polling_endpoints,
 )
 from custom_components.alexa_media.aqm_led import resolve_endpoint_id, set_led_state
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
@@ -168,6 +174,63 @@ def test_state_scoped_to_instance(switch, value, expected):
     assert not switch.available
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("toggle", [True, False])
+async def test_graphql_poll_supplies_led_temperature_and_air_quality(
+    switch, appliance, monkeypatch, toggle
+):
+    """A shared AQM endpoint feeds the LED and both sensor parsers."""
+    entity_id = appliance["entityId"]
+    endpoint_id = "aqm-endpoint"
+    snapshot = sensor_polling_endpoints(
+        [{"id": endpoint_id, "legacyAppliance": appliance}],
+        parse_alexa_entities([appliance]),
+    )
+    assert snapshot
+    temperature = {"value": 21.5, "scale": "CELSIUS"}
+    # AlexaPy 1.40.0 is pinned, so always run its real GraphQL parser; an
+    # AttributeError here means the pinned library lost the state API.
+    assert callable(AlexaAPI.get_entity_state_gql)
+    features = [
+        {
+            "instance": 11,
+            "properties": [{"__typename": "ToggleState", "toggleStateValue": toggle}],
+        },
+        {"properties": [{"__typename": "TemperatureSensor", "value": temperature}]},
+        {
+            "instance": "9",
+            "properties": [{"__typename": "RangeValue", "rangeValue": {"value": 34}}],
+        },
+    ]
+    response = MagicMock(
+        status=200,
+        json=AsyncMock(
+            return_value={
+                "data": {
+                    "listEndpoints": {
+                        "endpoints": [{"endpointId": endpoint_id, "features": features}]
+                    }
+                }
+            }
+        ),
+    )
+    request = AsyncMock(return_value=response)
+    monkeypatch.setattr(AlexaAPI, "_static_request", request)
+    legacy = AsyncMock()
+    monkeypatch.setattr(AlexaAPI, "get_entity_state", legacy)
+    coordinator = switch.coordinator
+    coordinator.data = await get_entity_data(
+        MagicMock(), [entity_id], endpoints=snapshot
+    )
+
+    assert switch.available
+    assert switch.is_on is toggle
+    assert parse_temperature_from_coordinator(coordinator, entity_id) == temperature
+    assert parse_air_quality_from_coordinator(coordinator, entity_id, "9") == 34
+    request.assert_awaited()
+    legacy.assert_not_awaited()
+
+
 def test_unknown_and_identity(switch):
     """Unknown is not off, and the entity joins the existing AQM device."""
     assert switch.is_on is None
@@ -298,7 +361,8 @@ async def test_control_rejects_unconfirmed_success(body):
     "include,exclude,count",
     [
         ([], [], 1),
-        (["Office AQM"], ["Office AQM"], 1),
+        (["Office AQM"], [], 1),
+        (["Office AQM"], ["Office AQM"], 0),
         ([], ["Office AQM"], 0),
         (["Other"], [], 0),
     ],
@@ -317,7 +381,7 @@ async def test_setup_filters_and_duplicates(appliance, include, exclude, count):
         "login_obj": MagicMock(),
     }
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {"test@example.com": account}}}
+    install_account(hass, "test@example.com", account)
     config = {
         "email": "test@example.com",
         "include_devices": include,

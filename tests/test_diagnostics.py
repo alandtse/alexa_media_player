@@ -142,6 +142,19 @@ def test_summarize_amp_entry_runtime_mapping(monkeypatch):
     assert out["runtime_keys"] == ["aa...zz"]
 
 
+def test_summarize_amp_entry_runtime_dataclass():
+    """The host runtime record is summarized instead of being reported as empty."""
+    from custom_components.alexa_media.runtime_data import AlexaRuntimeData
+
+    runtime = AlexaRuntimeData()
+    out = _summarize_amp_entry_runtime(runtime)
+
+    assert out["present"] is True
+    assert out["runtime_type"] == "AlexaRuntimeData"
+    assert "entities" in out["runtime_keys"]
+    assert out["devices_count"] == len(runtime.devices)
+
+
 @pytest.mark.asyncio
 async def test_async_get_config_entry_diagnostics_redacts_sensitive_fields(
     mock_hass, monkeypatch

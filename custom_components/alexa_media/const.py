@@ -68,6 +68,7 @@ CONF_LEGACY_TTS_WWW = "legacy_tts_www"
 CONF_EXTENDED_ENTITY_DISCOVERY = "extended_entity_discovery"
 CONF_SECURITYCODE = "securitycode"
 CONF_OTPSECRET = "otp_secret"
+CONF_OTPSECRET_REMOVE = "remove_otp_secret"
 CONF_PROXY = "proxy"
 CONF_PROXY_WARNING = "proxy_warning"
 CONF_SCAN_INTERVAL = (

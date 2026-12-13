@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from runtime_test_helpers import attach_account
 
 from custom_components.alexa_media import (
     _register_account_device,
@@ -84,7 +85,8 @@ async def test_sensor_platform_adds_account_without_echoes():
     a = account()
     a["entities"] = {"media_player": {}, "sensor": {}}
     a["devices"] = {"media_player": {}}
-    hass = SimpleNamespace(data={DOMAIN: {"accounts": {e.data["email"]: a}}})
+    attach_account(e, a)
+    hass = SimpleNamespace(data={})
     add = MagicMock()
     with patch(
         "custom_components.alexa_media.sensor.async_setup_platform",
@@ -103,7 +105,8 @@ async def test_sensor_platform_adds_account_without_echoes():
 async def test_failed_sensor_platform_does_not_mark_account_loaded():
     e = entry()
     a = account()
-    hass = SimpleNamespace(data={DOMAIN: {"accounts": {e.data["email"]: a}}})
+    attach_account(e, a)
+    hass = SimpleNamespace(data={})
     add = MagicMock()
     with patch(
         "custom_components.alexa_media.sensor.async_setup_platform",

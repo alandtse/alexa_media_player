@@ -685,3 +685,4 @@ def test_installed_account_keeps_typed_fields_and_extra_in_sync():
     runtime["http2"] = None
     assert runtime.http2 is None
     assert runtime["http2"] is None
+    assert runtime.extra == {"platform_value": 1}

@@ -3085,6 +3085,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             )
             _LOGGER.debug("%s: Starting HTTP2: %s", hide_email(email), http2)
             await http2.async_run()
+        except asyncio.CancelledError:
+            raise
         except AlexapyLoginError as exception_:
             _LOGGER.debug(
                 "%s: Login Error detected from http2: %s",
@@ -3612,6 +3614,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 return
             http2_client = await http2_connect()
             if not _reconnect_allowed():
+                if http2_client is not None:
+                    # The connect succeeded while ownership changed: close
+                    # the live client instead of dropping it (its tasks and
+                    # httpx client would otherwise leak). Its close callback
+                    # is stopped by the ownership checks above.
+                    http2_client.on_close()
                 _log_reconnect_stopped(email, "owning login or runtime detached")
                 return
             account_data["http2"] = http2_client
@@ -3650,8 +3658,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
     def _clear_http2_reconnect_task(done_task: asyncio.Task) -> None:
         """Forget a finished HTTP2 reconnect task."""
-        if account_data.get("http2_reconnect_task") is done_task:
-            account_data.pop("http2_reconnect_task", None)
+        tasks = account_data.get("http2_reconnect_tasks")
+        if isinstance(tasks, set):
+            tasks.discard(done_task)
 
     async def _schedule_http2_close_handler():
         """Schedule the HTTP2 close handler as a tracked task.
@@ -3660,9 +3669,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         schedules it itself, so this wrapper is async; it registers the
         real handler task on the runtime record so unload can cancel the
         backoff wait instead of leaving it running after unload.
+
+        Every handler is tracked in a set, never ignored merely because
+        another handler is unfinished: a failed attempt schedules a second
+        close callback while the first handler is still in its retry loop,
+        and a stream can drop while a successful handler still awaits the
+        coordinator refresh. A single slot would lose the running task when
+        the second (cooldown-guarded) task finishes and clears the slot.
         """
         task = hass.async_create_task(http2_close_handler())
-        account_data["http2_reconnect_task"] = task
+        account_data.setdefault("http2_reconnect_tasks", set()).add(task)
         task.add_done_callback(_clear_http2_reconnect_task)
 
     @callback
@@ -3856,7 +3872,6 @@ async def async_unload_entry(hass, entry) -> bool:
         "notifications_init_task",
         "last_called_init_task",
         "service_update_last_called_task",
-        "http2_reconnect_task",
     ):
         task = account.get(task_key)
         if task and not task.done():
@@ -3867,6 +3882,19 @@ async def async_unload_entry(hass, entry) -> bool:
                 # Expected during unload/shutdown
                 pass
         account[task_key] = None
+    # Snapshot before cancelling: done callbacks discard tasks from the set.
+    http2_reconnect_tasks = list(account.get("http2_reconnect_tasks") or set())
+    for task in http2_reconnect_tasks:
+        if task and not task.done():
+            task.cancel()
+    for task in http2_reconnect_tasks:
+        if task:
+            try:
+                await task
+            except asyncio.CancelledError:
+                # Expected during unload/shutdown
+                pass
+    account["http2_reconnect_tasks"] = set()
     last_called_task = account.get("last_called_probe_task")
     if last_called_task and not last_called_task.done():
         last_called_task.cancel()
@@ -3989,14 +4017,18 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
         return
     # Detach the record before awaiting so nothing can re-home it mid-close.
     entry.runtime_data = None
-    # Home Assistant also skips unload here, so cancel a pending HTTP2
-    # reconnect backoff instead of leaving its closure alive after removal.
-    reconnect_task = account.get("http2_reconnect_task")
-    if reconnect_task is not None and not reconnect_task.done():
-        reconnect_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await reconnect_task
-    account["http2_reconnect_task"] = None
+    # Home Assistant also skips unload here, so cancel every pending HTTP2
+    # reconnect task instead of leaving its closure alive after removal.
+    # Snapshot before cancelling: done callbacks discard tasks from the set.
+    reconnect_tasks = list(account.get("http2_reconnect_tasks") or set())
+    for task in reconnect_tasks:
+        if task is not None and not task.done():
+            task.cancel()
+    for task in reconnect_tasks:
+        if task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    account["http2_reconnect_tasks"] = set()
     login_obj = account.get("login_obj")
     if login_obj is not None:
         try:

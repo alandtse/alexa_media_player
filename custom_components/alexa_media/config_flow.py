@@ -147,6 +147,28 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Unable to close the displaced login: %s", err)
 
+    async def _reload_after_reauth(self, entry: config_entries.ConfigEntry) -> bool:
+        """Reload the entry and close the login the reauth displaced.
+
+        The reload returns the result of the setup that follows the unload, so
+        a failed setup hides a successful unload. A failed unload leaves the
+        entry ``LOADED`` on Home Assistant 2025.2 and ``FAILED_UNLOAD`` on
+        newer versions; both still use the displaced login, because platforms
+        loaded before the reauth can hold it. Close it for every other outcome.
+        """
+        reloaded = await self.hass.config_entries.async_reload(entry.entry_id)
+        if reloaded or entry.state not in (
+            config_entries.ConfigEntryState.LOADED,
+            config_entries.ConfigEntryState.FAILED_UNLOAD,
+        ):
+            if not reloaded:
+                _LOGGER.debug(
+                    "Unload succeeded but the replacement setup failed; "
+                    "closing the displaced login"
+                )
+            await self._close_displaced_login()
+        return reloaded
+
     def _reuse_login_for(self, email: str | None):
         """Return a loaded login only when it belongs to this email and entry."""
         if not email:
@@ -896,10 +918,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 # Reload the integration to apply new credentials and clear error state
                 try:
                     _LOGGER.debug("Reloading integration for %s", hide_email(email))
-                    if await self.hass.config_entries.async_reload(
-                        existing_entry.entry_id
-                    ):
-                        await self._close_displaced_login()
+                    await self._reload_after_reauth(existing_entry)
                 except Exception:  # noqa: BLE001
                     _LOGGER.warning(
                         "Failed to reload integration for %s; restart may be needed",

@@ -4149,9 +4149,9 @@ async def test_login_status(hass, config_entry, login) -> bool:
             CONF_PASSWORD: account[CONF_PASSWORD],
             CONF_URL: account[CONF_URL],
             CONF_INCLUDE_ALEXA_LISTS: config_entry_option(
-            config_entry, CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
-        ),
-        CONF_DEBUG: config_entry_option(config_entry, CONF_DEBUG, DEFAULT_DEBUG),
+                config_entry, CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
+            ),
+            CONF_DEBUG: config_entry_option(config_entry, CONF_DEBUG, DEFAULT_DEBUG),
             CONF_INCLUDE_DEVICES: config_entry_option(
                 config_entry, CONF_INCLUDE_DEVICES, ""
             ),

@@ -2097,35 +2097,46 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
             # file might already exist -> the same tts is cached from previous calls
             if not os.path.exists(output_file_path):
-                await self.hass.async_add_executor_job(
-                    urllib.request.urlretrieve, media_id, input_file_path
-                )
-                command = [
-                    "ffmpeg",
-                    "-i",
-                    input_file_path,
-                    "-ac",
-                    "2",
-                    "-codec:a",
-                    "libmp3lame",
-                    "-b:a",
-                    "48k",
-                    "-ar",
-                    "24000",
-                    "-write_xing",
-                    "0",
-                    output_file_path,
-                ]
-                if subprocess.run(command, check=True).returncode != 0:
-                    _LOGGER.error(
-                        "%s: %s:ffmpeg command FAILED converting %s to %s",
-                        hide_email(self._login.email),
-                        self,
-                        input_file_path,
-                        output_file_path,
+                converted = False
+                try:
+                    await self.hass.async_add_executor_job(
+                        urllib.request.urlretrieve, media_id, input_file_path
                     )
-                # Only the converted file is served; don't keep the download.
-                await self.hass.async_add_executor_job(_remove_file, input_file_path)
+                    command = [
+                        "ffmpeg",
+                        "-i",
+                        input_file_path,
+                        "-ac",
+                        "2",
+                        "-codec:a",
+                        "libmp3lame",
+                        "-b:a",
+                        "48k",
+                        "-ar",
+                        "24000",
+                        "-write_xing",
+                        "0",
+                        output_file_path,
+                    ]
+                    if subprocess.run(command, check=True).returncode != 0:
+                        _LOGGER.error(
+                            "%s: %s:ffmpeg command FAILED converting %s to %s",
+                            hide_email(self._login.email),
+                            self,
+                            input_file_path,
+                            output_file_path,
+                        )
+                    converted = True
+                finally:
+                    # Only the converted file is served; don't keep the download.
+                    await self.hass.async_add_executor_job(
+                        _remove_file, input_file_path
+                    )
+                    if not converted:
+                        # A partial file would be replayed as a cached one.
+                        await self.hass.async_add_executor_job(
+                            _remove_file, output_file_path
+                        )
 
             audio_url = tts_audio_url(self.hass, public_url, location, output_file_name)
             _LOGGER.debug(

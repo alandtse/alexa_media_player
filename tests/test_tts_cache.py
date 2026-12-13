@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import subprocess
 from unittest.mock import MagicMock, patch
 
 from homeassistant.components.http.auth import STORAGE_KEY
@@ -463,6 +464,61 @@ class TestCloudSay:
         assert client.sent == (
             "<audio src='https://ha.example.com/local/alexa_tts/abc123_output.mp3' />"
         )
+
+    async def test_failed_conversion_leaves_no_files_and_is_retried(
+        self, hass, media_dir
+    ):
+        """A partial output must not be replayed as a cached announcement."""
+        hass.data[STORAGE_KEY] = "content-user-token-id"
+        client = _client(hass, {})
+        client.sent = None
+        cache = media_dir / "alexa_tts"
+
+        def _fail(command, check):
+            Path(command[-1]).write_bytes(b"partial")
+            raise subprocess.CalledProcessError(1, command)
+
+        self.ffmpeg.side_effect = _fail
+        with (
+            _resolves_to("/api/tts_proxy/abc123.mp3"),
+            pytest.raises(subprocess.CalledProcessError),
+        ):
+            await client.async_play_tts_cloud_say(
+                PUBLIC_URL, "media-source://tts/x", announce=True
+            )
+
+        assert list(cache.iterdir()) == []
+        assert client.sent is None
+
+        self.ffmpeg.side_effect = _fake_ffmpeg
+        with _resolves_to("/api/tts_proxy/abc123.mp3"):
+            await client.async_play_tts_cloud_say(
+                PUBLIC_URL, "media-source://tts/x", announce=True
+            )
+
+        assert [p.name for p in cache.iterdir()] == ["abc123_output.mp3"]
+        assert (cache / "abc123_output.mp3").read_bytes() == b"converted"
+
+    async def test_failed_download_leaves_no_files(self, hass, media_dir):
+        client = _client(hass, {})
+
+        def _cut_off(url, path):
+            Path(path).write_bytes(b"part")
+            raise OSError("connection reset")
+
+        with (
+            _resolves_to("/api/tts_proxy/abc123.mp3"),
+            patch(
+                "custom_components.alexa_media.media_player.urllib.request.urlretrieve",
+                side_effect=_cut_off,
+            ),
+            pytest.raises(OSError, match="connection reset"),
+        ):
+            await client.async_play_tts_cloud_say(
+                PUBLIC_URL, "media-source://tts/x", announce=True
+            )
+
+        assert list((media_dir / "alexa_tts").iterdir()) == []
 
     async def test_read_only_media_dir_writes_and_links_to_www(
         self, hass, read_only_media

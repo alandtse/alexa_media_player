@@ -87,6 +87,7 @@ CONFIG_ENTRY_OPTION_KEYS = (
     CONF_QUEUE_DELAY,
     CONF_EXTENDED_ENTITY_DISCOVERY,
     CONF_DEBUG,
+    CONF_LEGACY_TTS_WWW,
 )
 
 EXCEPTION_TEMPLATE = "An exception of type {0} occurred. Arguments:\n{1!r}"

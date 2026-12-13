@@ -1,6 +1,8 @@
 """Tests for the Alexa routine buttons."""
 
 import asyncio
+import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 from aiohttp import ClientError
@@ -131,7 +133,7 @@ def button(mock_account_dict):
 def mock_get_automations(automations):
     """Patch the routine fetch."""
     with patch(
-        f"{BUTTON}.AlexaAPI.get_automations",
+        f"{BUTTON}.async_get_routines",
         new_callable=AsyncMock,
         return_value=automations,
     ) as mock:
@@ -567,3 +569,131 @@ async def test_press_cancelled_during_send_still_runs_routine(
     echo.alexa_api.run_behavior.assert_awaited_once_with(
         [MORNING_NODE], queue_delay=3.0
     )
+
+
+def _routine_response(body, status=200):
+    """Return a response for the real routine discovery helper."""
+    return SimpleNamespace(status=status, text=AsyncMock(return_value=body))
+
+
+@pytest.mark.asyncio
+async def test_confirmed_empty_discovery_keeps_available_restart_button(
+    mock_hass, mock_account_dict, echo, mock_add_devices, caplog
+):
+    """An independently confirmed empty account does not warn or lose its Echo."""
+    mock_account_dict["login_obj"].url = "amazon.de"
+    mock_account_dict["devices"]["media_player"]["ECHO"] = {
+        "deviceType": "TYPE",
+        "capabilities": ["ALEXA_DEVICE_REBOOT"],
+    }
+    confirmation = {"data": {"automations": {"items": [], "nextToken": None}}}
+    with patch(
+        "custom_components.alexa_media.routines_empty.AlexaAPI._static_request",
+        new_callable=AsyncMock,
+        side_effect=[
+            _routine_response(""),
+            _routine_response(json.dumps(confirmation)),
+        ],
+    ) as request:
+        assert await async_setup_platform(mock_hass, {"email": EMAIL}, MagicMock())
+
+    buttons = mock_account_dict["entities"]["button"]
+    assert list(buttons) == ["ECHO"]
+    assert buttons["ECHO"].available is True
+    assert request.await_count == 2
+    assert "Unable to fetch Alexa routines" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirming", [False, True])
+async def test_real_discovery_auth_failure_reports_relogin(
+    mock_hass, mock_account_dict, echo, mock_add_devices, mock_relogin, confirming
+):
+    """Authentication failures in either request still reach the setup handler."""
+    mock_account_dict["login_obj"].url = "amazon.de"
+    mock_account_dict["devices"]["media_player"]["ECHO"] = {
+        "deviceType": "TYPE",
+        "capabilities": ["ALEXA_DEVICE_REBOOT"],
+    }
+    responses = (
+        [_routine_response(""), AlexapyLoginError()]
+        if confirming
+        else AlexapyLoginError()
+    )
+    with patch(
+        "custom_components.alexa_media.routines_empty.AlexaAPI._static_request",
+        new_callable=AsyncMock,
+        side_effect=responses,
+    ):
+        assert await async_setup_platform(mock_hass, {"email": EMAIL}, MagicMock())
+
+    mock_relogin.assert_called_once_with(
+        mock_hass, mock_account_dict["login_obj"], EMAIL
+    )
+    assert mock_account_dict["entities"]["button"]["ECHO"].available is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirming", [False, True])
+async def test_real_discovery_timeout_keeps_restart_button(
+    mock_hass, mock_account_dict, echo, mock_add_devices, confirming
+):
+    """The caller's deadline bounds REST and GraphQL without losing the Echo."""
+    mock_account_dict["login_obj"].url = "amazon.de"
+    mock_account_dict["devices"]["media_player"]["ECHO"] = {
+        "deviceType": "TYPE",
+        "capabilities": ["ALEXA_DEVICE_REBOOT"],
+    }
+    calls = 0
+
+    async def hang(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        if confirming and calls == 1:
+            return _routine_response("")
+        await asyncio.Event().wait()
+
+    with (
+        patch(
+            "custom_components.alexa_media.routines_empty.AlexaAPI._static_request",
+            side_effect=hang,
+        ),
+        patch(f"{BUTTON}.ROUTINES_TIMEOUT", 0.01),
+    ):
+        assert await async_setup_platform(mock_hass, {"email": EMAIL}, MagicMock())
+
+    assert calls == (2 if confirming else 1)
+    assert mock_account_dict["entities"]["button"]["ECHO"].available is True
+
+
+@pytest.mark.asyncio
+async def test_real_discovery_recovers_without_losing_existing_buttons(
+    mock_hass, mock_account_dict, echo, mock_add_devices, automations
+):
+    """Transient discovery failures preserve existing entities and later recover."""
+    mock_account_dict["login_obj"].url = "amazon.de"
+    mock_account_dict["devices"]["media_player"]["ECHO"] = {
+        "deviceType": "TYPE",
+        "capabilities": ["ALEXA_DEVICE_REBOOT"],
+    }
+    with patch(
+        "custom_components.alexa_media.routines_empty.AlexaAPI._static_request",
+        new_callable=AsyncMock,
+        side_effect=[
+            _routine_response("", 503),
+            _routine_response(json.dumps(automations)),
+            _routine_response("", 429),
+        ],
+    ):
+        assert await async_setup_platform(mock_hass, {"email": EMAIL}, MagicMock())
+        restart = mock_account_dict["entities"]["button"]["ECHO"]
+        assert restart.available is True
+        assert await async_setup_platform(mock_hass, {"email": EMAIL}, MagicMock())
+        routine = mock_account_dict["entities"]["button"]["amzn1.alexa.automation.1"]
+        assert await async_setup_platform(mock_hass, {"email": EMAIL}, MagicMock())
+
+    buttons = mock_account_dict["entities"]["button"]
+    assert buttons["ECHO"] is restart
+    assert restart.available is True
+    assert buttons["amzn1.alexa.automation.1"] is routine
+    assert mock_add_devices.call_args_list[-1].args[1] == []

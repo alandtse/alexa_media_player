@@ -2563,12 +2563,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     ) as allowed:
                                         last_called = None
                                         if allowed:
+                                            if _owned_account() is not account_live:
+                                                return
                                             last_called = (
                                                 await AlexaAPI.get_last_device_serial(
                                                     login_live,
                                                     items=LAST_CALLED_ITEMS,
                                                 )
                                             )
+                                            if _owned_account() is not account_live:
+                                                return
                                     if isinstance(
                                         last_called, dict
                                     ) and _valid_voice_summary(

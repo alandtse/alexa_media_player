@@ -287,8 +287,11 @@ async def test_worker_stays_on_its_marketplace_across_sibling_changes(hass):
 
 
 @pytest.mark.asyncio
-async def test_poll_refresh_does_not_publish_after_its_entry_is_removed(hass):
-    """A runtime retired during the history read does not receive the result."""
+@pytest.mark.parametrize(
+    "queued", [False, True], ids=["empty_queue", "unresolved_queue"]
+)
+async def test_poll_refresh_does_not_publish_after_its_entry_is_removed(hass, queued):
+    """A runtime retired during a history read does not receive the result."""
     login = MagicMock()
     login.email = EMAIL
     login.url = "amazon.com"
@@ -334,6 +337,14 @@ async def test_poll_refresh_does_not_publish_after_its_entry_is_removed(hass):
             with pytest.raises(_StopSetup):
                 await alexa_media.setup_alexa(hass, entry, login)
 
+            if queued:
+                alexa_media._queue_last_called_activity(
+                    account,
+                    device_serial=ECHO,
+                    customer_id=CUSTOMER,
+                    activity_ts=1_000_000,
+                    command=PUSH,
+                )
             account["last_called_probe_trigger"]("POLL_REFRESH", None)
             await _wait_for(lambda: last_device.await_count == 1)
             await asyncio.sleep(0.1)

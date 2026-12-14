@@ -410,9 +410,15 @@ def _refresh_timers(sensor, timers, scheduler=None, status="ON"):
         }
         for timer_id, remaining in timers.items()
     }
-    with patch(
-        "custom_components.alexa_media.sensor.async_track_point_in_utc_time",
-        scheduler or MagicMock(),
+    with (
+        patch(
+            "custom_components.alexa_media.sensor.async_track_point_in_utc_time",
+            scheduler or MagicMock(),
+        ),
+        patch(
+            "custom_components.alexa_media.sensor.dt.utcnow",
+            return_value=sensor._timestamp,
+        ),
     ):
         sensor._process_raw_notifications()
 
@@ -480,6 +486,57 @@ def test_cancelled_timer_does_not_fire_its_event(after, status) -> None:
     sensor = _timer_sensor({"tea": 44000}, scheduler)
 
     _refresh_timers(sensor, after, scheduler, status)
+    scheduler.run_pending()
+
+    sensor.hass.bus.fire.assert_not_called()
+
+
+@pytest.mark.parametrize("ran_before_refresh", [True, False])
+def test_timer_reaching_zero_after_its_deadline_fires_once(
+    ran_before_refresh,
+) -> None:
+    """A refresh after the deadline leaves the due callback alone."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": 44000}, scheduler)
+
+    sensor._timestamp += datetime.timedelta(seconds=50)
+    if ran_before_refresh:
+        scheduler.run_pending()
+    _refresh_timers(sensor, {"tea": 0}, scheduler)
+    scheduler.run_pending()
+
+    assert sensor.hass.bus.fire.call_count == 1
+    assert not sensor._expired_trackers
+
+
+def _two_timers_at_zero(scheduler):
+    """Return a sensor where two timers reached zero before their callbacks."""
+    sensor = _timer_sensor({"tea": 2000, "pasta": 3000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 1000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 0}, scheduler)
+    return sensor
+
+
+def test_two_timers_reaching_zero_each_fire_once() -> None:
+    """Each timer that reaches zero keeps its own pending event."""
+    scheduler = _FakeScheduler()
+    sensor = _two_timers_at_zero(scheduler)
+
+    scheduler.run_pending()
+    _refresh_timers(sensor, {"tea": 0, "pasta": 0}, scheduler)
+    scheduler.run_pending()
+
+    assert sensor.hass.bus.fire.call_count == 2
+    assert not sensor._expired_trackers
+
+
+async def test_removing_sensor_cancels_every_pending_timer_event() -> None:
+    """Removing the entity cancels the events of all timers that reached zero."""
+    scheduler = _FakeScheduler()
+    sensor = _two_timers_at_zero(scheduler)
+    sensor._listener = MagicMock()
+
+    await sensor.async_will_remove_from_hass()
     scheduler.run_pending()
 
     sensor.hass.bus.fire.assert_not_called()

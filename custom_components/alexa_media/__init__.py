@@ -3078,6 +3078,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     hide_email(email),
                 )
                 return
+
             async def _client_close_callback():
                 await _schedule_http2_close_handler(http2)
 

@@ -14,6 +14,7 @@ from custom_components.alexa_media.sensor import (
     AlarmSensor,
     AlexaMediaNotificationSensor,
     TemperatureSensor,
+    TimerSensor,
 )
 
 
@@ -378,6 +379,48 @@ def test_alarm_brief_lists_repeat_days() -> None:
     brief = sensor.extra_state_attributes["brief"]["all"]
 
     assert [entry["days"] for entry in brief] == [["mon", "wed"], ["sat", "sun"], []]
+
+
+def _timer_sensor(timers):
+    """Return a timer sensor that has processed the given notifications."""
+    client = SimpleNamespace(
+        unique_id="SERIAL123",
+        device_serial_number="SERIAL123",
+        assumed_state=False,
+    )
+    sensor = TimerSensor(client, {}, "test@example.com")
+    sensor.hass = MagicMock()
+    sensor._timestamp = datetime.datetime(2026, 12, 13, 22, 0, tzinfo=datetime.UTC)
+    sensor._n_dict = {
+        timer_id: {
+            "id": timer_id,
+            "type": "Timer",
+            "status": "ON",
+            "version": "1",
+            "remainingTime": remaining,
+        }
+        for timer_id, remaining in timers.items()
+    }
+    with patch("custom_components.alexa_media.sensor.async_track_point_in_utc_time"):
+        sensor._process_raw_notifications()
+    return sensor
+
+
+def test_timer_sensor_skips_finished_timer() -> None:
+    """A finished timer left ON by Amazon must not hide a running one."""
+    sensor = _timer_sensor({"finished": 0, "running": 44000})
+
+    assert sensor._next["id"] == "running"
+    assert sensor.native_value == sensor._timestamp + datetime.timedelta(seconds=44)
+
+
+def test_timer_sensor_with_only_finished_timers_has_no_value() -> None:
+    """With no time left on any timer the sensor has no next timer."""
+    sensor = _timer_sensor({"finished": 0})
+
+    assert sensor._next is None
+    assert sensor.native_value is None
+    assert sensor._status == "OFF"
 
 
 @pytest.mark.parametrize(

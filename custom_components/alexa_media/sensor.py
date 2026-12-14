@@ -864,6 +864,19 @@ class AlexaMediaNotificationSensor(SensorEntity):
             else (self._active[0][1] if self._active else None)
         )
 
+    def _select_next_timer(self):
+        """Select the next timer that still has time left."""
+        # Amazon keeps a finished timer as ON with no time remaining, which
+        # would otherwise sort ahead of every running timer.
+        return next(
+            (
+                item[1]
+                for item in self._active
+                if (item[1].get(self._sensor_property) or 0) > 0
+            ),
+            None,
+        )
+
     def _process_raw_notifications(self):
         # Build full list for this device/type
         self._all = (
@@ -919,6 +932,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
 
         if self._type == "Alarm":
             self._next = self._select_next_alarm(now)
+        elif self._type == "Timer":
+            self._next = self._select_next_timer()
         else:
             self._next = self._active[0][1] if self._active else None
 

@@ -746,6 +746,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._prior_value = None
         self._timestamp: Optional[datetime.datetime] = None
         self._tracker: Optional[Callable] = None
+        self._expired_tracker: Optional[Callable] = None
         self._dismissed: Optional[datetime.datetime] = None
         self._status: Optional[str] = None
         self._amz_id: Optional[str] = None
@@ -877,6 +878,16 @@ class AlexaMediaNotificationSensor(SensorEntity):
             None,
         )
 
+    def _timer_ran_out(self, timer) -> bool:
+        """Return whether the given timer is still ON with no time left."""
+        if self._type != "Timer" or not timer:
+            return False
+        return any(
+            item[1].get("id") == timer.get("id")
+            and (item[1].get(self._sensor_property) or 0) <= 0
+            for item in self._active
+        )
+
     def _process_raw_notifications(self):
         # Build full list for this device/type
         self._all = (
@@ -985,6 +996,11 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._amz_id = self._next.get("id") if self._next else None
 
         if self._attr_native_value is None or self._next != self._prior_value:
+            if self._tracker and self._timer_ran_out(self._prior_value):
+                # Amazon can report the timer at zero before its callback runs;
+                # keep that callback so the timer's event still fires once.
+                self._expired_tracker = self._tracker
+                self._tracker = None
             # cancel any event triggers
             if self._tracker:
                 _LOGGER.debug("%s: Cancelling old event", self)
@@ -1141,6 +1157,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._listener()
         if self._tracker:
             self._tracker()
+        if self._expired_tracker:
+            self._expired_tracker()
 
     def _handle_event(self, event):
         """Handle events.

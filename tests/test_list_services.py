@@ -291,11 +291,15 @@ async def test_change_uses_the_current_version(
 async def test_a_change_to_the_current_state_sends_nothing(
     call, amazon, accounts, service, data
 ):
-    """Renaming to the current name or archiving an archived list is a no-op."""
+    """Renaming to the current name or archiving an archived list sends nothing.
+
+    The lists are still read again, so a retry after a change whose answer was
+    lost updates the entity.
+    """
     await call(service, data)
 
     amazon.update_list.assert_not_awaited()
-    accounts[EMAIL][ACCOUNT_KEY].async_refresh.assert_not_awaited()
+    accounts[EMAIL][ACCOUNT_KEY].async_refresh.assert_awaited_once()
 
 
 @pytest.mark.parametrize("service", ["rename_list", "archive_list", "delete_list"])
@@ -438,6 +442,41 @@ async def test_delete_removes_the_entity_of_the_list(hass, call, amazon, account
     registry = er.async_get(hass)
     assert registry.async_get(entity_id) is None
     assert registry.async_get(kept) is not None
+
+
+async def test_a_delete_retry_removes_the_left_entity(hass, call, amazon, accounts):
+    """A list already deleted loses its entity once the lists confirm it."""
+    entity_id = _register_list_entity(hass, accounts, "gone")
+
+    await call("delete_list", {"entity_id": entity_id})
+
+    assert er.async_get(hass).async_get(entity_id) is None
+    amazon.delete_list.assert_not_awaited()
+    accounts[EMAIL][ACCOUNT_KEY].async_refresh.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "lists",
+    [
+        AlexapyConnectionError("down"),
+        None,
+        [{"listId": "gone", "listName": "Gone", "version": 1}],
+    ],
+    ids=["read-fails", "no-data", "still-listed"],
+)
+async def test_a_delete_retry_keeps_the_entity_unless_confirmed(
+    hass, call, amazon, accounts, lists
+):
+    """The entity stays when the lists cannot confirm the list is gone."""
+    entity_id = _register_list_entity(hass, accounts, "gone")
+    if isinstance(lists, Exception):
+        amazon.get_lists.side_effect = lists
+    else:
+        amazon.get_lists.return_value = lists
+
+    with pytest.raises(HomeAssistantError, match="check the ID with get_lists"):
+        await call("delete_list", {"entity_id": entity_id})
+    assert er.async_get(hass).async_get(entity_id) is not None
 
 
 async def test_a_failed_delete_keeps_the_entity(hass, call, amazon, accounts):

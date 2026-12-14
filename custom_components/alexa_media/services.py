@@ -1927,7 +1927,10 @@ class AlexaMediaServices:
         ):
             archived = None
         if name is None and archived is None:
+            # A retry after a change whose answer was lost lands here: read
+            # the lists, so the entity shows the change.
             _LOGGER.debug("The Alexa list %s needs no change", list_id)
+            await self._refresh_lists(account)
             return
         result = await self._list_request(
             email,
@@ -1963,7 +1966,31 @@ class AlexaMediaServices:
 
         email, account, list_id = await self._list_account(call)
         action = f"delete the list {list_id}"
-        record = await self._custom_list(email, account, list_id, action)
+        config_entry = account.get("config_entry")
+        registry = er.async_get(self.hass)
+        entity_id = (
+            registry.async_get_entity_id(
+                "todo", DOMAIN, _unique_id(config_entry, list_id)
+            )
+            if config_entry is not None
+            else None
+        )
+        try:
+            record = await self._custom_list(email, account, list_id, action)
+        except ServiceValidationError:
+            raise
+        except HomeAssistantError:
+            # A retry after a delete whose answer was lost: the list is gone
+            # but its entity is left. Remove the entity only when a complete
+            # read of the lists confirms the list is gone.
+            if entity_id is None or not await self._list_is_gone(
+                email, account, list_id
+            ):
+                raise
+            registry.async_remove(entity_id)
+            await self._refresh_lists(account)
+            _LOGGER.debug("Removed the entity of a deleted Alexa list")
+            return
         if not await self._list_request(
             email, account, action, AlexaAPI.delete_list, list_id, record["version"]
         ):
@@ -1972,11 +1999,19 @@ class AlexaMediaServices:
                 "try again"
             )
         await self._refresh_lists(account)
-        config_entry = account.get("config_entry")
-        if config_entry is not None:
-            registry = er.async_get(self.hass)
-            if entity_id := registry.async_get_entity_id(
-                "todo", DOMAIN, _unique_id(config_entry, list_id)
-            ):
-                registry.async_remove(entity_id)
+        if entity_id is not None:
+            registry.async_remove(entity_id)
         _LOGGER.debug("Deleted an Alexa list for %s", hide_email(email))
+
+    async def _list_is_gone(self, email: str, account: Any, list_id: str) -> bool:
+        """Return whether a complete read of the lists lacks the list."""
+        try:
+            records = await self._list_request(
+                email, account, "read the lists", AlexaAPI.get_lists
+            )
+        except HomeAssistantError:
+            return False
+        return isinstance(records, list) and all(
+            not isinstance(record, dict) or record.get("listId") != list_id
+            for record in records
+        )

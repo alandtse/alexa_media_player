@@ -485,7 +485,7 @@ rename_list:
       name: List ID
       description: >
         ID of the Alexa list, from get_lists. Set this or the list entity;
-        archived lists have no entity.
+        a list archived before Home Assistant read it has no entity.
       required: false
       selector:
         text:

@@ -3078,11 +3078,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     hide_email(email),
                 )
                 return
+            async def _client_close_callback():
+                await _schedule_http2_close_handler(http2)
+
             http2 = HTTP2EchoClient(
                 login_obj,
                 msg_callback=http2_handler,
                 open_callback=http2_open_handler,
-                close_callback=_schedule_http2_close_handler,
+                close_callback=_client_close_callback,
                 error_callback=http2_error_handler,
                 loop=hass.loop,
             )
@@ -3688,7 +3691,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if isinstance(tasks, set):
             tasks.discard(done_task)
 
-    async def _schedule_http2_close_handler():
+    async def _schedule_http2_close_handler(closing_client):
         """Schedule the HTTP2 close handler as a tracked task.
 
         AlexaPy calls ``close_callback()`` expecting a coroutine and
@@ -3709,9 +3712,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 hide_email(login_obj.email),
             )
             return
-        # Remember which client this callback belongs to so the handler
-        # only clears the slot if that same client is still stored.
-        closing_client = account_data.get("http2")
         task = hass.async_create_task(http2_close_handler(closing_client))
         account_data.setdefault("http2_reconnect_tasks", set()).add(task)
         task.add_done_callback(_clear_http2_reconnect_task)

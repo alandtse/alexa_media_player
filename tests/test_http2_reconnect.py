@@ -65,7 +65,9 @@ async def http2_reconnect(hass):
         async def async_run():
             raise RuntimeError("offline")
 
-        return SimpleNamespace(async_run=async_run)
+        client = SimpleNamespace(async_run=async_run)
+        captured["client"] = client
+        return client
 
     with (
         patch.object(alexa_media, "_register_account_device"),
@@ -104,6 +106,7 @@ async def http2_reconnect(hass):
             login=login,
             coordinator=coordinator,
             connections=connections,
+            client=captured["client"],
             close_callback=close_callback,
             error_callback=error_callback,
             reset_retry=reset_retry,
@@ -337,7 +340,7 @@ async def test_close_handler_clears_http2_before_stopping(
     entry = http2_reconnect.entry
     http2_reconnect.reset_retry()
 
-    closed_client = SimpleNamespace(name="closed-client")
+    closed_client = http2_reconnect.client
     account["http2"] = closed_client
     assert account["http2"] is closed_client
 
@@ -391,18 +394,19 @@ async def test_delayed_handler_keeps_newer_same_login_client(
     hass,
     http2_reconnect,
 ):
-    """A delayed callback must not clear a newer client for the same login.
+    """A delayed handler must not clear a newer client for the same login.
 
-    The handler captured the closed client when its callback was scheduled;
-    a concurrent handler stores a newer live client before the delayed
-    handler runs. Clearing then would drop the newer client's reference.
+    The close callback is bound to the client created by ``http2_connect()``;
+    a concurrent setup/reconnect stores a newer live client before the
+    delayed handler runs. Clearing then would drop the newer client's
+    reference.
     """
     account = http2_reconnect.account
     coordinator = http2_reconnect.coordinator
     connections = http2_reconnect.connections
     http2_reconnect.reset_retry()
 
-    closed_client = SimpleNamespace(name="closed-client")
+    closed_client = http2_reconnect.client
     newer_client = SimpleNamespace(name="newer-client")
     account["http2"] = closed_client
 
@@ -424,6 +428,34 @@ async def test_delayed_handler_keeps_newer_same_login_client(
     account["http2"] = newer_client
     release.set()
     await handler
+
+    assert account["http2"] is newer_client
+    assert len(connections) == 0
+    assert coordinator.async_request_refresh.await_count == 1
+
+
+async def test_delayed_close_callback_keeps_newer_same_login_client(
+    http2_reconnect,
+):
+    """A close callback delayed until after replacement must keep the new client.
+
+    Regression: ``_schedule_http2_close_handler`` previously read
+    ``account_data.get("http2")`` when the callback ran instead of binding
+    the callback to the client created by ``http2_connect()``. If setup or
+    another reconnect stored client B for the same login before client A's
+    close callback executed, the callback captured B and cleared B's slot.
+    """
+    account = http2_reconnect.account
+    coordinator = http2_reconnect.coordinator
+    connections = http2_reconnect.connections
+    http2_reconnect.reset_retry()
+
+    newer_client = SimpleNamespace(name="newer-client")
+    account["http2"] = newer_client
+
+    # Client A's close callback runs only after client B is already stored.
+    await http2_reconnect.close_callback()
+    await _drain_reconnect_tasks(account)
 
     assert account["http2"] is newer_client
     assert len(connections) == 0
@@ -698,7 +730,11 @@ async def test_close_callback_during_refresh_is_not_ignored(
         async def async_run():
             return None
 
-        client = SimpleNamespace(async_run=async_run, on_close=MagicMock())
+        client = SimpleNamespace(
+            async_run=async_run,
+            on_close=MagicMock(),
+            close_callback=kwargs["close_callback"],
+        )
         clients.append(client)
         return client
 
@@ -732,7 +768,7 @@ async def test_close_callback_during_refresh_is_not_ignored(
         # Simulate the stream dropping after the cooldown window, while the
         # first handler is still awaiting the coordinator refresh.
         account["http2_lastattempt"] = time.time() - 100
-        second_scheduled = asyncio.create_task(http2_reconnect.close_callback())
+        second_scheduled = asyncio.create_task(clients[0].close_callback())
         await second_scheduled
         for task in [t for t in _reconnect_tasks(account) if t is not first]:
             await task

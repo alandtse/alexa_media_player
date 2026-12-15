@@ -953,6 +953,7 @@ class AlexaMediaServices:
         self, request, login_obj, serial, entity_id, service
     ) -> bool:
         """Send an alarm change and refresh the alarm list, or raise if it failed."""
+        success = False
         try:
             success = await request
         except AlexapyLoginError as err:
@@ -969,17 +970,20 @@ class AlexaMediaServices:
             raise HomeAssistantError(
                 f"Couldn't reach Amazon for {service} on {entity_id}"
             ) from err
+        finally:
+            # Amazon may apply an edit even if its response never arrives.
+            # Queue the refresh before releasing the device's edit lock.
+            schedule_refresh = self._functions.get("schedule_notifications_refresh")
+            if (success or service == "update_alarm") and callable(schedule_refresh):
+                schedule_refresh(
+                    self.hass,
+                    login_obj.email,
+                    device_serial=serial,
+                    reason=service,
+                    url=getattr(login_obj, "url", None),
+                )
         if not success:
             raise HomeAssistantError(f"Amazon refused {service} for {entity_id}")
-        schedule_refresh = self._functions.get("schedule_notifications_refresh")
-        if callable(schedule_refresh):
-            schedule_refresh(
-                self.hass,
-                login_obj.email,
-                device_serial=serial,
-                reason=service,
-                url=getattr(login_obj, "url", None),
-            )
         return True
 
     @staticmethod

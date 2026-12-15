@@ -343,3 +343,67 @@ async def test_pending_refresh_blocks_stale_edit():
     schedule.assert_called_once_with(
         services.hass, login.email, SERIAL, "update_alarm_retry"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["timeout", "disconnect", "cancel"])
+async def test_uncertain_active_edit_requires_refresh(failure):
+    """A lost response must not let a time-only edit undo a weekend change."""
+    alarm = {
+        **RECURRING_ALARM,
+        "type": "MusicAlarm",
+        "musicEntity": "Radio Bielefeld",
+        "musicAlarmId": "00000000-0000-4000-8000-000000000001",
+        "provider": None,
+    }
+    services, login, refresh = make_services(alarm)
+    account = get_account(services.hass, login.email)
+    await services.register()
+    handler, schema = next(
+        (args[2], kwargs["schema"])
+        for args, kwargs in services.hass.services.async_register.call_args_list
+        if args[1] == "update_alarm"
+    )
+
+    def edit(**kwargs):
+        request = call(alarm_id=alarm["id"], time="08:30:00", **kwargs)
+        request.data = schema(request.data)
+        return handler(request)
+
+    def schedule(hass, email, device_serial, reason, url):
+        account["notifications_pending"].add(device_serial)
+
+    refresh.side_effect = schedule
+    remote = alarm.copy()
+
+    async def transport(method, session, path, payload):
+        days = payload["trigger"]["recurrence"]["byDay"]
+        remote.update(rRuleData={"byWeekDays": days})
+        if send.await_count == 1:
+            if failure == "timeout":
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=0.01)
+            if failure == "disconnect":
+                raise AlexapyConnectionError("lost response")
+            raise asyncio.CancelledError
+        return MagicMock(status=204)
+
+    with patch.object(AlexaAPI, "_alarm_request", side_effect=transport) as send:
+        with pytest.raises(
+            asyncio.CancelledError if failure == "cancel" else HomeAssistantError
+        ):
+            await edit(days=["sat", "sun"])
+        assert remote["rRuleData"]["byWeekDays"] == ["SA", "SU"]
+        with pytest.raises(HomeAssistantError, match="refresh"):
+            await edit()
+        assert send.await_count == 1
+        refresh.assert_called_once_with(
+            services.hass,
+            login.email,
+            device_serial=SERIAL,
+            reason="update_alarm",
+            url=login.url,
+        )
+        account["notifications"][SERIAL]["Alarm"]["idx-1"] = remote.copy()
+        account["notifications_pending"].clear()
+        assert await edit()
+        assert remote["rRuleData"]["byWeekDays"] == ["SA", "SU"]

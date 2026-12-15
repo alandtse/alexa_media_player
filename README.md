@@ -142,6 +142,11 @@ with access to the Alexa devices. Two-step verification must be enabled with an
 authenticator app, and you need the authenticator app key (the setup secret),
 not a one-time password.
 
+The **Include Alexa shopping and to-do lists** option is enabled by default.
+Disable it in the account's integration options to skip discovery and
+synchronization of shopping, to-do and custom Alexa lists, including list API
+requests. Other Alexa Media Player functionality remains available.
+
 Detailed configuration options are documented in the
 [wiki](https://github.com/alandtse/alexa_media_player/wiki/Configuration).
 

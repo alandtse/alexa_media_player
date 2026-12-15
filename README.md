@@ -105,9 +105,8 @@ device services take the `endpoint_id`.
 group with `get_smart_home_groups` first, keep the IDs that should stay and add
 or remove only what should change. Echo devices assigned to the room are not in
 `appliance_ids`; they are listed as `echo_devices` and keep their room. Change
-the room of an Echo in the Alexa app. If a group holds a member that
-`get_smart_home_groups` cannot list, the service refuses the change instead of
-removing it.
+the room of an Echo in the Alexa app. Members that `get_smart_home_groups`
+cannot list are kept.
 
 ```yaml
 action: alexa_media.create_smart_home_group
@@ -143,6 +142,11 @@ integration from **Settings > Devices & services**. You need an Amazon account
 with access to the Alexa devices. Two-step verification must be enabled with an
 authenticator app, and you need the authenticator app key (the setup secret),
 not a one-time password.
+
+The **Include Alexa shopping and to-do lists** option is enabled by default.
+Disable it in the account's integration options to skip discovery and
+synchronization of shopping, to-do and custom Alexa lists, including list API
+requests. Other Alexa Media Player functionality remains available.
 
 Detailed configuration options are documented in the
 [wiki](https://github.com/alandtse/alexa_media_player/wiki/Configuration).

@@ -62,6 +62,53 @@ def timestamp_ms(value):
     return ts * 1000 if 0 < ts < 10_000_000_000 else ts
 
 
+VOICE_ACTIVITY_TYPES = frozenset({"GENERAL", "CIF", "NO_TEXT_OR_AUDIO_STORED"})
+MEANINGFUL_ACTIVITY_TYPES = VOICE_ACTIVITY_TYPES | {"ROUTINES_3P"}
+
+
+def valid_summary(summary: object) -> bool:
+    """Return true for a normalized transcript containing command text."""
+    return isinstance(summary, str) and any(ch.isalnum() for ch in summary)
+
+
+def eligible_activity(record):
+    """Normalize meaningful parent activity without inventing a transcript."""
+    if not isinstance(record, dict):
+        return None
+    serial = record.get("deviceSerialNumber")
+    kind = record.get("utteranceType")
+    description = record.get("description")
+    summary = description.get("summary") if isinstance(description, dict) else None
+    if (
+        not isinstance(serial, str)
+        or not serial.strip()
+        or not isinstance(kind, str)
+        or kind not in MEANINGFUL_ACTIVITY_TYPES
+        or (kind in VOICE_ACTIVITY_TYPES and not valid_summary(summary))
+    ):
+        return None
+    timestamp = timestamp_ms(record.get("creationTimestamp"))
+    if timestamp <= 0:
+        return None
+    return {
+        "serialNumber": serial,
+        "timestamp": timestamp,
+        "summary": summary.strip() if valid_summary(summary) else None,
+        "response": str(record.get("alexaResponse") or "").strip() or None,
+        "utterance_type": kind,
+    }
+
+
+def activity_key(record: dict, payload: dict) -> tuple[str, int, str | None]:
+    """Identify a parent interaction even if Alexa later revises its response."""
+    key = record.get("recordKey")
+    return (
+        payload["serialNumber"],
+        payload["timestamp"],
+        key if isinstance(key, str) and key else None,
+    )
+
+
 def _same_push_settings(previous: tuple, current: tuple) -> bool:
     """Compare JSON settings with JavaScript strict equality."""
     for before, after in zip(previous, current, strict=True):
@@ -369,11 +416,14 @@ class ActivityWorker:
 
     def match(self, records: list) -> list[dict]:
         """Match the live queue; retire non-wake matches after traversal."""
-        oldest_first = [
-            (record, timestamp_ms(record.get("creationTimestamp")))
-            for record in reversed(records)
-            if isinstance(record, dict)
-        ]
+        oldest_first = sorted(
+            (
+                (record, timestamp_ms(record.get("creationTimestamp")))
+                for record in records
+                if isinstance(record, dict)
+            ),
+            key=lambda pair: pair[1],
+        )
         matched = []
         unresolved = []
         outcome = "miss"
@@ -386,10 +436,24 @@ class ActivityWorker:
                 if record.get("deviceSerialNumber") == hint.serial
                 and record.get("customerId") == hint.customer
                 and timestamp >= hint.timestamp - _HINT_TOLERANCE_MS
-                and timestamp > floor
+                and (
+                    timestamp > floor
+                    or (
+                        timestamp > cold_floor
+                        and (payload := eligible_activity(record)) is not None
+                        and activity_key(record, payload)
+                        not in self.account.get("published_activity", set())
+                    )
+                )
             ]
             resolved = False
             for index, (record, timestamp) in enumerate(found):
+                if timestamp <= floor:
+                    # An out-of-order record may publish an individual event,
+                    # but cannot retire a new hint or roll back its watermark.
+                    self.cycle_clean = False
+                    matched.append(record)
+                    continue
                 if record.get("utteranceType") == "WAKE_WORD_ONLY":
                     if index == 0 and self.misses and len(found) > 1:
                         continue

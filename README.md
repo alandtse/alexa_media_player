@@ -109,12 +109,13 @@ while that timer is armed.
 AMP reads one shared history page per probe, starting 60 seconds before the
 oldest hint. It matches the live queue, including hints received during a read,
 by device serial and customer ID. A record must be at most ten seconds older
-than the hint and newer than the device watermark, which initially starts 30
-seconds before the page is processed. A non-wake match advances the watermark
-and retires its hint. An unresolved queue uses the same captured interval between reads. The shared miss counter resets on a match and clears the queue on
+than the hint. A non-wake record newer than the device watermark (initially 30
+seconds before the page is processed) advances that watermark and retires its
+hint. Newly discovered meaningful records older than a warm watermark can
+still publish individual events within the live hint and initial age bounds. An unresolved queue uses the same captured interval between reads. The shared miss counter resets on a match and clears the queue on
 the third ordinary miss or sixth wake-only miss.
 
-The Richmond validation build starts at 3.00 seconds. Five clean first-read
+The default acquisition interval is 3.00 seconds. Five clean first-read
 successes reduce the interval by 0.25 seconds. Clean second- and third-read
 successes increase it by 0.25 and 0.50 seconds, respectively. The interval
 stays between 1.00 and 5.00 seconds. Misses, transport trouble, lock contention
@@ -129,9 +130,34 @@ the default interval.
 
 AlexaPy 1.40.1 supplies the RVH customer ID and masks both customer identifiers
 in debug payloads. A missing customer ID cannot match a push hint. The HA
-consumer filters arbitration, wake-only records, ASR timeouts, and empty or
-punctuation-only summaries before publishing Voice Command and Last Called.
-Startup and polling retain the direct historical lookup.
+consumer provisionally classifies GENERAL, CIF and NO_TEXT_OR_AUDIO_STORED
+as voice only when a meaningful transcript is present. ROUTINES_3P counts
+as activity, not voice, and does not require a transcript. Arbitration,
+wake-only, ASR timeouts and unknown types are excluded.
+
+The same matched records produce individual events oldest first:
+
+| Event                           | Selection                                                  |
+| ------------------------------- | ---------------------------------------------------------- |
+| `alexa_media_activity`          | Each newly acquired meaningful parent record               |
+| `alexa_media_voice_command`     | Each newly acquired eligible voice record (legacy schema)  |
+| `alexa_media_last_active_event` | Newest meaningful record, when it advances Last Active     |
+| `alexa_media_last_called_event` | Newest eligible voice record, when it advances Last Called |
+
+Last Active exposes `last_active`, `last_active_timestamp`,
+`last_active_summary`, `last_active_response`, and
+`last_active_utterance_type` on media players. It does not create a notify
+target or change the legacy Last Called notify target. Both individual event
+streams deduplicate overlapping live pages by parent record key, device serial
+and timestamp (serial and timestamp if no key was supplied). A delayed matched
+record can emit individual events without moving either latest state backwards. The order across separate requests
+depends on when Amazon makes the records available.
+
+Startup, explicit refresh and polling retain the direct historical lookup
+and do not replay live Activity events or initialize Last Active. The
+validation AlexaPy wheel's direct lookup does not yet expose utterance type
+or exclude ROUTINES_3P during pagination; aligning its eligibility with the
+provisional live classification is a prerequisite for production release.
 
 These rules have the same limits as NR. A non-wake record can retire a hint
 even if HA filters the record. A second command that shares a retired hint can
@@ -150,9 +176,11 @@ activity can explain why no event was emitted. In an Echo Dot validation trial,
 both AMP and an independent client missed the same interaction. A later command
 appeared in Amazon history and both clients detected it without an AMP reload.
 
-A matched record newer than its device watermark can emit a Voice Command
-event. That per-device watermark is independent of the parent timestamp used
-for account-wide Last Called state.
+A newly discovered eligible record within the live hint window can emit an
+individual event even if a newer interaction on that device has already
+been published. Only a record newer than its device watermark can retire
+a non-wake hint. That watermark is independent of the parent timestamps
+used for account-wide Last Called and Last Active state.
 
 ## Smart-home groups and devices
 

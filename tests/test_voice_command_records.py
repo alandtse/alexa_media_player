@@ -781,7 +781,7 @@ async def test_manual_and_push_selections_preserve_newest_parent(runtime):
 async def test_late_near_timestamp_on_same_device_does_not_roll_back_last_called(
     runtime,
 ):
-    """A per-device watermark rejects a late older record for that device."""
+    """A late distinct parent emits individual events without moving state backwards."""
     worker = runtime.worker
     newer = record(ECHO, NOW, "what time is it", response="The time is 5:00 a.m.")
     older = record(ECHO, NOW - 116, "what time is it", response="It's 05:00 AM")
@@ -794,6 +794,7 @@ async def test_late_near_timestamp_on_same_device_does_not_roll_back_last_called
 
     assert [(event["timestamp"], event["response"]) for event in voice(runtime)] == [
         (NOW, "The time is 5:00 a.m."),
+        (NOW - 116, "It's 05:00 AM"),
     ]
     assert runtime.account["last_called"]["timestamp"] == NOW
     assert runtime.account["last_called"]["response"] == "The time is 5:00 a.m."
@@ -1220,3 +1221,104 @@ def test_alexapy_http2_logger_does_not_log_raw_push_chunks(caplog, monkeypatch):
     assert [record.getMessage() for record in caplog.records] == [
         "HTTP2 directives stream accepted (status=200)"
     ]
+
+
+@pytest.mark.parametrize(
+    ("kind", "summary", "meaningful", "human"),
+    [
+        ("GENERAL", "lights", True, True),
+        ("CIF", "sí", True, True),
+        ("NO_TEXT_OR_AUDIO_STORED", "明日の天気", True, True),
+        ("ROUTINES_3P", None, True, False),
+        ("ROUTINES_3P", "routine", True, False),
+        ("DEVICE_ARBITRATION", "lights", False, False),
+        ("ASR_TIMEOUT", "lights", False, False),
+        ("WAKE_WORD_ONLY", "lights", False, False),
+        ("GENERAL", "  ! ", False, False),
+        ("NO_TEXT_OR_AUDIO_STORED", "", False, False),
+        ("OTHER", "lights", False, False),
+    ],
+)
+async def test_activity_classification(runtime, kind, summary, meaningful, human):
+    item = record(ECHO, NOW, summary, kind)
+    assert bool(await runtime.worker.publish([item])) is meaningful
+    assert bool(voice(runtime)) is human
+    assert bool(runtime.account.get("last_called")) is human
+    assert bool(runtime.account.get("last_active")) is meaningful
+    events = [
+        c.args[1]
+        for c in runtime.hass.bus.async_fire.call_args_list
+        if c.args[0] == "alexa_media_activity"
+    ]
+    assert len(events) == int(meaningful)
+    if meaningful:
+        assert events[0]["utterance_type"] == kind
+
+
+async def test_mixed_activity_batch_one_read_and_independent_selections(runtime):
+    first = record(ECHO, NOW, "good night")
+    routine = record(SONOS, NOW + 1, None, "ROUTINES_3P")
+    reply = record(ECHO, NOW + 2, "yes", "CIF")
+    final = record(SONOS, NOW + 3, "routine", "ROUTINES_3P")
+    runtime.history.return_value = [reply, final, routine, first, first]
+    queue(runtime.worker, ECHO, NOW)
+    queue(runtime.worker, SONOS, NOW + 1)
+    await runtime.worker.task
+    runtime.history.assert_awaited_once()
+    events = [
+        c.args[1]
+        for c in runtime.hass.bus.async_fire.call_args_list
+        if c.args[0] == "alexa_media_activity"
+    ]
+    assert [event["timestamp"] for event in events] == list(range(NOW, NOW + 4))
+    assert [event["timestamp"] for event in voice(runtime)] == [NOW, NOW + 2]
+    assert runtime.account["last_called"]["serialNumber"] == ECHO
+    assert runtime.account["last_active"]["serialNumber"] == SONOS
+    assert runtime.account["last_called"]["timestamp"] == NOW + 2
+    assert runtime.account["last_active"]["timestamp"] == NOW + 3
+    assert not await runtime.worker.publish([final, first])
+    active_events = [
+        c
+        for c in runtime.hass.bus.async_fire.call_args_list
+        if c.args[0] == "alexa_media_last_active_event"
+    ]
+    assert len(active_events) == 1
+
+
+async def test_delayed_same_device_activity_does_not_regress_state(runtime):
+    newer = record(ECHO, NOW, "new")
+    older = record(ECHO, NOW - 1, "late")
+    next_record = record(ECHO, NOW + 2, "next")
+    runtime.history.side_effect = [[newer], [newer, older], [newer, older, next_record]]
+    queue(runtime.worker, ECHO, NOW)
+    await runtime.worker.task
+    queue(runtime.worker, ECHO, NOW + 1)
+    await runtime.worker.task
+    assert runtime.history.await_count == 3
+    assert [item["summary"] for item in voice(runtime)] == ["new", "late", "next"]
+    assert runtime.account["last_called"]["timestamp"] == NOW + 2
+    assert runtime.account["last_active"]["timestamp"] == NOW + 2
+    active_events = [
+        c.args[1]
+        for c in runtime.hass.bus.async_fire.call_args_list
+        if c.args[0] == "alexa_media_last_active_event"
+    ]
+    assert [event["timestamp"] for event in active_events] == [NOW, NOW + 2]
+
+
+async def test_routine_dnd_text_does_not_trigger_voice_side_effect(runtime):
+    await runtime.worker.publish([record(ECHO, NOW, "do not disturb", "ROUTINES_3P")])
+    runtime.update_dnd.assert_not_awaited()
+
+
+async def test_distinct_parent_keys_at_same_timestamp(runtime):
+    first = record(ECHO, NOW, "one")
+    second = {
+        **first,
+        "recordKey": "different-parent",
+        "description": {"summary": "two"},
+    }
+    await runtime.worker.publish([first, second, first])
+    assert [item["summary"] for item in voice(runtime)] == ["one", "two"]
+    assert not await runtime.worker.publish([second, first])
+    assert runtime.account["last_active"]["timestamp"] == NOW

@@ -325,6 +325,11 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._last_called_timestamp = None
         self._last_called_summary = None
         self._last_called_response = None
+        self._last_active = None
+        self._last_active_timestamp = None
+        self._last_active_summary = None
+        self._last_active_response = None
+        self._last_active_utterance_type = None
         # Last notify message
         self._last_message = None
         # Do not Disturb state
@@ -408,6 +413,17 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 player.async_write_ha_state()
             if changed or winner is self:
                 await async_refresh_notify_targets(self.hass)
+
+        if payload := account.get("last_active"):
+            players = tuple(
+                player
+                for player in account["entities"]["media_player"].values()
+                if player is not None and player.last_called_ready
+            )
+            winner = last_called_player(players, payload["serialNumber"])
+            for player in players:
+                if player.apply_last_active(payload, player is winner):
+                    player.async_write_ha_state()
 
     async def async_will_remove_from_hass(self):
         """Prepare to remove entity."""
@@ -1223,6 +1239,32 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self._last_called_timestamp,
                 self._last_called_summary,
                 self._last_called_response,
+            ) = details
+        return changed
+
+    @callback
+    def apply_last_active(self, payload: dict, selected: bool) -> bool:
+        """Update independent account activity attributes without changing availability."""
+        changed = self._last_active != selected
+        self._last_active = selected
+        if selected:
+            details = (
+                payload["timestamp"],
+                payload.get("summary"),
+                payload.get("response"),
+                payload.get("utterance_type"),
+            )
+            changed |= details != (
+                self._last_active_timestamp,
+                self._last_active_summary,
+                self._last_active_response,
+                self._last_active_utterance_type,
+            )
+            (
+                self._last_active_timestamp,
+                self._last_active_summary,
+                self._last_active_response,
+                self._last_active_utterance_type,
             ) = details
         return changed
 
@@ -2303,6 +2345,11 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             "last_called_timestamp": self._last_called_timestamp,
             "last_called_summary": self._last_called_summary,
             "last_called_response": self._last_called_response,
+            "last_active": self._last_active,
+            "last_active_timestamp": self._last_active_timestamp,
+            "last_active_summary": self._last_active_summary,
+            "last_active_response": self._last_active_response,
+            "last_active_utterance_type": self._last_active_utterance_type,
             "connected_bluetooth": self._connected_bluetooth,
             "bluetooth_list": self._bluetooth_list,
             "history_records": self._history_records,

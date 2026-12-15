@@ -13,7 +13,10 @@ from runtime_test_helpers import install_account
 from custom_components.alexa_media import async_unload_entry
 from custom_components.alexa_media.activity import ActivityWorker
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
-from custom_components.alexa_media.last_called import refresh_last_called
+from custom_components.alexa_media.last_called import (
+    publish_activity,
+    refresh_last_called,
+)
 from custom_components.alexa_media.media_player import AlexaClient
 from custom_components.alexa_media.notify import AlexaNotificationService
 
@@ -305,3 +308,55 @@ async def test_alias_refresh_reconciles_cached_last_called(hass, account):
     assert hass.states.get(current.entity_id).attributes["last_called"] is True
     assert notify.registered_targets["alexa_media_last_called"] == "CURRENT"
     assert not events
+
+
+async def test_last_active_writes_states_before_event_without_moving_notify(
+    hass, account
+):
+    runtime, previous, current, notify = account
+    events = []
+
+    @callback
+    def observe(event):
+        assert hass.states.get(previous.entity_id).attributes["last_active"] is False
+        assert hass.states.get(current.entity_id).attributes["last_active"] is True
+        assert notify.registered_targets["alexa_media_last_called"] == "PREVIOUS"
+        events.append(event.data)
+
+    await publish_activity(
+        hass,
+        runtime,
+        runtime["login_obj"],
+        [
+            {
+                "deviceSerialNumber": "PREVIOUS",
+                "creationTimestamp": TIMESTAMP,
+                "description": {"summary": "good night"},
+                "utteranceType": "GENERAL",
+            }
+        ],
+        AsyncMock(),
+    )
+    await hass.async_block_till_done()
+    hass.bus.async_listen("alexa_media_last_active_event", observe)
+    await publish_activity(
+        hass,
+        runtime,
+        runtime["login_obj"],
+        [
+            {
+                "deviceSerialNumber": "APP_CURRENT",
+                "creationTimestamp": TIMESTAMP + 1,
+                "description": {"summary": ""},
+                "utteranceType": "ROUTINES_3P",
+            }
+        ],
+        AsyncMock(),
+    )
+    await hass.async_block_till_done()
+    assert len(events) == 1
+    assert events[0]["entity_id"] == current.entity_id
+    assert events[0]["utterance_type"] == "ROUTINES_3P"
+    assert current.extra_state_attributes["last_active_timestamp"] == TIMESTAMP + 1
+    assert previous.extra_state_attributes["last_called"] is True
+    assert current.extra_state_attributes["last_called"] is False

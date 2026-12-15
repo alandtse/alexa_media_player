@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.exceptions import HomeAssistantError
 import pytest
-from runtime_test_helpers import install_account
+from runtime_test_helpers import install_account, make_runtime
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.number import (
@@ -51,24 +51,26 @@ def mock_client():
 
 @pytest.fixture
 def mock_account_dict(mock_client):
-    """Create a mock account dictionary with one Echo that reports a volume."""
-    return {
-        "devices": {
-            "media_player": {
-                SERIAL: {
-                    "deviceType": "A3S5BH2HU6VAYF",
-                    "notification_volume": 40,
-                    "notification_software_version": "123456",
+    """Create a mock account record with one Echo that reports a volume."""
+    return make_runtime(
+        {
+            "devices": {
+                "media_player": {
+                    SERIAL: {
+                        "deviceType": "A3S5BH2HU6VAYF",
+                        "notification_volume": 40,
+                        "notification_software_version": "123456",
+                    },
+                    "OTHER": {"deviceType": "A3S5BH2HU6VAYF"},
                 },
-                "OTHER": {"deviceType": "A3S5BH2HU6VAYF"},
+                "number": {SERIAL: {"notification_volume": True}},
             },
-            "number": {SERIAL: {"notification_volume": True}},
-        },
-        "entities": {
-            "media_player": {SERIAL: mock_client, "OTHER": MagicMock()},
-            "number": {},
-        },
-    }
+            "entities": {
+                "media_player": {SERIAL: mock_client, "OTHER": MagicMock()},
+                "number": {},
+            },
+        }
+    )
 
 
 @pytest.fixture

@@ -434,8 +434,23 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     hide_email(self.email),
                 )
                 return
+        if login is not None and not self._is_current_login(login):
+            # A reauthentication replaced this login while it was being tested;
+            # reporting its failure would reset the replacement.
+            _LOGGER.debug(
+                "%s: Ignoring a login failure of a replaced login",
+                hide_email(self.email),
+            )
+            return
         if report_relogin_required(self.hass, login, self.email, require_status=False):
             self._relogin_reported = True
+
+    def _is_current_login(self, login) -> bool:
+        """Return whether ``login`` is still the account's current login."""
+        try:
+            return self.login is login
+        except HomeAssistantError:
+            return False
 
     def _set_interval(self) -> None:
         """Poll less often while the HTTP2 push connection is up."""

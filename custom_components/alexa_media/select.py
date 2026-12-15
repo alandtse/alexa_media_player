@@ -46,7 +46,10 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account = safe_get(discovery_info, ["config", CONF_EMAIL])
     if account is None:
         raise ConfigEntryNotReady
-    account_dict = get_account(hass, account, (config or {}).get(CONF_URL))
+    account_url = (config or {}).get(CONF_URL)
+    if not account_url and discovery_info:
+        account_url = safe_get(discovery_info, ["config", CONF_URL])
+    account_dict = get_account(hass, account, account_url)
     login_obj = account_dict["login_obj"]
     kids_state = async_get_state(hass, account_dict, login_obj)
     media_players = account_dict["entities"]["media_player"]

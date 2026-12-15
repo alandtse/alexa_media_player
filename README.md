@@ -98,7 +98,8 @@ timestamp is newer than the current selection. Equal timestamps retain the
 current selection, including when a response has been revised. A state change
 writes player states, refreshes notify targets, and fires the public Last
 Called event. Alias changes can reconcile cached states and notify targets
-without replaying that event.
+without replaying that event. Awaiting the action does not guarantee Amazon
+has made the latest voice interaction available.
 
 AMP uses the alexa-remote2 8.1.1 activity queue. A first or unchanged volume
 or EQ push qualifies, as does a push received less than two seconds after the
@@ -128,7 +129,7 @@ diagnostic sensor is disabled. The first-probe success streak, hints, and
 outstanding requests are not restored. Invalid or missing data falls back to
 the default interval.
 
-AlexaPy 1.40.1 supplies the RVH customer ID and masks both customer identifiers
+AlexaPy 1.40.2 supplies the RVH customer ID and masks both customer identifiers
 in debug payloads. A missing customer ID cannot match a push hint. The HA
 consumer provisionally classifies GENERAL, CIF and NO_TEXT_OR_AUDIO_STORED
 as voice only when a meaningful transcript is present. ROUTINES_3P counts
@@ -155,7 +156,7 @@ depends on when Amazon makes the records available.
 
 Startup, explicit refresh and polling retain the direct historical lookup
 and do not replay live Activity events or initialize Last Active. The
-validation AlexaPy wheel's direct lookup does not yet expose utterance type
+published AlexaPy 1.40.2 direct lookup does not yet expose utterance type
 or exclude ROUTINES_3P during pagination; aligning its eligibility with the
 provisional live classification is a prerequisite for production release.
 
@@ -199,9 +200,8 @@ device services take the `endpoint_id`.
 group with `get_smart_home_groups` first, keep the IDs that should stay and add
 or remove only what should change. Echo devices assigned to the room are not in
 `appliance_ids`; they are listed as `echo_devices` and keep their room. Change
-the room of an Echo in the Alexa app. If a group holds a member that
-`get_smart_home_groups` cannot list, the service refuses the change instead of
-removing it.
+the room of an Echo in the Alexa app. Members that `get_smart_home_groups`
+cannot list are kept.
 
 ```yaml
 action: alexa_media.create_smart_home_group
@@ -237,6 +237,11 @@ integration from **Settings > Devices & services**. You need an Amazon account
 with access to the Alexa devices. Two-step verification must be enabled with an
 authenticator app, and you need the authenticator app key (the setup secret),
 not a one-time password.
+
+The **Include Alexa shopping and to-do lists** option is enabled by default.
+Disable it in the account's integration options to skip discovery and
+synchronization of shopping, to-do and custom Alexa lists, including list API
+requests. Other Alexa Media Player functionality remains available.
 
 Detailed configuration options are documented in the
 [wiki](https://github.com/alandtse/alexa_media_player/wiki/Configuration).

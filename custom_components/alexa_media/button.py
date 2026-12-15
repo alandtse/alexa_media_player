@@ -60,7 +60,10 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if account is None:
         raise ConfigEntryNotReady
 
-    account_dict = get_account(hass, account, (config or {}).get(CONF_URL))
+    account_url = (config or {}).get(CONF_URL)
+    if not account_url and discovery_info:
+        account_url = safe_get(discovery_info, ["config", CONF_URL])
+    account_dict = get_account(hass, account, account_url)
     config_entry = account_dict.get("config_entry")
     entities = account_dict.setdefault("entities", {})
     buttons = entities.setdefault("button", {})

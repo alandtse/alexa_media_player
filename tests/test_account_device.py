@@ -86,7 +86,7 @@ async def test_sensor_platform_adds_account_without_echoes():
     a = account()
     a["entities"] = {"media_player": {}, "sensor": {}}
     a["devices"] = {"media_player": {}}
-    attach_account(e, a)
+    a = attach_account(e, a)
     hass = SimpleNamespace(data={})
     add = MagicMock()
     with patch(
@@ -117,7 +117,7 @@ async def test_sensor_platform_adds_account_without_echoes():
 async def test_failed_sensor_platform_does_not_mark_account_loaded():
     e = entry()
     a = account()
-    attach_account(e, a)
+    a = attach_account(e, a)
     hass = SimpleNamespace(data={})
     add = MagicMock()
     with patch(

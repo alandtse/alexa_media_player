@@ -187,6 +187,13 @@ async def refresh_last_called(hass, login_obj, email, last_called=None):
     await publish_last_called(
         hass, email, last_called, account=account, login_obj=login_obj
     )
+    if (
+        get_account_or_none(hass, email, getattr(login_obj, "url", None)) is account
+        and account.get("login_obj") is login_obj
+        and not account.get("last_called_unloading")
+        and (refresh_dnd := account.get("refresh_dnd_for_last_called"))
+    ):
+        await refresh_dnd(login_obj, last_called)
 
 
 async def publish_activity(hass, account, login, records, update_dnd_state) -> bool:

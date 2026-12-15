@@ -30,29 +30,6 @@ jobs:
       - name: Install poetry
         run: poetry install
 
-      - name: Install the bundled HAOS validation wheel
-        run: |
-          sudo mkdir -p /config
-          sudo ln -s "$GITHUB_WORKSPACE/custom_components" /config/custom_components
-          poetry run python - <<'PY'
-          from hashlib import sha256
-          from importlib.metadata import version
-          import json
-          from pathlib import Path
-          import subprocess
-          import sys
-
-          manifest = json.loads(Path("custom_components/alexa_media/manifest.json").read_text())
-          requirement = next(req for req in manifest["requirements"] if req.startswith("alexapy@"))
-          wheel = Path(requirement.split("file://", 1)[1])
-          assert sha256(wheel.read_bytes()).hexdigest() == "3b5c0464d63c843f23d78beffa3b7091c47dcc23a2c84d46083e7541f1c68714"
-          subprocess.run([sys.executable, "-m", "pip", "install", "--no-deps", requirement], check=True)
-          assert version("alexapy") == "1.40.1.post543"
-          from alexapy import AlexaAPI
-          assert not AlexaAPI._is_usable_history_activity(
-              {"deviceSerialNumber": "echo", "description": {"summary": "timeout"}, "utteranceType": "ASR_TIMEOUT"}
-          )
-          PY
       - name: Run focused three-device replay
         run: |
           poetry run python -m pytest -q -p no:sugar tests/test_voice_command_records.py::test_request_during_a_long_probe_is_published_by_the_next_read

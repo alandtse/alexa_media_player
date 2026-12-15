@@ -8,6 +8,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 """
 
 import datetime
+from functools import partial
 import logging
 from typing import Callable, ClassVar, Optional
 
@@ -98,12 +99,13 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
     debug = bool(config.get(CONF_DEBUG, False))
-    account_dict = get_account(hass, account, (config or {}).get(CONF_URL))
+    account_url = (config or {}).get(CONF_URL)
+    if not account_url and discovery_info:
+        account_url = safe_get(discovery_info, ["config", CONF_URL])
+    account_dict = get_account(hass, account, account_url)
     _LOGGER.debug("%s: Loading sensors", hide_email(account))
     if "sensor" not in account_dict["entities"]:
-        get_account(hass, account, (config or {}).get(CONF_URL))["entities"][
-            "sensor"
-        ] = {}
+        get_account(hass, account, account_url)["entities"]["sensor"] = {}
     for key, device in account_dict["devices"]["media_player"].items():
         if key not in account_dict["entities"]["media_player"]:
             _LOGGER.debug(
@@ -1028,13 +1030,18 @@ class AlexaMediaNotificationSensor(SensorEntity):
                     self,
                     dt.as_utc(self._attr_native_value) - dt.utcnow(),
                 )
+                # _next is not always _active[0]: an alarm that already rang
+                # can stay ON and still sort first.
+                scheduled = next(item for item in self._active if item[1] is self._next)
                 self._tracker = async_track_point_in_utc_time(
                     self.hass,
-                    self._trigger_event,
+                    partial(self._trigger_event, event=scheduled),
                     dt.as_utc(self._attr_native_value),
                 )
 
-    def _trigger_event(self, time_date) -> None:
+    def _trigger_event(self, time_date, event=None) -> None:
+        if event is None:
+            event = self._active[0] if self._active else None
         _LOGGER.debug(
             "%s:Firing %s at %s",
             self,
@@ -1046,7 +1053,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             event_data={
                 "email": hide_email(self._account),
                 "device": {"name": self.name, "entity_id": self.entity_id},
-                "event": self._active[0],
+                "event": event,
             },
         )
 

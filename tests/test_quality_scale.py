@@ -251,14 +251,7 @@ async def test_update_last_called_service_uses_registered_callback():
             "service_update_last_called_task": None,
         },
     )
-    tasks = []
-
-    def _create_task(coro, name=None):
-        task = asyncio.create_task(coro)
-        tasks.append(task)
-        return task
-
-    hass.async_create_task.side_effect = _create_task
+    hass.async_create_task.side_effect = asyncio.create_task
     services = AlexaMediaServices(hass, functions={"update_last_called": callback})
     call = MagicMock()
     call.data = {"email": [EMAIL]}
@@ -482,6 +475,7 @@ async def test_forced_service_shares_429_backoff_until_deadline(
         email: install_account(hass, email, values)
         for email, values in accounts.items()
     }
+    account = accounts[EMAIL]
     hass.async_create_task.side_effect = lambda coro, **kwargs: asyncio.create_task(
         coro
     )
@@ -659,3 +653,173 @@ async def test_unload_keeps_config_flows_for_another_account():
     assert "config_flows" in hass.data[DATA_ALEXAMEDIA]
     assert first.runtime_data is not None
     assert second.runtime_data is not None
+
+
+@pytest.mark.asyncio
+async def test_unload_aborts_only_reauth_flows_owned_by_the_entry():
+    """A same-email sibling keeps its reauth flow when one entry unloads."""
+    hass = MagicMock()
+    install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.com")
+    install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.co.uk")
+    first, second = hass._runtime_test_entries
+    hass.data = {
+        DATA_ALEXAMEDIA: {
+            "services": MagicMock(),
+            "config_flows": {
+                # The entry owns this flow even though the key is stale, for
+                # example after a domain-mismatch reauth changed CONF_URL.
+                f"{EMAIL} - amazon.com.br": {
+                    "flow_id": "us-flow",
+                    "context": {"entry_id": first.entry_id},
+                },
+                f"{EMAIL} - amazon.co.uk": {
+                    "flow_id": "uk-flow",
+                    "context": {"entry_id": second.entry_id},
+                },
+            },
+        }
+    }
+
+    with (
+        patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
+        patch("custom_components.alexa_media.DEPENDENT_ALEXA_COMPONENTS", []),
+        patch(
+            "custom_components.alexa_media.close_connections", new_callable=AsyncMock
+        ),
+    ):
+        assert await async_unload_entry(hass, first)
+
+    hass.config_entries.flow.async_abort.assert_called_once_with("us-flow")
+    flows = hass.data[DATA_ALEXAMEDIA]["config_flows"]
+    assert f"{EMAIL} - amazon.com.br" not in flows
+    assert f"{EMAIL} - amazon.co.uk" in flows
+
+
+@pytest.mark.asyncio
+async def test_unload_aborts_a_legacy_flow_only_for_its_marketplace_key():
+    """A stored flow without an owner entry matches its exact marketplace key."""
+    hass = MagicMock()
+    install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.com")
+    install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.co.uk")
+    first, _second = hass._runtime_test_entries
+    hass.data = {
+        DATA_ALEXAMEDIA: {
+            "services": MagicMock(),
+            "config_flows": {
+                f"{EMAIL} - amazon.com": {"flow_id": "us-flow"},
+                f"{EMAIL} - amazon.co.uk": {"flow_id": "uk-flow"},
+            },
+        }
+    }
+
+    with (
+        patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
+        patch("custom_components.alexa_media.DEPENDENT_ALEXA_COMPONENTS", []),
+        patch(
+            "custom_components.alexa_media.close_connections", new_callable=AsyncMock
+        ),
+    ):
+        assert await async_unload_entry(hass, first)
+
+    hass.config_entries.flow.async_abort.assert_called_once_with("us-flow")
+    flows = hass.data[DATA_ALEXAMEDIA]["config_flows"]
+    assert f"{EMAIL} - amazon.com" not in flows
+    assert f"{EMAIL} - amazon.co.uk" in flows
+
+
+@pytest.mark.asyncio
+async def test_unload_prunes_a_completed_flow_placeholder_for_its_marketplace():
+    """A completed reauth placeholder is dropped only for the unloading entry."""
+    hass = MagicMock()
+    install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.com")
+    install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.co.uk")
+    first, _second = hass._runtime_test_entries
+    hass.data = {
+        DATA_ALEXAMEDIA: {
+            "services": MagicMock(),
+            "config_flows": {
+                f"{EMAIL} - amazon.com": None,
+                f"{EMAIL} - amazon.co.uk": None,
+            },
+        }
+    }
+
+    with (
+        patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
+        patch("custom_components.alexa_media.DEPENDENT_ALEXA_COMPONENTS", []),
+        patch(
+            "custom_components.alexa_media.close_connections", new_callable=AsyncMock
+        ),
+    ):
+        assert await async_unload_entry(hass, first)
+
+    hass.config_entries.flow.async_abort.assert_not_called()
+    flows = hass.data[DATA_ALEXAMEDIA]["config_flows"]
+    assert f"{EMAIL} - amazon.com" not in flows
+    assert f"{EMAIL} - amazon.co.uk" in flows
+
+
+@pytest.mark.asyncio
+async def test_overlapping_last_called_requests_share_work_after_caller_cancellation():
+    """Each caller waits, and cancelling one caller preserves the shared task."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def refresh(_login):
+        started.set()
+        await release.wait()
+
+    callback = AsyncMock(side_effect=refresh)
+    login = MagicMock(email=EMAIL)
+    hass = MagicMock()
+    account = install_account(hass, EMAIL, {"login_obj": login})
+    hass.async_create_task.side_effect = asyncio.create_task
+    services = AlexaMediaServices(hass, functions={"update_last_called": callback})
+    call = MagicMock(data={"email": [EMAIL]})
+
+    first = asyncio.create_task(services.last_call_handler(call))
+    await started.wait()
+    second = asyncio.create_task(services.last_call_handler(call))
+    await asyncio.sleep(0)
+    try:
+        assert not first.done()
+        assert not second.done()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert not account["service_update_last_called_task"].done()
+    finally:
+        release.set()
+        await asyncio.gather(first, second, return_exceptions=True)
+
+    callback.assert_awaited_once_with(login)
+    assert "service_update_last_called_task" not in account
+
+
+@pytest.mark.asyncio
+async def test_unloading_one_last_called_account_keeps_waiting_for_the_other():
+    """Unload can cancel its own refresh while the action awaits other accounts."""
+    email_other = "other@example.com"
+    started = {email: asyncio.Event() for email in (EMAIL, email_other)}
+    release = asyncio.Event()
+
+    async def refresh(login):
+        started[login.email].set()
+        await release.wait()
+
+    hass = MagicMock()
+    first = install_account(hass, EMAIL, {"login_obj": MagicMock(email=EMAIL)})
+    install_account(hass, email_other, {"login_obj": MagicMock(email=email_other)})
+    hass.async_create_task.side_effect = asyncio.create_task
+    services = AlexaMediaServices(hass, functions={"update_last_called": refresh})
+    task = asyncio.create_task(services.last_call_handler(MagicMock(data={})))
+    await asyncio.gather(*(event.wait() for event in started.values()))
+    try:
+        refresh_task = first["service_update_last_called_task"]
+        refresh_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await refresh_task
+        assert not task.done()
+    finally:
+        release.set()
+        await task

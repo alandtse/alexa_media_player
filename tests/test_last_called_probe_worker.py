@@ -229,7 +229,12 @@ async def test_worker_stays_on_its_marketplace_across_sibling_changes(hass):
     entry.data = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
     entry.options = {}
 
-    history = AsyncMock(return_value=[_record(ECHO, 1_120_500, "what time is it")])
+    history_ts = iter([1_120_500, 1_220_000, 1_420_000])
+
+    async def _history(*_args, **_kwargs):
+        return [_record(ECHO, next(history_ts), "what time is it")]
+
+    history = AsyncMock(side_effect=_history)
     task = None
     try:
         with (
@@ -249,8 +254,9 @@ async def test_worker_stays_on_its_marketplace_across_sibling_changes(hass):
                 await alexa_media.setup_alexa(hass, entry, login)
 
             _push(account, ECHO, 1_000_000)
-            await _wait_for(lambda: history.await_count == 1)
+            await _wait_for(lambda: stored.call_count == 1)
             await _settle(account, history)
+            assert stored.call_args.args[4] is runtime
 
             # A sibling added while the worker is active does not take over.
             install_account(
@@ -260,13 +266,17 @@ async def test_worker_stays_on_its_marketplace_across_sibling_changes(hass):
                 url="amazon.co.uk",
             )
             _push(account, ECHO, 1_200_000)
-            await _wait_for(lambda: history.await_count >= 2)
+            await _wait_for(lambda: stored.call_count == 2)
             await _settle(account, history)
-            assert all(call.args[0] is login for call in history.call_args_list)
+            assert stored.call_args.args[4] is runtime
+            assert stored.call_args.args[2]["serialNumber"] == ECHO
 
-            # Removing the sibling leaves the worker running for its own entry.
+            # Removing the sibling still allows a new publication for the owner.
             remove_account(hass, EMAIL, "amazon.co.uk")
             assert not account["last_called_probe_task"].done()
+            _push(account, ECHO, 1_400_000)
+            await _wait_for(lambda: stored.call_count == 3)
+            await _settle(account, history)
 
             # Removing the owning entry stops it at its next loop.
             remove_account(hass, EMAIL, "amazon.com")
@@ -281,9 +291,16 @@ async def test_worker_stays_on_its_marketplace_across_sibling_changes(hass):
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
 
-    assert history.await_count >= 2
-    assert stored.call_args.args[4] is runtime
-    assert stored.call_args.args[2]["serialNumber"] == ECHO
+    assert stored.call_count == 3
+    assert all(call.args[4] is runtime for call in stored.call_args_list)
+    assert all(call.args[2]["serialNumber"] == ECHO for call in stored.call_args_list)
+    assert [call.args[2]["timestamp"] for call in stored.call_args_list] == [
+        1_120_500,
+        1_220_000,
+        1_420_000,
+    ]
+    assert history.await_count == 3
+    assert all(call.args[0] is login for call in history.call_args_list)
 
 
 @pytest.mark.asyncio

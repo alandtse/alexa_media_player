@@ -1,5 +1,6 @@
 """Tests for the services that create, rename, archive and delete Alexa lists."""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import ClientError
@@ -453,6 +454,46 @@ async def test_a_delete_retry_removes_the_left_entity(hass, call, amazon, accoun
     assert er.async_get(hass).async_get(entity_id) is None
     amazon.delete_list.assert_not_awaited()
     accounts[EMAIL][ACCOUNT_KEY].async_refresh.assert_awaited_once()
+
+
+async def test_overlapping_delete_retries_remove_the_entity_once(
+    hass, call, amazon, accounts, monkeypatch
+):
+    """Two retries that both confirm the list is gone do not both remove it.
+
+    Home Assistant 2025.2, the oldest this integration supports, raises
+    KeyError when an entry that is already gone is removed; newer releases
+    ignore it. The registry is made to raise as 2025.2 does.
+    """
+    entity_id = _register_list_entity(hass, accounts, "gone")
+    remove = er.EntityRegistry.async_remove
+
+    def strict_remove(registry, entity_id):
+        if entity_id not in registry.entities:
+            raise KeyError(entity_id)
+        remove(registry, entity_id)
+
+    monkeypatch.setattr(er.EntityRegistry, "async_remove", strict_remove)
+    read_one = amazon.get_list.side_effect
+
+    async def slow_read_one(*args):
+        await asyncio.sleep(0)
+        return read_one(*args)
+
+    async def slow_read_all(*args):
+        await asyncio.sleep(0)
+        return LISTS
+
+    amazon.get_list.side_effect = slow_read_one
+    amazon.get_lists.side_effect = slow_read_all
+
+    await asyncio.gather(
+        call("delete_list", {"entity_id": entity_id}),
+        call("delete_list", {"entity_id": entity_id}),
+    )
+
+    assert er.async_get(hass).async_get(entity_id) is None
+    amazon.delete_list.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

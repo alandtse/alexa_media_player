@@ -1987,7 +1987,10 @@ class AlexaMediaServices:
                 email, account, list_id
             ):
                 raise
-            registry.async_remove(entity_id)
+            # Checked again with no await before the removal: an overlapping
+            # retry may have removed it while this one read the lists.
+            if registry.async_get(entity_id) is not None:
+                registry.async_remove(entity_id)
             await self._refresh_lists(account)
             _LOGGER.debug("Removed the entity of a deleted Alexa list")
             return
@@ -1999,7 +2002,7 @@ class AlexaMediaServices:
                 "try again"
             )
         await self._refresh_lists(account)
-        if entity_id is not None:
+        if entity_id is not None and registry.async_get(entity_id) is not None:
             registry.async_remove(entity_id)
         _LOGGER.debug("Deleted an Alexa list for %s", hide_email(email))
 

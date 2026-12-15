@@ -499,3 +499,63 @@ async def test_unload_cancels_overlapping_dnd_refreshes(hass) -> None:
             assert all(task.cancelled() for task in deferred_snapshot)
     finally:
         release.set()
+
+
+def _active_login(url):
+    login = MagicMock(email=EMAIL, url=url, close_requested=False)
+    login.session.closed = False
+    login.status = {"login_successful": True}
+    return login
+
+
+@pytest.mark.asyncio
+async def test_global_last_called_update_does_not_use_a_sibling() -> None:
+    """A refresh of a removed entry is not stored on the other marketplace (#3824)."""
+    hass = MagicMock()
+    us_login = _active_login("amazon.com")
+    install_account(hass, EMAIL, {"login_obj": us_login}, url="amazon.com")
+    uk = install_account(
+        hass, EMAIL, {"login_obj": _active_login("amazon.co.uk")}, url="amazon.co.uk"
+    )
+    remove_account(hass, EMAIL, "amazon.com")
+
+    last_called = {"summary": "hello", "timestamp": 1, "serialNumber": "SERIAL"}
+    with (
+        patch.object(
+            alexa_media.AlexaAPI,
+            "get_last_device_serial",
+            AsyncMock(return_value=last_called),
+        ),
+        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+    ):
+        await alexa_media._async_update_last_called_global(hass, us_login, EMAIL)
+
+    assert uk.get("last_called") is None
+    dispatch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_global_last_called_update_discards_a_replaced_runtime() -> None:
+    """A runtime detached during the read does not receive the result (#3824)."""
+    hass = MagicMock()
+    us_login = _active_login("amazon.com")
+    us = install_account(hass, EMAIL, {"login_obj": us_login}, url="amazon.com")
+    last_called = {"summary": "hello", "timestamp": 1, "serialNumber": "SERIAL"}
+
+    async def _read(_login):
+        # The entry is unloaded or replaced while the history read is in flight.
+        us.config_entry.runtime_data = None
+        return last_called
+
+    with (
+        patch.object(
+            alexa_media.AlexaAPI,
+            "get_last_device_serial",
+            AsyncMock(side_effect=_read),
+        ),
+        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+    ):
+        await alexa_media._async_update_last_called_global(hass, us_login, EMAIL)
+
+    assert us.get("last_called") is None
+    dispatch.assert_not_called()

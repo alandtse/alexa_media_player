@@ -8,6 +8,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 """
 
 import datetime
+from functools import partial
 import logging
 from typing import Callable, ClassVar, Optional
 
@@ -980,13 +981,18 @@ class AlexaMediaNotificationSensor(SensorEntity):
                     self,
                     dt.as_utc(self._attr_native_value) - dt.utcnow(),
                 )
+                # _next is not always _active[0]: an alarm that already rang
+                # can stay ON and still sort first.
+                scheduled = next(item for item in self._active if item[1] is self._next)
                 self._tracker = async_track_point_in_utc_time(
                     self.hass,
-                    self._trigger_event,
+                    partial(self._trigger_event, event=scheduled),
                     dt.as_utc(self._attr_native_value),
                 )
 
-    def _trigger_event(self, time_date) -> None:
+    def _trigger_event(self, time_date, event=None) -> None:
+        if event is None:
+            event = self._active[0] if self._active else None
         _LOGGER.debug(
             "%s:Firing %s at %s",
             self,
@@ -998,7 +1004,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             event_data={
                 "email": hide_email(self._account),
                 "device": {"name": self.name, "entity_id": self.entity_id},
-                "event": self._active[0],
+                "event": event,
             },
         )
 

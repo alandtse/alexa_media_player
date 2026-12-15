@@ -223,7 +223,7 @@ async def test_worker_stays_on_its_marketplace_across_sibling_changes(hass):
         "devices": {"media_player": {}},
         "http2": None,
     }
-    runtime = install_account(hass, EMAIL, account, url="amazon.com")
+    account = runtime = install_account(hass, EMAIL, account, url="amazon.com")
 
     entry = MagicMock()
     entry.data = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
@@ -304,7 +304,7 @@ async def test_poll_refresh_does_not_publish_after_its_entry_is_removed(hass, qu
         "devices": {"media_player": {}},
         "http2": None,
     }
-    install_account(hass, EMAIL, account, url="amazon.com")
+    account = install_account(hass, EMAIL, account, url="amazon.com")
 
     entry = MagicMock()
     entry.data = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}

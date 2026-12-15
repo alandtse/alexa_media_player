@@ -277,9 +277,10 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
         trigger.assert_called_once_with("PUSH_EQUALIZER_STATE_CHANGE", 101)
         assert _dispatched(dispatch, "player_state")[-1] == eq_payload
 
+        dispatch.reset_mock()
         await msg(_message("PUSH_EQUALIZER_STATE_CHANGE", eq_payload, timestamp=102))
         assert trigger.call_count == 2
-        assert _dispatched(dispatch, "player_state")[-1] == eq_payload
+        assert _dispatched(dispatch, "player_state") == [eq_payload]
 
         await msg(
             _message(

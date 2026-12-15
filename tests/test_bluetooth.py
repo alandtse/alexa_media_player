@@ -556,3 +556,93 @@ async def test_select_unload_removes_the_select(mock_hass, account):
 
     assert await select_platform.async_unload_entry(mock_hass, _entry())
     select.async_remove.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_switch_added_to_hass_subscribes_and_cleans_up():
+    entity = _switch(_client())
+    unsub = MagicMock()
+    with (
+        patch.object(
+            switch_platform, "async_dispatcher_connect", return_value=unsub
+        ) as connect,
+        patch.object(
+            switch_platform.SwitchDevice,
+            "async_added_to_hass",
+            new_callable=AsyncMock,
+        ),
+    ):
+        await entity.async_added_to_hass()
+
+    assert connect.call_args.args[0] is entity.hass
+    assert connect.call_args.args[1] == SIGNAL
+    unsub.assert_not_called()
+    entity._call_on_remove_callbacks()
+    unsub.assert_called_once()
+
+
+def test_switch_event_filter_schedules_only_media_events():
+    entity = _switch(_client())
+    entity.schedule_update_ha_state.reset_mock()
+
+    entity._handle_event({"notifications_refreshed": True})
+    entity._handle_event({"bluetooth_change": {"deviceSerialNumber": "OTHER"}})
+    entity.schedule_update_ha_state.assert_not_called()
+
+    entity._handle_event(
+        {"player_state": {"dopplerId": {"deviceSerialNumber": SERIAL}}}
+    )
+    entity.schedule_update_ha_state.assert_called_once()
+
+
+def test_switch_event_before_entity_id_is_harmless():
+    entity = _switch(_client())
+    entity.schedule_update_ha_state.side_effect = switch_platform.NoEntitySpecifiedError
+
+    entity._handle_event({"bluetooth_change": {"deviceSerialNumber": SERIAL}})
+
+
+@pytest.mark.asyncio
+async def test_media_player_reports_newly_connected_source_after_bluetooth_event():
+    """A newly paired peer is the source once the list is updated first."""
+    from custom_components.alexa_media.helpers import get_account
+    from custom_components.alexa_media.media_player import AlexaClient
+
+    hass = MagicMock()
+    install_account(hass, EMAIL, {"entities": {"media_player": {}}})
+    login = MagicMock(email=EMAIL, url="amazon.com")
+    client = AlexaClient(None, login)
+    client.hass = hass
+    client._device_serial_number = SERIAL
+    client._device_name = "Kitchen Echo"
+    client._available = True
+    client._capabilities = ["PAIR_BT_SOURCE"]
+    client._source_list = ["Local Speaker", "Phone"]
+    client._bluetooth_state = {"pairedDeviceList": []}
+    client.schedule_update_ha_state = MagicMock()
+    get_account(hass, EMAIL)["entities"]["media_player"][SERIAL] = client
+
+    with patch.object(client, "_get_connected_bluetooth", return_value="Tablet"):
+        await client._handle_event(
+            {
+                "bluetooth_change": {
+                    "deviceSerialNumber": SERIAL,
+                    "pairedDeviceList": [
+                        {
+                            "friendlyName": "Phone",
+                            "connected": False,
+                            "profiles": ["A2DP-SOURCE"],
+                        },
+                        {
+                            "friendlyName": "Tablet",
+                            "connected": True,
+                            "profiles": ["A2DP-SOURCE"],
+                        },
+                    ],
+                    "streamingState": "MUSIC",
+                }
+            }
+        )
+
+    assert client.source_list == ["Local Speaker", "Phone", "Tablet"]
+    assert client.source == "Tablet"

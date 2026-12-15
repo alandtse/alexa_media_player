@@ -586,6 +586,36 @@ class BluetoothSwitch(SwitchDevice, AlexaMedia):
         }
         super().__init__(client, client._login)
 
+    async def async_added_to_hass(self) -> None:
+        """Follow the media player's source and availability."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                f"{ALEXA_DOMAIN}_{hide_email(self.email)}"[0:32],
+                self._handle_event,
+            )
+        )
+
+    @callback
+    def _handle_event(self, event) -> None:
+        """Refresh the switch after a media or availability event."""
+        change = event.get("bluetooth_change")
+        if isinstance(change, dict) and change.get("deviceSerialNumber") not in (
+            None,
+            self._client.device_serial_number,
+        ):
+            return
+        if not any(
+            key in event
+            for key in ("bluetooth_change", "player_state", "availability_update")
+        ):
+            return
+        try:
+            self.schedule_update_ha_state()
+        except NoEntitySpecifiedError:
+            pass
+
     @property
     def available(self):
         """Return whether the Echo is available."""

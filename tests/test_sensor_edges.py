@@ -8,6 +8,7 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.const import CONF_URL, PERCENTAGE, UnitOfTemperature
 from homeassistant.exceptions import ConfigEntryNotReady, NoEntitySpecifiedError
 from homeassistant.helpers.entity import EntityCategory
+from homeassistant.util import dt as ha_dt
 import pytest
 
 from custom_components.alexa_media import hide_email
@@ -63,11 +64,6 @@ def _media_player(serial: str, capabilities=("TIMERS_AND_ALARMS", "REMINDERS")):
         capabilities=list(capabilities),
         device_info={"identifiers": {(ALEXA_DOMAIN, serial)}},
     )
-
-
-# ---------------------------------------------------------------------------
-# Platform setup / unload
-# ---------------------------------------------------------------------------
 
 
 async def test_sensor_setup_platform_requires_account():
@@ -172,12 +168,16 @@ async def test_sensor_setup_platform_builds_notification_sensors_and_extra_types
     assert isinstance(sensors["Alarm"], AlarmSensor)
     assert isinstance(sensors["Timer"], TimerSensor)
     assert isinstance(sensors["Reminder"], ReminderSensor)
-    # An already-created device is not recreated.
     assert account_dict["entities"]["sensor"]["SERIAL1"] == {"Alarm": existing}
     create_temperature.assert_awaited_once()
     create_air_quality.assert_awaited_once()
     create_battery.assert_called_once()
     devices = add_devices.call_args.args[1]
+    assert devices[:3] == [
+        sensors["Alarm"],
+        sensors["Timer"],
+        sensors["Reminder"],
+    ]
     assert devices[-3:] == ["temperature", "air_quality", "battery"]
     assert len(devices) == 6
     assert add_devices.call_args.args[3] == ["Echo"]
@@ -296,11 +296,6 @@ async def test_sensor_unload_entry_removes_normal_and_nested_sensors():
     nested.async_remove.assert_awaited_once()
     alarm.async_remove.assert_awaited_once()
     assert account_dict["entities"]["sensor"] == {}
-
-
-# ---------------------------------------------------------------------------
-# Creation helpers
-# ---------------------------------------------------------------------------
 
 
 async def test_create_temperature_sensors_echo_and_aiaqm():
@@ -519,21 +514,30 @@ def test_air_quality_sensor_device_info_variants_and_updates():
     assert percent_sensor.native_unit_of_measurement == PERCENTAGE
     assert ppm_sensor.native_unit_of_measurement == "ppm"
 
+    readings = {"1": 55, "2": 7}
+
+    def parse_reading(_coordinator, _entity_id, instance_id, debug=False):
+        return readings[instance_id]
+
     with (
         patch(
             "custom_components.alexa_media.sensor.parse_air_quality_from_coordinator",
-            return_value=55,
+            side_effect=parse_reading,
         ),
         patch(
             "custom_components.alexa_media.sensor.CoordinatorEntity._handle_coordinator_update"
         ) as super_update,
     ):
         percent_sensor._handle_coordinator_update()
+        super_update.assert_called_once()
+        assert percent_sensor.native_value == 55
+
+        super_update.reset_mock()
         ppm_sensor._handle_coordinator_update()
+        super_update.assert_called_once()
 
     assert percent_sensor.native_value == 55
-    assert ppm_sensor.native_value == 55
-    assert super_update.call_count == 2
+    assert ppm_sensor.native_value == 7
 
 
 def test_create_battery_sensors_skips_entities_without_battery():
@@ -576,11 +580,6 @@ def test_create_battery_sensors_skips_entities_without_battery():
     super_update.assert_called_once()
 
 
-# ---------------------------------------------------------------------------
-# Account authentication diagnostic
-# ---------------------------------------------------------------------------
-
-
 async def test_account_authentication_sensor_states_and_subscription():
     entry = SimpleNamespace(entry_id="entry42")
     account = {
@@ -606,11 +605,6 @@ async def test_account_authentication_sensor_states_and_subscription():
     assert subscribed.async_write_ha_state in listeners
     subscribed._on_remove[0]()
     assert subscribed.async_write_ha_state not in listeners
-
-
-# ---------------------------------------------------------------------------
-# Temperature sensor
-# ---------------------------------------------------------------------------
 
 
 def test_temperature_sensor_initialization_variants():
@@ -707,11 +701,6 @@ def test_temperature_sensor_debug_value_and_coordinator_update():
     assert sensor.native_value == 70
     assert sensor.native_unit_of_measurement == UnitOfTemperature.FAHRENHEIT
     super_update.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# Notification sensors
-# ---------------------------------------------------------------------------
 
 
 def test_notification_sensor_translation_key_property():
@@ -896,7 +885,6 @@ def test_fix_alarm_date_time_parses_timezone_old_format_and_errors(caplog):
     assert result[1]["date_time"] == "2024-06-01T08:00:00"
     assert "erroneous data" in caplog.text
 
-    # Already a datetime, empty value, and non-alarm properties return unchanged.
     existing = ("ok", {"date_time": datetime.datetime(2025, 1, 1, tzinfo=UTC)})
     assert sensor._fix_alarm_date_time(existing) is existing
     assert sensor._fix_alarm_date_time(None) is None
@@ -923,7 +911,6 @@ def test_update_recurring_alarm_numeric_values_and_snooze():
     assert result[1]["alarmTime"] == expected_ms
     assert expected_ms != raw_ms
 
-    # Converting back does not rewrite when already exact.
     exact = ("r", {"status": "SNOOZED", "alarmTime": expected_ms, "type": "Reminder"})
     result = sensor._update_recurring_alarm(exact)
     assert result[1]["alarmTime"] == expected_ms
@@ -949,7 +936,7 @@ def test_update_recurring_alarm_rrule_data():
     assert result[1]["date_time"] == trigger
 
     wednesday = datetime.datetime(2024, 1, 3, 8, 0, tzinfo=UTC)
-    future = datetime.datetime(2024, 1, 10, 8, 0, tzinfo=UTC)
+    future = datetime.datetime(2024, 1, 4, 9, 0, tzinfo=UTC)
     by_day = (
         "b",
         {
@@ -1233,7 +1220,7 @@ def test_timer_reminder_properties_and_attributes():
     ):
         reminder._process_raw_notifications()
 
-    assert reminder.native_value == dt_as_local(
+    assert reminder.native_value == ha_dt.as_local(
         datetime.datetime.fromtimestamp(alarm_ms / 1000, tz=LOCAL_TIMEZONE)
     )
     assert reminder.reminder == "Meds"
@@ -1267,22 +1254,10 @@ def test_timer_process_state_and_attributes():
     ):
         sensor._process_raw_notifications()
 
-    expected = dt_as_local(now + datetime.timedelta(seconds=60))
+    expected = ha_dt.as_local(now + datetime.timedelta(seconds=60))
     assert sensor.native_value == expected
     assert sensor.timer == "Pizza"
     assert sensor.paused is False
     assert sensor.icon == "mdi:timer-outline"
     assert sensor.extra_state_attributes["timer"] == "Pizza"
     assert sensor._status == "ON"
-
-
-# Local dt helpers imported lazily to keep the test imports compact.
-from homeassistant.util import dt as ha_dt  # noqa: E402
-
-
-def dt_as_local(value):
-    return ha_dt.as_local(value)
-
-
-def dt_as_timestamp(value):
-    return ha_dt.as_timestamp(value)

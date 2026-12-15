@@ -20,6 +20,7 @@ from integration_test_helpers import (
     _StopSetup,
     _timed_out,
     capture_setup,
+    intercept_last_called_setup,
 )
 import pytest
 
@@ -160,23 +161,21 @@ async def _run_update(captured, hass, *, extra=None):
                         await task
 
 
-# ---------------------------------------------------------------------------
-# HTTP2 push handlers
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_http2_push_media_volume_equalizer_activity(hass):
+async def _push_setup(hass):
+    """Capture an HTTP2 setup with one known media player for push tests."""
     captured = await capture_setup(hass, http2_client=_FakeHTTP2)
     account = captured.account
-    login = captured.login
     account["entities"]["media_player"][ECHO] = MagicMock(entity_id="media_player.edge")
     account["devices"]["media_player"][ECHO] = _device(ECHO, "Edge")
     trigger = MagicMock()
     account["last_called_probe_trigger"] = trigger
-    msg = account["http2"].msg_callback
+    return captured, account, trigger, account["http2"].msg_callback
 
-    # Malformed metadata and payload entries are skipped without dispatching.
+
+@pytest.mark.asyncio
+async def test_http2_push_media_volume_equalizer_activity(hass):
+    captured, account, trigger, msg = await _push_setup(hass)
+
     with patch.object(alexa_media, "async_dispatcher_send") as dispatch:
         await msg({"directive": {"payload": {"renderingUpdates": []}}})
         await msg(
@@ -228,7 +227,6 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
             AsyncMock(return_value={"doNotDisturbDeviceStatusList": []}),
         ),
     ):
-        # Media state update for a known device.
         await msg(
             _message(
                 "PUSH_AUDIO_PLAYER_STATE",
@@ -239,7 +237,6 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
             {"dopplerId": {"deviceSerialNumber": ECHO}}
         ]
 
-        # A key/entryId payload fills in the serial from the third segment.
         key_payload = {
             "key": {"entryId": "a#b#" + ECHO},
             "volumeSetting": None,
@@ -248,12 +245,10 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
         sent = _dispatched(dispatch, "player_state")[-1]
         assert sent["key"]["serialNumber"] == ECHO
 
-        # Now-playing updates without a known serial dispatch now_playing.
         dispatch.reset_mock()
         await msg(_message("NotifyNowPlayingUpdated", {"foo": "bar"}))
         assert _dispatched(dispatch, "now_playing") == [{"foo": "bar"}]
 
-        # A volume change first records the volume without simulating activity.
         dispatch.reset_mock()
         await msg(
             _message(
@@ -271,7 +266,6 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
         trigger.assert_not_called()
         assert _dispatched(dispatch, "player_state")[-1]["volumeSetting"] == 5
 
-        # An equalizer change in the same window simulates pushed activity.
         eq_payload = {
             "dopplerId": {"deviceSerialNumber": ECHO},
             "bass": 1,
@@ -282,11 +276,9 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
         await msg(_message("PUSH_EQUALIZER_STATE_CHANGE", eq_payload, timestamp=101))
         trigger.assert_called_once_with("PUSH_EQUALIZER_STATE_CHANGE", 101)
 
-        # Repeating identical equalizer state also coalesces.
         await msg(_message("PUSH_EQUALIZER_STATE_CHANGE", eq_payload, timestamp=102))
         assert trigger.call_count == 2
 
-        # A volume change right after equalizer state simulates activity.
         await msg(
             _message(
                 "PUSH_VOLUME_CHANGE",
@@ -306,8 +298,43 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
         assert queued[-1]["activity_ts"] == 101
         assert queued[-1]["latest_activity_ts"] == 103
         assert len(account["http2_activity"]["serials"][ECHO]) >= 4
+    await captured.close()
 
-        # Malformed timestamps log the processing error but still dispatch state.
+
+@pytest.mark.asyncio
+async def test_http2_push_malformed_timestamps_connectivity_queue_and_bluetooth(hass):
+    captured, account, _trigger, msg = await _push_setup(hass)
+    eq_payload = {
+        "dopplerId": {"deviceSerialNumber": ECHO},
+        "bass": 1,
+        "treble": 2,
+        "midrange": 3,
+        "destinationUserId": CUSTOMER,
+    }
+
+    with (
+        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+        patch.object(alexa_media, "MIN_TIME_BETWEEN_SCANS", timedelta(0)),
+        patch.object(
+            AlexaAPI,
+            "get_bluetooth",
+            AsyncMock(
+                return_value={
+                    "bluetoothStates": [
+                        {
+                            "deviceSerialNumber": ECHO,
+                            "pairedDevice": {"name": "Speaker"},
+                        }
+                    ]
+                }
+            ),
+        ),
+        patch.object(
+            AlexaAPI,
+            "get_dnd_state",
+            AsyncMock(return_value={"doNotDisturbDeviceStatusList": []}),
+        ),
+    ):
         dispatch.reset_mock()
         await msg(
             _message(
@@ -327,15 +354,10 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
                 timestamp="bad-ts",
             )
         )
-        player_states = [
-            call.args[2]["player_state"]
-            for call in dispatch.call_args_list
-            if "player_state" in call.args[2]
-        ]
+        player_states = _dispatched(dispatch, "player_state")
         assert len(player_states) == 2
         assert player_states[0]["volumeSetting"] == 7
 
-        # Connectivity, queue and notification pushes dispatch their payloads.
         connectivity = alexa_media.connectivity_state(account)
         connectivity.values[ECHO] = None
         dispatch.reset_mock()
@@ -362,7 +384,6 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
         )
         assert _dispatched(dispatch, "queue_state")[-1]["queue"] == []
 
-        # Bluetooth push refreshes and dispatches state; failures do not dispatch.
         dispatch.reset_mock()
         await msg(
             _message(
@@ -402,8 +423,26 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
                 )
             )
         assert _dispatched(dispatch, "bluetooth_change") == []
+    await captured.close()
 
-        # Unsupported and unhandled commands are ignored safely.
+
+@pytest.mark.asyncio
+async def test_http2_push_unhandled_commands_and_list_updates(hass):
+    captured, account, _trigger, msg = await _push_setup(hass)
+    with (
+        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+        patch.object(alexa_media, "MIN_TIME_BETWEEN_SCANS", timedelta(0)),
+        patch.object(
+            AlexaAPI,
+            "get_bluetooth",
+            AsyncMock(return_value={"bluetoothStates": []}),
+        ),
+        patch.object(
+            AlexaAPI,
+            "get_dnd_state",
+            AsyncMock(return_value={"doNotDisturbDeviceStatusList": []}),
+        ),
+    ):
         account["http2_activity"]["serials"].clear()
         dispatch.reset_mock()
         for command in (
@@ -421,7 +460,6 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
             )
         dispatch.assert_not_called()
 
-        # List updates request a refresh of the account lists coordinator.
         lists = MagicMock()
         lists.async_request_refresh = AsyncMock()
         account["alexa_lists"] = lists
@@ -439,8 +477,26 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
                 {"dopplerId": {"deviceSerialNumber": ECHO}},
             )
         )
+    await captured.close()
 
-        # Notifications push schedules a refresh and dispatches the update.
+
+@pytest.mark.asyncio
+async def test_http2_push_notifications_and_dnd(hass):
+    captured, account, _trigger, msg = await _push_setup(hass)
+    with (
+        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+        patch.object(alexa_media, "MIN_TIME_BETWEEN_SCANS", timedelta(0)),
+        patch.object(
+            AlexaAPI,
+            "get_bluetooth",
+            AsyncMock(return_value={"bluetoothStates": []}),
+        ),
+        patch.object(
+            AlexaAPI,
+            "get_dnd_state",
+            AsyncMock(return_value={"doNotDisturbDeviceStatusList": []}),
+        ),
+    ):
         dispatch.reset_mock()
         with patch.object(AlexaAPI, "get_notifications", AsyncMock(return_value=[])):
             await msg(
@@ -457,7 +513,6 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
         )
         assert account["notifications_pending"] == set()
 
-        # DND is refreshed after enough coalesced push activity.
         account["http2_activity"]["serials"].clear()
         with (
             patch.object(
@@ -478,8 +533,26 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
                     )
                 )
         get_dnd.assert_awaited_once()
+    await captured.close()
 
-        # New-device discovery marks the account dirty and refreshes coordinator.
+
+@pytest.mark.asyncio
+async def test_http2_push_new_device_discovery_and_exclusion(hass):
+    captured, account, _trigger, msg = await _push_setup(hass)
+    with (
+        patch.object(alexa_media, "async_dispatcher_send"),
+        patch.object(alexa_media, "MIN_TIME_BETWEEN_SCANS", timedelta(0)),
+        patch.object(
+            AlexaAPI,
+            "get_bluetooth",
+            AsyncMock(return_value={"bluetoothStates": []}),
+        ),
+        patch.object(
+            AlexaAPI,
+            "get_dnd_state",
+            AsyncMock(return_value={"doNotDisturbDeviceStatusList": []}),
+        ),
+    ):
         coordinator = account["coordinator"]
         coordinator.async_request_refresh = AsyncMock()
         account["new_devices"] = False
@@ -492,7 +565,6 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
         assert account["new_devices"] is True
         coordinator.async_request_refresh.assert_awaited_once()
 
-        # Excluded serials do not trigger discovery.
         account["new_devices"] = False
         coordinator.async_request_refresh.reset_mock()
         account["excluded"][SERIAL_NEW] = {"serialNumber": SERIAL_NEW}
@@ -631,7 +703,16 @@ async def test_http2_connect_aborts_without_client(hass, mode):
     login = _make_login()
     if mode == "session_closed":
         login.session.closed = True
-        captured = await capture_setup(hass, login=login)
+        constructed = []
+
+        def _record_constructor(*_args, **_kwargs):
+            constructed.append(True)
+            raise RuntimeError("constructor ran for closed session")
+
+        captured = await capture_setup(
+            hass, login=login, http2_client=_record_constructor
+        )
+        assert constructed == []
         assert captured.account["http2"] is None
     else:
         _FakeHTTP2.run_error = AlexapyLoginError("expired")
@@ -650,11 +731,6 @@ async def test_http2_connect_aborts_without_client(hass, mode):
         finally:
             _FakeHTTP2.run_error = None
     await captured.close()
-
-
-# ---------------------------------------------------------------------------
-# Coordinator refresh (async_update_data)
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -689,16 +765,20 @@ async def test_update_data_account_auth_and_cancel_preconditions(hass):
         JSONDecodeError("bad", "", 0),
     ):
         events.clear()
-        with patch.object(AlexaAPI, "get_devices", AsyncMock(side_effect=error)):
+        with ExitStack() as stack:
+            for item in _api_patches(get_devices=AsyncMock(side_effect=error)):
+                stack.enter_context(item)
             assert await update() is None
         await hass.async_block_till_done()
         assert len(events) == 1
         assert events[0].data["url"] == login.url
 
     # Cancellation propagates out of the gather.
-    with patch.object(
-        AlexaAPI, "get_devices", AsyncMock(side_effect=asyncio.CancelledError)
-    ):
+    with ExitStack() as stack:
+        for item in _api_patches(
+            get_devices=AsyncMock(side_effect=asyncio.CancelledError)
+        ):
+            stack.enter_context(item)
         with pytest.raises(asyncio.CancelledError):
             await update()
     await captured.close()
@@ -1072,19 +1152,15 @@ async def test_setup_alexa_reuses_existing_coordinator_and_probe_worker(hass):
 
     original_create = hass.async_create_background_task
 
-    def _stop_at_last_called(target, name, *args, **kwargs):
-        if name == f"{DOMAIN}_last_called_init":
-            target.close()
-            raise _StopSetup
-        return original_create(target, name, *args, **kwargs)
-
     with (
         patch.object(alexa_media, "_register_account_device"),
         patch.object(alexa_media, "get_metrics", return_value=None),
         patch.object(alexa_media, "publish_authentication"),
         patch.object(hass.config_entries, "async_forward_entry_setups", AsyncMock()),
         patch.object(
-            hass, "async_create_background_task", side_effect=_stop_at_last_called
+            hass,
+            "async_create_background_task",
+            side_effect=intercept_last_called_setup(original_create),
         ),
         patch.object(alexa_media, "HTTP2EchoClient", _FakeHTTP2),
         pytest.raises(_StopSetup),
@@ -1094,11 +1170,6 @@ async def test_setup_alexa_reuses_existing_coordinator_and_probe_worker(hass):
     assert account["last_called_probe_trigger"] is trigger
     assert coordinator.update_interval == timedelta(seconds=600)
     await captured.close()
-
-
-# ---------------------------------------------------------------------------
-# Last-called probe worker (through the trigger captured by capture_setup)
-# ---------------------------------------------------------------------------
 
 
 def _record(serial, ts, summary, response="okay", utterance="GENERAL"):

@@ -12,10 +12,8 @@ import pytest
 from runtime_test_helpers import install_account, remove_account
 
 from custom_components.alexa_media import (
-    alarm_control_panel as alarm_platform,
     binary_sensor as binary_platform,
     button as button_platform,
-    const as const_module,
     number as number_platform,
 )
 from custom_components.alexa_media.alarm_control_panel import AlexaAlarmControlPanel
@@ -53,11 +51,6 @@ def _client(serial=SERIAL):
 
 def _stateful_display(value):
     return SimpleNamespace(supports=lambda setting: setting == value)
-
-
-# ---------------------------------------------------------------------------
-# binary_sensor.py
-# ---------------------------------------------------------------------------
 
 
 async def test_binary_sensor_setup_requires_account():
@@ -254,11 +247,6 @@ async def test_amazon_kids_sensor_listener_updates_and_unsubscribes():
     assert kids._listeners == []
 
 
-# ---------------------------------------------------------------------------
-# number.py
-# ---------------------------------------------------------------------------
-
-
 async def test_number_setup_requires_account():
     """Number setup raises when no account email is available."""
     with pytest.raises(ConfigEntryNotReady):
@@ -380,6 +368,7 @@ async def test_number_late_registration_dropped_after_account_removal():
     """A display state probed after account removal creates no brightness entity."""
     hass = _hass()
     login = MagicMock(email=EMAIL, url="amazon.com")
+    client = _client("A")
     account = install_account(
         hass,
         EMAIL,
@@ -394,7 +383,7 @@ async def test_number_late_registration_dropped_after_account_removal():
                 },
                 "number": {},
             },
-            "entities": {"media_player": {"A": _client("A")}, "number": {}},
+            "entities": {"media_player": {"A": client}, "number": {}},
             "options": {},
             "login_obj": login,
         },
@@ -405,7 +394,9 @@ async def test_number_late_registration_dropped_after_account_removal():
     async def slow_display(*_args, **_kwargs):
         started.set()
         await release.wait()
-        return _stateful_display("brightness")
+        return SimpleNamespace(
+            client=client, supports=lambda setting: setting == "brightness"
+        )
 
     callback = MagicMock()
     with (
@@ -423,6 +414,52 @@ async def test_number_late_registration_dropped_after_account_removal():
 
     assert "A_display_brightness" not in account["entities"]["number"]
     callback.assert_not_called()
+
+
+async def test_number_late_registration_adds_brightness_for_current_account():
+    """The same probe result submits a brightness entity when the account is current."""
+    hass = _hass()
+    login = MagicMock(email=EMAIL, url="amazon.com")
+    client = _client("A")
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "devices": {
+                "media_player": {
+                    "A": {
+                        "serialNumber": "A",
+                        "deviceAccountId": "acct-A",
+                        "capabilities": [],
+                    }
+                },
+                "number": {},
+            },
+            "entities": {"media_player": {"A": client}, "number": {}},
+            "options": {},
+            "login_obj": login,
+        },
+    )
+    display_state = SimpleNamespace(
+        client=client, supports=lambda setting: setting == "brightness"
+    )
+    callback = MagicMock()
+    with (
+        patch.object(
+            number_platform,
+            "async_get_display_state",
+            AsyncMock(return_value=display_state),
+        ),
+        patch.object(number_platform, "can_probe_display", return_value=True),
+    ):
+        assert await number_platform.async_setup_platform(
+            hass, {"email": EMAIL}, callback
+        )
+        await asyncio.wait_for(account["display_registration_number"], timeout=1)
+
+    assert "A_display_brightness" in account["entities"]["number"]
+    added = [entity for call in callback.call_args_list for entity in call.args[0]]
+    assert [entity.unique_id for entity in added] == ["A_display_brightness"]
 
 
 async def test_number_display_add_exhausts_attempts_and_logs_warning(caplog):
@@ -504,11 +541,6 @@ async def test_number_unload_removes_all_numbers():
     number.async_remove.assert_awaited_once()
 
 
-# ---------------------------------------------------------------------------
-# alarm_control_panel.py
-# ---------------------------------------------------------------------------
-
-
 def test_alarm_panel_device_info_metadata():
     """The alarm panel exposes its Guard identity and manufacturer."""
     panel = AlexaAlarmControlPanel(
@@ -522,11 +554,6 @@ def test_alarm_panel_device_info_metadata():
         "name": "Alexa Guard 12345",
         "manufacturer": "Amazon",
     }
-
-
-# ---------------------------------------------------------------------------
-# button.py
-# ---------------------------------------------------------------------------
 
 
 async def test_button_setup_requires_account():
@@ -584,11 +611,6 @@ async def test_restart_button_connection_error_raises_home_assistant_error():
     restart.assert_awaited_once_with(client._login, "A3S5BH2HU6VAYF", SERIAL)
 
 
-# ---------------------------------------------------------------------------
-# coordinator.py
-# ---------------------------------------------------------------------------
-
-
 async def test_coordinator_http2_interval_updates_and_logs_on_change(hass, caplog):
     """Changing HTTP2 status updates polling interval and logs once per change."""
     coordinator = AlexaMediaCoordinator(
@@ -628,11 +650,6 @@ async def test_coordinator_http2_interval_updates_and_logs_on_change(hass, caplo
         coordinator.async_update_listeners()
     listener.assert_called_once()
     assert coordinator.echo_connectivity.values == {"A": True}
-
-
-# ---------------------------------------------------------------------------
-# aqm_led.py
-# ---------------------------------------------------------------------------
 
 
 async def test_aqm_endpoint_resolution_skips_malformed_items():
@@ -676,11 +693,6 @@ async def test_aqm_endpoint_resolution_rejects_invalid_endpoint_list(body):
         await resolve_endpoint_id(MagicMock(), "entity")
 
 
-# ---------------------------------------------------------------------------
-# connectivity.py
-# ---------------------------------------------------------------------------
-
-
 def test_connectivity_inventory_ignores_devices_without_serial():
     """Inventory entries without a serial number are skipped safely."""
     state = EchoConnectivityState()
@@ -694,8 +706,3 @@ def test_connectivity_inventory_ignores_devices_without_serial():
     )
 
     assert state.values == {"A": True}
-
-
-# ---------------------------------------------------------------------------
-# const.py
-# ---------------------------------------------------------------------------

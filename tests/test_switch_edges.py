@@ -367,6 +367,15 @@ def test_media_switch_handle_event_guards_and_queue_update():
         side_effect=AttributeError,
     ):
         switch._handle_event(
+            {"queue_state": {"dopplerId": {"deviceSerialNumber": SERIAL}}}
+        )
+    switch.schedule_update_ha_state.assert_called_once()
+
+    switch.schedule_update_ha_state.reset_mock()
+    with patch.object(
+        ShuffleSwitch, "enabled", new_callable=PropertyMock, return_value=True
+    ):
+        switch._handle_event(
             {"queue_state": {"dopplerId": {"deviceSerialNumber": "OTHER"}}}
         )
     switch.schedule_update_ha_state.assert_not_called()
@@ -477,11 +486,13 @@ async def test_media_switch_update_handles_guards_and_missing_entity():
         await switch.async_update()
     switch.schedule_update_ha_state.assert_called_once()
 
+    switch.schedule_update_ha_state.reset_mock()
     switch.schedule_update_ha_state.side_effect = NoEntitySpecifiedError("race")
     with patch.object(
         ShuffleSwitch, "enabled", new_callable=PropertyMock, return_value=True
     ):
         await switch.async_update()
+    switch.schedule_update_ha_state.assert_called_once()
 
 
 def test_dnd_event_guards_and_state_change():
@@ -595,9 +606,11 @@ def test_smart_switch_is_on_uses_optimistic_state_when_unpolled():
             }
         ]
     }
+    switch._requested_power = False
     assert switch.is_on is True
 
     coordinator.data["switch-1"][0]["value"] = "OFF"
+    switch._requested_power = True
     assert switch.is_on is False
 
 

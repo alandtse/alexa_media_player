@@ -79,8 +79,6 @@ def test_get_accounts_filters_ineligible_and_supports_recovery():
         login=None,
         relogin_unsubs=[object()],
     )
-    # install_account would assign a real entry; build the runtime records
-    # directly so login_obj stays None for the ineligible account.
     install_account(hass, EMAIL, recovery)
     install_account(hass, OTHER_EMAIL, no_login, url="amazon.co.uk")
     third = _runtime(ConfigEntryState.LOADED, login=_login("third@example.com"))
@@ -658,17 +656,17 @@ async def test_get_history_records_filters_empty_and_sorts():
     records = [
         {
             "deviceSerialNumber": SERIAL,
-            "creationTimestamp": 1,
+            "creationTimestamp": 30,
             "description": {"summary": ""},
         },
         {
             "deviceSerialNumber": SERIAL,
-            "creationTimestamp": 1,
+            "creationTimestamp": 30,
             "description": {"summary": ","},
         },
         {
             "deviceSerialNumber": "OTHER",
-            "creationTimestamp": 1,
+            "creationTimestamp": 30,
             "description": {"summary": "Wrong"},
         },
         {"deviceSerialNumber": SERIAL, "description": {"summary": "No time"}},

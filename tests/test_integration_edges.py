@@ -63,11 +63,6 @@ def _captured_update_last_called(account):
     return _closure_value(worker, "update_last_called")
 
 
-# ---------------------------------------------------------------------------
-# Module helpers
-# ---------------------------------------------------------------------------
-
-
 def test_queue_activity_ignores_empty_serial_and_bad_timestamp():
     account: dict = {}
     alexa_media._queue_last_called_activity(
@@ -97,7 +92,6 @@ def test_queue_activity_ignores_empty_serial_and_bad_timestamp():
         }
     ]
 
-    # A later push with a timestamp updates the latest timestamp and count.
     alexa_media._queue_last_called_activity(
         account,
         device_serial=ECHO,
@@ -111,7 +105,6 @@ def test_queue_activity_ignores_empty_serial_and_bad_timestamp():
     assert item["pushes"] == 2
     assert item["command"] == "PUSH_VOLUME_CHANGE"
 
-    # An earlier timestamp replaces the earliest one, but not a newer latest.
     alexa_media._queue_last_called_activity(
         account,
         device_serial=ECHO,
@@ -124,7 +117,6 @@ def test_queue_activity_ignores_empty_serial_and_bad_timestamp():
     assert item["latest_activity_ts"] == 200
     assert item["pushes"] == 3
 
-    # A push without a timestamp clears the known latest timestamp.
     alexa_media._queue_last_called_activity(
         account,
         device_serial=ECHO,
@@ -151,28 +143,23 @@ def test_push_healthy_variants(monkeypatch):
     account = {"http2": http2}
     assert alexa_media._push_healthy(account) is True
 
-    # Error threshold reached.
     account["http2error"] = alexa_media.HTTP2_ERROR_THRESHOLD
     assert alexa_media._push_healthy(account) is False
     account["http2error"] = 0
 
-    # Old push activity.
     account["last_push_activity"] = now - alexa_media.LAST_PUSH_INACTIVITY_SECONDS - 1
     assert alexa_media._push_healthy(account) is False
     account["last_push_activity"] = now - 1
     assert alexa_media._push_healthy(account) is True
 
-    # Fresh ping is a positive signal.
     http2._last_ping = SimpleNamespace(timestamp=lambda: now - 10)
     assert alexa_media._push_healthy(account) is True
 
-    # Very old ping is inconclusive, not a hard failure.
     http2._last_ping = SimpleNamespace(
         timestamp=lambda: now - alexa_media.LAST_PING_MAX_AGE_SECONDS - 10
     )
     assert alexa_media._push_healthy(account) is True
 
-    # A broken ping object is logged and ignored.
     def _bad_timestamp():
         raise RuntimeError("broken")
 
@@ -537,11 +524,6 @@ async def test_async_setup_rejects_deprecated_yaml_config():
     assert issue.call_args.kwargs["severity"] == alexa_media.IssueSeverity.ERROR
 
 
-# ---------------------------------------------------------------------------
-# setup_entry and background/unload/removal helpers
-# ---------------------------------------------------------------------------
-
-
 class _FakeLogin:
     """Minimal AlexaLogin replacement for setup_entry edge tests."""
 
@@ -682,11 +664,10 @@ async def test_setup_entry_deferred_relogin_without_handler_stays_pending(hass):
         raise RuntimeError("uuid failure")
 
     scheduled = []
-    real_call_soon = hass.loop.call_soon
 
     def _capture(callback, *args):
-        scheduled.append(callback)
-        return real_call_soon(callback, *args)
+        scheduled.append((callback, args))
+        return MagicMock()
 
     with (
         patch.object(alexa_media, "calculate_uuid", side_effect=_fail_uuid),
@@ -696,8 +677,8 @@ async def test_setup_entry_deferred_relogin_without_handler_stays_pending(hass):
     ):
         await alexa_media.async_setup_entry(hass, entry)
     assert scheduled
-    for callback in scheduled:
-        callback()
+    for callback, args in scheduled:
+        callback(*args)
     assert runtime["relogin_pending"] is True
 
 
@@ -1013,11 +994,6 @@ async def test_login_status_handles_no_active_flow_after_reauth_start():
         assert await alexa_media.test_login_status(hass, entry, login) is False
 
     entry.async_start_reauth.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# setup_alexa closures: last_called, DND and notifications
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio

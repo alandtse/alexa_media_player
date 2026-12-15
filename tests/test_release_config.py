@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import shlex
 import tomllib
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PYPROJECT = REPO_ROOT / "pyproject.toml"
@@ -112,8 +114,39 @@ def test_no_dead_keys_remain():
 
 
 def test_ci_enforces_coverage_floor():
-    """CI must fail when the overall coverage falls below the project floor."""
-    workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8")
-    measured = re.findall(r"--cov-fail-under[= ](?P<floor>\d+(?:\.\d+)?)", workflow)
+    """The workflow's pytest command must fail below the project coverage floor."""
+    workflow = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8")
+    )
+    run_steps = [
+        step["run"]
+        for step in workflow["jobs"]["tests"]["steps"]
+        if step.get("name") == "Run tests"
+    ]
+    assert len(run_steps) == 1
+
+    commands = []
+    pending = ""
+    for line in run_steps[0].splitlines():
+        stripped = line.strip()
+        if stripped.endswith("\\"):
+            pending += stripped[:-1] + " "
+            continue
+        commands.append((pending + stripped).strip())
+        pending = ""
+    assert not pending
+
+    pytest_commands = [
+        command
+        for command in commands
+        if shlex.split(command)[:3] == ["poetry", "run", "pytest"]
+    ]
+    measured = [
+        floor
+        for command in pytest_commands
+        for floor in re.findall(
+            r"--cov-fail-under(?:=|\s+)(?P<floor>\d+(?:\.\d+)?)", command
+        )
+    ]
     assert measured, "the test workflow has no coverage floor"
-    assert all(float(floor) >= 90 for floor in measured)
+    assert all(float(floor) >= 95 for floor in measured)

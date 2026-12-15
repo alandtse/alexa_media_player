@@ -119,6 +119,7 @@ def test_led_indicator_rejects_malformed_candidates_and_accepts_int_instance():
                     "supported": [{"name": "toggleState"}],
                 },
                 "instance": True,
+                "resources": {"friendlyNames": [{"value": {"text": "LED"}}]},
             },
             {
                 "interfaceName": "Alexa.ToggleController",
@@ -128,6 +129,7 @@ def test_led_indicator_rejects_malformed_candidates_and_accepts_int_instance():
                     "supported": [{"name": "toggleState"}],
                 },
                 "instance": "",
+                "resources": {"friendlyNames": [{"value": {"text": "LED"}}]},
             },
             {
                 "interfaceName": "Alexa.ToggleController",
@@ -500,7 +502,9 @@ def _discovery_appliances():
             "applianceId": "AAA_SonarCloudService_BRIDGE#1",
             "friendlyName": "Bridged Child",
             "modelName": "CHILD",
-            "capabilities": [],
+            "connectedVia": "Echo",
+            "friendlyDescription": "Temperature Sensor",
+            "capabilities": [_cap("Alexa.TemperatureSensor", "temperature")],
         },
         {
             "entityId": "bridge2-entity",
@@ -515,7 +519,9 @@ def _discovery_appliances():
             "applianceId": "AAA_SonarCloudService_BRIDGE2#1",
             "friendlyName": "Matter Child",
             "modelName": "CHILD",
-            "capabilities": [],
+            "connectedVia": "Echo",
+            "friendlyDescription": "Temperature Sensor",
+            "capabilities": [_cap("Alexa.TemperatureSensor", "temperature")],
         },
         {
             "entityId": "orphan-entity",
@@ -616,7 +622,9 @@ def test_parse_alexa_entities_debug_false_skips_known_bridge_and_empty_results()
             "applianceId": "AAA_SonarCloudService_BRIDGE#1",
             "friendlyName": "Bridged Child",
             "modelName": "CHILD",
-            "capabilities": [],
+            "connectedVia": "Echo",
+            "friendlyDescription": "Temperature Sensor",
+            "capabilities": [_cap("Alexa.TemperatureSensor", "temperature")],
         },
     ]
     parsed = parse_alexa_entities(appliances, debug=False)

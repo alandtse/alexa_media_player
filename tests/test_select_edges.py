@@ -44,11 +44,6 @@ def make_media_client(login, serial, unique_id):
     return client
 
 
-# =============================================================================
-# Platform setup and unload
-# =============================================================================
-
-
 @pytest.mark.asyncio
 async def test_setup_requires_account():
     """No config or discovery account raises ConfigEntryNotReady."""
@@ -175,7 +170,6 @@ async def test_setup_adds_alarm_sound_selects_and_reports_add_failure():
     assert [entity.unique_id for entity in added] == ["SOUND-UID_alarm_sound"]
     assert runtime["entities"]["select"] == added
 
-    # A failed add must abort setup and leave the select list alone.
     hass2 = MagicMock()
     account2 = make_account(
         login,
@@ -276,11 +270,6 @@ async def test_unload_removes_all_select_entities():
     second.async_remove.assert_awaited_once_with()
 
 
-# =============================================================================
-# AmazonKidsChildSelect
-# =============================================================================
-
-
 def make_kids_select():
     """Create a child select backed by a real shared Amazon Kids state."""
     kids = AmazonKidsState(MagicMock(), MagicMock(email=EMAIL))
@@ -350,11 +339,13 @@ async def test_kids_select_subscribes_and_unsubscribes_updates():
 async def test_kids_select_option_none_disables_and_refreshes():
     """Selecting None disables child mode and refreshes the shared state."""
     entity, kids, _client, login = make_kids_select()
-    kids.async_refresh = AsyncMock()
+    order = []
+    kids.async_refresh = AsyncMock(side_effect=lambda: order.append("refresh"))
     with (
         patch(
             "custom_components.alexa_media.select.AlexaAPI.disable_child_mode",
             new_callable=AsyncMock,
+            side_effect=lambda *args: order.append(("disable", args)),
         ) as disable,
         patch(
             "custom_components.alexa_media.select.AlexaAPI.enable_child_mode",
@@ -363,6 +354,7 @@ async def test_kids_select_option_none_disables_and_refreshes():
     ):
         await entity.async_select_option(OPTION_NONE)
 
+    assert order == [("disable", (login, "KIDS-SERIAL", "echo")), "refresh"]
     disable.assert_awaited_once_with(login, "KIDS-SERIAL", "echo")
     enable.assert_not_awaited()
     kids.async_refresh.assert_awaited_once_with()
@@ -373,13 +365,19 @@ async def test_kids_select_option_known_child_enables_and_refreshes():
     """Selecting a child enables child mode with its directed id."""
     entity, kids, _client, login = make_kids_select()
     kids._set_children([{"directedId": "child-id", "firstName": "Alice"}])
-    kids.async_refresh = AsyncMock()
+    order = []
+    kids.async_refresh = AsyncMock(side_effect=lambda: order.append("refresh"))
     with patch(
         "custom_components.alexa_media.select.AlexaAPI.enable_child_mode",
         new_callable=AsyncMock,
+        side_effect=lambda *args: order.append(("enable", args)),
     ) as enable:
         await entity.async_select_option("Alice")
 
+    assert order == [
+        ("enable", (login, "KIDS-SERIAL", "echo", "child-id")),
+        "refresh",
+    ]
     enable.assert_awaited_once_with(login, "KIDS-SERIAL", "echo", "child-id")
     kids.async_refresh.assert_awaited_once_with()
 
@@ -402,11 +400,6 @@ async def test_kids_select_option_unknown_child_raises():
 
     enable.assert_not_awaited()
     kids.async_refresh.assert_not_awaited()
-
-
-# =============================================================================
-# AlexaAlarmSoundSelect
-# =============================================================================
 
 
 def make_alarm_select(device=None):
@@ -488,18 +481,17 @@ async def test_alarm_select_update_handles_incomplete_sound_data():
         patch(
             "custom_components.alexa_media.select.AlexaAPI.get_default_notification_sound",
             new_callable=AsyncMock,
-            return_value=None,
+            return_value={"id": "s1"},
         ) as get_default,
     ):
         await entity.async_update()
 
     assert entity.options == ["One"]
-    assert entity.current_option is None
+    assert entity.current_option == "One"
     assert entity.available is True
     get_sounds.assert_awaited_once_with(login, "SOUND-SERIAL", "TYPE", "")
     get_default.assert_awaited_once_with(login, "SOUND-SERIAL", "TYPE")
 
-    entity._sound_id = "s1"
     with (
         patch(
             "custom_components.alexa_media.select.AlexaAPI.get_notification_sounds",

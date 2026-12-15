@@ -68,16 +68,15 @@ def test_data_cache_evicts_oldest_entry_and_refreshes_existing_key(monkeypatch):
     now[0] = 1.0
     cache.cache_set("b", 2)
     now[0] = 2.0
-    # Updating an existing key does not evict the older entry.
-    cache.cache_set("b", 20)
-    assert cache.get("a") == 1
-    assert cache.get("b") == 20
+    cache.cache_set("a", 10)
+    assert cache.get("a") == 10
+    assert cache.get("b") == 2
     assert cache.get_stats()["entries"] == 2
 
     now[0] = 3.0
     cache.cache_set("c", 3)
-    assert cache.get("a") is None
-    assert cache.get("b") == 20
+    assert cache.get("a") == 10
+    assert cache.get("b") is None
     assert cache.get("c") == 3
     assert cache.get_stats()["entries"] == 2
 

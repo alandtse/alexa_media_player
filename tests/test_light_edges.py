@@ -67,11 +67,6 @@ def _account(devices, options=None):
     }
 
 
-# ---------------------------------------------------------------------------
-# Platform setup / unload
-# ---------------------------------------------------------------------------
-
-
 async def test_light_setup_platform_requires_account():
     with pytest.raises(ConfigEntryNotReady):
         await light_platform.async_setup_platform(MagicMock(), {}, MagicMock())
@@ -101,6 +96,7 @@ async def test_light_setup_platform_config_filters_emulated_hue():
         ]
     )
 
+    callback = MagicMock()
     with (
         patch(
             "custom_components.alexa_media.light.get_account", return_value=account
@@ -116,9 +112,9 @@ async def test_light_setup_platform_config_filters_emulated_hue():
                 "email": EMAIL,
                 "url": "https://alexa.amazon.com",
                 "include_devices": ["Desk"],
-                "exclude_devices": [],
+                "exclude_devices": ["Hue"],
             },
-            MagicMock(),
+            callback,
         )
 
     assert result is True
@@ -128,7 +124,9 @@ async def test_light_setup_platform_config_filters_emulated_hue():
     assert isinstance(devices[0], AlexaLight)
     assert devices[0].alexa_entity_id == "light-1"
     assert account["entities"]["light"] == devices
-    assert add_devices.call_args.args[3] == ["Desk"]
+    add_devices.assert_awaited_once_with(
+        light_platform.hide_email(EMAIL), devices, callback, ["Desk"], ["Hue"]
+    )
 
 
 async def test_light_setup_platform_discovery_info_includes_hue_without_emulated_hue():
@@ -188,7 +186,9 @@ async def test_light_setup_platform_skips_when_extended_discovery_disabled():
         options={CONF_EXTENDED_ENTITY_DISCOVERY: False},
     )
     with (
-        patch("custom_components.alexa_media.light.get_account", return_value=account),
+        patch(
+            "custom_components.alexa_media.light.get_account", return_value=account
+        ) as get_account,
         patch(
             "custom_components.alexa_media.light.add_devices",
             AsyncMock(return_value=True),
@@ -202,6 +202,7 @@ async def test_light_setup_platform_skips_when_extended_discovery_disabled():
         )
 
     assert result is True
+    get_account.assert_called_once_with(hass, EMAIL, "https://alexa.amazon.com")
     assert add_devices.call_args.args[1] == []
     assert account["entities"]["light"] == []
 
@@ -211,20 +212,16 @@ async def test_light_unload_entry_removes_all_lights():
     light_two = MagicMock(async_remove=AsyncMock())
     account = {"entities": {"light": [light_one, light_two]}}
     entry = MagicMock()
+    hass = MagicMock()
     with patch(
         "custom_components.alexa_media.light.get_account_for_entry_or_email",
         return_value=account,
     ) as get_account:
-        assert await light_platform.async_unload_entry(MagicMock(), entry) is True
+        assert await light_platform.async_unload_entry(hass, entry) is True
 
-    get_account.assert_called_once()
+    get_account.assert_called_once_with(hass, entry)
     light_one.async_remove.assert_awaited_once()
     light_two.async_remove.assert_awaited_once()
-
-
-# ---------------------------------------------------------------------------
-# Modes and entity properties
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -362,6 +359,8 @@ def test_light_assumed_state_tracks_coordinator_data():
     coordinator = _coordinator({"light-1": []})
     light = AlexaLight(coordinator, MagicMock(), _details())
     assert light.assumed_state is False
+    coordinator.data = {"light-2": []}
+    assert light.assumed_state is True
     coordinator.data = {}
     assert light.assumed_state is True
     coordinator.data = None
@@ -424,11 +423,6 @@ async def test_light_turn_on_with_hs_color_and_brightness(monkeypatch):
     assert light._requested_ha_brightness == 153
     assert light._requested_hs == (120.0, 100.0)
     light.schedule_update_ha_state.assert_called_once()
-
-
-# ---------------------------------------------------------------------------
-# Conversion helpers
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(

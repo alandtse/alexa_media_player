@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -182,9 +183,17 @@ def _bind_account(hass, runtime, client):
     return runtime
 
 
-# ---------------------------------------------------------------------------
-# Module setup and unload
-# ---------------------------------------------------------------------------
+def _track_tasks(hass):
+    """Create background tasks for real and return them for draining."""
+    tasks = []
+
+    def _create(coro, *_args, **_kwargs):
+        task = asyncio.create_task(coro)
+        tasks.append(task)
+        return task
+
+    hass.async_create_task = MagicMock(side_effect=_create)
+    return tasks
 
 
 @pytest.mark.asyncio
@@ -197,12 +206,19 @@ async def test_create_www_directory_creates_missing_and_skips_existing(tmp_path)
 
     hass.async_add_executor_job = AsyncMock(side_effect=_run)
 
-    await create_www_directory(hass)
-    assert (tmp_path / "www").is_dir()
-    assert (tmp_path / UPLOAD_PATH).is_dir()
+    real_makedirs = os.makedirs
+    with patch.object(mp.os, "makedirs", side_effect=real_makedirs) as makedirs:
+        await create_www_directory(hass)
+        assert (tmp_path / "www").is_dir()
+        assert (tmp_path / UPLOAD_PATH).is_dir()
+        assert [call.args[0] for call in makedirs.call_args_list] == [
+            str(tmp_path / "www"),
+            str(tmp_path / UPLOAD_PATH),
+        ]
 
-    # Second call takes the "already exists" branch.
-    await create_www_directory(hass)
+        makedirs.reset_mock()
+        await create_www_directory(hass)
+        makedirs.assert_not_called()
     assert hass.async_add_executor_job.await_count == 2
 
 
@@ -236,7 +252,8 @@ async def test_async_setup_platform_creates_devices_and_clusters():
         "CHILD2": _device("CHILD2", "Office", parentClusters=["PARENT"]),
         "EXISTING": _device("EXISTING", "Hall"),
     }
-    runtime["entities"]["media_player"]["EXISTING"] = MagicMock()
+    existing = MagicMock()
+    runtime["entities"]["media_player"]["EXISTING"] = existing
     runtime["second_account_index"] = 1
     runtime["account_sensor_forwarded"] = True
     sensor_adder = MagicMock()
@@ -261,19 +278,23 @@ async def test_async_setup_platform_creates_devices_and_clusters():
     assert result is True
     assert len(_FakeClient.created) == 3
     assert all(c.inited for c in _FakeClient.created)
+    assert runtime["entities"]["media_player"]["EXISTING"] is existing
     assert set(runtime["entities"]["media_player"]) == {
         "PARENT",
         "CHILD",
         "CHILD2",
         "EXISTING",
     }
-    # parent's clusterMembers should include both children once.
+    add_devices.assert_awaited_once()
+    assert add_devices.await_args.args[1] == _FakeClient.created
+    for client in _FakeClient.created:
+        assert (
+            runtime["entities"]["media_player"][client.device["serialNumber"]] is client
+        )
     assert runtime["devices"]["media_player"]["PARENT"]["clusterMembers"] == [
         "CHILD",
         "CHILD2",
     ]
-    add_devices.assert_awaited_once()
-    assert add_devices.await_args.args[1] == _FakeClient.created
     setup_sensors.assert_awaited_once_with(hass, config, sensor_adder)
     load_platform.assert_called_once()
     assert load_platform.call_args.args[1] == "media_player"
@@ -306,6 +327,32 @@ async def test_async_setup_platform_uses_discovery_and_unions_cluster_members():
         "CHILD2",
     ]
     assert set(runtime["entities"]["media_player"]) == {"PARENT", "CHILD", "CHILD2"}
+
+
+@pytest.mark.asyncio
+async def test_async_setup_platform_preserves_existing_cluster_members():
+    _FakeClient.created = []
+    hass, runtime = _hass_with_account()
+    runtime["login_obj"] = _login()
+    runtime["devices"]["media_player"] = {
+        "PARENT": _device("PARENT", "Group", clusterMembers=["CHILD", "KEEPME"]),
+        "CHILD": _device("CHILD", "Kitchen", parentClusters=["PARENT"]),
+        "CHILD2": _device("CHILD2", "Office", parentClusters=["PARENT"]),
+    }
+    with (
+        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "AlexaClient", _FakeClient),
+        patch.object(mp, "add_devices", AsyncMock(return_value=True)),
+    ):
+        assert await async_setup_platform(
+            hass, {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}, MagicMock()
+        )
+
+    assert runtime["devices"]["media_player"]["PARENT"]["clusterMembers"] == [
+        "CHILD",
+        "KEEPME",
+        "CHILD2",
+    ]
 
 
 @pytest.mark.asyncio
@@ -407,15 +454,17 @@ async def test_async_setup_entry_loads_and_forwards_components():
         "notify",
         "missing",
     ]
-    # password is removed from forwarded config while entry data stays intact.
-    forwarded = load_platform.call_args_list[0].args[3]
-    assert CONF_PASSWORD not in forwarded
-    assert CONF_PASSWORD not in forwarded["config"]
+    assert load_platform.call_count == 2
+    for call in load_platform.call_args_list:
+        discovered = call.args[3]
+        forwarded = call.args[4]
+        assert CONF_PASSWORD not in discovered
+        assert CONF_PASSWORD not in discovered["config"]
+        assert CONF_PASSWORD not in forwarded
     assert entry.data[CONF_PASSWORD] == "secret"  # noqa: S105
     hass.config_entries.async_forward_entry_setups.assert_awaited_once_with(
         entry, ["switch"]
     )
-    # sensor was skipped because account_sensor_forwarded is true.
     assert runtime["entities"]["switch"] == []
 
 
@@ -454,11 +503,6 @@ async def test_async_unload_entry_removes_entities():
     assert await async_unload_entry(MagicMock(), entry) is True
     first.async_remove.assert_awaited_once()
     second.async_remove.assert_awaited_once()
-
-
-# ---------------------------------------------------------------------------
-# Entity lifecycle and account lookup
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -535,11 +579,6 @@ async def test_will_remove_from_hass_calls_listener_and_ignores_missing_coordina
     runtime.coordinator = None
     await client.async_will_remove_from_hass()
     client._listener.assert_called_once_with()
-
-
-# ---------------------------------------------------------------------------
-# Event handling
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -626,14 +665,25 @@ async def test_handle_event_last_called_change_variants():
     assert client._last_called is False
     assert client._update_notify_targets.await_count == 2
 
-    # A serial that matches neither the device nor an app clears last_called.
+    await client._handle_event(
+        {
+            "last_called_change": {
+                "serialNumber": SERIAL,
+                "timestamp": 102,
+                "summary": "s3",
+                "response": "r3",
+            }
+        }
+    )
+    assert client._last_called is True
+
     await client._handle_event(
         {
             "last_called_change": {
                 "serialNumber": "UNKNOWN",
-                "timestamp": 102,
-                "summary": "s3",
-                "response": "r3",
+                "timestamp": 103,
+                "summary": "s4",
+                "response": "r4",
             }
         }
     )
@@ -873,7 +923,6 @@ async def test_handle_event_player_state_media_volume_connection_and_refresh():
     client.async_update.assert_awaited_once()
     client.async_update.reset_mock()
 
-    # dopplerConnectionState updates availability.
     await client._handle_event(
         {
             "player_state": {
@@ -946,7 +995,7 @@ async def test_handle_event_queue_state_repeat_and_shuffle():
 @pytest.mark.asyncio
 async def test_handle_event_now_playing_waiting_media_and_cluster_dispatch():
     hass, runtime = _hass_with_account()
-    client = _client(hass=hass)
+    client = _client(hass=hass, available=False)
     runtime["login_obj"] = client._login
     client._waiting_media_id = "media-1"
     client._cluster_members = ["MEMBER1", "MEMBER2"]
@@ -1081,11 +1130,6 @@ async def test_handle_event_push_activity_refreshes_when_active():
     client.async_update.assert_not_awaited()
 
 
-# ---------------------------------------------------------------------------
-# Refresh paths
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio
 async def test_refresh_device_metadata_skip_api_and_bt_sources():
     hass, runtime = _hass_with_account()
@@ -1206,7 +1250,6 @@ async def test_refresh_updates_last_called_and_notify_targets():
     assert client._last_called_response == "world"
     client._update_notify_targets.assert_awaited_once()
 
-    # Second refresh with the same last_called result does not re-notify.
     client._update_notify_targets.reset_mock()
     await client.refresh(_device(), skip_api=True)
     client._update_notify_targets.assert_not_awaited()
@@ -1329,7 +1372,6 @@ async def test_refresh_api_missing_state_returns_without_update():
     client.alexa_api.get_state = AsyncMock(side_effect=_get_state)
     client._media_title = "Keep me"
     await client.refresh(_device(), skip_api=False, no_throttle=True)
-    # Return before clearing media details.
     assert client._media_title == "Keep me"
     client.schedule_update_ha_state.assert_not_called()
 
@@ -1476,7 +1518,19 @@ async def test_refresh_updates_device_fields_with_optional_defaults():
     hass, runtime = _hass_with_account()
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
-    device = _device()
+    device = _device(
+        deviceTypeFriendlyName="Echo Show",
+        locale="pt-BR",
+        timeZoneId="America/Sao_Paulo",
+        dnd=True,
+    )
+    with patch.object(client, "schedule_update_ha_state"):
+        await client.refresh(device, skip_api=True)
+    assert client._device_type_friendly_name == "Echo Show"
+    assert client._locale == "pt-BR"
+    assert client._timezone == "America/Sao_Paulo"
+    assert client._dnd is True
+
     for key in ("deviceTypeFriendlyName", "locale", "timeZoneId", "dnd"):
         device.pop(key, None)
     with patch.object(client, "schedule_update_ha_state"):
@@ -1486,11 +1540,6 @@ async def test_refresh_updates_device_fields_with_optional_defaults():
     assert client._timezone == "UTC"
     assert client._dnd is None
     assert client._assumed_state is False
-
-
-# ---------------------------------------------------------------------------
-# Properties and source selection
-# ---------------------------------------------------------------------------
 
 
 def test_properties_and_volume_mute_branches():
@@ -1638,6 +1687,7 @@ def test_source_helpers_and_has_connected_bluetooth_source():
 @pytest.mark.asyncio
 async def test_async_select_source_local_and_bluetooth_paths():
     hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
     client._bluetooth_state = {
@@ -1647,14 +1697,18 @@ async def test_async_select_source_local_and_bluetooth_paths():
     }
     with patch.object(mp, "is_http2_enabled", return_value=True):
         await client.async_select_source("Local Speaker")
-    client.alexa_api.disconnect_bluetooth.assert_called_once()
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.disconnect_bluetooth.assert_awaited_once()
     assert client.source == "Local Speaker"
     client.async_update.assert_not_awaited()
 
     client.alexa_api.set_bluetooth.reset_mock()
     with patch.object(mp, "is_http2_enabled", return_value=False):
         await client.async_select_source("Phone")
-    client.alexa_api.set_bluetooth.assert_called_once_with("AA:BB")
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.set_bluetooth.assert_awaited_once_with("AA:BB")
     assert client.source == "Phone"
     client.async_update.assert_awaited_once()
 
@@ -1669,6 +1723,8 @@ async def test_async_select_source_local_and_bluetooth_paths():
     # Without hass the API calls are awaited directly.
     client.hass = None
     client.async_update = AsyncMock()
+    client.alexa_api.disconnect_bluetooth.reset_mock()
+    client.alexa_api.set_bluetooth.reset_mock()
     with (
         patch.object(mp, "get_account", return_value={"options": {}}),
         patch.object(mp, "is_http2_enabled", return_value=True),
@@ -1678,11 +1734,6 @@ async def test_async_select_source_local_and_bluetooth_paths():
     with patch.object(mp, "is_http2_enabled", return_value=True):
         await client.async_select_source("Phone")
     client.alexa_api.set_bluetooth.assert_awaited_once_with("AA:BB")
-
-
-# ---------------------------------------------------------------------------
-# async_update polling behavior
-# ---------------------------------------------------------------------------
 
 
 def _update_hass_and_client():
@@ -1815,28 +1866,32 @@ async def test_async_update_push_enabled_disables_polling():
     client.schedule_update_ha_state.assert_called()
 
 
-# ---------------------------------------------------------------------------
-# Shuffle, repeat, volume and mute
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio
 async def test_set_shuffle_and_repeat_with_and_without_hass():
     hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
     await client.async_set_shuffle(True)
-    client.alexa_api.shuffle.assert_called_once_with(True)
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.shuffle.assert_awaited_once_with(True)
     assert client.shuffle is True
     client.shuffle = False
     assert client.shuffle is False
     client.schedule_update_ha_state.assert_called()
 
     await client.async_set_repeat(RepeatMode.ALL)
-    client.alexa_api.repeat.assert_called_once_with(True)
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.repeat.assert_awaited_once_with(True)
     assert client.repeat_state is True
     assert client.repeat == RepeatMode.ALL
+    client.alexa_api.repeat.reset_mock()
     await client.async_set_repeat(RepeatMode.OFF)
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.repeat.assert_awaited_once_with(False)
     assert client.repeat_state is False
     assert client.repeat == RepeatMode.OFF
     client.repeat_state = True
@@ -1854,6 +1909,7 @@ async def test_set_shuffle_and_repeat_with_and_without_hass():
 @pytest.mark.asyncio
 async def test_volume_level_guard_and_http2_update_branches():
     hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
     client = _client(hass=hass, available=False)
     runtime["login_obj"] = client._login
     await client.async_set_volume_level(0.5)
@@ -1863,7 +1919,9 @@ async def test_volume_level_guard_and_http2_update_branches():
     client._media_vol_level = 0.2
     with patch.object(mp, "is_http2_enabled", return_value=True):
         await client.async_set_volume_level(0.5)
-    client.alexa_api.set_volume.assert_called_once_with(0.5)
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.set_volume.assert_awaited_once_with(0.5)
     assert client._previous_volume == pytest.approx(0.2)
     assert client.volume_level == pytest.approx(0.5)
     client.async_update.assert_not_awaited()
@@ -1872,6 +1930,9 @@ async def test_volume_level_guard_and_http2_update_branches():
     client.async_update.reset_mock()
     with patch.object(mp, "is_http2_enabled", return_value=False):
         await client.async_set_volume_level(0.8)
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.set_volume.assert_awaited_once_with(0.8)
     assert client.volume_level == pytest.approx(0.8)
     client.async_update.assert_awaited_once()
 
@@ -1885,6 +1946,7 @@ async def test_volume_level_guard_and_http2_update_branches():
 @pytest.mark.asyncio
 async def test_mute_volume_guard_and_hass_paths():
     hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
     client = _client(hass=hass, available=False)
     runtime["login_obj"] = client._login
     await client.async_mute_volume(True)
@@ -1894,15 +1956,19 @@ async def test_mute_volume_guard_and_hass_paths():
     client._media_vol_level = 0.45
     with patch.object(mp, "is_http2_enabled", return_value=True):
         await client.async_mute_volume(True)
+    await asyncio.gather(*tasks)
+    tasks.clear()
     assert client.is_volume_muted is True
     assert client._saved_volume == pytest.approx(0.45)
-    client.alexa_api.set_volume.assert_called_once_with(0)
+    client.alexa_api.set_volume.assert_awaited_once_with(0)
     client.async_update.assert_not_awaited()
 
     client.alexa_api.set_volume.reset_mock()
     with patch.object(mp, "is_http2_enabled", return_value=False):
         await client.async_mute_volume(False)
-    client.alexa_api.set_volume.assert_called_once_with(0.45)
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.set_volume.assert_awaited_once_with(0.45)
     assert client.is_volume_muted is False
     client.async_update.assert_awaited_once()
 
@@ -1911,7 +1977,9 @@ async def test_mute_volume_guard_and_hass_paths():
     client.alexa_api.set_volume.reset_mock()
     with patch.object(mp, "is_http2_enabled", return_value=True):
         await client.async_mute_volume(False)
-    client.alexa_api.set_volume.assert_called_once_with(0.5)
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.set_volume.assert_awaited_once_with(0.5)
 
     # Without hass the API call is awaited directly.
     client.hass = None
@@ -1933,6 +2001,10 @@ def test_get_session_parent_variants():
     runtime["login_obj"] = client._login
     assert client._get_session_parent() is None
 
+    parent = _client(serial="PARENT", hass=hass)
+    runtime["entities"]["media_player"]["PARENT"] = parent
+    client._playing_parent = parent
+
     # Bluetooth streaming blocks forwarding.
     client._connected_bluetooth = "Phone"
     client._bluetooth_state = {"streamingState": "MUSIC"}
@@ -1940,11 +2012,8 @@ def test_get_session_parent_variants():
     client._connected_bluetooth = None
     client._session = {"mediaId": "BluetoothMediaId"}
     assert client._get_session_parent() is None
-
-    # _playing_parent always wins when no bluetooth streaming.
     client._session = None
-    parent = _client(serial="PARENT", hass=hass)
-    client._playing_parent = parent
+    client._bluetooth_state = {}
     assert client._get_session_parent() is parent
     client._playing_parent = None
 
@@ -1953,7 +2022,6 @@ def test_get_session_parent_variants():
     client._parent_clusters = []
     assert client._get_session_parent() is None
     client._parent_clusters = ["PARENT"]
-    runtime["entities"]["media_player"]["PARENT"] = parent
     parent._media_player_state = "PAUSED"
     assert client._get_session_parent() is parent
     parent._media_player_state = "IDLE"
@@ -1963,11 +2031,6 @@ def test_get_session_parent_variants():
     client._parent_clusters = ["PARENT"]
     client.hass = None
     assert client._get_session_parent() is None
-
-
-# ---------------------------------------------------------------------------
-# Media controls and notifications
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -2001,6 +2064,7 @@ async def test_media_play_guards_parent_and_direct_paths():
 @pytest.mark.asyncio
 async def test_media_pause_guards_parent_hass_and_direct_paths():
     hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
     client._media_player_state = "IDLE"
@@ -2020,7 +2084,9 @@ async def test_media_pause_guards_parent_hass_and_direct_paths():
     client._session = None
     with patch.object(mp, "is_http2_enabled", return_value=False):
         await client.async_media_pause()
-    client.alexa_api.pause.assert_called_once()
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.pause.assert_awaited_once()
     client.async_update.assert_awaited_once()
 
     client.hass = None
@@ -2033,6 +2099,7 @@ async def test_media_pause_guards_parent_hass_and_direct_paths():
 @pytest.mark.asyncio
 async def test_media_stop_paths():
     hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
     client = _client(hass=hass, available=False)
     runtime["login_obj"] = client._login
     await client.async_media_stop()
@@ -2052,7 +2119,9 @@ async def test_media_stop_paths():
     runtime["options"][CONF_QUEUE_DELAY] = 2.5
     with patch.object(mp, "is_http2_enabled", return_value=False):
         await client.async_media_stop()
-    client.alexa_api.stop.assert_called_once_with(
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.stop.assert_awaited_once_with(
         customer_id="CUSTOMER", queue_delay=2.5
     )
     client.async_update.assert_awaited_once()
@@ -2094,6 +2163,7 @@ async def test_turn_on_and_off_clear_media_details():
 @pytest.mark.asyncio
 async def test_next_and_previous_track_paths():
     hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
     client._media_player_state = "IDLE"
@@ -2116,10 +2186,18 @@ async def test_next_and_previous_track_paths():
     client._playing_parent = None
     with patch.object(mp, "is_http2_enabled", return_value=False):
         await client.async_media_next_track()
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.next.assert_awaited_once()
+    client.async_update.assert_awaited_once()
+
+    client.async_update.reset_mock()
+    with patch.object(mp, "is_http2_enabled", return_value=False):
         await client.async_media_previous_track()
-    client.alexa_api.next.assert_called_once()
-    client.alexa_api.previous.assert_called_once()
-    client.async_update.assert_awaited()
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.previous.assert_awaited_once()
+    client.async_update.assert_awaited_once()
 
     client.hass = None
     client.alexa_api.next.reset_mock()
@@ -2143,12 +2221,15 @@ async def test_next_and_previous_track_paths():
 )
 async def test_send_notification_methods_with_and_without_hass(send_method, api_method):
     hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
     client._customer_id = "CUSTOMER"
     api = getattr(client.alexa_api, api_method)
     await getattr(client, send_method)("message", title="T")
-    api.assert_called_once_with("message", customer_id="CUSTOMER", title="T")
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    api.assert_awaited_once_with("message", customer_id="CUSTOMER", title="T")
 
     client.hass = None
     api.reset_mock()
@@ -2282,11 +2363,6 @@ async def test_repeat_last_message_login_error_paths():
     report.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
-# TTS / play_media
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio
 async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
     hass, runtime = _hass_with_account()
@@ -2304,7 +2380,7 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
         ) as resolve,
         patch.object(
             mp, "async_process_play_media_url", return_value="http://processed/abc.mp3"
-        ),
+        ) as process,
         patch.object(mp.os.path, "exists", return_value=False),
         patch.object(mp.urllib.request, "urlretrieve") as urlretrieve,
         patch.object(
@@ -2315,35 +2391,58 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
         patch.object(hass, "async_add_executor_job", AsyncMock()) as executor,
     ):
         await client.async_play_tts_cloud_say(
-            "https://ha.example",
+            "https://ha.example/",
             "media-source://tts/abc",
             **{ATTR_MEDIA_ANNOUNCE: True},
         )
 
     resolve.assert_awaited_once()
+    process.assert_called_once_with(hass, "http://src/abc.mp3")
+    input_path = str(tmp_path / f"{UPLOAD_PATH}/abc_input.mp3")
+    output_path = str(tmp_path / f"{UPLOAD_PATH}/abc_output.mp3")
     executor.assert_awaited_once_with(
         urlretrieve,
         "http://processed/abc.mp3",
-        str(tmp_path / f"{UPLOAD_PATH}/abc_input.mp3"),
+        input_path,
     )
     run.assert_called_once()
-    assert run.call_args.args[0][0] == "ffmpeg"
+    command = run.call_args.args[0]
+    assert command[0] == "ffmpeg"
+    assert command[command.index("-i") + 1] == input_path
+    assert command[-1] == output_path
+    assert run.call_args.kwargs == {"check": True}
     client.async_send_tts.assert_awaited_once_with(
-        "<audio src='https://ha.examplelocal/alexa_tts/abc_output.mp3' />"
+        "<audio src='https://ha.example/local/alexa_tts/abc_output.mp3' />"
     )
 
     # Cached output skips download/ffmpeg.
     client.async_send_tts.reset_mock()
     with (
-        patch.object(mp.media_source, "is_media_source_id", return_value=False),
+        patch.object(mp.media_source, "is_media_source_id", return_value=True),
+        patch.object(
+            mp.media_source,
+            "async_resolve_media",
+            AsyncMock(return_value=SimpleNamespace(url="http://src/abc.mp3")),
+        ),
+        patch.object(
+            mp, "async_process_play_media_url", return_value="http://processed/abc.mp3"
+        ),
         patch.object(mp.os.path, "exists", return_value=True),
+        patch.object(mp.urllib.request, "urlretrieve") as urlretrieve,
         patch.object(mp.subprocess, "run", MagicMock()) as run,
+        patch.object(hass, "async_add_executor_job", AsyncMock()) as executor,
     ):
         await client.async_play_tts_cloud_say(
-            "https://ha.example", "local.mp3", **{ATTR_MEDIA_ANNOUNCE: True}
+            "https://ha.example/",
+            "media-source://tts/abc",
+            **{ATTR_MEDIA_ANNOUNCE: True},
         )
+    urlretrieve.assert_not_called()
+    executor.assert_not_awaited()
     run.assert_not_called()
-    client.async_send_tts.assert_awaited_once()
+    client.async_send_tts.assert_awaited_once_with(
+        "<audio src='https://ha.example/local/alexa_tts/abc_output.mp3' />"
+    )
 
     # A failing ffmpeg conversion raises from the checked subprocess call.
     client.async_send_tts.reset_mock()
@@ -2357,7 +2456,7 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
     ):
         with pytest.raises(mp.subprocess.CalledProcessError):
             await client.async_play_tts_cloud_say(
-                "https://ha.example", "local.mp3", **{ATTR_MEDIA_ANNOUNCE: True}
+                "https://ha.example/", "local.mp3", **{ATTR_MEDIA_ANNOUNCE: True}
             )
     client.async_send_tts.assert_not_awaited()
 
@@ -2367,7 +2466,7 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
         patch.object(mp.media_source, "is_media_source_id", return_value=False),
         patch.object(mp._LOGGER, "warning") as warning,
     ):
-        await client.async_play_tts_cloud_say("https://ha.example", "x.mp3")
+        await client.async_play_tts_cloud_say("https://ha.example/", "x.mp3")
     client.async_send_tts.assert_awaited_once_with(STREAMING_ERROR_MESSAGE)
     warning.assert_called_once_with(STREAMING_ERROR_MESSAGE)
 
@@ -2415,6 +2514,7 @@ async def test_play_media_non_music_types_with_hass(
     media_type, api_method, with_kwargs
 ):
     hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
     client._customer_id = "CUSTOMER"
@@ -2422,28 +2522,27 @@ async def test_play_media_non_music_types_with_hass(
     api = getattr(client.alexa_api, api_method)
     with patch.object(mp, "is_http2_enabled", return_value=True):
         await client.async_play_media(media_type, "payload", foo="bar")
+    await asyncio.gather(*tasks)
 
-    api.assert_called_once()
-    args = api.call_args.args
-    kwargs = api.call_args.kwargs
-    assert args[0] == ("payload" if api_method != "play_music" else media_type)
     if api_method == "play_music":
-        assert args[0] == "playlist"
-        assert args[1] == "payload"
-    if api_method in ("send_sequence", "run_routine", "play_sound", "run_skill"):
-        assert kwargs["queue_delay"] == 1.25
-    if api_method in (
-        "send_sequence",
-        "play_sound",
-        "run_custom",
-        "play_music",
-    ):
-        assert kwargs["customer_id"] == "CUSTOMER"
-        assert kwargs["foo"] == "bar"
-    if api_method in ("run_routine", "run_skill"):
-        assert "customer_id" not in kwargs
-    if api_method == "play_music":
-        assert kwargs["timer"] is None
+        expected_args = ("playlist", "payload")
+        expected_kwargs = {
+            "customer_id": "CUSTOMER",
+            "queue_delay": 1.25,
+            "timer": None,
+        }
+    elif api_method == "set_background":
+        expected_args = ("payload",)
+        expected_kwargs = {}
+    elif api_method in ("run_routine", "run_skill"):
+        expected_args = ("payload",)
+        expected_kwargs = {"queue_delay": 1.25}
+    else:
+        expected_args = ("payload",)
+        expected_kwargs = {"customer_id": "CUSTOMER", "queue_delay": 1.25}
+    if with_kwargs:
+        expected_kwargs["foo"] = "bar"
+    api.assert_awaited_once_with(*expected_args, **expected_kwargs)
 
 
 @pytest.mark.asyncio
@@ -2495,11 +2594,6 @@ async def test_play_media_music_timer_parsing(extra, expected):
     with patch.object(mp, "is_http2_enabled", return_value=True):
         await client.async_play_media("playlist", "track", **kwargs)
     assert client.alexa_api.play_music.call_args.kwargs["timer"] == expected
-
-
-# ---------------------------------------------------------------------------
-# Device info and notify target maintenance
-# ---------------------------------------------------------------------------
 
 
 def test_device_info_variants_and_should_poll():
@@ -2598,18 +2692,28 @@ async def test_update_notify_targets_mismatch_toggle_and_error():
     notify.targets = {"last_called": "some-uid"}
     notify.last_called = True
     notify._target_service_name_prefix = "alexa_media"
-    notify.async_register_services = AsyncMock()
+    registered_flags = []
+
+    async def _register():
+        registered_flags.append(notify.last_called)
+
+    notify.async_register_services = AsyncMock(side_effect=_register)
     hass.data = {DATA_ALEXAMEDIA: {"notify_service": notify}}
 
     with patch.object(mp, "async_call_later", MagicMock()):
         await client._update_notify_targets()
 
-    # normal register + toggle false + toggle true = 3 registrations.
-    assert notify.async_register_services.await_count == 3
+    assert registered_flags == [True, False, True]
     assert notify.last_called is True
 
-    # Failure while toggling is swallowed and last_called restored.
-    notify.async_register_services = AsyncMock(side_effect=[None, RuntimeError("boom")])
+    registered_flags.clear()
+
+    async def _register_failing():
+        registered_flags.append(notify.last_called)
+        if len(registered_flags) == 2:
+            raise RuntimeError("boom")
+
+    notify.async_register_services = AsyncMock(side_effect=_register_failing)
     notify.last_called = True
     with (
         patch.object(mp, "async_call_later", MagicMock()),
@@ -2617,6 +2721,7 @@ async def test_update_notify_targets_mismatch_toggle_and_error():
     ):
         await client._update_notify_targets()
     exception_log.assert_called_once()
+    assert registered_flags == [True, False]
     assert notify.last_called is True
 
 
@@ -2629,24 +2734,18 @@ async def test_update_notify_targets_duplicate_account_key_and_matching_mapping(
         hass, EMAIL, {"entities": {"media_player": {}}}, url="amazon.co.uk"
     )
     client = _client(hass=hass)
-    runtime["login_obj"] = client._login
+    client._login = _login(url="amazon.co.uk")
     client.entity_id = "media_player.echo_1"
+    runtime2["login_obj"] = client._login
     notify = MagicMock()
-    # mapping must match the computed service key.
-    from homeassistant.util import slugify
-
-    from custom_components.alexa_media.helpers import last_called_target_key
-
-    key = last_called_target_key(
-        EMAIL,
-        "echo_1",
-        "amazon.com",
-        entry_id=getattr(runtime.config_entry, "entry_id", None),
-        duplicate=True,
-    )
-    service_key = slugify(f"alexa_media_{key}")
-    notify.registered_targets = {service_key: client.unique_id}
-    notify.targets = {key: client.unique_id}
+    notify.registered_targets = {
+        "alexa_media_last_called_test_example_com_amazon_com": "com-client",
+        "alexa_media_last_called_test_example_com_amazon_co_uk": client.unique_id,
+    }
+    notify.targets = {
+        "last_called_test@example.com_amazon.com": "com-client",
+        "last_called_test@example.com_amazon.co.uk": client.unique_id,
+    }
     notify.last_called = True
     notify._target_service_name_prefix = "alexa_media"
     notify.async_register_services = AsyncMock()
@@ -2656,12 +2755,8 @@ async def test_update_notify_targets_duplicate_account_key_and_matching_mapping(
         await client._update_notify_targets()
 
     notify.async_register_services.assert_awaited_once()
+    assert client._account_record() is runtime2
     assert runtime2 is not None
-
-
-# ---------------------------------------------------------------------------
-# Group membership coverage
-# ---------------------------------------------------------------------------
 
 
 def _group_fixture():

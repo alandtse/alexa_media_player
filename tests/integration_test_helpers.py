@@ -71,6 +71,18 @@ class _SetupCapture(SimpleNamespace):
                 await task
 
 
+def intercept_last_called_setup(original_create):
+    """Replace background task creation and stop before last-called init."""
+
+    def _stop_at_last_called(target, name, *args, **kwargs):
+        if name == f"{DOMAIN}_last_called_init":
+            target.close()
+            raise _StopSetup
+        return original_create(target, name, *args, **kwargs)
+
+    return _stop_at_last_called
+
+
 async def capture_setup(
     hass,
     *,
@@ -108,12 +120,7 @@ async def capture_setup(
         return coordinator
 
     original_create = hass.async_create_background_task
-
-    def _stop_at_last_called(target, name, *args, **kwargs):
-        if name == f"{DOMAIN}_last_called_init":
-            target.close()
-            raise _StopSetup
-        return original_create(target, name, *args, **kwargs)
+    _stop_at_last_called = intercept_last_called_setup(original_create)
 
     patches = [
         patch.object(alexa_media, "_register_account_device"),

@@ -79,8 +79,8 @@ def test_default_child_prefers_current_then_last_then_household_child():
     state.devices["A"] = {"kids": True, "child": "second", "last_child": "first"}
     assert state.default_child_id("A") == "second"
 
-    state.devices["A"] = {"kids": False, "child": None, "last_child": "first"}
-    assert state.default_child_id("A") == "first"
+    state.devices["A"] = {"kids": False, "child": None, "last_child": "second"}
+    assert state.default_child_id("A") == "second"
 
     state.devices["A"] = {"kids": True, "child": "gone", "last_child": "also-gone"}
     assert state.default_child_id("A") == "first"

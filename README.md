@@ -107,6 +107,10 @@ Setting `days: []` schedules the next one-off occurrence of the requested time.
 Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 `everyday` presets work as for `create_alarm`. Use each preset alone.
 
+After an edit, wait for the alarm list to refresh before editing again.
+If the request times out, check the refreshed schedule before retrying.
+An older background poll cannot replace the updated list.
+
 Amazon activates an alarm when updating its schedule. For a disabled alarm,
 the service subsequently turns it off again, including after an uncertain
 update response. Cancellation is retried once on failure. This operation

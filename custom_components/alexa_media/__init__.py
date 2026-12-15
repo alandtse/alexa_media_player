@@ -2236,13 +2236,26 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 )
                 return False
 
+            # The service/push worker replaces the entire snapshot. Keep its
+            # identity across both awaits so a late poll cannot roll it back.
+            snapshot = account_dict.get("notifications")
+
+            def superseded() -> bool:
+                """Prefer a running or completed worker refresh."""
+                worker = account_dict.get("notifications_refresh_task")
+                return account_dict.get("notifications") is not snapshot or (
+                    worker is not None and not worker.done()
+                )
+
             account_dict["last_notif_poll"] = now
 
             # Small delay to let Alexa settle if we're polling explicitly
             await asyncio.sleep(4)
+            if superseded():
+                return False
             raw_notifications = await AlexaAPI.get_notifications(login_obj)
-            if raw_notifications is None:
-                # Keep the last snapshot, or every alarm would look deleted.
+            if raw_notifications is None or superseded():
+                # Keep the last good snapshot, including a newer edit.
                 return False
 
         previous = account_dict.get("notifications", {})

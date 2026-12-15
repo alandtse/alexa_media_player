@@ -1,6 +1,7 @@
 """Regression tests for editing existing tone and music alarms."""
 
 import asyncio
+from contextlib import ExitStack, asynccontextmanager
 import copy
 import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -272,10 +273,9 @@ async def test_disabled_alarm_spring_forward():
     update.assert_not_called()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("throttled", [False, True])
-async def test_refresh_during_fetch(throttled):
-    """The same Echo can request restoration while the ON snapshot is in flight."""
+@asynccontextmanager
+async def notification_workers():
+    """Run the account's coordinator and notification worker with fake I/O."""
     alarm = {
         **RECURRING_ALARM,
         "type": "MusicAlarm",
@@ -300,11 +300,22 @@ async def test_refresh_during_fetch(throttled):
         patch.object(integration, "get_metrics", return_value=None),
         patch.object(integration, "publish_authentication"),
         patch.object(integration, "HTTP2EchoClient", side_effect=RuntimeError),
-        patch.object(integration, "AlexaMediaCoordinator", return_value=coordinator),
+        patch.object(
+            integration, "AlexaMediaCoordinator", return_value=coordinator
+        ) as factory,
         patch.object(integration, "async_dispatcher_send"),
         patch.object(integration, "NOTIFY_REFRESH_BACKOFF", 0),
     ):
         await integration.setup_alexa(hass, entry, login)
+        yield services, login, account, alarm, factory.call_args.kwargs["update_method"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("throttled", [False, True])
+async def test_refresh_during_fetch(throttled):
+    """The same Echo can request restoration while the ON snapshot is in flight."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        hass = services.hass
         schedule = account["schedule_notifications_refresh"]
 
         async def fetch(_login):
@@ -325,6 +336,123 @@ async def test_refresh_during_fetch(throttled):
         assert request.await_count == 2 + int(throttled)
         assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
         assert not account["notifications_pending"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", ["settling", "response", "worker", "no_edit"])
+async def test_delayed_periodic_snapshot(delay):
+    """A poll started before a weekend edit must not undo the new recurrence."""
+    async with notification_workers() as (services, login, account, alarm, poll):
+        hass = services.hass
+        account["new_devices"] = False
+        account["should_get_network"] = False
+        login.save_cookiefile = AsyncMock()
+        started = asyncio.Event()
+        release = asyncio.Event()
+        finish_worker = asyncio.Event()
+        weekend = {**alarm, "recurringPattern": "XXXX-WE"}
+
+        async def settle(seconds):
+            if delay == "settling":
+                started.set()
+                await release.wait()
+
+        async def fetch(_login):
+            if not started.is_set():
+                started.set()
+                await release.wait()
+                return [{**alarm, "originalTime": "06:45:00.000"}]
+            if delay == "worker":
+                await finish_worker.wait()
+            return [weekend.copy()]
+
+        def background(coro, name, **kwargs):
+            if name.endswith("_notifications_init"):
+                return asyncio.create_task(coro)
+            coro.close()
+
+        def schedule(hass, email, device_serial, reason, url):
+            account["schedule_notifications_refresh"](
+                hass, email, device_serial, reason
+            )
+
+        services._functions["schedule_notifications_refresh"] = schedule
+        hass.async_create_background_task.side_effect = background
+        with ExitStack() as stack:
+            clock = stack.enter_context(
+                patch.object(integration, "asyncio", wraps=asyncio)
+            )
+            clock.sleep = settle
+            clock.TimeoutError = asyncio.TimeoutError
+            clock.CancelledError = asyncio.CancelledError
+            for name in (
+                "get_bluetooth",
+                "get_device_preferences",
+                "get_dnd_state",
+                "get_notification_states",
+                "get_ascending_alarm_states",
+                "get_devices_gql",
+            ):
+                stack.enter_context(patch.object(AlexaAPI, name, return_value=[]))
+            stack.enter_context(
+                patch.object(integration, "_async_get_devices", return_value=[])
+            )
+            stack.enter_context(
+                patch.object(integration, "_existing_serials", return_value=[])
+            )
+            stack.enter_context(patch.object(integration, "dr"))
+            stack.enter_context(
+                patch.object(integration, "_push_healthy", return_value=True)
+            )
+            account["first_run"] = False
+            reads = stack.enter_context(
+                patch.object(AlexaAPI, "get_notifications", side_effect=fetch)
+            )
+            send = stack.enter_context(
+                patch.object(
+                    AlexaAPI, "_alarm_request", return_value=MagicMock(status=204)
+                )
+            )
+            await poll()
+            task = account["notifications_init_task"]
+            try:
+                await asyncio.wait_for(started.wait(), timeout=2)
+                if delay != "no_edit":
+                    await services.update_alarm(
+                        call(
+                            alarm_id=alarm["id"],
+                            time=datetime.time(8, 30),
+                            days=["sat", "sun"],
+                        )
+                    )
+                    if delay == "worker":
+                        release.set()
+                        await task
+                        assert (
+                            account["notifications"][SERIAL]["Alarm"]["idx-1"] == alarm
+                        )
+                    finish_worker.set()
+                    await account["notifications_refresh_task"]
+            finally:
+                release.set()
+                finish_worker.set()
+                await task
+            if delay == "no_edit":
+                assert (
+                    account["notifications"][SERIAL]["Alarm"]["idx-1"]["originalTime"]
+                    == "06:45:00.000"
+                )
+                assert reads.await_count == 1
+                return
+            assert reads.await_count == (1 if delay == "settling" else 2)
+            await services.update_alarm(
+                call(alarm_id=alarm["id"], time=datetime.time(9))
+            )
+            await account["notifications_refresh_task"]
+            assert send.await_args.args[3]["trigger"]["recurrence"]["byDay"] == [
+                "SA",
+                "SU",
+            ]
 
 
 @pytest.mark.asyncio

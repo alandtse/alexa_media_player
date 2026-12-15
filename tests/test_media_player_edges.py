@@ -2396,7 +2396,7 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
             **{ATTR_MEDIA_ANNOUNCE: True},
         )
 
-    resolve.assert_awaited_once()
+    resolve.assert_awaited_once_with(hass, "media-source://tts/abc", client.entity_id)
     process.assert_called_once_with(hass, "http://src/abc.mp3")
     input_path = str(tmp_path / f"{UPLOAD_PATH}/abc_input.mp3")
     output_path = str(tmp_path / f"{UPLOAD_PATH}/abc_output.mp3")
@@ -2423,7 +2423,7 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
             mp.media_source,
             "async_resolve_media",
             AsyncMock(return_value=SimpleNamespace(url="http://src/abc.mp3")),
-        ),
+        ) as resolve,
         patch.object(
             mp, "async_process_play_media_url", return_value="http://processed/abc.mp3"
         ),
@@ -2437,6 +2437,7 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
             "media-source://tts/abc",
             **{ATTR_MEDIA_ANNOUNCE: True},
         )
+    resolve.assert_awaited_once_with(hass, "media-source://tts/abc", client.entity_id)
     urlretrieve.assert_not_called()
     executor.assert_not_awaited()
     run.assert_not_called()

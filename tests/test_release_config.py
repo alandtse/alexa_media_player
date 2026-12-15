@@ -136,17 +136,22 @@ def test_ci_enforces_coverage_floor():
         pending = ""
     assert not pending
 
-    pytest_commands = [
-        command
+    pytest_tokens = [
+        tokens
         for command in commands
-        if shlex.split(command)[:3] == ["poetry", "run", "pytest"]
+        if (tokens := shlex.split(command, comments=True))[:3]
+        == ["poetry", "run", "pytest"]
     ]
-    measured = [
-        floor
-        for command in pytest_commands
-        for floor in re.findall(
-            r"--cov-fail-under(?:=|\s+)(?P<floor>\d+(?:\.\d+)?)", command
-        )
-    ]
+    measured = []
+    for tokens in pytest_tokens:
+        for index, token in enumerate(tokens[3:], start=3):
+            if token.startswith("--cov-fail-under="):
+                measured.append(token.partition("=")[2])
+            elif token == "--cov-fail-under":  # nosec B105
+                assert index + 1 < len(tokens)
+                measured.append(tokens[index + 1])
     assert measured, "the test workflow has no coverage floor"
-    assert all(float(floor) >= 95 for floor in measured)
+    assert all(
+        re.fullmatch(r"\d+(?:\.\d+)?", floor) and float(floor) >= 95
+        for floor in measured
+    )

@@ -449,7 +449,7 @@ async def test_number_late_registration_adds_brightness_for_current_account():
             number_platform,
             "async_get_display_state",
             AsyncMock(return_value=display_state),
-        ),
+        ) as get_display,
         patch.object(number_platform, "can_probe_display", return_value=True),
     ):
         assert await number_platform.async_setup_platform(
@@ -457,6 +457,13 @@ async def test_number_late_registration_adds_brightness_for_current_account():
         )
         await asyncio.wait_for(account["display_registration_number"], timeout=1)
 
+    get_display.assert_awaited_once_with(
+        hass,
+        account,
+        login,
+        account["devices"]["media_player"]["A"],
+        client,
+    )
     assert "A_display_brightness" in account["entities"]["number"]
     added = [entity for call in callback.call_args_list for entity in call.args[0]]
     assert [entity.unique_id for entity in added] == ["A_display_brightness"]

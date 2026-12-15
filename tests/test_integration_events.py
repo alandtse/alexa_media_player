@@ -275,9 +275,11 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
         }
         await msg(_message("PUSH_EQUALIZER_STATE_CHANGE", eq_payload, timestamp=101))
         trigger.assert_called_once_with("PUSH_EQUALIZER_STATE_CHANGE", 101)
+        assert _dispatched(dispatch, "player_state")[-1] == eq_payload
 
         await msg(_message("PUSH_EQUALIZER_STATE_CHANGE", eq_payload, timestamp=102))
         assert trigger.call_count == 2
+        assert _dispatched(dispatch, "player_state")[-1] == eq_payload
 
         await msg(
             _message(
@@ -328,7 +330,7 @@ async def test_http2_push_malformed_timestamps_connectivity_queue_and_bluetooth(
                     ]
                 }
             ),
-        ),
+        ) as get_bluetooth,
         patch.object(
             AlexaAPI,
             "get_dnd_state",
@@ -357,6 +359,7 @@ async def test_http2_push_malformed_timestamps_connectivity_queue_and_bluetooth(
         player_states = _dispatched(dispatch, "player_state")
         assert len(player_states) == 2
         assert player_states[0]["volumeSetting"] == 7
+        assert player_states[1] == eq_payload
 
         connectivity = alexa_media.connectivity_state(account)
         connectivity.values[ECHO] = None
@@ -395,6 +398,7 @@ async def test_http2_push_malformed_timestamps_connectivity_queue_and_bluetooth(
                 },
             )
         )
+        get_bluetooth.assert_awaited_once_with(captured.login)
         assert (
             _dispatched(dispatch, "bluetooth_change")[-1]["deviceSerialNumber"] == ECHO
         )
@@ -411,7 +415,7 @@ async def test_http2_push_malformed_timestamps_connectivity_queue_and_bluetooth(
                     ]
                 }
             ),
-        ):
+        ) as get_bluetooth_disconnected:
             await msg(
                 _message(
                     "PUSH_BLUETOOTH_STATE_CHANGE",
@@ -422,6 +426,7 @@ async def test_http2_push_malformed_timestamps_connectivity_queue_and_bluetooth(
                     },
                 )
             )
+        get_bluetooth_disconnected.assert_awaited_once_with(captured.login)
         assert _dispatched(dispatch, "bluetooth_change") == []
     await captured.close()
 
@@ -508,9 +513,12 @@ async def test_http2_push_notifications_and_dnd(hass):
             task = account["notifications_refresh_task"]
             if task is not None:
                 await task
-        assert any(
-            "notification_update" in call.args[2] for call in dispatch.call_args_list
-        )
+        notification_payloads = [
+            call.args[2]["notification_update"]
+            for call in dispatch.call_args_list
+            if "notification_update" in call.args[2]
+        ]
+        assert notification_payloads == [{"dopplerId": {"deviceSerialNumber": ECHO}}]
         assert account["notifications_pending"] == set()
 
         account["http2_activity"]["serials"].clear()
@@ -532,7 +540,7 @@ async def test_http2_push_notifications_and_dnd(hass):
                         },
                     )
                 )
-        get_dnd.assert_awaited_once()
+        get_dnd.assert_awaited_once_with(captured.login)
     await captured.close()
 
 

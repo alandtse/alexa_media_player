@@ -523,18 +523,21 @@ def test_air_quality_sensor_device_info_variants_and_updates():
         patch(
             "custom_components.alexa_media.sensor.parse_air_quality_from_coordinator",
             side_effect=parse_reading,
-        ),
+        ) as parse,
         patch(
             "custom_components.alexa_media.sensor.CoordinatorEntity._handle_coordinator_update"
         ) as super_update,
     ):
         percent_sensor._handle_coordinator_update()
         super_update.assert_called_once()
+        parse.assert_called_once_with(coordinator, "aq", "1", debug=False)
         assert percent_sensor.native_value == 55
 
         super_update.reset_mock()
+        parse.reset_mock()
         ppm_sensor._handle_coordinator_update()
         super_update.assert_called_once()
+        parse.assert_called_once_with(coordinator, "aq", "2", debug=False)
 
     assert percent_sensor.native_value == 55
     assert ppm_sensor.native_value == 7

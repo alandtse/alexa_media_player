@@ -493,11 +493,19 @@ def test_timer_sensor_with_only_finished_timers_has_no_value() -> None:
     assert sensor._status == "OFF"
 
 
+def _fired_timer_ids(sensor):
+    """Return the ids of the timers whose events were fired."""
+    return [
+        call.kwargs["event_data"]["event"][1]["id"]
+        for call in sensor.hass.bus.fire.call_args_list
+    ]
+
+
 @pytest.mark.parametrize(
     ("before", "after", "events"),
     [
-        ({"tea": 44000}, {"tea": 0}, 1),
-        ({"tea": 44000, "pasta": 60000}, {"tea": 0, "pasta": 16000}, 2),
+        ({"tea": 44000}, {"tea": 0}, ["tea"]),
+        ({"tea": 44000, "pasta": 60000}, {"tea": 0, "pasta": 16000}, ["tea", "pasta"]),
     ],
 )
 def test_timer_reaching_zero_before_its_callback_still_fires_once(
@@ -511,7 +519,40 @@ def test_timer_reaching_zero_before_its_callback_still_fires_once(
     _refresh_timers(sensor, after, scheduler)
     scheduler.run_pending()
 
-    assert sensor.hass.bus.fire.call_count == events
+    assert sorted(_fired_timer_ids(sensor)) == sorted(events)
+
+
+def test_kept_events_carry_their_own_timer() -> None:
+    """Each kept event reports the timer that ran out, not the first active one."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": 44000, "pasta": 60000, "egg": 90000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 16000, "egg": 46000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 0, "egg": 30000}, scheduler)
+    scheduler.run_pending()
+
+    assert sorted(_fired_timer_ids(sensor)) == ["egg", "pasta", "tea"]
+
+
+@pytest.mark.parametrize(
+    ("later", "status", "events"),
+    [
+        ({"pasta": 16000}, "ON", ["pasta"]),
+        ({}, "ON", []),
+        ({"tea": 0, "pasta": 16000}, "OFF", []),
+        ({"tea": 30000, "pasta": 16000}, "ON", ["pasta"]),
+    ],
+)
+def test_timer_at_zero_then_removed_stopped_or_restarted(later, status, events) -> None:
+    """A kept event is dropped once its timer is no longer ON at zero."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": 44000, "pasta": 60000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 16000}, scheduler)
+
+    _refresh_timers(sensor, later, scheduler, status)
+    scheduler.run_pending()
+
+    assert sorted(_fired_timer_ids(sensor)) == sorted(events)
+    assert not sensor._expired_trackers
 
 
 @pytest.mark.parametrize(

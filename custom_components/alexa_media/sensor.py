@@ -899,13 +899,23 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if cancel := self._expired_trackers.pop(timer_id, None):
             cancel()
 
+        event = next(
+            (item for item in self._active if item[1].get("id") == timer_id), None
+        )
+
         def _fire(time_date) -> None:
             self._expired_trackers.pop(timer_id, None)
-            self._trigger_event(time_date)
+            self._trigger_event(time_date, event=event)
 
         self._expired_trackers[timer_id] = async_track_point_in_utc_time(
             self.hass, _fire, dt.as_utc(when)
         )
+
+    def _drop_stale_expired_timer_events(self) -> None:
+        """Cancel kept events whose timer was removed, stopped or restarted."""
+        for timer_id in list(self._expired_trackers):
+            if not self._timer_ran_out({"id": timer_id}):
+                self._expired_trackers.pop(timer_id)()
 
     def _process_raw_notifications(self):
         # Build full list for this device/type
@@ -959,6 +969,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._active = list(
             filter(lambda item: self._is_active_notification(item, now), self._all)
         )
+
+        self._drop_stale_expired_timer_events()
 
         if self._type == "Alarm":
             self._next = self._select_next_alarm(now)

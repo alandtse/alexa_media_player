@@ -53,7 +53,13 @@ from homeassistant.util import dt, slugify
 import voluptuous as vol
 
 from .account_auth import publish_authentication
-from .activity import ActivityWorker, network_allowed, protect_push_logs
+from .activity import (
+    ActivityWorker,
+    activity_timing_store,
+    async_load_activity_timing,
+    network_allowed,
+    protect_push_logs,
+)
 from .alexa_entity import (
     _RETAINED_SAMPLE_TTL,
     AlexaEntityData,
@@ -2283,6 +2289,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             hass, account_data, login_obj, records, update_dnd_state
         )
 
+    await async_load_activity_timing(hass, account_data, config_entry.entry_id)
     activity = ActivityWorker.for_account(
         hass, account_data, login_obj, process_activity
     )
@@ -2543,6 +2550,11 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
         return
     # Detach the record before awaiting so nothing can re-home it mid-close.
     entry.runtime_data = None
+    account["last_called_unloading"] = True
+    if worker := account.pop("activity_worker", None):
+        worker.stop()
+        if worker.task is not None:
+            await asyncio.gather(worker.task, return_exceptions=True)
     login_obj = account.get("login_obj")
     if login_obj is not None:
         try:
@@ -2596,6 +2608,7 @@ async def async_remove_entry(hass, entry) -> bool:
     _pop_relogin_listeners(hass, email, account)
     _stop_display_recovery(hass, email, entry, clear_caches=True)
     await _retire_runtime_account(hass, email, entry)
+    await activity_timing_store(hass, entry.entry_id).async_remove()
     _LOGGER.debug("Removing config entry: %s", hide_email(email))
     login_obj = AlexaLogin(
         url="",

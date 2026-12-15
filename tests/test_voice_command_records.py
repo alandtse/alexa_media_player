@@ -125,6 +125,47 @@ def test_adaptive_interval_bounds_and_streak():
     assert (timing.interval, timing.previous_interval) == (1.0, 1.25)
 
 
+@pytest.mark.parametrize(
+    "data",
+    [
+        None,
+        [],
+        {},
+        {"interval": True},
+        {"interval": "4"},
+        {"interval": float("nan")},
+        {"interval": 5.1},
+        {"interval": 0.99},
+    ],
+)
+def test_invalid_activity_timing_uses_default(data):
+    timing = activity.ActivityTiming.from_storage(data)
+    assert timing == activity.ActivityTiming(activity.ACTIVITY_INITIAL_INTERVAL)
+
+
+async def test_activity_timing_storage_round_trip(hass):
+    account = {}
+    await activity.async_load_activity_timing(hass, account, "first")
+    timing = account["activity_timing"]
+    assert timing.interval == 3
+    assert timing.record_success(3)
+    timing.record_success(1)
+    await account["activity_timing_store"].async_save(timing.storage_data())
+    assert timing.first_probe_successes == 1
+    restored = {}
+    await activity.async_load_activity_timing(hass, restored, "first")
+    assert restored["activity_timing"] == activity.ActivityTiming(
+        3.5, previous_interval=3.0, last_adjustment_reason="third-probe success"
+    )
+    other = {}
+    await activity.async_load_activity_timing(hass, other, "second")
+    assert other["activity_timing"].interval == 3
+    await activity.activity_timing_store(hass, "first").async_remove()
+    removed = {}
+    await activity.async_load_activity_timing(hass, removed, "first")
+    assert removed["activity_timing"].interval == 3
+
+
 @pytest.fixture
 def adaptive_clock(runtime, monkeypatch):
     runtime.worker.timing.interval = 3.0
@@ -162,6 +203,25 @@ async def test_adaptive_cycle_snapshots_interval(
     queue(worker, ECHO, NOW + 1000)
     await worker.task
     assert adaptive_clock[-1] == expected
+
+
+async def test_adaptive_persists_only_interval_changes(runtime, adaptive_clock):
+    store = runtime.account["activity_timing_store"] = SimpleNamespace(
+        async_save=AsyncMock()
+    )
+    for n in range(5):
+        ts = NOW + n * 1000
+        runtime.history.return_value = [record(ECHO, ts, "voice")]
+        queue(runtime.worker, ECHO, ts)
+        await runtime.worker.task
+        assert store.async_save.await_count == int(n == 4)
+    store.async_save.assert_awaited_once_with(
+        {
+            "interval": 2.75,
+            "previous_interval": 3.0,
+            "last_adjustment_reason": "five consecutive first-probe successes",
+        }
+    )
 
 
 @pytest.mark.parametrize(

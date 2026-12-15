@@ -33,6 +33,9 @@ def removal_context(tmp_path):
         # calls this helper when an entry is removed.
         "_pop_relogin_listeners": lambda *_: None,
         "_retire_runtime_account": AsyncMock(),
+        "activity_timing_store": Mock(
+            return_value=SimpleNamespace(async_remove=AsyncMock())
+        ),
         "AlexaRuntimeData": dict,
         "_DISPLAY_RELOAD_BUDGET": {"entry": 1},
         "_DISPLAY_PENDING": {"entry": {"SERIAL"}},
@@ -53,7 +56,7 @@ def removal_context(tmp_path):
     hass = SimpleNamespace(
         config=SimpleNamespace(path=lambda path: str(tmp_path / path))
     )
-    entry = SimpleNamespace(data={"email": "test@example.com"})
+    entry = SimpleNamespace(data={"email": "test@example.com"}, entry_id="entry")
     cookie = tmp_path / ".storage/alexa_media.test@example.com.cookies"
     cookie.parent.mkdir()
     cookie.write_text('{"format": "alexapy.cookies", "version": 1, "cookies": []}')
@@ -69,6 +72,8 @@ async def test_remove_delegates_to_alexapy(removal_context, caplog):
     with caplog.at_level(logging.DEBUG):
         assert await namespace["async_remove_entry"](hass, entry)
     delete.assert_awaited_once_with()
+    namespace["activity_timing_store"].assert_called_once_with(hass, entry.entry_id)
+    namespace["activity_timing_store"].return_value.async_remove.assert_awaited_once()
     assert not cookie.exists()
     assert ".cookies" in caplog.text
     assert all(

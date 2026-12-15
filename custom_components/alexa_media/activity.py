@@ -11,8 +11,11 @@ import time
 
 from alexapy import AlexaAPI, AlexapyConnectionError, AlexapyLoginError, hide_email
 from alexapy.errors import AlexapyTooManyRequestsError
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.storage import Store
 
 from .const import (
+    DOMAIN,
     LAST_CALLED_429_BACKOFF_INITIAL_S,
     LAST_CALLED_429_BACKOFF_MAX_S,
     LAST_CALLED_COALESCE_WINDOW_MS,
@@ -151,12 +154,42 @@ _ACTIVITY_STEP = 0.25
 
 @dataclass
 class ActivityTiming:
-    """In-memory timing learned from unambiguous successful SA cycles."""
+    """Timing learned from unambiguous successful SA cycles."""
 
     interval: float
     first_probe_successes: int = 0
     previous_interval: float | None = None
     last_adjustment_reason: str | None = None
+
+    @classmethod
+    def from_storage(cls, data: object) -> "ActivityTiming":
+        """Restore validated timing, never an in-progress success streak."""
+
+        def valid_interval(value):
+            return (
+                type(value) in (int, float)
+                and _ACTIVITY_MIN_INTERVAL <= value <= _ACTIVITY_MAX_INTERVAL
+            )
+
+        if not isinstance(data, dict) or not valid_interval(data.get("interval")):
+            return cls(ACTIVITY_INITIAL_INTERVAL)
+        previous = data.get("previous_interval")
+        reason = data.get("last_adjustment_reason")
+        return cls(
+            float(data["interval"]),
+            previous_interval=float(previous) if valid_interval(previous) else None,
+            last_adjustment_reason=(
+                reason if isinstance(reason, str) and reason.strip() else None
+            ),
+        )
+
+    def storage_data(self) -> dict:
+        """Serialize learned values only."""
+        return {
+            "interval": self.interval,
+            "previous_interval": self.previous_interval,
+            "last_adjustment_reason": self.last_adjustment_reason,
+        }
 
     def record_success(self, attempt: int) -> bool:
         """Record a confirmed success, returning whether the interval changed."""
@@ -181,6 +214,25 @@ class ActivityTiming:
         self.interval = interval
         self.last_adjustment_reason = reason
         return True
+
+
+def activity_timing_store(hass, entry_id: str) -> Store:
+    """Isolate learned timing by config entry, without storing credentials."""
+    return Store(hass, 1, f"{DOMAIN}.activity_timing.{entry_id}", atomic_writes=True)
+
+
+async def async_load_activity_timing(hass, account, entry_id: str) -> None:
+    """Load before creating the worker or connecting push."""
+    if "activity_timing" in account:
+        return
+    store = activity_timing_store(hass, entry_id)
+    try:
+        data = await store.async_load()
+    except (HomeAssistantError, OSError, ValueError):
+        _LOGGER.warning("Unable to load Alexa activity timing; using default")
+        data = None
+    account["activity_timing"] = ActivityTiming.from_storage(data)
+    account["activity_timing_store"] = store
 
 
 @dataclass(frozen=True)
@@ -415,6 +467,11 @@ class ActivityWorker:
                         self.timing.interval,
                         self.timing.last_adjustment_reason,
                     )
+                    if store := self.account.get("activity_timing_store"):
+                        try:
+                            await store.async_save(self.timing.storage_data())
+                        except (HomeAssistantError, OSError):
+                            _LOGGER.warning("Unable to save Alexa activity timing")
                 for listener in tuple(
                     self.account.get("activity_timing_listeners", ())
                 ):

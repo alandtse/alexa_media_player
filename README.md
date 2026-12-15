@@ -120,7 +120,12 @@ successes increase it by 0.25 and 0.50 seconds, respectively. The interval
 stays between 1.00 and 5.00 seconds. Misses, transport trouble, lock contention
 with direct history, and cycles joined by another device/profile do not change
 the learner. The Activity Acquisition Interval account diagnostic reports
-its current value and last adjustment. A Core restart resets learning.
+its current value and last adjustment. The learned interval, previous interval,
+and adjustment reason are stored per config entry when the interval changes.
+Core restarts and integration reloads restore these values even if the
+diagnostic sensor is disabled. The first-probe success streak, hints, and
+outstanding requests are not restored. Invalid or missing data falls back to
+the default interval.
 
 AlexaPy 1.40.1 supplies the RVH customer ID and masks both customer identifiers
 in debug payloads. A missing customer ID cannot match a push hint. The HA

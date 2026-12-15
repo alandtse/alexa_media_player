@@ -542,7 +542,7 @@
         },
         "days": {
           "name": "Wecktage",
-          "description": "Weglassen erhält Wiederholung und ein zukünftiges Einmaldatum. Eine leere Liste setzt einen einmaligen Wecker zum nächsten Zeitpunkt. Vorgaben einzeln verwenden. Deaktivierte Wecker müssen mindestens fünf Minuten in der Zukunft liegen."
+          "description": "Weglassen erhält Wiederholung und ein zukünftiges Einmaldatum. Eine leere Liste setzt einen einmaligen Wecker zum nächsten Zeitpunkt. Vorgaben einzeln verwenden. Deaktivierte Wecker müssen mehr als fünf Minuten in der Zukunft liegen."
         }
       }
     }

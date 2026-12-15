@@ -3073,7 +3073,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         - Uses alexapy.AlexaAPI.get_notifications(login)
         - Retries a few times if we only get None (cooldown/throttle)
-        - Clears notifications_pending when successful or when we give up
+        - Keep changes arriving during a fetch for the next snapshot
         """
         account = _owned_account()
         if not account:
@@ -3088,27 +3088,29 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 account.get("notifications_pending", set())
                 and retries <= NOTIFY_REFRESH_MAX_RETRIES
             ):
+                # Detach the batch before yielding. The same serial can be
+                # queued again while Amazon is preparing this response.
+                batch = account["notifications_pending"]
+                account["notifications_pending"] = set()
+                processed = False
                 try:
-                    data = await AlexaAPI.get_notifications(login)
-                except Exception as ex:
-                    _LOGGER.warning(
-                        "%s: get_notifications raised %s; treating as None. This may indicate an unexpected error.",
-                        hide_email(email),
-                        ex,
-                    )
-                    data = None
-
-                if data is not None:
-                    # Success: update through the normal processing path
-                    await process_notifications(login, raw_notifications=data)
-                    account["notifications_retry_count"] = 0
-                    account["notifications_pending"].clear()
-
-                    _LOGGER.debug(
-                        "%s: Refreshed notifications snapshot (pending cleared)",
-                        hide_email(email),
-                    )
-                    return
+                    try:
+                        data = await AlexaAPI.get_notifications(login)
+                    except Exception as ex:
+                        _LOGGER.warning(
+                            "%s: get_notifications failed: %s", hide_email(email), ex
+                        )
+                        data = None
+                    if data is not None:
+                        processed = await process_notifications(
+                            login, raw_notifications=data
+                        )
+                finally:
+                    if not processed:
+                        account["notifications_pending"].update(batch)
+                if processed:
+                    retries = account["notifications_retry_count"] = 0
+                    continue
 
                 # If we get here, alexapy side returned None (cooldown / throttle)
                 retries += 1

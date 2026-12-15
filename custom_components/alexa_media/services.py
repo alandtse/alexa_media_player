@@ -506,6 +506,7 @@ class AlexaMediaServices:
     ):
         self.hass = hass
         self._functions = functions if functions is not None else {}
+        self._alarm_edit_locks: dict[str, asyncio.Lock] = {}
         # AlexaPy reads a group and writes the whole document back, so two
         # changes to one group must not overlap or the later one undoes the other.
         self._smart_home_group_locks: dict[str, asyncio.Lock] = {}
@@ -1111,6 +1112,28 @@ class AlexaMediaServices:
         """Change an alarm's schedule and restore its original activation state."""
         entity_id = call.data[ATTR_ENTITY_ID]
         await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
+        login, serial, _, _ = self._resolve_alarm_device(entity_id)
+        async with self._alarm_edit_locks.setdefault(serial, asyncio.Lock()):
+            account = get_account_or_none(
+                self.hass, login.email, getattr(login, "url", None)
+            )
+            if account:
+                task = account.get("notifications_refresh_task")
+                pending = account["notifications_pending"]
+                if (task and not task.done()) or serial in pending or "*" in pending:
+                    if not task or task.done():
+                        schedule = account.get("schedule_notifications_refresh")
+                        if callable(schedule):
+                            schedule(
+                                self.hass, login.email, serial, "update_alarm_retry"
+                            )
+                    raise HomeAssistantError(
+                        "Wait for the alarm list to refresh and retry"
+                    )
+            return await self._update_alarm_schedule(call, entity_id)
+
+    async def _update_alarm_schedule(self, call: ServiceCall, entity_id: str) -> bool:
+        """Resolve the current alarm after acquiring the device lock."""
         login_obj, serial, alarm, time_zone = self._resolve_alarm(
             entity_id, call.data[ATTR_ALARM_ID]
         )
@@ -1146,12 +1169,15 @@ class AlexaMediaServices:
             )
         disabled = alarm["status"] == "OFF"
         # AlexaPy's update endpoint activates alarms. Leave time to cancel them.
-        if disabled and datetime.datetime.fromisoformat(when) <= (
-            dt_util.now(time_zone).replace(tzinfo=None) + datetime.timedelta(minutes=5)
-        ):
-            raise ServiceValidationError(
-                "A disabled alarm must be scheduled at least five minutes ahead"
-            )
+        if disabled:
+            now = dt_util.now(time_zone)
+            target = datetime.datetime.fromisoformat(when).replace(tzinfo=now.tzinfo)
+            if target.astimezone(datetime.UTC) - now.astimezone(
+                datetime.UTC
+            ) <= datetime.timedelta(minutes=5):
+                raise ServiceValidationError(
+                    "A disabled alarm must be scheduled more than five minutes ahead"
+                )
         try:
             return await self._change_alarm(
                 AlexaAPI.update_alarm(login_obj, index, when, recurrence, sound),

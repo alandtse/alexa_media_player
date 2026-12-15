@@ -4,6 +4,7 @@ import asyncio
 import copy
 import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
+from zoneinfo import ZoneInfo
 
 from alexapy import AlexaAPI, AlexapyLoginError
 from alexapy.errors import AlexapyConnectionError, AlexapyTooManyRequestsError
@@ -24,6 +25,8 @@ from test_alarm_services import (
     make_services,
 )
 
+import custom_components.alexa_media as integration
+from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.services import UPDATE_ALARM_SCHEMA
 
 
@@ -247,3 +250,96 @@ async def test_disabled_restoration_recovers_from_login_failure():
     assert disable.await_count == 2
     sleep.assert_awaited_once_with(1)
     assert refresh.called
+
+
+@pytest.mark.asyncio
+async def test_disabled_alarm_spring_forward():
+    """Two elapsed minutes across a DST gap are still too close."""
+    services, login, _ = make_services(ALARM)
+    zone = ZoneInfo("America/New_York")
+    account = get_account(services.hass, login.email)
+    account["devices"]["media_player"][SERIAL] = {"timeZoneId": zone.key}
+    now = datetime.datetime(2027, 3, 14, 1, 59, tzinfo=zone)
+    with (
+        patch("custom_components.alexa_media.services.dt_util.now", return_value=now),
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        patch.object(AlexaAPI, "disable_alarm", return_value=True),
+        pytest.raises(ServiceValidationError, match="five minutes"),
+    ):
+        await services.update_alarm(
+            call(alarm_id=ALARM["id"], time=datetime.time(3, 1))
+        )
+    update.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("throttled", [False, True])
+async def test_refresh_during_fetch(throttled):
+    """The same Echo can request restoration while the ON snapshot is in flight."""
+    alarm = {
+        **RECURRING_ALARM,
+        "type": "MusicAlarm",
+        "musicEntity": "Radio Bielefeld",
+        "musicAlarmId": "00000000-0000-4000-8000-000000000001",
+        "provider": None,
+    }
+    services, login, _ = make_services(alarm)
+    hass = services.hass
+    login.url = "amazon.com"
+    login.close_requested = login.session.closed = False
+    login.status = {"login_successful": True}
+    account = get_account(hass, login.email)
+    entry = MagicMock(data={"email": login.email, "url": login.url}, options={})
+    hass.async_create_task = asyncio.create_task
+    hass.async_create_background_task.side_effect = lambda coro, *_: coro.close()
+    hass.config_entries.async_forward_entry_setups = AsyncMock()
+    coordinator = MagicMock()
+    coordinator.async_config_entry_first_refresh = AsyncMock()
+    with (
+        patch.object(integration, "_register_account_device"),
+        patch.object(integration, "get_metrics", return_value=None),
+        patch.object(integration, "publish_authentication"),
+        patch.object(integration, "HTTP2EchoClient", side_effect=RuntimeError),
+        patch.object(integration, "AlexaMediaCoordinator", return_value=coordinator),
+        patch.object(integration, "async_dispatcher_send"),
+        patch.object(integration, "NOTIFY_REFRESH_BACKOFF", 0),
+    ):
+        await integration.setup_alexa(hass, entry, login)
+        schedule = account["schedule_notifications_refresh"]
+
+        async def fetch(_login):
+            if throttled and request.await_count == 1:
+                return None
+            if request.await_count == 1 + int(throttled):
+                schedule(hass, login.email, SERIAL, "update_alarm_restore_disabled")
+                with pytest.raises(HomeAssistantError, match="refresh"):
+                    await services.update_alarm(
+                        call(alarm_id="idx-1", time=datetime.time(8, 30))
+                    )
+                return [alarm.copy()]
+            return [{**alarm, "status": "OFF"}]
+
+        with patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as request:
+            schedule(hass, login.email, SERIAL, "update_alarm")
+            await account["notifications_refresh_task"]
+        assert request.await_count == 2 + int(throttled)
+        assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
+        assert not account["notifications_pending"]
+
+
+@pytest.mark.asyncio
+async def test_pending_refresh_blocks_stale_edit():
+    """A throttled refresh must not let a temporary ON become permanent."""
+    services, login, _ = make_services(RECURRING_ALARM)
+    account = get_account(services.hass, login.email)
+    account["notifications_pending"].add(SERIAL)
+    schedule = account["schedule_notifications_refresh"] = MagicMock()
+    with (
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        pytest.raises(HomeAssistantError, match="refresh"),
+    ):
+        await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(8, 30)))
+    update.assert_not_called()
+    schedule.assert_called_once_with(
+        services.hass, login.email, SERIAL, "update_alarm_retry"
+    )

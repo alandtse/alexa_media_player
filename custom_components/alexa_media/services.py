@@ -139,6 +139,14 @@ CREATE_ALARM_SCHEMA = vol.Schema(
         vol.Optional("music_entity"): cv.string,
     }
 )
+UPDATE_ALARM_SCHEMA = vol.Schema(
+    {
+        vol.Required(ATTR_ENTITY_ID): cv.entity_id,
+        vol.Required(ATTR_ALARM_ID): cv.string,
+        vol.Required(ATTR_TIME): cv.time,
+        vol.Optional(ATTR_DAYS): vol.All(cv.ensure_list, [vol.In(ALARM_DAY_OPTIONS)]),
+    }
+)
 ALARM_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
@@ -408,6 +416,11 @@ SERVICE_DEFS: tuple[AlexaServiceDef, ...] = (
         name=SERVICE_CREATE_ALARM,
         schema=CREATE_ALARM_SCHEMA,
         handler="create_alarm",
+    ),
+    AlexaServiceDef(
+        name="update_alarm",
+        schema=UPDATE_ALARM_SCHEMA,
+        handler="update_alarm",
     ),
     AlexaServiceDef(
         name="list_alarms",
@@ -1093,6 +1106,82 @@ class AlexaMediaServices:
             )
         result.sort(key=lambda a: (a["date"] or "", a["time"] or ""))
         return {"entity_id": entity_id, "alarms": result, "count": len(result)}
+
+    async def update_alarm(self, call: ServiceCall) -> bool:
+        """Change an alarm's schedule and restore its original activation state."""
+        entity_id = call.data[ATTR_ENTITY_ID]
+        await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
+        login_obj, serial, alarm, time_zone = self._resolve_alarm(
+            entity_id, call.data[ATTR_ALARM_ID]
+        )
+        index = alarm.get("notificationIndex")
+        if not isinstance(index, str) or not index:
+            raise ServiceValidationError("Alarm has no notification index")
+        if alarm.get("status") not in ("ON", "OFF"):
+            raise ServiceValidationError("Alarm is neither active nor disabled")
+        days = call.data.get(ATTR_DAYS)
+        if days is None:
+            days = alarm_days(alarm)
+            if alarm.get("recurringPattern") and not days:
+                raise ServiceValidationError("Cannot preserve unknown alarm recurrence")
+        sound = alarm_sound(alarm)
+        if not isinstance(sound, str) or not sound:
+            raise ServiceValidationError("Cannot preserve the alarm's sound")
+        if (
+            alarm.get("type") == "MusicAlarm" or alarm.get("musicEntity")
+        ) and not alarm.get("musicAlarmId"):
+            raise ServiceValidationError("Music alarm has no music asset ID")
+        if ATTR_DAYS not in call.data and not days:
+            try:
+                start = datetime.date.fromisoformat(alarm["originalDate"])
+            except (KeyError, TypeError, ValueError) as err:
+                raise ServiceValidationError(
+                    "Alarm has no valid original date"
+                ) from err
+            when = next_alarm_time(call.data[ATTR_TIME], [], start, time_zone)
+            recurrence = None
+        else:
+            when, recurrence = resolve_alarm_schedule(
+                call.data[ATTR_TIME], days, time_zone
+            )
+        disabled = alarm["status"] == "OFF"
+        # AlexaPy's update endpoint activates alarms. Leave time to cancel them.
+        if disabled and datetime.datetime.fromisoformat(when) <= (
+            dt_util.now(time_zone).replace(tzinfo=None) + datetime.timedelta(minutes=5)
+        ):
+            raise ServiceValidationError(
+                "A disabled alarm must be scheduled at least five minutes ahead"
+            )
+        try:
+            return await self._change_alarm(
+                AlexaAPI.update_alarm(login_obj, index, when, recurrence, sound),
+                login_obj,
+                serial,
+                entity_id,
+                "update_alarm",
+            )
+        finally:
+            # A timed-out update may have reached Amazon. Restore OFF even then.
+            if disabled:
+                for attempt in range(2):
+                    try:
+                        await self._change_alarm(
+                            AlexaAPI.disable_alarm(login_obj, index),
+                            login_obj,
+                            serial,
+                            entity_id,
+                            "update_alarm_restore_disabled",
+                        )
+                        break
+                    except HomeAssistantError as err:
+                        if attempt:
+                            raise HomeAssistantError(
+                                "The alarm may be enabled because restoring its disabled "
+                                "state failed. Check this alarm in the Alexa app."
+                            ) from err
+                        # Cancellation is idempotent. A second attempt can recover
+                        # the intermittent 401 observed after an alarm update.
+                        await asyncio.sleep(1)
 
     async def enable_alarm(self, call: ServiceCall) -> bool:
         """Turn an alarm on.

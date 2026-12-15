@@ -65,6 +65,7 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.amazon_kids_disable`           | Release an Echo from Amazon Kids.                       |
 | `alexa_media.repeat_last_message`           | Repeat the last message sent to a media player.         |
 | `alexa_media.create_alarm`                  | Create an alarm on an Echo.                             |
+| `alexa_media.update_alarm`                  | Edit an existing Echo alarm's schedule.                 |
 | `alexa_media.list_alarms`                   | Return cached alarm metadata for one Echo.              |
 | `alexa_media.enable_alarm`                  | Turn on an Echo alarm.                                  |
 | `alexa_media.disable_alarm`                 | Turn off an Echo alarm without deleting it.             |
@@ -86,6 +87,34 @@ may still return the previous voice interaction because the latest record is
 not yet available in Alexa Voice History. Home Assistant can deliver state and
 event updates after the action returns. An unchanged result emits no Last Called
 change event.
+
+## Editing an existing alarm
+
+Use the alarm's ID or notification index from the next-alarm sensor's
+`sorted_all` attribute. The service checks control permission on the selected
+Echo and preserves the alarm's tone or music asset, including radio stations.
+
+```yaml
+action: alexa_media.update_alarm
+data:
+  entity_id: media_player.kitchen_echo
+  alarm_id: "<id from sorted_all>"
+  time: "08:30:00"
+```
+
+Omitting `days` keeps the existing recurrence and a future one-off date.
+Setting `days: []` schedules the next one-off occurrence of the requested time.
+Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
+`everyday` presets work as for `create_alarm`. Use each preset alone.
+
+Amazon activates an alarm when updating its schedule. For a disabled alarm,
+the service subsequently turns it off again, including after an uncertain
+update response. Cancellation is retried once on failure. This operation
+requires a ring time more than five minutes in the future. If cancellation
+fails twice, the service raises an error stating that the alarm may be enabled.
+Check that alarm in the Alexa app before retrying. Updating a disabled alarm
+is a two-request operation and cannot guarantee its disabled state during an
+Amazon outage or a Home Assistant shutdown between requests.
 
 ## Smart-home groups and devices
 

@@ -166,6 +166,60 @@ create_alarm:
       selector:
         text:
 
+update_alarm:
+  name: Update alarm
+  description:
+    Change an Echo alarm's schedule, keeping its tone, music or radio selection.
+    Disabled alarms are briefly activated by Amazon, then disabled again. If restoration
+    fails, check the alarm in Alexa.
+  fields:
+    entity_id:
+      name: Entity
+      description: Alexa Media Player device the alarm belongs to.
+      required: true
+      selector:
+        entity:
+          domain: media_player
+          integration: alexa_media
+    alarm_id:
+      name: Alarm ID
+      description:
+        Alarm ID or notification index from sorted_all on the next alarm
+        sensor.
+      required: true
+      selector:
+        text: null
+    time:
+      name: Time
+      description: New alarm time in the Echo's timezone.
+      required: true
+      example: 06:30:00
+      selector:
+        time: null
+    days:
+      name: Alarm days
+      description:
+        Omit to keep the current recurrence and a future one-off date.
+        Send an empty list for the next one-off occurrence. Presets must be used alone.
+        Disabled alarms must be at least five minutes in the future.
+      required: false
+      selector:
+        select:
+          multiple: true
+          options:
+            - mon
+            - tue
+            - wed
+            - thu
+            - fri
+            - sat
+            - sun
+            - weekdays
+            - weekends
+            - everyday
+            - today
+            - tomorrow
+
 list_alarms:
   name: List alarms (experimental)
   description: Returns cached alarm metadata for one Echo, including music station/provider.

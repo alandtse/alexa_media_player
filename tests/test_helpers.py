@@ -6,12 +6,14 @@ Tests the helper functions using pytest-homeassistant-custom-component.
 from unittest.mock import MagicMock, patch
 
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.helpers import (
     _existing_serials,
     add_devices,
     is_http2_enabled,
+    last_called_target_key,
     report_relogin_required,
     safe_get,
 )
@@ -37,7 +39,6 @@ def test_existing_serials_no_email():
     hass = MagicMock()
     login_obj = MagicMock()
     login_obj.email = "test@example.com"
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {}}}
 
     result = _existing_serials(hass, login_obj)
     assert result == []
@@ -50,16 +51,14 @@ def test_existing_serials_with_devices():
     email = "test@example.com"
     login_obj.email = email
 
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "accounts": {
-                email: {
-                    "entities": {"media_player": {"device1": {}, "device2": {}}},
-                    "devices": {"media_player": {"device1": {}, "device2": {}}},
-                }
-            }
-        }
-    }
+    install_account(
+        hass,
+        email,
+        {
+            "entities": {"media_player": {"device1": {}, "device2": {}}},
+            "devices": {"media_player": {"device1": {}, "device2": {}}},
+        },
+    )
 
     result = _existing_serials(hass, login_obj)
     assert sorted(result) == ["device1", "device2"]
@@ -72,26 +71,24 @@ def test_existing_serials_with_app_devices():
     email = "test@example.com"
     login_obj.email = email
 
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "accounts": {
-                email: {
-                    "entities": {"media_player": {"device1": {}}},
-                    "devices": {
-                        "media_player": {
-                            "device1": {
-                                "appDeviceList": [
-                                    {"serialNumber": "app1"},
-                                    {"serialNumber": "app2"},
-                                    {"serialNumber": "device1"},
-                                ]
-                            }
-                        }
-                    },
+    install_account(
+        hass,
+        email,
+        {
+            "entities": {"media_player": {"device1": {}}},
+            "devices": {
+                "media_player": {
+                    "device1": {
+                        "appDeviceList": [
+                            {"serialNumber": "app1"},
+                            {"serialNumber": "app2"},
+                            {"serialNumber": "device1"},
+                        ]
+                    }
                 }
-            }
-        }
-    }
+            },
+        },
+    )
 
     result = _existing_serials(hass, login_obj)
     assert sorted(result) == ["app1", "app2", "device1", "device1"]
@@ -104,25 +101,23 @@ def test_existing_serials_with_invalid_app_devices():
     email = "test@example.com"
     login_obj.email = email
 
-    hass.data = {
-        DATA_ALEXAMEDIA: {
-            "accounts": {
-                email: {
-                    "entities": {"media_player": {"device1": {}}},
-                    "devices": {
-                        "media_player": {
-                            "device1": {
-                                "appDeviceList": [
-                                    {"invalid": "data"},
-                                    {"serialNumber": "app1"},
-                                ]
-                            }
-                        }
-                    },
+    install_account(
+        hass,
+        email,
+        {
+            "entities": {"media_player": {"device1": {}}},
+            "devices": {
+                "media_player": {
+                    "device1": {
+                        "appDeviceList": [
+                            {"invalid": "data"},
+                            {"serialNumber": "app1"},
+                        ]
+                    }
                 }
-            }
-        }
-    }
+            },
+        },
+    )
 
     result = _existing_serials(hass, login_obj)
     assert sorted(result) == ["app1", "device1"]
@@ -207,6 +202,31 @@ class TestAddDevices:
         add_devices_callback.assert_called_once_with(devices, False)
 
     @pytest.mark.asyncio
+    async def test_exclude_wins_over_included_echo_and_its_child(self):
+        """An excluded Echo and its child switches stay out in include mode."""
+        echo_client = MagicMock()
+        echo_client._device_name = "Kitchen"
+        child = MagicMock(spec=[])
+        child.name = None
+        child._client = echo_client
+        child._unique_id_suffix = "do not disturb"
+        echo = MagicMock(spec=[])
+        echo.name = "Kitchen"
+        devices = [echo, child]
+
+        add_devices_callback = MagicMock()
+        result = await add_devices(
+            "test_account",
+            devices,
+            add_devices_callback,
+            include_filter=["Kitchen"],
+            exclude_filter=["Kitchen"],
+        )
+
+        assert result is True
+        add_devices_callback.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_add_devices_with_exclude_filter(self):
         """Test device filtering with exclude filter."""
         device1 = MagicMock()
@@ -266,7 +286,7 @@ class TestAddDevices:
         )
 
         assert result is True
-        add_devices_callback.assert_called_once_with([device1, device2], False)
+        add_devices_callback.assert_called_once_with([device1], False)
 
 
 class TestAddDevicesFilterDefaults:
@@ -407,9 +427,8 @@ def test_is_http2_enabled_hass_none():
 
 def test_is_http2_enabled_http2_none():
     """Test that http2 set to None results in a False return value."""
-    hass = make_hass_data_http2(
-        {DATA_ALEXAMEDIA: {"accounts": {"test@example.com": {"http2": None}}}}
-    )
+    hass = MagicMock()
+    install_account(hass, "test@example.com", {"http2": None})
 
     assert is_http2_enabled(hass, "test@example.com") is False
 
@@ -418,15 +437,39 @@ def test_is_http2_enabled_http2_object():
     """Test that a non-None http2 object results in a True return value."""
     mock_http2_client = MagicMock()
 
-    hass = make_hass_data_http2(
-        {
-            DATA_ALEXAMEDIA: {
-                "accounts": {"test@example.com": {"http2": mock_http2_client}}
-            }
-        }
-    )
+    hass = MagicMock()
+    install_account(hass, "test@example.com", {"http2": mock_http2_client})
 
     assert is_http2_enabled(hass, "test@example.com") is True
+
+
+def test_last_called_target_key_disambiguates_marketplaces():
+    """Shared emails keep one last-called target per marketplace."""
+    assert last_called_target_key("e@example.com", "kitchen", None) == "last_called"
+    assert (
+        last_called_target_key("e@example.com", "kitchen_2", None)
+        == "last_called_e@example.com"
+    )
+    assert (
+        last_called_target_key("e@example.com", "kitchen", "amazon.com", duplicate=True)
+        == "last_called_e@example.com_amazon.com"
+    )
+    assert (
+        last_called_target_key(
+            "e@example.com", "kitchen", None, entry_id="entry", duplicate=True
+        )
+        == "last_called_e@example.com_entry"
+    )
+
+
+def test_is_http2_enabled_uses_the_marketplace_url():
+    """Two entries with the same email keep their own HTTP/2 state."""
+    hass = MagicMock()
+    install_account(hass, "test@example.com", {"http2": MagicMock()}, url="amazon.com")
+    install_account(hass, "test@example.com", {"http2": None}, url="amazon.co.uk")
+
+    assert is_http2_enabled(hass, "test@example.com", "amazon.com") is True
+    assert is_http2_enabled(hass, "test@example.com", "amazon.co.uk") is False
 
 
 # =============================================================================

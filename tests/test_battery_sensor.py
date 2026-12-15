@@ -3,6 +3,7 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import (
     CONF_EXTENDED_ENTITY_DISCOVERY,
@@ -75,7 +76,7 @@ async def test_sensor_setup_creates_battery_sensor():
         "login_obj": MagicMock(),
     }
     hass = MagicMock()
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: account_dict}}}
+    install_account(hass, EMAIL, account_dict)
 
     with patch(
         "custom_components.alexa_media.sensor.add_devices",

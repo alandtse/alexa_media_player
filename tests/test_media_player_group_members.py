@@ -9,8 +9,10 @@ from unittest.mock import MagicMock
 
 from homeassistant.components.media_player import ATTR_GROUP_MEMBERS
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
+from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.media_player import AlexaClient
 
 EMAIL = "test@example.com"
@@ -46,9 +48,7 @@ def _make_client(hass, serial, entity_id, parent_clusters=None, cluster_members=
     client._parent_clusters = parent_clusters or []
     client._cluster_members = cluster_members or []
     client.schedule_update_ha_state = MagicMock()
-    hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["entities"]["media_player"][
-        serial
-    ] = client
+    get_account(hass, EMAIL)["entities"]["media_player"][serial] = client
     return client
 
 
@@ -56,9 +56,7 @@ def _make_client(hass, serial, entity_id, parent_clusters=None, cluster_members=
 def hass():
     """Return a mock hass holding one Alexa account."""
     mock_hass = MagicMock()
-    mock_hass.data = {
-        DATA_ALEXAMEDIA: {"accounts": {EMAIL: {"entities": {"media_player": {}}}}}
-    }
+    install_account(mock_hass, EMAIL, {"entities": {"media_player": {}}})
     return mock_hass
 
 
@@ -243,9 +241,7 @@ NESTED_LIST = [
 async def test_nested_chain_reports_one_list(hass, pair, speaker, sub, state):
     """The top group, the pair and the pair's speakers all report one list."""
     everywhere = _make_multiroom(hass, pair)
-    office = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["entities"]["media_player"][
-        OTHER
-    ]
+    office = get_account(hass, EMAIL)["entities"]["media_player"][OTHER]
 
     await _pair_reports(everywhere, pair, state)
     await _pair_reports(everywhere, office, state)

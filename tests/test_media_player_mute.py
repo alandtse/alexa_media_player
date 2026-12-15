@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.components.media_player import MediaPlayerEntity
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.media_player import AlexaClient
@@ -22,9 +23,7 @@ def _make_client(*, volume_level: float | None = 0.35, with_hass: bool = False):
     client.async_update = AsyncMock(return_value=None)
     if with_hass:
         client.hass = MagicMock()
-        client.hass.data = {
-            DATA_ALEXAMEDIA: {"accounts": {"test@example.com": {"login_obj": login}}}
-        }
+        install_account(client.hass, "test@example.com", {"login_obj": login})
 
         def _consume_coro(coro):
             coro.close()

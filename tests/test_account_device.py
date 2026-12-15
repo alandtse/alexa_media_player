@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from runtime_test_helpers import attach_account
 
 from custom_components.alexa_media import (
     _register_account_device,
@@ -16,6 +17,7 @@ from custom_components.alexa_media.account_auth import (
 from custom_components.alexa_media.const import DOMAIN
 from custom_components.alexa_media.sensor import (
     AlexaAccountAuthenticationSensor,
+    AlexaActivityAcquisitionIntervalSensor,
     async_setup_entry,
 )
 
@@ -84,7 +86,8 @@ async def test_sensor_platform_adds_account_without_echoes():
     a = account()
     a["entities"] = {"media_player": {}, "sensor": {}}
     a["devices"] = {"media_player": {}}
-    hass = SimpleNamespace(data={DOMAIN: {"accounts": {e.data["email"]: a}}})
+    a = attach_account(e, a)
+    hass = SimpleNamespace(data={})
     add = MagicMock()
     with patch(
         "custom_components.alexa_media.sensor.async_setup_platform",
@@ -95,6 +98,17 @@ async def test_sensor_platform_adds_account_without_echoes():
         assert await async_setup_entry(hass, e, add)
     add.assert_called_once()
     assert isinstance(add.call_args.args[0][0], AlexaAccountAuthenticationSensor)
+    interval = add.call_args.args[0][1]
+    assert isinstance(interval, AlexaActivityAcquisitionIntervalSensor)
+    assert interval.native_value == 3.0
+    assert interval.device_class == "duration"
+    assert interval.native_unit_of_measurement == "s"
+    assert interval.suggested_display_precision == 2
+    assert interval.extra_state_attributes == {
+        "consecutive_first_probe_successes": 0,
+        "previous_interval": None,
+        "last_adjustment_reason": None,
+    }
     assert a["sensor_add_devices"] is add
     assert a["account_sensor_forwarded"] is True
 
@@ -103,7 +117,8 @@ async def test_sensor_platform_adds_account_without_echoes():
 async def test_failed_sensor_platform_does_not_mark_account_loaded():
     e = entry()
     a = account()
-    hass = SimpleNamespace(data={DOMAIN: {"accounts": {e.data["email"]: a}}})
+    a = attach_account(e, a)
+    hass = SimpleNamespace(data={})
     add = MagicMock()
     with patch(
         "custom_components.alexa_media.sensor.async_setup_platform",

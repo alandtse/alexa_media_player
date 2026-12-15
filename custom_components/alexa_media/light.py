@@ -1,3 +1,5 @@
+from homeassistant.const import CONF_URL
+
 """
 Alexa Devices Lights.
 
@@ -20,7 +22,7 @@ from homeassistant.components.light import (
     ColorMode,
     LightEntity,
 )
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util.color import (
     color_hs_to_RGB,
@@ -33,18 +35,25 @@ from . import (
     CONF_EMAIL,
     CONF_EXCLUDE_DEVICES,
     CONF_INCLUDE_DEVICES,
-    DATA_ALEXAMEDIA,
     DOMAIN as ALEXA_DOMAIN,
     hide_email,
 )
 from .alexa_entity import (
+    control_refused,
     parse_brightness_from_coordinator,
     parse_color_from_coordinator,
     parse_color_temp_from_coordinator,
     parse_power_from_coordinator,
 )
 from .const import CONF_EXTENDED_ENTITY_DISCOVERY
-from .helpers import add_devices, config_entry_config, safe_get
+from .helpers import (
+    add_devices,
+    config_entry_config,
+    get_account,
+    get_account_for_entry_or_email,
+    get_account_or_none,
+    safe_get,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -61,7 +70,10 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account = safe_get(discovery_info, ["config", CONF_EMAIL])
     if account is None:
         raise ConfigEntryNotReady
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_url = (config or {}).get(CONF_URL)
+    if not account_url and discovery_info:
+        account_url = safe_get(discovery_info, ["config", CONF_URL])
+    account_dict = get_account(hass, account, account_url)
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
     coordinator = account_dict["coordinator"]
@@ -104,8 +116,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
 
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
-    account = entry.data[CONF_EMAIL]
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account_for_entry_or_email(hass, entry)
     _LOGGER.debug("Attempting to unload lights")
     for light in account_dict["entities"]["light"]:
         await light.async_remove()
@@ -262,13 +273,12 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             color_temperature_name=color_temperature_name,
             color_name=color_name,
         )
-        if not isinstance(response, dict):
-            return await self.coordinator.async_request_refresh()
-        control_responses = response.get("controlResponses", [])
-        for response in control_responses:
-            if not response.get("code") == "SUCCESS":
-                # If something failed any state is possible, fallback to a full refresh
-                return await self.coordinator.async_request_refresh()
+        if control_refused(response):
+            # If something failed any state is possible, fallback to a full refresh
+            await self.coordinator.async_request_refresh()
+            raise HomeAssistantError(
+                f"Alexa did not accept the light command for {self._name}"
+            )
         self._requested_power = power_on
         self._requested_ha_brightness = (
             brightness if brightness is not None else self.brightness
@@ -289,7 +299,9 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         self.schedule_update_ha_state()
 
         # Confirm quickly, but debounce to avoid spamming during slider drags.
-        account = self.hass.data[DATA_ALEXAMEDIA]["accounts"].get(self._login.email)
+        account = get_account_or_none(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        )
         if account:
             debouncer = account.get("confirm_refresh_debouncer")
             if debouncer:

@@ -89,27 +89,83 @@ event includes the selected player's `entity_id` and its existing
 
 The `alexa_media.update_last_called` action waits for each selected account's
 history refresh to finish. It reads directly even if a push probe is pending,
-and shares the account's API lock and rate-limit cooldown. An unchanged or
-older result sends the compatibility signal with the cached Last Called value.
-Only a new transition rewrites player states, refreshes notify targets, and
-fires the public Last Called event.
+and shares the account's API lock and rate-limit cooldown. During an active
+cooldown the action can return without a history read. The action uses
+AlexaPy's paginated Last Called lookup and stops at the first result AlexaPy
+considers eligible. Manual refresh and push activity
+submit independent selections. AMP advances Last Called only when the parent
+timestamp is newer than the current selection. Equal timestamps retain the
+current selection, including when a response has been revised. A state change
+writes player states, refreshes notify targets, and fires the public Last
+Called event. Alias changes can reconcile cached states and notify targets
+without replaying that event. Awaiting the action does not guarantee Amazon
+has made the latest voice interaction available.
 
-A qualifying HTTP/2 push schedules an account-wide recent voice history read.
-AMP asks for one page of 10 records per attempt, starting 60 seconds before
-the earliest pending push. AlexaPy supplies its default end time, 24 hours
-ahead. The worker tries up to three times when history has yet to show new
-activity. New hints received during the request or publication are picked up in
-a subsequent probe. Like [alexa-remote's push worker](https://github.com/Apollon77/alexa-remote/blob/master/alexa-remote.js),
-this uses a single-page POST per attempt. AMP accepts eligible records across
-the account, including a Sonos command found after a nearby Echo's push.
+AMP uses the alexa-remote2 8.1.1 activity queue. A first or unchanged volume
+or EQ push qualifies, as does a push received less than two seconds after the
+other type on the same device. Hints use local receipt time. A distinct hint
+restarts the debounce using the interval captured at the start of the cycle. The same device/profile hint is coalesced
+while that timer is armed.
 
-AMP uses AlexaPy's normalized transcripts and excludes device arbitration,
-wake-word-only records, timeouts, and empty or punctuation-only transcripts.
-An Alexa+ `NO_TEXT_OR_AUDIO_STORED` record with a meaningful transcript can
-qualify. Startup and fallback polling use the existing AlexaPy historical
-lookup and do not emit historical voice-command events. With push working, a
-command that produces no qualifying push anywhere on the account may require
-an explicit refresh. A busy history window can exceed the single-page limit.
+AMP reads one shared history page per probe, starting 60 seconds before the
+oldest hint. It matches the live queue, including hints received during a read,
+by device serial and customer ID. A record must be at most ten seconds older
+than the hint. A non-wake record newer than the device watermark (initially 30
+seconds before the page is processed) advances that watermark and retires its
+hint. Newly discovered meaningful records older than a warm watermark can
+still publish individual events within the live hint and initial age bounds. An unresolved queue uses the same captured interval between reads. The shared miss counter resets on a match and clears the queue on
+the third ordinary miss or sixth wake-only miss.
+
+The default acquisition interval is 3.00 seconds. Five clean first-read
+successes reduce the interval by 0.25 seconds. Clean second- and third-read
+successes increase it by 0.25 and 0.50 seconds, respectively. The interval
+stays between 1.00 and 5.00 seconds. Misses, transport trouble, lock contention
+with direct history, and cycles joined by another device/profile do not change
+the learner. The Activity Acquisition Interval account diagnostic reports
+its current value and last adjustment. The learned interval, previous interval,
+and adjustment reason are stored per config entry when the interval changes.
+Core restarts and integration reloads restore these values even if the
+diagnostic sensor is disabled. The first-probe success streak, hints, and
+outstanding requests are not restored. Invalid or missing data falls back to
+the default interval.
+
+AlexaPy 1.40.2 supplies the RVH customer ID and masks both customer identifiers
+in debug payloads. A missing customer ID cannot match a push hint. The HA
+consumer provisionally classifies GENERAL, CIF and NO_TEXT_OR_AUDIO_STORED
+as voice only when a meaningful transcript is present. ROUTINES_3P counts
+as activity, not voice, and does not require a transcript. Arbitration,
+wake-only, ASR timeouts and unknown types are excluded.
+
+The same matched records produce individual events oldest first:
+
+| Event                           | Selection                                                  |
+| ------------------------------- | ---------------------------------------------------------- |
+| `alexa_media_activity`          | Each newly acquired meaningful parent record               |
+| `alexa_media_voice_command`     | Each newly acquired eligible voice record (legacy schema)  |
+| `alexa_media_last_active_event` | Newest meaningful record, when it advances Last Active     |
+| `alexa_media_last_called_event` | Newest eligible voice record, when it advances Last Called |
+
+Last Active exposes `last_active`, `last_active_timestamp`,
+`last_active_summary`, `last_active_response`, and
+`last_active_utterance_type` on media players. It does not create a notify
+target or change the legacy Last Called notify target. Both individual event
+streams deduplicate overlapping live pages by parent record key, device serial
+and timestamp (serial and timestamp if no key was supplied). A delayed matched
+record can emit individual events without moving either latest state backwards. The order across separate requests
+depends on when Amazon makes the records available.
+
+Startup, explicit refresh and polling retain the direct historical lookup
+and do not replay live Activity events or initialize Last Active. The
+published AlexaPy 1.40.2 direct lookup does not yet expose utterance type
+or exclude ROUTINES_3P during pagination; aligning its eligibility with the
+provisional live classification is a prerequisite for production release.
+
+These rules have the same limits as NR. A non-wake record can retire a hint
+even if HA filters the record. A second command that shares a retired hint can
+remain unseen until a later push, and a device without its own hint cannot
+match another device's. A physical volume or EQ adjustment can qualify and
+spend the miss budget without producing a command record. Explicit refresh can
+read history independently when it is already available.
 
 ### Troubleshooting missing voice activity
 
@@ -121,8 +177,11 @@ activity can explain why no event was emitted. In an Echo Dot validation trial,
 both AMP and an independent client missed the same interaction. A later command
 appeared in Amazon history and both clients detected it without an AMP reload.
 
-An eligible record arriving late can still emit a Voice Command event. An
-older activity cannot replace the current Last Called timestamp or response.
+A newly discovered eligible record within the live hint window can emit an
+individual event even if a newer interaction on that device has already
+been published. Only a record newer than its device watermark can retire
+a non-wake hint. That watermark is independent of the parent timestamps
+used for account-wide Last Called and Last Active state.
 
 ## Smart-home groups and devices
 
@@ -141,9 +200,8 @@ device services take the `endpoint_id`.
 group with `get_smart_home_groups` first, keep the IDs that should stay and add
 or remove only what should change. Echo devices assigned to the room are not in
 `appliance_ids`; they are listed as `echo_devices` and keep their room. Change
-the room of an Echo in the Alexa app. If a group holds a member that
-`get_smart_home_groups` cannot list, the service refuses the change instead of
-removing it.
+the room of an Echo in the Alexa app. Members that `get_smart_home_groups`
+cannot list are kept.
 
 ```yaml
 action: alexa_media.create_smart_home_group
@@ -180,6 +238,11 @@ with access to the Alexa devices. Two-step verification must be enabled with an
 authenticator app, and you need the authenticator app key (the setup secret),
 not a one-time password.
 
+The **Include Alexa shopping and to-do lists** option is enabled by default.
+Disable it in the account's integration options to skip discovery and
+synchronization of shopping, to-do and custom Alexa lists, including list API
+requests. Other Alexa Media Player functionality remains available.
+
 Detailed configuration options are documented in the
 [wiki](https://github.com/alandtse/alexa_media_player/wiki/Configuration).
 
@@ -208,6 +271,15 @@ the integration (with the account name obscured). The `force_logout` action mark
 accounts for reauthentication; it does not delete their cookie files. Cookie
 files contain authentication credentials and should not be shared or attached to
 issues.
+
+# Quality scale
+
+This integration declares the Home Assistant **Bronze** quality scale. The
+status of every rule is tracked in
+[`quality_scale.yaml`](custom_components/alexa_media/quality_scale.yaml), so the
+remaining Silver, Gold and Platinum work stays visible. See the
+[Home Assistant quality scale](https://developers.home-assistant.io/docs/core/integration-quality-scale/)
+for what each tier requires.
 
 # Further Documentation
 

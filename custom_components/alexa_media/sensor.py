@@ -8,6 +8,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 """
 
 import datetime
+from functools import partial
 import logging
 from typing import Callable, ClassVar, Optional
 
@@ -16,7 +17,13 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.const import PERCENTAGE, UnitOfTemperature, __version__ as HA_VERSION
+from homeassistant.const import (
+    CONF_URL,
+    PERCENTAGE,
+    UnitOfTemperature,
+    UnitOfTime,
+    __version__ as HA_VERSION,
+)
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryNotReady, NoEntitySpecifiedError
 from homeassistant.helpers import device_registry as dr
@@ -31,13 +38,13 @@ from . import (
     CONF_EMAIL,
     CONF_EXCLUDE_DEVICES,
     CONF_INCLUDE_DEVICES,
-    DATA_ALEXAMEDIA,
     DOMAIN as ALEXA_DOMAIN,
     account_device_identifier,
     hide_email,
     hide_serial,
 )
 from .account_auth import subscribe_authentication
+from .activity import ACTIVITY_INITIAL_INTERVAL
 from .alexa_entity import (
     parse_air_quality_from_coordinator,
     parse_temperature_from_coordinator,
@@ -59,6 +66,8 @@ from .helpers import (
     add_devices,
     alarm_just_dismissed,
     config_entry_config,
+    get_account,
+    get_account_for_entry_or_email,
     is_http2_enabled,
     safe_get,
 )
@@ -90,10 +99,13 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
     debug = bool(config.get(CONF_DEBUG, False))
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_url = (config or {}).get(CONF_URL)
+    if not account_url and discovery_info:
+        account_url = safe_get(discovery_info, ["config", CONF_URL])
+    account_dict = get_account(hass, account, account_url)
     _LOGGER.debug("%s: Loading sensors", hide_email(account))
     if "sensor" not in account_dict["entities"]:
-        hass.data[DATA_ALEXAMEDIA]["accounts"][account]["entities"]["sensor"] = {}
+        get_account(hass, account, account_url)["entities"]["sensor"] = {}
     for key, device in account_dict["devices"]["media_player"].items():
         if key not in account_dict["entities"]["media_player"]:
             _LOGGER.debug(
@@ -182,18 +194,22 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
     )
     if not result:
         return False
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][config_entry.data[CONF_EMAIL]]
+    account = get_account_for_entry_or_email(hass, config_entry)
     account["sensor_add_devices"] = async_add_devices
     if not account.get("account_sensor_forwarded"):
-        async_add_devices([AlexaAccountAuthenticationSensor(account, config_entry)])
+        async_add_devices(
+            [
+                AlexaAccountAuthenticationSensor(account, config_entry),
+                AlexaActivityAcquisitionIntervalSensor(account, config_entry),
+            ]
+        )
         account["account_sensor_forwarded"] = True
     return True
 
 
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
-    account = entry.data[CONF_EMAIL]
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account_for_entry_or_email(hass, entry)
     _LOGGER.debug("Attempting to unload sensors")
 
     for key, sensors in list(account_dict["entities"]["sensor"].items()):
@@ -418,6 +434,48 @@ class AlexaAccountAuthenticationSensor(SensorEntity):
             if login is not None and login.status.get("login_successful")
             else "not authenticated"
         )
+
+
+class AlexaActivityAcquisitionIntervalSensor(SensorEntity):
+    """Show the learned interval for this account's push activity worker."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Activity Acquisition Interval"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_native_unit_of_measurement = UnitOfTime.SECONDS
+    _attr_suggested_display_precision = 2
+    _attr_should_poll = False
+
+    def __init__(self, account: dict, config_entry) -> None:
+        self._account = account
+        self._attr_unique_id = f"{config_entry.entry_id}_activity_acquisition_interval"
+        self._attr_device_info = dr.DeviceInfo(
+            identifiers={account_device_identifier(config_entry)},
+        )
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        listeners = self._account.setdefault("activity_timing_listeners", set())
+        listener = self.async_write_ha_state
+        listeners.add(listener)
+        self.async_on_remove(lambda: listeners.discard(listener))
+
+    @property
+    def native_value(self) -> float:
+        timing = self._account.get("activity_timing")
+        return timing.interval if timing is not None else ACTIVITY_INITIAL_INTERVAL
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        timing = self._account.get("activity_timing")
+        return {
+            "consecutive_first_probe_successes": (
+                timing.first_probe_successes if timing else 0
+            ),
+            "previous_interval": timing.previous_interval if timing else None,
+            "last_adjustment_reason": timing.last_adjustment_reason if timing else None,
+        }
 
 
 class TemperatureSensor(SensorEntity, CoordinatorEntity):
@@ -972,13 +1030,18 @@ class AlexaMediaNotificationSensor(SensorEntity):
                     self,
                     dt.as_utc(self._attr_native_value) - dt.utcnow(),
                 )
+                # _next is not always _active[0]: an alarm that already rang
+                # can stay ON and still sort first.
+                scheduled = next(item for item in self._active if item[1] is self._next)
                 self._tracker = async_track_point_in_utc_time(
                     self.hass,
-                    self._trigger_event,
+                    partial(self._trigger_event, event=scheduled),
                     dt.as_utc(self._attr_native_value),
                 )
 
-    def _trigger_event(self, time_date) -> None:
+    def _trigger_event(self, time_date, event=None) -> None:
+        if event is None:
+            event = self._active[0] if self._active else None
         _LOGGER.debug(
             "%s:Firing %s at %s",
             self,
@@ -990,7 +1053,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             event_data={
                 "email": hide_email(self._account),
                 "device": {"name": self.name, "entity_id": self.entity_id},
-                "event": self._active[0],
+                "event": event,
             },
         )
 
@@ -1180,7 +1243,11 @@ class AlexaMediaNotificationSensor(SensorEntity):
     @property
     def should_poll(self):
         """Return the polling state."""
-        return not is_http2_enabled(self.hass, self._account)
+        return not is_http2_enabled(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        )
 
     def _process_state(self, value) -> Optional[datetime.datetime]:
         return dt.as_local(value[self._sensor_property]) if value else None
@@ -1192,7 +1259,11 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 return
         except AttributeError:
             pass
-        account_dict = self.hass.data[DATA_ALEXAMEDIA]["accounts"][self._account]
+        account_dict = get_account(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        )
         notifications = account_dict.get("notifications")
         if notifications is None:
             _LOGGER.debug(

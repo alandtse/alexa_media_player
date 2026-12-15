@@ -245,31 +245,56 @@ def _summarize_coordinator(coordinator: DataUpdateCoordinator) -> dict:
 # --------------------
 # AMP-specific (non-coordinator) runtime summaries
 # --------------------
-def _summarize_amp_entry_runtime(entry_runtime: Any) -> dict:
-    """
-    Best-effort summary of hass.data[DOMAIN][entry_id] runtime.
+def _runtime_has(entry_runtime: Any, key: str) -> bool:
+    """Return whether a mapping or dataclass runtime record has a key."""
+    if isinstance(entry_runtime, Mapping):
+        return key in entry_runtime
+    return hasattr(entry_runtime, key)
 
-    AMP may not store anything here; keep robust.
-    """
+
+def _runtime_get(entry_runtime: Any, key: str) -> Any:
+    """Read a key from a mapping or a dataclass runtime record."""
+    if isinstance(entry_runtime, Mapping):
+        return entry_runtime.get(key)
+    return getattr(entry_runtime, key, None)
+
+
+def _runtime_keys(entry_runtime: Any) -> list[str] | None:
+    """List the non-private keys of a runtime record."""
+    if isinstance(entry_runtime, Mapping):
+        return _maybe_keys(entry_runtime)
+    fields = getattr(entry_runtime, "__dataclass_fields__", None)
+    if fields is None:
+        return None
+    return sorted(key for key in fields if not key.startswith("_"))[:50]
+
+
+def _summarize_amp_entry_runtime(entry_runtime: Any) -> dict:
+    """Best-effort summary of the config entry's ``runtime_data``."""
     out: dict[str, Any] = {"present": entry_runtime is not None}
 
-    if isinstance(entry_runtime, Mapping):
-        out["runtime_type"] = "mapping"
-        out["runtime_keys"] = _maybe_keys(entry_runtime)
-        # Common “bucket” counts if they happen to exist.
-        for key in COMMON_BUCKET_COUNTS:
-            if key in entry_runtime:
-                out[f"{key}_count"] = _maybe_len(entry_runtime.get(key))
-        # Small sample of names
-        for key in DEVICE_PLAYER_BUCKETS:
-            if key in entry_runtime:
-                sample = _sample_names(entry_runtime.get(key))
-                if sample:
-                    out[f"{key}_sample_names"] = sample
-                break
-    else:
-        if entry_runtime is not None:
-            out["runtime_type"] = type(entry_runtime).__name__
+    if entry_runtime is None:
+        return out
+
+    out["runtime_type"] = (
+        "mapping"
+        if isinstance(entry_runtime, Mapping)
+        else type(entry_runtime).__name__
+    )
+    keys = _runtime_keys(entry_runtime)
+    if keys is not None:
+        out["runtime_keys"] = keys
+    # Common “bucket” counts if they happen to exist.
+    for key in COMMON_BUCKET_COUNTS:
+        if _runtime_has(entry_runtime, key):
+            out[f"{key}_count"] = _maybe_len(_runtime_get(entry_runtime, key))
+    # Small sample of names
+    for key in DEVICE_PLAYER_BUCKETS:
+        if _runtime_has(entry_runtime, key):
+            sample = _sample_names(_runtime_get(entry_runtime, key))
+            if sample:
+                out[f"{key}_sample_names"] = sample
+            break
 
     return out
 
@@ -361,20 +386,16 @@ async def async_get_config_entry_diagnostics(
     domain_data = hass.data.get(DOMAIN)
     safe_title = _get_safe_config_entry_title(config_entry)
 
-    # AMP currently doesn't store runtime under entry_id.
-    # This adds future-proofing for if and when it does.
-    entry_runtime = None
-    if isinstance(domain_data, Mapping):
-        entry_runtime = domain_data.get(config_entry.entry_id)
+    entry_runtime = getattr(config_entry, "runtime_data", None)
 
     # Coordinator discovery:
-    # 1) Try under entry_runtime (best practice)
+    # 1) Try the entry's runtime data (best practice)
     # 2) If none found and domain_data is a mapping, try domain_data as a whole
     coordinators: list[DataUpdateCoordinator] = []
     searched: list[str] = []
 
     if entry_runtime is not None:
-        searched.append("hass.data[DOMAIN][entry_id]")
+        searched.append("entry.runtime_data")
         coordinators = _find_coordinators(entry_runtime)
 
     if not coordinators and isinstance(domain_data, Mapping):

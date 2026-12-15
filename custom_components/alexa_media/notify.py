@@ -20,7 +20,6 @@ from homeassistant.components.notify import (
     SERVICE_NOTIFY,
     BaseNotificationService,
 )
-from homeassistant.const import CONF_EMAIL
 from homeassistant.helpers.group import expand_entity_ids
 import voluptuous as vol
 
@@ -31,7 +30,12 @@ from .const import (
     DOMAIN,
     NOTIFY_URL,
 )
-from .helpers import retry_async
+from .helpers import (
+    iter_account_records,
+    iter_accounts,
+    last_called_target_key,
+    retry_async,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -48,7 +52,7 @@ async def async_get_service(hass, config, discovery_info=None):
     # pylint: disable=unused-argument
     """Get the demo notification service."""
     result = False
-    for account, account_dict in hass.data[DATA_ALEXAMEDIA]["accounts"].items():
+    for account, account_dict in iter_accounts(hass):
         for key, _ in account_dict["devices"]["media_player"].items():
             if key not in account_dict["entities"]["media_player"]:
                 _LOGGER.debug(
@@ -66,10 +70,9 @@ async def async_get_service(hass, config, discovery_info=None):
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
     _LOGGER.debug("Attempting to unload notify")
-    target_account = entry.data[CONF_EMAIL]
     other_accounts = False
-    for account, account_dict in hass.data[DATA_ALEXAMEDIA]["accounts"].items():
-        if account == target_account:
+    for record_entry, _email, account_dict in iter_account_records(hass):
+        if record_entry is entry:
             if "entities" not in account_dict:
                 continue
             for device in account_dict["entities"]["media_player"].values():
@@ -156,7 +159,11 @@ class AlexaNotificationService(BaseNotificationService):
     def targets(self):
         """Return a dictionary of Alexa devices."""
         devices = {}
-        for email, account_dict in self.hass.data[DATA_ALEXAMEDIA]["accounts"].items():
+        accounts = list(iter_accounts(self.hass))
+        email_counts = {}
+        for email, _ in accounts:
+            email_counts[email] = email_counts.get(email, 0) + 1
+        for email, account_dict in accounts:
             if "entities" not in account_dict:
                 continue
             last_called_entity = None
@@ -185,8 +192,14 @@ class AlexaNotificationService(BaseNotificationService):
                             last_called_entity = entity
             if last_called_entity is not None:
                 entity_name = (last_called_entity.entity_id).split(".")[1]
-                entity_name_last_called = (
-                    f"last_called{'_'+ email if entity_name[-1:].isdigit() else ''}"
+                login = account_dict.get("login_obj")
+                entry = account_dict.get("config_entry")
+                entity_name_last_called = last_called_target_key(
+                    email,
+                    entity_name,
+                    getattr(login, "url", None),
+                    entry_id=getattr(entry, "entry_id", None),
+                    duplicate=email_counts[email] > 1,
                 )
                 devices[entity_name_last_called] = last_called_entity.unique_id
         return devices
@@ -195,12 +208,7 @@ class AlexaNotificationService(BaseNotificationService):
     def devices(self):
         """Return a list of Alexa devices."""
         devices = []
-        if (
-            "accounts" not in self.hass.data[DATA_ALEXAMEDIA]
-            or not self.hass.data[DATA_ALEXAMEDIA]["accounts"].items()
-        ):
-            return devices
-        for _, account_dict in self.hass.data[DATA_ALEXAMEDIA]["accounts"].items():
+        for _, account_dict in iter_accounts(self.hass):
             devices = devices + list(account_dict["entities"]["media_player"].values())
         return devices
 
@@ -300,9 +308,7 @@ class AlexaNotificationService(BaseNotificationService):
 
         entities = self.convert(expanded_targets, type_="entities")
         tasks = []
-        for account, account_dict in self.hass.data[DATA_ALEXAMEDIA][
-            "accounts"
-        ].items():
+        for account, account_dict in iter_accounts(self.hass):
             data_type = data.get("type", "tts")
             for alexa in account_dict["entities"]["media_player"].values():
                 if data_type == "tts":
@@ -315,15 +321,20 @@ class AlexaNotificationService(BaseNotificationService):
                         tasks.append(
                             alexa.async_send_tts(
                                 message,
-                                queue_delay=self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                                    account
-                                ]["options"].get(CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY),
+                                queue_delay=account_dict["options"].get(
+                                    CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
+                                ),
                             )
                         )
                         alexa.async_set_last_message(message, data_type)
                 elif data_type == "announce":
+                    # Serials carry no account, and another Amazon site can
+                    # have the same one, so filter to this account first.
+                    members = list(account_dict["entities"]["media_player"].values())
                     targets = self.convert(
-                        entities, type_="serialnumbers", filter_matches=True
+                        [item for item in entities if item in members],
+                        type_="serialnumbers",
+                        filter_matches=True,
                     )
                     # _LOGGER.debug(
                     #     "Announce targets: %s entities: %s",
@@ -345,9 +356,9 @@ class AlexaNotificationService(BaseNotificationService):
                                 targets=targets,
                                 title=title,
                                 method=method,
-                                queue_delay=self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                                    account
-                                ]["options"].get(CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY),
+                                queue_delay=account_dict["options"].get(
+                                    CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
+                                ),
                             )
                         )
                         self._remember_announcement(
@@ -368,9 +379,9 @@ class AlexaNotificationService(BaseNotificationService):
                             alexa.async_send_mobilepush(
                                 message,
                                 title=title,
-                                queue_delay=self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                                    account
-                                ]["options"].get(CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY),
+                                queue_delay=account_dict["options"].get(
+                                    CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
+                                ),
                             )
                         )
                 elif data_type == "dropin_notification":
@@ -385,9 +396,9 @@ class AlexaNotificationService(BaseNotificationService):
                             alexa.async_send_dropin_notification(
                                 message,
                                 title=title,
-                                queue_delay=self.hass.data[DATA_ALEXAMEDIA]["accounts"][
-                                    account
-                                ]["options"].get(CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY),
+                                queue_delay=account_dict["options"].get(
+                                    CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
+                                ),
                             )
                         )
                 else:

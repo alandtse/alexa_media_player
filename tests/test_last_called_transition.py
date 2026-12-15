@@ -4,17 +4,19 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.core import callback
 import pytest
-from pytest_homeassistant_custom_component.common import (
-    MockConfigEntry,
-    async_capture_events,
-)
+from pytest_homeassistant_custom_component.common import async_capture_events
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media import async_unload_entry
 from custom_components.alexa_media.activity import ActivityWorker
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
-from custom_components.alexa_media.last_called import refresh_last_called
+from custom_components.alexa_media.last_called import (
+    publish_activity,
+    refresh_last_called,
+)
 from custom_components.alexa_media.media_player import AlexaClient
 from custom_components.alexa_media.notify import AlexaNotificationService
 
@@ -49,7 +51,9 @@ async def account(hass):
 
         def write_state():
             hass.states.async_set(
-                player.entity_id, "idle", player.extra_state_attributes
+                player.entity_id,
+                "idle" if player.available else STATE_UNAVAILABLE,
+                player.extra_state_attributes,
             )
 
         player.async_write_ha_state = Mock(side_effect=write_state)
@@ -63,22 +67,24 @@ async def account(hass):
         "entities": {"media_player": {"PREVIOUS": previous, "CURRENT": current}},
     }
     notify = AlexaNotificationService(hass)
-    hass.data[DATA_ALEXAMEDIA] = {
-        "accounts": {EMAIL: runtime},
-        "notify_service": notify,
-    }
+    hass.data[DATA_ALEXAMEDIA] = {"notify_service": notify}
+    runtime = install_account(hass, EMAIL, runtime)
     await notify.async_setup(hass, "alexa_media", "alexa_media")
     return runtime, previous, current, notify
 
 
-async def publish(hass, account, serial, timestamp, **kwargs):
+async def publish(hass, account, serial, timestamp, response=None):
     """Exercise the production update path with a supplied history result."""
     await refresh_last_called(
         hass,
         account["login_obj"],
         EMAIL,
-        {"serialNumber": serial, "timestamp": timestamp, "summary": "lights on"},
-        **kwargs,
+        {
+            "serialNumber": serial,
+            "timestamp": timestamp,
+            "summary": "lights on",
+            "response": response,
+        },
     )
 
 
@@ -144,36 +150,25 @@ async def test_state_writes_precede_notify_registration_and_event(
             )
 
 
-async def test_alias_and_timestamp_deduplication(hass, account, monkeypatch):
-    """Keep aliases selected on repeats and accept a different player at an equal time."""
-    runtime, previous, current, notify = account
+async def test_last_called_advances_only_for_newer_parents(hass, account):
+    """Aliases, older records and revised response text leave the selection intact."""
+    runtime, previous, current, _ = account
     events = async_capture_events(hass, EVENT)
-    refresh = AsyncMock(wraps=notify.async_register_services)
-    monkeypatch.setattr(notify, "async_register_services", refresh)
 
-    await publish(hass, runtime, "APP_CURRENT", TIMESTAMP)
-    for player in (previous, current):
-        player.async_write_ha_state.reset_mock()
-    await publish(hass, runtime, "APP_CURRENT", TIMESTAMP, force=True)
-    await publish(hass, runtime, "CURRENT", TIMESTAMP)
-    await hass.async_block_till_done()
-
-    for player in (previous, current):
-        player.async_write_ha_state.assert_not_called()
-    refresh.assert_awaited_once()
-    assert len(events) == 1
-    assert events[0].data["entity_id"] == current.entity_id
-    assert events[0].data["last_called"] == "CURRENT"
+    await publish(hass, runtime, "APP_CURRENT", TIMESTAMP, "original")
+    await publish(hass, runtime, "CURRENT", TIMESTAMP, "corrected")
+    await publish(hass, runtime, "PREVIOUS", TIMESTAMP)
+    await publish(hass, runtime, "PREVIOUS", TIMESTAMP - 1)
+    assert runtime["last_called"]["response"] == "original"
     assert hass.states.get(current.entity_id).attributes["last_called"] is True
 
-    await publish(hass, runtime, "PREVIOUS", TIMESTAMP)
-    await publish(hass, runtime, "APP_CURRENT", TIMESTAMP)
-    await publish(hass, runtime, "CURRENT", TIMESTAMP - 1, force=True)
+    await publish(hass, runtime, "PREVIOUS", TIMESTAMP + 1)
     await hass.async_block_till_done()
+
     assert [event.data["last_called"] for event in events] == ["CURRENT", "PREVIOUS"]
     assert hass.states.get(current.entity_id).attributes["last_called"] is False
     assert hass.states.get(previous.entity_id).attributes["last_called"] is True
-    assert refresh.await_count == 2
+    assert runtime["last_called"]["timestamp"] == TIMESTAMP + 1
 
 
 async def test_unload_suppresses_pending_dispatch(hass, account, monkeypatch):
@@ -195,7 +190,7 @@ async def test_unload_suppresses_pending_dispatch(hass, account, monkeypatch):
     runtime["login_obj"].save_cookiefile = AsyncMock()
     runtime["login_obj"].close = AsyncMock()
     monkeypatch.setattr(hass.config_entries, "async_forward_entry_unload", AsyncMock())
-    entry = MockConfigEntry(data={"email": EMAIL})
+    entry = runtime.config_entry
     unloading = asyncio.create_task(async_unload_entry(hass, entry))
     await asyncio.sleep(0)
     assert runtime["last_called_unloading"]
@@ -240,6 +235,7 @@ async def test_player_added_after_history_refresh(hass, account):
 
     state = hass.states.get(current.entity_id)
     assert state.attributes["last_called"] is True
+    assert state.state == STATE_UNAVAILABLE
     assert state.attributes["available"] is False
     assert notify.registered_targets["alexa_media_last_called"] == "CURRENT"
     assert not events
@@ -256,7 +252,7 @@ async def test_unload_cancels_active_history_request(hass, account, monkeypatch)
         await asyncio.Event().wait()
 
     monkeypatch.setattr(
-        "custom_components.alexa_media.activity.LAST_CALLED_DEBOUNCE_S", 0
+        "custom_components.alexa_media.activity.ACTIVITY_INITIAL_INTERVAL", 0
     )
     monkeypatch.setattr(
         "custom_components.alexa_media.activity.AlexaAPI.get_customer_history_records",
@@ -268,10 +264,99 @@ async def test_unload_cancels_active_history_request(hass, account, monkeypatch)
     runtime["login_obj"].save_cookiefile = AsyncMock()
     runtime["login_obj"].close = AsyncMock()
     monkeypatch.setattr(hass.config_entries, "async_forward_entry_unload", AsyncMock())
-    worker.hint(TIMESTAMP)
+    worker.hint("echo", "test-profile", "test")
     await asyncio.wait_for(started.wait(), 2)
 
-    assert await async_unload_entry(hass, MockConfigEntry(data={"email": EMAIL}))
+    assert await async_unload_entry(hass, runtime.config_entry)
     assert worker.task.cancelled()
     assert not runtime["last_called_api_lock"].locked()
     publish_records.assert_not_awaited()
+
+
+async def test_alias_refresh_reconciles_cached_last_called(hass, account):
+    """New aliases update state and notify routing without replaying the event."""
+    runtime, _, current, notify = account
+    await publish(hass, runtime, "LATE_ALIAS", TIMESTAMP)
+    await hass.async_block_till_done()
+    assert "alexa_media_last_called" not in notify.registered_targets
+    events = async_capture_events(hass, EVENT)
+    current.schedule_update_ha_state = Mock()
+    await current.refresh(
+        {
+            "accountName": "CURRENT",
+            "deviceFamily": "ECHO",
+            "deviceType": "ECHO",
+            "serialNumber": "CURRENT",
+            "appDeviceList": [{"serialNumber": "LATE_ALIAS"}],
+            "deviceOwnerCustomerId": "test",
+            "softwareVersion": "1",
+            "online": True,
+            "capabilities": [],
+            "clusterMembers": [],
+            "parentClusters": [],
+            "auth_info": {
+                "authenticated": True,
+                "canAccessPrimeMusicContent": False,
+                "customerEmail": EMAIL,
+                "customerId": "test",
+                "customerName": "Test",
+            },
+        },
+        skip_api=True,
+    )
+    await hass.async_block_till_done()
+    assert hass.states.get(current.entity_id).attributes["last_called"] is True
+    assert notify.registered_targets["alexa_media_last_called"] == "CURRENT"
+    assert not events
+
+
+async def test_last_active_writes_states_before_event_without_moving_notify(
+    hass, account
+):
+    runtime, previous, current, notify = account
+    events = []
+
+    @callback
+    def observe(event):
+        assert hass.states.get(previous.entity_id).attributes["last_active"] is False
+        assert hass.states.get(current.entity_id).attributes["last_active"] is True
+        assert notify.registered_targets["alexa_media_last_called"] == "PREVIOUS"
+        events.append(event.data)
+
+    await publish_activity(
+        hass,
+        runtime,
+        runtime["login_obj"],
+        [
+            {
+                "deviceSerialNumber": "PREVIOUS",
+                "creationTimestamp": TIMESTAMP,
+                "description": {"summary": "good night"},
+                "utteranceType": "GENERAL",
+            }
+        ],
+        AsyncMock(),
+    )
+    await hass.async_block_till_done()
+    hass.bus.async_listen("alexa_media_last_active_event", observe)
+    await publish_activity(
+        hass,
+        runtime,
+        runtime["login_obj"],
+        [
+            {
+                "deviceSerialNumber": "APP_CURRENT",
+                "creationTimestamp": TIMESTAMP + 1,
+                "description": {"summary": ""},
+                "utteranceType": "ROUTINES_3P",
+            }
+        ],
+        AsyncMock(),
+    )
+    await hass.async_block_till_done()
+    assert len(events) == 1
+    assert events[0]["entity_id"] == current.entity_id
+    assert events[0]["utterance_type"] == "ROUTINES_3P"
+    assert current.extra_state_attributes["last_active_timestamp"] == TIMESTAMP + 1
+    assert previous.extra_state_attributes["last_called"] is True
+    assert current.extra_state_attributes["last_called"] is False

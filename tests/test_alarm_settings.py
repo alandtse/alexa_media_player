@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.exceptions import HomeAssistantError
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.select import AlexaAlarmSoundSelect
@@ -50,7 +51,7 @@ def mock_hass(mock_account_dict):
     """Create a mock hass object."""
     hass = MagicMock()
     hass.config.as_dict.return_value = {"components": set()}
-    hass.data = {DATA_ALEXAMEDIA: {"accounts": {EMAIL: mock_account_dict}}}
+    install_account(hass, EMAIL, mock_account_dict)
     return hass
 
 

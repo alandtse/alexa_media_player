@@ -36,6 +36,138 @@ def config_entry_option(config_entry, key: str, default: Any | None = None) -> A
     return config_entry.data.get(key, default)
 
 
+def entry_runtime_data(config_entry) -> Any | None:
+    """Return the runtime data stored on a config entry, if any."""
+    return getattr(config_entry, "runtime_data", None)
+
+
+def iter_account_records(hass: HomeAssistant) -> list[tuple[Any, str, Any]]:
+    """Return ``(config_entry, email, runtime_data)`` for every loaded entry."""
+    records: list[tuple[Any, str, Any]] = []
+    config_entries = getattr(hass, "config_entries", None)
+    if config_entries is None:
+        return records
+    for entry in config_entries.async_entries(DATA_ALEXAMEDIA):
+        runtime_data = entry_runtime_data(entry)
+        if runtime_data is None:
+            continue
+        email = getattr(runtime_data, "email", None) or entry.data.get(CONF_EMAIL)
+        if email:
+            records.append((entry, email, runtime_data))
+    return records
+
+
+def iter_accounts(hass: HomeAssistant) -> list[tuple[str, Any]]:
+    """Yield ``(email, runtime_data)`` for every loaded config entry."""
+    return [
+        (email, runtime_data)
+        for _entry, email, runtime_data in iter_account_records(hass)
+    ]
+
+
+def iter_account_runtime_data(hass: HomeAssistant) -> list[Any]:
+    """Return the runtime data for every config entry, without the email."""
+    return [runtime_data for _, runtime_data in iter_accounts(hass)]
+
+
+def get_account_for_entry(config_entry) -> Any:
+    """Return the runtime data owned by a config entry."""
+    runtime_data = entry_runtime_data(config_entry)
+    if runtime_data is None:
+        raise KeyError(config_entry.entry_id)
+    return runtime_data
+
+
+def get_account_for_entry_or_email(
+    hass: HomeAssistant,
+    config_entry,
+    email: str | None = None,
+    url: str | None = None,
+) -> Any:
+    """Return an entry's runtime data, falling back to its email/URL."""
+    runtime_data = entry_runtime_data(config_entry)
+    if runtime_data is not None and (
+        runtime_data.get("config_entry") is config_entry
+        if isinstance(runtime_data, dict)
+        else getattr(runtime_data, "config_entry", None) is config_entry
+    ):
+        return runtime_data
+    email = email or config_entry.data.get(CONF_EMAIL)
+    url = url or config_entry.data.get(CONF_URL)
+    return get_account(hass, email, url)
+
+
+def _account_url(runtime_data: Any, entry) -> str:
+    """Return the Amazon URL a runtime record belongs to."""
+    if isinstance(runtime_data, dict):
+        login = runtime_data.get("login_obj")
+        url = (
+            getattr(login, "url", "")
+            or runtime_data.get(CONF_URL, "")
+            or entry.data.get(CONF_URL, "")
+        )
+        return str(url) if isinstance(url, str) else ""
+    url = getattr(runtime_data, "url", "") or entry.data.get(CONF_URL, "")
+    return str(url) if isinstance(url, str) else ""
+
+
+def last_called_target_key(
+    email: str,
+    entity_name: str,
+    url: str | None = None,
+    *,
+    entry_id: str | None = None,
+    duplicate: bool = False,
+) -> str:
+    """Return the notify target that points at an account's last-called Echo."""
+    if duplicate:
+        host = ""
+        if isinstance(url, str) and url:
+            host = url.replace("https://", "").replace("http://", "").split("/")[0]
+        suffix = f"_{email}_{host or entry_id}" if (host or entry_id) else f"_{email}"
+    elif entity_name and entity_name[-1:].isdigit():
+        suffix = f"_{email}"
+    else:
+        suffix = ""
+    return f"last_called{suffix}"
+
+
+def get_account(hass: HomeAssistant, email: str, url: str | None = None) -> Any:
+    """Return the runtime data for an account email and optional URL.
+
+    An email alone can match entries for several Amazon marketplaces. Callers
+    that hold a login or a config entry should pass the URL so the lookup is
+    unambiguous. Raises ``KeyError`` when the account is not loaded or the
+    email is ambiguous.
+    """
+    matches = [
+        (entry, runtime_data)
+        for entry, account_email, runtime_data in iter_account_records(hass)
+        if account_email == email
+    ]
+    if isinstance(url, str) and url:
+        matches = [
+            (entry, runtime_data)
+            for entry, runtime_data in matches
+            if _account_url(runtime_data, entry) == url
+        ]
+    if len(matches) == 1:
+        return matches[0][1]
+    if len(matches) > 1:
+        raise KeyError(f"{email} is ambiguous; pass the account URL")
+    raise KeyError(email)
+
+
+def get_account_or_none(
+    hass: HomeAssistant, email: str, url: str | None = None
+) -> Any | None:
+    """Return the runtime data for an account email, or ``None``."""
+    try:
+        return get_account(hass, email, url)
+    except KeyError:
+        return None
+
+
 def config_entry_config(config_entry) -> dict[str, Any]:
     """Combine credentials and effective settings for legacy platform setup."""
     return {
@@ -185,23 +317,18 @@ async def add_devices(
         selected: list[Entity] = []
 
         include_mode = bool(include_set)
-        if include_mode and exclude_set:
-            _LOGGER.debug(
-                "%s: include_devices set; ignoring exclude_devices per documented precedence",
-                account,
-            )
 
         for dev in devs:
             dev_name = _norm_filter_token(_device_name(dev))
 
-            # INCLUDE MODE: only include explicitly listed names
+            # INCLUDE MODE: only include explicitly listed names. An included
+            # Echo also keeps the child switches that belong to it.
             if include_mode:
                 parent_name = _parent_echo_name(dev)
-                if (dev_name and dev_name in include_set) or (
-                    parent_name and parent_name in include_set
+                if not (
+                    (dev_name and dev_name in include_set)
+                    or (parent_name and parent_name in include_set)
                 ):
-                    selected.append(dev)
-                else:
                     if not dev_name:
                         _LOGGER.debug(
                             "%s: Not including device (no name yet): %s",
@@ -215,17 +342,22 @@ async def add_devices(
                             _device_label(dev),
                             dev_name,
                         )
-                continue
+                    continue
 
-            # EXCLUDE MODE: exclude listed names
-            if exclude_set and dev_name and dev_name in exclude_set:
-                _LOGGER.debug(
-                    "%s: Excluding device: %s (match key=%r)",
-                    account,
-                    _device_label(dev),
-                    dev_name,
-                )
-                continue
+            # EXCLUDE MODE: exclude listed names, even when they also match the
+            # include list. An excluded Echo also excludes its child switches.
+            if exclude_set:
+                parent_name = _parent_echo_name(dev)
+                if (dev_name and dev_name in exclude_set) or (
+                    parent_name and parent_name in exclude_set
+                ):
+                    _LOGGER.debug(
+                        "%s: Excluding device: %s (match key=%r)",
+                        account,
+                        _device_label(dev),
+                        dev_name,
+                    )
+                    continue
 
             selected.append(dev)
 
@@ -434,21 +566,10 @@ def report_relogin_required(hass, login, email, *, require_status: bool = True) 
 def _existing_serials(hass, login_obj) -> list:
     """Retrieve existing serial numbers for a given login object."""
     email: str = login_obj.email
-    if (
-        DATA_ALEXAMEDIA in hass.data
-        and "accounts" in hass.data[DATA_ALEXAMEDIA]
-        and email in hass.data[DATA_ALEXAMEDIA]["accounts"]
-    ):
-        existing_serials = list(
-            hass.data[DATA_ALEXAMEDIA]["accounts"][email]["entities"][
-                "media_player"
-            ].keys()
-        )
-        device_data = (
-            hass.data[DATA_ALEXAMEDIA]["accounts"][email]
-            .get("devices", {})
-            .get("media_player", {})
-        )
+    account = get_account_or_none(hass, email, getattr(login_obj, "url", None))
+    if account is not None:
+        existing_serials = list(account["entities"]["media_player"].keys())
+        device_data = account.get("devices", {}).get("media_player", {})
         for serial in existing_serials[:]:
             device = device_data.get(serial, {})
             if "appDeviceList" in device and device["appDeviceList"]:
@@ -590,15 +711,14 @@ def last_called_player(players: tuple, serial: str):
     )
 
 
-def is_http2_enabled(hass: HomeAssistant | None, login_email: str) -> bool:
+def is_http2_enabled(
+    hass: HomeAssistant | None, login_email: str, url: str | None = None
+) -> bool:
     """Whether HTTP2 push is enabled for the current account session"""
     if hass:
-        return bool(
-            safe_get(
-                hass.data,
-                [DATA_ALEXAMEDIA, "accounts", login_email, "http2"],
-            )
-        )
+        account = get_account_or_none(hass, login_email, url)
+        if account is not None:
+            return bool(account.get("http2"))
     return False
 
 

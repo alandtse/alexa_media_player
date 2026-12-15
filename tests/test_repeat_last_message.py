@@ -23,14 +23,15 @@ from pytest_homeassistant_custom_component.common import (
     MockEntityPlatform,
     async_capture_events,
 )
+from runtime_test_helpers import attach_account, install_account, remove_account
 
 from custom_components.alexa_media.const import (
     CONF_QUEUE_DELAY,
-    DATA_ALEXAMEDIA,
     DOMAIN,
     SERVICE_GET_HISTORY_RECORDS,
     SERVICE_REPEAT_LAST_MESSAGE,
 )
+from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.media_player import AlexaClient
 from custom_components.alexa_media.notify import AlexaNotificationService
 from custom_components.alexa_media.services import AlexaMediaServices
@@ -80,7 +81,7 @@ class TestRepeatLastMessage:
             "entities": {"media_player": {}},
             "devices": {"media_player": {}},
         }
-        hass.data[DATA_ALEXAMEDIA] = {"accounts": {EMAIL: account}}
+        attach_account(config_entry, account)
         platform = MockEntityPlatform(hass, domain="media_player", platform_name=DOMAIN)
         # Device names now supply the entity name. A config entry is required
         # for the platform to register those devices and generate named IDs.
@@ -248,10 +249,9 @@ class TestRepeatLastMessage:
         (kitchen,) = await self._setup(hass, "Kitchen")
         await self._notify(hass, "Dinner is ready", ["media_player.kitchen"])
         kitchen.alexa_api.send_tts.reset_mock()
-        accounts = hass.data[DATA_ALEXAMEDIA]["accounts"]
-        accounts["new@example.com"] = accounts.pop(EMAIL)
+        remove_account(hass, EMAIL)
 
-        with pytest.raises(ServiceValidationError, match="No account found"):
+        with pytest.raises(ServiceValidationError, match="No eligible Alexa Media"):
             await self._repeat(hass, "media_player.kitchen")
         kitchen.alexa_api.send_tts.assert_not_called()
 
@@ -341,7 +341,7 @@ class TestRepeatLastMessage:
         """A login error from a replaced login leaves the new login alone."""
         (kitchen,) = await self._setup(hass, "Kitchen")
         await self._notify(hass, "Dinner is ready", ["media_player.kitchen"])
-        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        account = get_account(hass, EMAIL)
         events = async_capture_events(hass, "alexa_media_relogin_required")
 
         async def send(*args, **kwargs):
@@ -362,7 +362,7 @@ class TestRepeatLastMessage:
         (kitchen,) = await self._setup(hass, "Kitchen")
         await self._notify(hass, "Dinner is ready", ["media_player.kitchen"])
         login = MagicMock(email=EMAIL, url="amazon.com")
-        hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["login_obj"] = login
+        get_account(hass, EMAIL)["login_obj"] = login
 
         await self._repeat(hass, "media_player.kitchen")
 
@@ -471,15 +471,15 @@ async def test_repeat_checks_all_permissions_before_replay(hass, allowed):
     players = {entity_id: MagicMock(entity_id=entity_id) for entity_id in entity_ids}
     for player in players.values():
         player.async_repeat_last_message = AsyncMock()
-    hass.data[DATA_ALEXAMEDIA] = {
-        "accounts": {
-            EMAIL: {
-                "login_obj": MagicMock(),
-                "config_entry": MagicMock(state=ConfigEntryState.LOADED),
-                "entities": {"media_player": players},
-            }
-        }
-    }
+    install_account(
+        hass,
+        EMAIL,
+        {
+            "login_obj": MagicMock(),
+            "config_entry": MagicMock(state=ConfigEntryState.LOADED),
+            "entities": {"media_player": players},
+        },
+    )
     user = MagicMock()
     user.permissions.check_entity.side_effect = [True, allowed]
     call = MagicMock(data={"entity_id": entity_ids}, context=Context(user_id="caller"))

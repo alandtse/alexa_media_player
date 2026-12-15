@@ -190,6 +190,25 @@ def get_led_indicator_instance(appliance: dict[str, Any]) -> str | None:
     return None
 
 
+def control_refused(response: Any) -> bool:
+    """Return whether a Phoenix control response was refused or malformed.
+
+    An empty or missing ``controlResponses`` is success; AlexaPy returns the
+    raw response JSON and ``None`` when the request failed.
+    """
+    if not isinstance(response, dict):
+        return True
+    control_responses = response.get("controlResponses")
+    if control_responses is None:
+        return False
+    if not isinstance(control_responses, list):
+        return True
+    return any(
+        not isinstance(ctrl_resp, dict) or ctrl_resp.get("code") != "SUCCESS"
+        for ctrl_resp in control_responses
+    )
+
+
 def is_light(appliance: dict[str, Any]) -> bool:
     """Is the given appliance a light controlled locally by an Echo."""
     return (

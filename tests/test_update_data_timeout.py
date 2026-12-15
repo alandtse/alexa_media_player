@@ -14,6 +14,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.alexa_media.const import (
     CONF_EXCLUDE_DEVICES,
+    CONF_INCLUDE_ALEXA_LISTS,
     CONF_INCLUDE_DEVICES,
     CONF_SCAN_INTERVAL,
     DATA_ALEXAMEDIA,
@@ -155,7 +156,7 @@ async def test_network_discovery_failure_keeps_registered_devices(
         await hass.async_block_till_done()
 
     assert entry.state is ConfigEntryState.LOADED
-    assert hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["should_get_network"] is True
+    assert entry.runtime_data["should_get_network"] is True
     registry = dr.async_get(hass)
     assert registry.async_get(echo_device.id) is not None
     assert registry.async_get(aqm_device.id) is not None
@@ -204,7 +205,7 @@ async def test_network_discovery_failure_preserves_existing_entities(hass, amazo
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
 
-        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        account = entry.runtime_data
         assert account["should_get_network"] is False
         assert account["coordinator"].data == first_entity_state
         discovered_aiaqm = list(account["devices"]["aiaqm"])
@@ -268,7 +269,7 @@ async def test_successful_discovery_prunes_stale_devices(hass, amazon_api):
         await hass.async_block_till_done()
 
     assert entry.state is ConfigEntryState.LOADED
-    assert hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["should_get_network"] is False
+    assert entry.runtime_data["should_get_network"] is False
     registry = dr.async_get(hass)
     assert registry.async_get(echo_device.id) is not None
     assert registry.async_get(stale_device.id) is None
@@ -342,7 +343,7 @@ async def test_graphql_snapshot_survives_failed_rediscovery(
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        account = entry.runtime_data
         coordinator = account["coordinator"]
         # Platform setup is mocked, so discovery must publish before registration.
         assert not account["entities"]["sensor"]
@@ -433,7 +434,7 @@ async def test_overlapping_graphql_polls_keep_newest_samples(
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        account = entry.runtime_data
         coordinator = account["coordinator"]
         account["entities"]["sensor"]["AQMSERIAL0000001"] = {
             "Temperature": MagicMock(enabled=True, alexa_entity_id=entity_id)
@@ -509,7 +510,7 @@ async def test_overlapping_polls_without_timestamps_keep_newest_samples(
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        account = entry.runtime_data
         coordinator = account["coordinator"]
         account["entities"]["sensor"]["AQMSERIAL0000001"] = {
             "Temperature": MagicMock(enabled=True, alexa_entity_id=entity_id)
@@ -593,7 +594,7 @@ async def test_overlapping_polls_publish_current_membership(
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        account = entry.runtime_data
         coordinator = account["coordinator"]
         sensors = account["entities"]["sensor"]
         sensors["aqm"] = {
@@ -634,12 +635,17 @@ async def test_overlapping_polls_publish_current_membership(
             assert coordinator.data == {first_id: fresh[first_id]}
 
 
-async def test_setup_forwards_the_lists_once(hass, amazon_api):
-    """The account's to-do platform is forwarded with the account sensor."""
+@pytest.mark.parametrize("include_lists", [None, True, False])
+async def test_setup_forwards_the_lists_once(hass, amazon_api, include_lists):
+    """Only enabled accounts forward the list platform."""
     devices, network_details = amazon_api
     entry, _ = _entry_with_registered_device(hass)
     devices.return_value = [_sample_echo_device()]
     network_details.return_value = []
+    if include_lists is not None:
+        hass.config_entries.async_update_entry(
+            entry, options={CONF_INCLUDE_ALEXA_LISTS: include_lists}
+        )
 
     with patch(
         "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
@@ -649,8 +655,13 @@ async def test_setup_forwards_the_lists_once(hass, amazon_api):
         await hass.async_block_till_done()
 
     assert entry.state is ConfigEntryState.LOADED
-    assert [call.args[1] for call in forward.await_args_list].count(["todo"]) == 1
-    assert hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["todo_forwarded"] is True
+    enabled = include_lists is not False
+    assert [call.args[1] for call in forward.await_args_list].count(["todo"]) == int(
+        enabled
+    )
+    assert entry.runtime_data.get("todo_forwarded", False) is enabled
+    assert entry.runtime_data["options"][CONF_INCLUDE_ALEXA_LISTS] is enabled
+    assert "alexa_lists" not in entry.runtime_data or enabled
 
 
 async def test_failed_notifications_fetch_keeps_snapshot(hass, amazon_api):
@@ -681,7 +692,7 @@ async def test_failed_notifications_fetch_keeps_snapshot(hass, amazon_api):
     ):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        account = entry.runtime_data
 
         def status():
             return account["notifications"][DEVICE_SERIAL]["Alarm"]["idx-1"]["status"]
@@ -774,7 +785,7 @@ async def test_alarm_settings_follow_the_echo(hass, amazon_api):
     ):
         await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
-        account = hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]
+        account = entry.runtime_data
         assert state("switch", "ascending_alarm") == "on"
         assert state("select", "alarm_sound") == "Simple Alarm"
 

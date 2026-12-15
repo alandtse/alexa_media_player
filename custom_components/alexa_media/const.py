@@ -65,8 +65,10 @@ CONF_EXCLUDE_DEVICES = "exclude_devices"
 CONF_QUEUE_DELAY = "queue_delay"
 CONF_PUBLIC_URL = "public_url"
 CONF_EXTENDED_ENTITY_DISCOVERY = "extended_entity_discovery"
+CONF_INCLUDE_ALEXA_LISTS = "include_alexa_lists"
 CONF_SECURITYCODE = "securitycode"
 CONF_OTPSECRET = "otp_secret"
+CONF_OTPSECRET_REMOVE = "remove_otp_secret"
 CONF_PROXY = "proxy"
 CONF_PROXY_WARNING = "proxy_warning"
 CONF_SCAN_INTERVAL = (
@@ -84,6 +86,7 @@ CONFIG_ENTRY_OPTION_KEYS = (
     CONF_SCAN_INTERVAL,
     CONF_QUEUE_DELAY,
     CONF_EXTENDED_ENTITY_DISCOVERY,
+    CONF_INCLUDE_ALEXA_LISTS,
     CONF_DEBUG,
 )
 
@@ -91,6 +94,7 @@ EXCEPTION_TEMPLATE = "An exception of type {0} occurred. Arguments:\n{1!r}"
 
 DEFAULT_DEBUG = False
 DEFAULT_EXTENDED_ENTITY_DISCOVERY = False
+DEFAULT_INCLUDE_ALEXA_LISTS = True
 DEFAULT_HASS_URL = "http://homeassistant.local:8123"
 DEFAULT_PUBLIC_URL = ""
 DEFAULT_QUEUE_DELAY = 1.5
@@ -132,10 +136,8 @@ LAST_CALLED_LOGIN_BACKOFF_S = 30.0
 LOGIN_MAX_WAIT_S = 600.0
 
 # Tuning constants for the per-account last-called probe worker
-LAST_CALLED_DEBOUNCE_S = 3.5  # coalesce bursty pushes, but stay snappy
-LAST_CALLED_RETRY_DELAY_S = 4.0  # wider retry cadence for delayed routine history
-LAST_CALLED_RETRY_LIMIT = 2  # total attempts = 1 + retries (3 attempts)
-LAST_CALLED_SUCCESS_PACE_S = 4.0  # post-success pacing to avoid hammering
+LAST_CALLED_RETRY_LIMIT = 2  # Clear on the third ordinary miss.
+LAST_CALLED_WAKE_ONLY_RETRY_LIMIT = 5  # Clear on the sixth wake-only miss.
 LAST_CALLED_LOOKBACK_MS = 60_000
 LAST_CALLED_ITEMS = 10
 LAST_CALLED_COALESCE_WINDOW_MS = 2000

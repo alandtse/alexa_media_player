@@ -4,31 +4,109 @@ import asyncio
 from asyncio import timeout
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 import logging
 import random
 import time
 
 from alexapy import AlexaAPI, AlexapyConnectionError, AlexapyLoginError, hide_email
 from alexapy.errors import AlexapyTooManyRequestsError
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.storage import Store
 
 from .const import (
+    DOMAIN,
     LAST_CALLED_429_BACKOFF_INITIAL_S,
     LAST_CALLED_429_BACKOFF_MAX_S,
     LAST_CALLED_COALESCE_WINDOW_MS,
     LAST_CALLED_CONN_BACKOFF_S,
-    LAST_CALLED_DEBOUNCE_S,
     LAST_CALLED_ITEMS,
     LAST_CALLED_LOGIN_BACKOFF_S,
     LAST_CALLED_LOOKBACK_MS,
-    LAST_CALLED_RETRY_DELAY_S,
     LAST_CALLED_RETRY_LIMIT,
-    LAST_CALLED_SUCCESS_PACE_S,
+    LAST_CALLED_WAKE_ONLY_RETRY_LIMIT,
 )
 from .helpers import report_relogin_required
 
 _LOGGER = logging.getLogger(__name__)
 _HISTORY_REQUEST_TIMEOUT = 10.0
 _MISSING = object()
+# Timestamp bounds used by alexa-remote2 8.1.1.
+_HINT_TOLERANCE_MS = 10_000
+_INITIAL_WATERMARK_MS = 30_000
+
+
+class _RawPushLogFilter(logging.Filter):
+    """Suppress library messages containing unparsed push chunks or bodies."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Chunks can split an identifier across records. AMP logs parsed,
+        # obfuscated directives separately.
+        return record.msg not in ("Received raw message: %s", "HTTP2 login error: %s")
+
+
+_RAW_PUSH_LOG_FILTER = _RawPushLogFilter()
+
+
+def protect_push_logs() -> None:
+    """Keep raw AlexaPy push payloads out of debug logs."""
+    logging.getLogger("alexapy.alexahttp2").addFilter(_RAW_PUSH_LOG_FILTER)
+
+
+def timestamp_ms(value):
+    """Normalize Alexa timestamps for comparison and publication."""
+    try:
+        ts = int(value or 0)
+    except (ValueError, TypeError, OverflowError):
+        return 0
+    return ts * 1000 if 0 < ts < 10_000_000_000 else ts
+
+
+VOICE_ACTIVITY_TYPES = frozenset({"GENERAL", "CIF", "NO_TEXT_OR_AUDIO_STORED"})
+MEANINGFUL_ACTIVITY_TYPES = VOICE_ACTIVITY_TYPES | {"ROUTINES_3P"}
+
+
+def valid_summary(summary: object) -> bool:
+    """Return true for a normalized transcript containing command text."""
+    return isinstance(summary, str) and any(ch.isalnum() for ch in summary)
+
+
+def eligible_activity(record):
+    """Normalize meaningful parent activity without inventing a transcript."""
+    if not isinstance(record, dict):
+        return None
+    serial = record.get("deviceSerialNumber")
+    kind = record.get("utteranceType")
+    description = record.get("description")
+    summary = description.get("summary") if isinstance(description, dict) else None
+    if (
+        not isinstance(serial, str)
+        or not serial.strip()
+        or not isinstance(kind, str)
+        or kind not in MEANINGFUL_ACTIVITY_TYPES
+        or (kind in VOICE_ACTIVITY_TYPES and not valid_summary(summary))
+    ):
+        return None
+    timestamp = timestamp_ms(record.get("creationTimestamp"))
+    if timestamp <= 0:
+        return None
+    return {
+        "serialNumber": serial,
+        "timestamp": timestamp,
+        "summary": summary.strip() if valid_summary(summary) else None,
+        "response": str(record.get("alexaResponse") or "").strip() or None,
+        "utterance_type": kind,
+    }
+
+
+def activity_key(record: dict, payload: dict) -> tuple[str, int, str | None]:
+    """Identify a parent interaction even if Alexa later revises its response."""
+    key = record.get("recordKey")
+    return (
+        payload["serialNumber"],
+        payload["timestamp"],
+        key if isinstance(key, str) and key else None,
+    )
 
 
 def _same_push_settings(previous: tuple, current: tuple) -> bool:
@@ -81,7 +159,7 @@ async def history_request(hass, account, login) -> AsyncIterator[bool]:
                 max(
                     previous * 2,
                     LAST_CALLED_429_BACKOFF_INITIAL_S,
-                    random.uniform(30, 63),  # nosec B311
+                    random.uniform(LAST_CALLED_429_BACKOFF_INITIAL_S, 63),  # nosec B311
                 ),
                 LAST_CALLED_429_BACKOFF_MAX_S,
             )
@@ -115,182 +193,403 @@ async def history_request(hass, account, login) -> AsyncIterator[bool]:
                 account.pop("activity_429_backoff", None)
 
 
+ACTIVITY_INITIAL_INTERVAL = 3.0
+_ACTIVITY_MIN_INTERVAL = 1.0
+_ACTIVITY_MAX_INTERVAL = 5.0
+_ACTIVITY_STEP = 0.25
+
+
+@dataclass
+class ActivityTiming:
+    """Timing learned from unambiguous successful SA cycles."""
+
+    interval: float
+    first_probe_successes: int = 0
+    previous_interval: float | None = None
+    last_adjustment_reason: str | None = None
+
+    @classmethod
+    def from_storage(cls, data: object) -> "ActivityTiming":
+        """Restore validated timing, never an in-progress success streak."""
+
+        def valid_interval(value):
+            return (
+                type(value) in (int, float)
+                and _ACTIVITY_MIN_INTERVAL <= value <= _ACTIVITY_MAX_INTERVAL
+            )
+
+        if not isinstance(data, dict) or not valid_interval(data.get("interval")):
+            return cls(ACTIVITY_INITIAL_INTERVAL)
+        previous = data.get("previous_interval")
+        reason = data.get("last_adjustment_reason")
+        return cls(
+            float(data["interval"]),
+            previous_interval=float(previous) if valid_interval(previous) else None,
+            last_adjustment_reason=(
+                reason if isinstance(reason, str) and reason.strip() else None
+            ),
+        )
+
+    def storage_data(self) -> dict:
+        """Serialize learned values only."""
+        return {
+            "interval": self.interval,
+            "previous_interval": self.previous_interval,
+            "last_adjustment_reason": self.last_adjustment_reason,
+        }
+
+    def record_success(self, attempt: int) -> bool:
+        """Record a confirmed success, returning whether the interval changed."""
+        if attempt == 1:
+            self.first_probe_successes += 1
+            if self.first_probe_successes < 5:
+                return False
+            interval = max(_ACTIVITY_MIN_INTERVAL, self.interval - _ACTIVITY_STEP)
+            reason = "five consecutive first-probe successes"
+        elif attempt in (2, 3):
+            self.first_probe_successes = 0
+            interval = min(
+                _ACTIVITY_MAX_INTERVAL, self.interval + (attempt - 1) * _ACTIVITY_STEP
+            )
+            reason = "second-probe success" if attempt == 2 else "third-probe success"
+        else:
+            return False
+        if interval == self.interval:
+            return False
+        self.first_probe_successes = 0
+        self.previous_interval = self.interval
+        self.interval = interval
+        self.last_adjustment_reason = reason
+        return True
+
+
+def activity_timing_store(hass, entry_id: str) -> Store:
+    """Isolate learned timing by config entry, without storing credentials."""
+    return Store(hass, 1, f"{DOMAIN}.activity_timing.{entry_id}", atomic_writes=True)
+
+
+async def async_load_activity_timing(hass, account, entry_id: str) -> None:
+    """Load before creating the worker or connecting push."""
+    if "activity_timing" in account:
+        return
+    store = activity_timing_store(hass, entry_id)
+    try:
+        data = await store.async_load()
+    except (HomeAssistantError, OSError, ValueError):
+        _LOGGER.warning("Unable to load Alexa activity timing; using default")
+        data = None
+    account["activity_timing"] = ActivityTiming.from_storage(data)
+    account["activity_timing_store"] = store
+
+
+@dataclass(frozen=True)
+class ActivityHint:
+    """A simulated activity for the device and profile that sent the push."""
+
+    serial: str
+    customer: str
+    timestamp: int
+
+
 class ActivityWorker:
-    """Coalesce account hints and probe one RVH page per attempt."""
+    """Match live account push hints against one RVH page at a time."""
 
     def __init__(self, hass, account, login, publish):
         self.hass = hass
         self.account = account
         self.login = login
         self.publish = publish
-        self.pending: int | None = None
-        self.newest = 0
-        self.hint_count = 0
+        self.pending: list[ActivityHint] = []
+        self.watermarks: dict[str, int] = account.setdefault("activity_watermarks", {})
         self.email = hide_email(login.email)
         self.stopped = False
         self.task: asyncio.Task | None = None
-        self.next_probe = 0.0
+        self.deadline: float | None = None
+        self.misses = 0
+        self.timing = account.setdefault(
+            "activity_timing", ActivityTiming(ACTIVITY_INITIAL_INTERVAL)
+        )
+        self.cycle_interval = self.timing.interval
+        self.cycle_key: tuple[str, str] | None = None
+        self.cycle_clean = False
         self.volumes: dict[str, tuple[tuple, int]] = {}
         self.equalizers: dict[str, tuple[tuple, int]] = {}
         _LOGGER.debug("%s: Created account activity worker", self.email)
 
+    @classmethod
+    def for_account(cls, hass, account, login, publish):
+        """Reuse the live worker while setup keeps the same login."""
+        worker = account.get("activity_worker")
+        if worker is not None:
+            if worker.login is login and not worker.stopped:
+                worker.publish = publish
+                return worker
+            worker.stop()
+        worker = account["activity_worker"] = cls(hass, account, login, publish)
+        return worker
+
     def stop(self) -> None:
         """Retire a replaced worker and cancel its outstanding request."""
         self.stopped = True
+        self.pending.clear()
+        self.deadline = None
         if self.task is not None:
             self.task.cancel()
 
-    def observe_volume(self, serial: str, payload: dict, timestamp: int | None) -> None:
+    def observe_volume(self, serial: str, payload: dict) -> None:
         """Recognize first or unchanged volume state, or a nearby equalizer push."""
-        now = int(time.monotonic() * 1000)
         settings = (
             payload.get("volumeSetting", _MISSING),
             payload.get("isMuted", _MISSING),
         )
-        previous = self.volumes.get(serial)
-        equalizer = self.equalizers.get(serial)
-        if previous is None:
-            self.hint(timestamp, "first volume")
-        elif _same_push_settings(previous[0], settings):
-            self.hint(timestamp, "repeated volume")
-        elif equalizer and now - equalizer[1] < LAST_CALLED_COALESCE_WINDOW_MS:
-            self.hint(timestamp, "volume after equalizer")
-        else:
-            _LOGGER.debug("%s: Activity hint rejected: isolated volume", self.email)
-        self.volumes[serial] = (settings, now)
+        self._observe(
+            "volume", serial, payload, settings, self.volumes, self.equalizers
+        )
 
-    def observe_equalizer(
-        self, serial: str, payload: dict, timestamp: int | None
-    ) -> None:
+    def observe_equalizer(self, serial: str, payload: dict) -> None:
         """Recognize first or unchanged equalizer state, or a nearby volume push."""
-        now = int(time.monotonic() * 1000)
         settings = tuple(
             payload.get(key, _MISSING) for key in ("bass", "treble", "midrange")
         )
-        previous = self.equalizers.get(serial)
-        volume = self.volumes.get(serial)
-        if previous is None:
-            self.hint(timestamp, "first equalizer")
-        elif _same_push_settings(previous[0], settings):
-            self.hint(timestamp, "repeated equalizer")
-        elif volume and now - volume[1] < LAST_CALLED_COALESCE_WINDOW_MS:
-            self.hint(timestamp, "equalizer after volume")
-        else:
-            _LOGGER.debug("%s: Activity hint rejected: isolated equalizer", self.email)
-        self.equalizers[serial] = (settings, now)
+        self._observe(
+            "equalizer", serial, payload, settings, self.equalizers, self.volumes
+        )
 
-    def hint(self, timestamp: int | None, reason: str = "explicit") -> None:
-        """Schedule a probe for the earliest pending hint in this burst."""
+    def _observe(self, kind, serial, payload, settings, cache, other_cache):
+        now = int(time.monotonic() * 1000)
+        previous = cache.get(serial)
+        other = other_cache.get(serial)
+        if previous is None:
+            reason = f"first {kind}"
+        elif _same_push_settings(previous[0], settings):
+            reason = f"repeated {kind}"
+        elif other and now - other[1] < LAST_CALLED_COALESCE_WINDOW_MS:
+            reason = f"paired {kind}"
+        else:
+            reason = None
+        if reason:
+            self.hint(serial, payload.get("destinationUserId"), reason)
+        else:
+            _LOGGER.debug("%s: Activity hint rejected: isolated %s", self.email, kind)
+        cache[serial] = (settings, now)
+
+    def hint(self, serial: str, customer: str | None, reason: str) -> None:
+        """Queue a device/profile entry using local push receipt time."""
         if self.stopped or self.account.get("last_called_unloading"):
             _LOGGER.debug("%s: Activity hint rejected: worker stopping", self.email)
             return
-        timestamp = timestamp or int(time.time() * 1000)
-        self.pending = (
-            timestamp if self.pending is None else min(self.pending, timestamp)
-        )
-        self.newest = max(self.newest, timestamp)
-        self.hint_count += 1
-        _LOGGER.debug(
-            "%s: Activity hint accepted (%s): pending=%d oldest_ms=%d newest_ms=%d",
-            self.email,
-            reason,
-            self.hint_count,
-            self.pending,
-            self.newest,
-        )
-        if self.task is None or self.task.done():
-            _LOGGER.debug("%s: Scheduling activity worker", self.email)
+        if not isinstance(customer, str) or not customer:
+            _LOGGER.debug("%s: Activity hint rejected: missing profile", self.email)
+            return
+        if (
+            self.task is not None
+            and not self.task.done()
+            and self.deadline is not None
+            and any(
+                hint.serial == serial and hint.customer == customer
+                for hint in self.pending
+            )
+        ):
+            return
+
+        start_worker = self.task is None or self.task.done()
+        if start_worker:
+            self.pending.clear()
+            self.misses = 0
+            self.cycle_interval = self.timing.interval
+            self.cycle_key = (serial, customer)
+            self.cycle_clean = True
+        elif (serial, customer) != self.cycle_key:
+            self.cycle_clean = False
+        self.pending.append(ActivityHint(serial, customer, int(time.time() * 1000)))
+        self.deadline = time.monotonic() + self.cycle_interval
+        if start_worker:
             self.task = self.hass.async_create_background_task(
                 self.run(), f"alexa_media.activity.{self.email}"
             )
+        _LOGGER.debug(
+            "%s: Activity hint accepted (%s): pending=%d",
+            self.email,
+            reason,
+            len(self.pending),
+        )
+
+    def match(self, records: list) -> list[dict]:
+        """Match the live queue; retire non-wake matches after traversal."""
+        oldest_first = sorted(
+            (
+                (record, timestamp_ms(record.get("creationTimestamp")))
+                for record in records
+                if isinstance(record, dict)
+            ),
+            key=lambda pair: pair[1],
+        )
+        matched = []
+        unresolved = []
+        outcome = "miss"
+        cold_floor = int(time.time() * 1000) - _INITIAL_WATERMARK_MS
+        for hint in self.pending:
+            floor = self.watermarks.get(hint.serial, cold_floor)
+            found = [
+                (record, timestamp)
+                for record, timestamp in oldest_first
+                if record.get("deviceSerialNumber") == hint.serial
+                and record.get("customerId") == hint.customer
+                and timestamp >= hint.timestamp - _HINT_TOLERANCE_MS
+                and (
+                    timestamp > floor
+                    or (
+                        timestamp > cold_floor
+                        and (payload := eligible_activity(record)) is not None
+                        and activity_key(record, payload)
+                        not in self.account.get("published_activity", set())
+                    )
+                )
+            ]
+            resolved = False
+            for index, (record, timestamp) in enumerate(found):
+                if timestamp <= floor:
+                    # An out-of-order record may publish an individual event,
+                    # but cannot retire a new hint or roll back its watermark.
+                    self.cycle_clean = False
+                    matched.append(record)
+                    continue
+                if record.get("utteranceType") == "WAKE_WORD_ONLY":
+                    if index == 0 and self.misses and len(found) > 1:
+                        continue
+                    if not resolved:
+                        outcome = "wake only"
+                else:
+                    self.watermarks[hint.serial] = timestamp
+                    resolved = True
+                matched.append(record)
+            if resolved:
+                outcome = "matched"
+            else:
+                unresolved.append(hint)
+
+        self.pending[:] = unresolved
+        if outcome == "matched":
+            self.misses = 0
+        else:
+            self.misses += 1
+            limit = (
+                LAST_CALLED_WAKE_ONLY_RETRY_LIMIT
+                if outcome == "wake only"
+                else LAST_CALLED_RETRY_LIMIT
+            )
+            if self.misses > limit:
+                self.cycle_clean = False
+                self.pending.clear()
+                self.misses = 0
+        _LOGGER.debug(
+            "%s: Activity match: records=%d matched=%d unresolved=%d (%s)",
+            self.email,
+            len(records),
+            len(matched),
+            len(self.pending),
+            outcome,
+        )
+        return matched
 
     async def run(self) -> None:
-        """Drain snapshots without consuming hints received during an attempt."""
-        _LOGGER.debug("%s: Activity worker started", self.email)
+        """Own the debounce and retries in one cancellable account task."""
+        attempts = 0
+        first_success = None
         try:
-            while self.pending is not None:
-                await asyncio.sleep(LAST_CALLED_DEBOUNCE_S)
-                await asyncio.sleep(max(0, self.next_probe - time.monotonic()))
-                earliest, self.pending = self.pending, None
-                count, self.hint_count = self.hint_count, 0
-                self.newest = 0
-                try:
-                    outcome = await self.probe(
-                        max(0, earliest - LAST_CALLED_LOOKBACK_MS)
-                    )
-                except Exception as error:
-                    _LOGGER.debug(
-                        "%s: Unexpected activity probe error (%s)",
-                        self.email,
-                        type(error).__name__,
-                    )
-                    outcome = "exception"
-                _LOGGER.debug(
-                    "%s: Activity retired %d hints (%s), preserved %d pending",
-                    self.email,
-                    count,
-                    outcome,
-                    self.hint_count,
+            while self.pending:
+                deadline = self.deadline
+                if deadline is not None:
+                    await asyncio.sleep(max(0, deadline - time.monotonic()))
+                    if self.deadline != deadline:
+                        # A distinct hint postponed the read while we slept.
+                        continue
+                self.deadline = None
+                records = await self.read_page()
+                attempts += 1
+                if (
+                    records is None
+                    or self.stopped
+                    or self.account.get("last_called_unloading")
+                    or self.account.get("login_obj") is not self.login
+                ):
+                    return
+                matched = self.match(records)
+                # A completed read owns the next retry, including when a push
+                # proposed a deadline while the request was in flight.
+                self.deadline = (
+                    time.monotonic() + self.cycle_interval if self.pending else None
                 )
-            _LOGGER.debug("%s: Activity worker idle", self.email)
-        except asyncio.CancelledError:
-            _LOGGER.debug("%s: Activity worker cancelled", self.email)
-            raise
-        finally:
-            _LOGGER.debug("%s: Activity worker stopped", self.email)
-
-    async def probe(self, start: int) -> str:
-        """Retry a burst within a fixed budget, including throttled attempts."""
-        for attempt in range(LAST_CALLED_RETRY_LIMIT + 1):
-            if attempt:
-                await asyncio.sleep(LAST_CALLED_RETRY_DELAY_S)
-            while True:
-                delay = self.account.get("activity_backoff_until", 0) - time.monotonic()
-                if delay > 0:
-                    _LOGGER.debug("%s: Activity cooldown %.1fs", self.email, delay)
-                    await asyncio.sleep(delay)
-                try:
-                    async with history_request(
-                        self.hass, self.account, self.login
-                    ) as allowed:
-                        if allowed:
-                            _LOGGER.debug(
-                                "%s: Activity probe %d/%d: start_ms=%d "
-                                "end=AlexaPy default (now + 24h) max_records=%d",
-                                self.email,
-                                attempt + 1,
-                                LAST_CALLED_RETRY_LIMIT + 1,
-                                start,
-                                LAST_CALLED_ITEMS,
-                            )
-                            records = await AlexaAPI.get_customer_history_records(
-                                self.login,
-                                start_time=start,
-                                max_record_size=LAST_CALLED_ITEMS,
-                            )
-                            break
-                        if (
-                            self.account.get("activity_backoff_until", 0)
-                            <= time.monotonic()
-                        ):
-                            return "session unavailable"
-                except (AlexapyTooManyRequestsError, AlexapyConnectionError) as error:
-                    _LOGGER.debug(
-                        "%s: Activity history read failed (%s)",
+                if matched and await self.publish(matched) and first_success is None:
+                    first_success = attempts
+            if self.cycle_clean and first_success in (1, 2, 3):
+                if self.timing.record_success(first_success):
+                    _LOGGER.info(
+                        "%s: Activity acquisition interval %.2f -> %.2f s (%s)",
                         self.email,
-                        type(error).__name__,
+                        self.timing.previous_interval,
+                        self.timing.interval,
+                        self.timing.last_adjustment_reason,
                     )
-                    records = None
-                    break
-                except AlexapyLoginError:
-                    return "authentication required"
-
+                    if store := self.account.get("activity_timing_store"):
+                        try:
+                            await store.async_save(self.timing.storage_data())
+                        except (HomeAssistantError, OSError):
+                            _LOGGER.warning("Unable to save Alexa activity timing")
+                for listener in tuple(
+                    self.account.get("activity_timing_listeners", ())
+                ):
+                    listener()
+        except Exception as error:
             _LOGGER.debug(
-                "%s: Activity probe returned %s normalized records",
-                self.email,
-                len(records) if isinstance(records, list) else "unavailable",
+                "%s: Activity worker stopped (%s)", self.email, type(error).__name__
             )
-            if isinstance(records, list) and await self.publish(records, start):
-                self.next_probe = time.monotonic() + LAST_CALLED_SUCCESS_PACE_S
-                return "published"
-        return "retry budget exhausted"
+        finally:
+            self.pending.clear()
+            self.deadline = None
+            self.misses = 0
+
+    async def read_page(self) -> list | None:
+        """Read one page under the account's shared timeout and cooldown."""
+        while True:
+            delay = self.account.get("activity_backoff_until", 0) - time.monotonic()
+            if delay > 0:
+                self.cycle_clean = False
+                await asyncio.sleep(delay)
+            lock = self.account.get("last_called_api_lock")
+            if lock is not None and lock.locked():
+                self.cycle_clean = False
+            try:
+                async with history_request(
+                    self.hass, self.account, self.login
+                ) as allowed:
+                    if allowed:
+                        oldest = min(hint.timestamp for hint in self.pending)
+                        now = int(time.time() * 1000)
+                        start = max(0, min(now, oldest) - LAST_CALLED_LOOKBACK_MS)
+                        records = await AlexaAPI.get_customer_history_records(
+                            self.login,
+                            start_time=start,
+                            max_record_size=LAST_CALLED_ITEMS,
+                        )
+                        _LOGGER.debug(
+                            "%s: Activity probe start_ms=%d records=%d",
+                            self.email,
+                            start,
+                            len(records) if isinstance(records, list) else 0,
+                        )
+                        if isinstance(records, list):
+                            return records
+                        self.cycle_clean = False
+                        return []
+                    self.cycle_clean = False
+                    if (
+                        self.account.get("activity_backoff_until", 0)
+                        <= time.monotonic()
+                    ):
+                        return None
+            except (AlexapyTooManyRequestsError, AlexapyConnectionError):
+                self.cycle_clean = False
+                return []
+            except AlexapyLoginError:
+                return None

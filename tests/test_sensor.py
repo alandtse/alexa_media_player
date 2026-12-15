@@ -358,6 +358,44 @@ class TestNotificationSensorAvailability:
             mock_update.assert_not_called()
 
 
+def test_alarm_event_carries_the_alarm_it_was_scheduled_for() -> None:
+    """An alarm that already rang but is still ON must not ride on the next event."""
+    client = SimpleNamespace(
+        unique_id="SERIAL123",
+        device_serial_number="SERIAL123",
+        assumed_state=False,
+    )
+    sensor = AlarmSensor(client, {}, "test@example.com")
+    sensor.hass = MagicMock()
+    sensor.entity_id = "sensor.echo_next_alarm"
+    sensor._attr_name = "Echo next alarm"
+    now = datetime.datetime(2026, 12, 14, 8, 0, tzinfo=datetime.UTC)
+    sensor._n_dict = {
+        alarm_id: {
+            "id": alarm_id,
+            "type": "Alarm",
+            "status": "ON",
+            "version": "1",
+            "date_time": now + datetime.timedelta(hours=hours),
+        }
+        for alarm_id, hours in (("rang", -2), ("upcoming", 2))
+    }
+
+    with (
+        patch("custom_components.alexa_media.sensor.dt.now", return_value=now),
+        patch(
+            "custom_components.alexa_media.sensor.async_track_point_in_utc_time"
+        ) as track,
+    ):
+        sensor._process_raw_notifications()
+    _, trigger, when = track.call_args.args
+    trigger(when)
+
+    assert when == now + datetime.timedelta(hours=2)
+    event = sensor.hass.bus.fire.call_args.kwargs["event_data"]["event"]
+    assert event == ("upcoming", sensor._n_dict["upcoming"])
+
+
 def test_alarm_brief_lists_repeat_days() -> None:
     """Each alarm in brief lists the days it repeats on."""
     client = SimpleNamespace(unique_id="SERIAL123", assumed_state=False)

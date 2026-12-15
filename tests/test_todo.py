@@ -27,7 +27,7 @@ from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
 )
-from runtime_test_helpers import attach_account, install_account
+from runtime_test_helpers import attach_account, install_account, make_runtime
 
 import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media import (
@@ -112,16 +112,18 @@ def api():
 
 @pytest.fixture
 def account():
-    """Return the account record that the integration keeps for one login."""
-    return {
-        "login_obj": MagicMock(
-            email=EMAIL,
-            url="amazon.com",
-            status={"login_successful": True},
-            # A login whose token cannot be renewed; see the test below.
-            test_loggedin=AsyncMock(return_value=False),
-        )
-    }
+    """Return the runtime record that the integration keeps for one login."""
+    return make_runtime(
+        {
+            "login_obj": MagicMock(
+                email=EMAIL,
+                url="amazon.com",
+                status={"login_successful": True},
+                # A login whose token cannot be renewed; see the test below.
+                test_loggedin=AsyncMock(return_value=False),
+            )
+        }
+    )
 
 
 @pytest.fixture
@@ -681,7 +683,7 @@ async def test_entry_unload_unloads_the_lists_only_when_loaded(forwarded):
     """The account unload unloads the to-do platform it forwarded, and only then."""
     hass = MagicMock()
     hass.config_entries.async_forward_entry_unload = AsyncMock(return_value=True)
-    account = {"login_obj": MagicMock()}
+    account = make_runtime({"login_obj": MagicMock()})
     if forwarded:
         account["todo_forwarded"] = True
     install_account(hass, EMAIL, account)

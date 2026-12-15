@@ -646,55 +646,49 @@ async def test_member_change_keeps_the_echo_devices_of_the_room(call, amazon):
     assert appliance_ids == [APPLIANCE_ID, "NEW"]
 
 
-async def test_member_change_refuses_members_it_cannot_list(call, amazon):
-    """A member stored in another form would be dropped, so nothing is written."""
-    amazon.get_appliance_groups.return_value = [
-        {
-            "groupId": GROUP_ID,
-            "name": "Office",
-            "applianceIds": [
-                APPLIANCE_ID,
-                {"dsn": ECHO_SERIAL, "deviceType": ECHO_TYPE},
-            ],
-        }
-    ]
-
-    with pytest.raises(ServiceValidationError, match="cannot list"):
+async def test_member_change_keeps_members_it_cannot_list(call, accounts):
+    """A member stored in another form stays in the group AlexaPy writes."""
+    echo = {"dsn": ECHO_SERIAL, "deviceType": ECHO_TYPE}
+    group = {
+        "groupId": GROUP_ID,
+        "name": "Office",
+        "applianceIds": [APPLIANCE_ID, echo],
+    }
+    with (
+        patch.object(AlexaAPI, "get_appliance_groups", AsyncMock(return_value=[group])),
+        patch.object(AlexaAPI, "_static_request", AsyncMock()) as request,
+    ):
         await call(
             "set_smart_home_group_members",
-            {"group_id": GROUP_ID, "appliance_ids": [APPLIANCE_ID]},
+            {"group_id": GROUP_ID, "appliance_ids": ["NEW"]},
         )
 
-    amazon.set_appliance_group_members.assert_not_awaited()
+    request.assert_awaited_once()
+    assert request.await_args.args[0] == "put"
+    assert request.await_args.kwargs["data"] == {**group, "applianceIds": ["NEW", echo]}
 
 
-@pytest.mark.parametrize("first_read", [None, []], ids=["unreadable", "missing"])
-async def test_member_change_stops_when_the_group_cannot_be_checked(
-    call, accounts, first_read
+@pytest.mark.parametrize(
+    "groups",
+    [
+        None,
+        [],
+        [{"groupId": GROUP_ID, "name": "Office", "applianceIds": {"dsn": "X"}}],
+    ],
+    ids=["unreadable", "missing", "malformed"],
+)
+async def test_member_change_writes_nothing_without_a_valid_group(
+    call, accounts, groups
 ):
-    """Without the group to check, no PUT is sent, even if a later read finds it."""
-    later_read = [
-        {
-            "groupId": GROUP_ID,
-            "name": "Office",
-            "applianceIds": [
-                APPLIANCE_ID,
-                {"dsn": ECHO_SERIAL, "deviceType": ECHO_TYPE},
-            ],
-        }
-    ]
+    """Without a group to change, no PUT is sent and the call fails."""
     with (
-        patch.object(
-            AlexaAPI,
-            "get_appliance_groups",
-            AsyncMock(side_effect=[first_read, later_read]),
-        ),
+        patch.object(AlexaAPI, "get_appliance_groups", AsyncMock(return_value=groups)),
         patch.object(AlexaAPI, "_static_request", AsyncMock()) as request,
-        pytest.raises(HomeAssistantError),
+        pytest.raises(HomeAssistantError, match="check the IDs"),
     ):
         await call(
             "set_smart_home_group_members",
             {"group_id": GROUP_ID, "appliance_ids": [APPLIANCE_ID]},
         )
 
-    assert not [c for c in request.await_args_list if c.args[0] == "put"]
+    request.assert_not_awaited()

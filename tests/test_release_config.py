@@ -109,3 +109,11 @@ def test_matches_release_branch(pattern, expected):
 def test_no_dead_keys_remain():
     """Keys PSR 10 dropped must not linger and look like they still work."""
     assert DEAD_KEYS & set(semantic_release_config()) == set()
+
+
+def test_ci_enforces_coverage_floor():
+    """CI must fail when the overall coverage falls below the project floor."""
+    workflow = (REPO_ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8")
+    measured = re.findall(r"--cov-fail-under[= ](?P<floor>\d+(?:\.\d+)?)", workflow)
+    assert measured, "the test workflow has no coverage floor"
+    assert all(float(floor) >= 90 for floor in measured)

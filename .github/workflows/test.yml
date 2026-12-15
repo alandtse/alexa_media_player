@@ -36,6 +36,7 @@ jobs:
             -n auto \
             --cov custom_components.alexa_media \
             --cov-report xml \
+            --cov-fail-under=95 \
             -o console_output_style=count \
             -p no:sugar \
             tests

@@ -25,6 +25,7 @@ import voluptuous as vol
 
 from custom_components import alexa_media
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
+from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.services import (
     CREATE_SMART_HOME_GROUP_SCHEMA,
     SET_SMART_HOME_DEVICE_ENABLED_SCHEMA,
@@ -480,9 +481,13 @@ async def test_empty_email_is_rejected(call, amazon, accounts, service, email):
 @pytest.mark.parametrize(
     "email", [OTHER_EMAIL, "unknown@example.com"], ids=["not_loaded", "unknown"]
 )
-async def test_unavailable_account_is_rejected(call, amazon, accounts, email):
+async def test_unavailable_account_is_rejected(hass, call, amazon, accounts, email):
     """An account that is unknown or not loaded is an invalid target."""
-    accounts[OTHER_EMAIL] = _account(ConfigEntryState.SETUP_RETRY, OTHER_EMAIL)
+    if email == OTHER_EMAIL:
+        accounts[OTHER_EMAIL] = _account(ConfigEntryState.SETUP_RETRY, OTHER_EMAIL)
+        installed = install_account(hass, OTHER_EMAIL, accounts[OTHER_EMAIL])
+        # The retrying account is in the runtime registry, not a phantom fixture.
+        assert get_account(hass, OTHER_EMAIL) is installed
 
     with pytest.raises(ServiceValidationError, match=email):
         await call("discover_smart_home_devices", {"email": email})

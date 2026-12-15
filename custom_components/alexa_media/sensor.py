@@ -903,6 +903,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             (item for item in self._active if item[1].get("id") == timer_id), None
         )
 
+        @callback
         def _fire(time_date) -> None:
             self._expired_trackers.pop(timer_id, None)
             self._trigger_event(time_date, event=event)

@@ -7,6 +7,7 @@ import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from homeassistant.core import is_callback
 import pytest
 from runtime_test_helpers import install_account
 
@@ -600,6 +601,8 @@ def test_two_timers_reaching_zero_each_fire_once() -> None:
     """Each timer that reaches zero keeps its own pending event."""
     scheduler = _FakeScheduler()
     sensor = _two_timers_at_zero(scheduler)
+    # Kept events touch _expired_trackers, so they must run on the event loop.
+    assert all(is_callback(action) for action, _ in scheduler.pending)
 
     scheduler.run_pending()
     _refresh_timers(sensor, {"tea": 0, "pasta": 0}, scheduler)

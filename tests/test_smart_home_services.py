@@ -692,3 +692,42 @@ async def test_member_change_writes_nothing_without_a_valid_group(
         )
 
     request.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("service", "data"),
+    [
+        (
+            "set_smart_home_group_members",
+            {"group_id": GROUP_ID, "appliance_ids": [APPLIANCE_ID]},
+        ),
+        ("rename_smart_home_group", {"group_id": GROUP_ID, "name": "Study"}),
+        ("create_smart_home_group", {"name": "Study"}),
+    ],
+)
+async def test_malformed_group_entry_is_reported(call, accounts, service, data):
+    """A null entry in the group list fails the call and nothing is written."""
+    with (
+        patch.object(
+            AlexaAPI, "get_appliance_groups", AsyncMock(return_value=[None, *GROUPS])
+        ),
+        patch.object(AlexaAPI, "_static_request", AsyncMock()) as request,
+        pytest.raises(HomeAssistantError, match="unexpected response"),
+    ):
+        await call(service, data)
+
+    request.assert_not_awaited()
+
+
+async def test_malformed_group_entry_after_create_warns_against_retry(call, accounts):
+    """The group may exist if only the read after the request is malformed."""
+    with (
+        patch.object(
+            AlexaAPI, "get_appliance_groups", AsyncMock(side_effect=[[], [None]])
+        ),
+        patch.object(AlexaAPI, "_static_request", AsyncMock()) as request,
+        pytest.raises(HomeAssistantError, match="may have been created"),
+    ):
+        await call("create_smart_home_group", {"name": "Study"})
+
+    request.assert_awaited_once()

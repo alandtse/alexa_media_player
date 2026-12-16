@@ -304,6 +304,18 @@ class AlarmRefused(HomeAssistantError):
     """AlexaPy returned False without an HTTP status."""
 
 
+def valid_alarm_clock(value):
+    """Only accept local clock readings from the notification service."""
+    try:
+        return (
+            isinstance(value, str)
+            and ":" in value
+            and datetime.time.fromisoformat(value).tzinfo is None
+        )
+    except ValueError:
+        return False
+
+
 def alarm_schedule(alarm):
     """Compare local clock, normalized days and one-off date, excluding versions."""
     rule = alarm_recurrence(alarm_days(alarm))
@@ -346,7 +358,7 @@ class AlarmExpectation:
         """Require a schedule change, or repeated reads after a negative response."""
         if alarm.get("id") != self.alarm_id:
             return True
-        if not isinstance(alarm.get("originalTime"), str):
+        if not valid_alarm_clock(alarm.get("originalTime")):
             return False
         try:
             current = alarm_schedule(alarm)
@@ -1234,7 +1246,7 @@ class AlexaMediaServices:
                 operation["cancel"] = True
                 operation["active"] += 1
                 try:
-                    yield entity_id, resolved
+                    yield entity_id, resolved, account, operation
                 finally:
                     operation["active"] -= 1
                     if not operation["active"]:
@@ -1263,7 +1275,7 @@ class AlexaMediaServices:
                     raise HomeAssistantError(
                         "Check the schedule in Alexa. Wait for the alarm list to refresh and retry."
                     )
-            yield entity_id, resolved
+            yield entity_id, resolved, account, operation
         finally:
             operation["active"] -= 1
             if not operation["active"]:
@@ -1355,11 +1367,13 @@ class AlexaMediaServices:
 
     async def update_alarm(self, call: ServiceCall) -> bool:
         """Change an alarm's schedule and restore its original activation state."""
-        async with self._alarm_write(call) as (entity_id, resolved):
-            return await self._update_alarm_schedule(call, entity_id, resolved)
+        async with self._alarm_write(call) as (entity_id, resolved, owner, operation):
+            return await self._update_alarm_schedule(
+                call, entity_id, resolved, owner, operation
+            )
 
     async def _update_alarm_schedule(
-        self, call: ServiceCall, entity_id: str, resolved
+        self, call: ServiceCall, entity_id: str, resolved, owner, operation
     ) -> bool:
         """Edit the resolved alarm while holding the alarm write lock."""
         login_obj, serial, alarm, time_zone = resolved
@@ -1437,8 +1451,12 @@ class AlexaMediaServices:
         ):
             raise HomeAssistantError("The alarm changed. Refresh the list and retry.")
         key = (serial, index)
-        operation = account.get("alarm_writes", {}).get(key)
-        if not operation or operation["cancel"] or operation.get("deleted"):
+        if (
+            account is not owner
+            or account.get("alarm_writes", {}).get(key) is not operation
+            or operation["cancel"]
+            or operation.get("deleted")
+        ):
             raise HomeAssistantError("The alarm changed. Refresh the list and retry.")
         account["alarm_updates"].add(key)
         account.setdefault("unsettled_edits", set()).add(key)
@@ -1500,7 +1518,6 @@ class AlexaMediaServices:
     ):
         """Hold the alarm lock through cleanup, including repeated stops."""
         # The caller can stop while OFF or its retry is in flight.
-        # Hold the alarm lock through cleanup, including repeated stops.
         restore = asyncio.create_task(
             self._restore_alarm_off(
                 login_obj,
@@ -1571,7 +1588,13 @@ class AlexaMediaServices:
                     or deadline - loop.time() > 2 * _CANCEL_RETRY_SECONDS
                 ):
                     await asyncio.sleep(_CANCEL_RETRY_SECONDS)
-        expected = account.get("expected_alarm_schedules", {}).get((serial, index))
+        key = (serial, index)
+        expected = account.get("expected_alarm_schedules", {}).get(key)
+        if deadline is None and not expected:
+            # No schedule changed. Only wait for confirmation of the final OFF.
+            expected = AlarmExpectation(alarm.get("id"), (), ())
+            account.setdefault("expected_alarm_schedules", {})[key] = expected
+            account.setdefault("unsettled_edits", set()).add(key)
         if expected and expected.alarm_id == alarm.get("id"):
             expected.restored_at = monotonic()
         self._publish_alarm_off(login, serial, alarm, account)
@@ -1591,13 +1614,19 @@ class AlexaMediaServices:
             call.ATTR_ALARM_ID {str} -- Alarm id or notificationIndex.
 
         """
-        async with self._alarm_write(call, enabling=True) as (entity_id, resolved):
+        async with self._alarm_write(call, enabling=True) as (
+            entity_id,
+            resolved,
+            owner,
+            operation,
+        ):
             login, serial, alarm, _ = resolved
             account = get_account_or_none(
                 self.hass, login.email, getattr(login, "url", None)
             )
             index = alarm["notificationIndex"]
-            operation = account["alarm_writes"][(serial, index)]
+            if account is not owner:
+                raise HomeAssistantError("Account changed. Retry shortly.")
             try:
                 result = await self._enable_alarm(entity_id, resolved)
             finally:
@@ -1647,11 +1676,10 @@ class AlexaMediaServices:
         async with self._alarm_write(call, needs_schedule=False) as (
             entity_id,
             resolved,
+            original_account,
+            _,
         ):
             login_obj, serial, alarm, _ = resolved
-            original_account = get_account_or_none(
-                self.hass, login_obj.email, getattr(login_obj, "url", None)
-            )
             await self._change_alarm(
                 AlexaAPI.disable_alarm(login_obj, alarm["notificationIndex"]),
                 login_obj,

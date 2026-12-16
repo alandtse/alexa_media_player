@@ -134,7 +134,7 @@ from .helpers import (
 from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
-from .services import AlexaMediaServices
+from .services import AlexaMediaServices, valid_alarm_clock
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2291,7 +2291,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     except (ValueError, TypeError):
                         continue
                 date, clock = record.get("originalDate"), record.get("originalTime")
-                if clock is not None and not isinstance(clock, str):
+                if not valid_alarm_clock(clock):
                     continue
                 updated = {
                     **record,
@@ -2404,12 +2404,25 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 ] = prior
 
         if raw_notifications is not None:
+            # Validate the whole response before publishing events or inferring
+            # deletions. A complete empty list is still authoritative.
+            if not isinstance(raw_notifications, list) or any(
+                not isinstance(row, dict)
+                or not isinstance(row.get("notificationIndex"), (str, int))
+                or row.get("notificationIndex") == ""
+                or not isinstance(row.get("type"), str)
+                or not row["type"]
+                or (
+                    row["type"] in ("Alarm", "MusicAlarm")
+                    and not row.get("deviceSerialNumber")
+                )
+                or not isinstance(row.get("deviceSerialNumber"), (str, type(None)))
+                for row in raw_notifications
+            ):
+                if periodic:
+                    account_dict["last_notif_poll"] = last
+                return False
             for notification in raw_notifications:
-                if (
-                    not isinstance(notification, dict)
-                    or notification.get("notificationIndex") is None
-                ):
-                    continue
                 n_dev_id = notification.get("deviceSerialNumber")
                 if n_dev_id is None:
                     # skip notifications untied to a device for now
@@ -2429,7 +2442,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     )
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
                     key = (n_dev_id, n_id)
-                    if not isinstance(n_time, str) and (
+                    if not valid_alarm_clock(n_time) and (
                         n_time is not None or previous_alarm
                     ):
                         if previous_alarm:
@@ -2487,7 +2500,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         # Keep the settled schedule, but consume the dismissal version
                         # so repeated reads cannot emit the same event twice.
                         notification = (
-                            {**previous_alarm, "version": notification.get("version")}
+                            {
+                                **previous_alarm,
+                                "version": notification.get("version"),
+                                "status": notification.get("status"),
+                            }
                             if dismissed
                             else previous_alarm
                         )

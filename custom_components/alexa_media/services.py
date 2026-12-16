@@ -1177,7 +1177,7 @@ class AlexaMediaServices:
                 pending = account["notifications_pending"] | account.get(
                     "notifications_fetching", set()
                 )
-                if (enabling and key in account.get("unsettled_edits", set())) or (
+                if key in account.get("unsettled_edits", set()) or (
                     not enabling and (serial in pending or "*" in pending)
                 ):
                     if not task or task.done():
@@ -1356,6 +1356,14 @@ class AlexaMediaServices:
             raise HomeAssistantError("The alarm changed. Refresh the list and retry.")
         account["alarm_updates"].add(key)
         account.setdefault("unsettled_edits", set()).add(key)
+        # A successful cloud read can still contain the pre-edit schedule.
+        account.setdefault("expected_alarm_schedules", {})[key] = (
+            when[11:19],
+            recurrence,
+            when[:10] if not recurrence else None,
+            alarm.get("id"),
+            alarm.get("version"),
+        )
         try:
             # Leave at least two minutes for cancellation and the retry.
             async with asyncio.timeout_at(
@@ -1367,14 +1375,6 @@ class AlexaMediaServices:
                     serial,
                     entity_id,
                     "update_alarm",
-                )
-                # A successful cloud read can still contain the pre-edit schedule.
-                account.setdefault("expected_alarm_schedules", {})[key] = (
-                    when[11:19],
-                    recurrence,
-                    when[:10] if not recurrence else None,
-                    alarm.get("id"),
-                    alarm.get("version"),
                 )
                 return result
         except TimeoutError as err:
@@ -1407,6 +1407,9 @@ class AlexaMediaServices:
                 remaining = deadline - loop.time()
                 if remaining > 0:
                     budget = min(budget, remaining if attempt else remaining / 2)
+            current = safe_get(account, ["notifications", serial, "Alarm", index])
+            if current and current.get("id") == alarm.get("id"):
+                alarm = current
             try:
                 async with asyncio.timeout(budget):
                     await self._change_alarm(

@@ -2211,7 +2211,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         )
         return last_good_entity_state
 
-    def publish_cancellations(records, excluded):
+    def publish_cancellations(records, excluded, *, check_deleted=False):
         """Publish cancellations and dismissals for unaffected alarms."""
         if "*" in excluded:
             return
@@ -2274,6 +2274,41 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     },
                 )
 
+        if not check_deleted:
+            return
+        present = {
+            (r.get("deviceSerialNumber"), r.get("notificationIndex"))
+            for r in records
+            if r.get("type") in ("Alarm", "MusicAlarm")
+        }
+        snapshot = account_data["notifications"]
+        for serial, device in snapshot.items():
+            if serial in excluded or not isinstance(device, dict):
+                continue
+            alarms = device.get("Alarm", {})
+            kept = {
+                index: alarm
+                for index, alarm in alarms.items()
+                if (serial, index) in present
+                or (serial, index) in account_data.get("alarm_writes", {})
+            }
+            if len(kept) == len(alarms):
+                continue
+            account_data["notifications"] = {
+                **account_data["notifications"],
+                serial: {**device, "Alarm": kept},
+            }
+            async_dispatcher_send(
+                hass,
+                f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
+                {
+                    "alarm_removed": serial,
+                    "notification_update": {
+                        "dopplerId": {"deviceSerialNumber": serial}
+                    },
+                },
+            )
+
     @_catch_login_errors
     async def process_notifications(login_obj, raw_notifications=None) -> bool:
         """Process raw notifications json.
@@ -2328,6 +2363,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         raw_notifications,
                         account_dict["notifications_pending"]
                         | account_dict.get("notifications_fetching", set()),
+                        check_deleted=True,
                     )
                 return False
 
@@ -3232,7 +3268,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         # Do not delay a cancellation on an unaffected Echo until retry.
                         if data is not None:
                             publish_cancellations(
-                                data, account["notifications_pending"]
+                                data,
+                                account["notifications_pending"],
+                                check_deleted=True,
                             )
                     elif data is not None:
                         processed = await process_notifications(

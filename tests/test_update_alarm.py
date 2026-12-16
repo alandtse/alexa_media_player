@@ -422,7 +422,11 @@ async def test_delayed_periodic_snapshot(delay):
         started = asyncio.Event()
         release = asyncio.Event()
         finish_worker = asyncio.Event()
-        weekend = {**alarm, "recurringPattern": "XXXX-WE"}
+        weekend = {
+            **alarm,
+            "recurringPattern": "XXXX-WE",
+            "originalTime": "08:30:00.000",
+        }
 
         async def settle(seconds):
             if delay == "settling":
@@ -845,6 +849,8 @@ async def test_uncertain_active_edit_requires_refresh(failure):
         )
         account["notifications"][SERIAL]["Alarm"]["idx-1"] = remote.copy()
         account["notifications_pending"].clear()
+        # Simulate the confirmed refresh. The real worker is covered below.
+        account["unsettled_edits"].clear()
         assert await edit()
         assert remote["rRuleData"]["byWeekDays"] == ["SA", "SU"]
 
@@ -936,8 +942,8 @@ async def test_publish_unrelated_disable(other):
         async def edit(*args):
             req = call(alarm_id="idx-2")
             req.data["entity_id"] = "media_player.other"
-            assert await services.disable_alarm(req)
             try:
+                assert await services.disable_alarm(req)
                 await asyncio.wait_for(reading.wait(), timeout=1)
                 assert listener.call_args.args[2]["alarm_changed"] == (other, "idx-2")
                 assert (
@@ -969,6 +975,7 @@ async def test_publish_unrelated_disable(other):
                     call(alarm_id="idx-1", time=datetime.time(8, 30))
                 )
             finally:
+                held.set()
                 if worker := account.get("notifications_refresh_task"):
                     await worker
 
@@ -1311,7 +1318,10 @@ async def test_compensating_ack():
 
 
 @pytest.mark.asyncio
-async def test_cached_schedule_does_not_rearm():
+@pytest.mark.parametrize(
+    "failure", [None, TimeoutError, AlexapyConnectionError, asyncio.CancelledError]
+)
+async def test_cached_schedule_does_not_rearm(failure):
     """Do not resend the previous schedule on enable after a cached read."""
     async with notification_workers() as (services, login, account, alarm, _):
         schedule = account["schedule_notifications_refresh"]
@@ -1322,22 +1332,79 @@ async def test_cached_schedule_does_not_rearm():
         )
         fresh = {**alarm, "originalTime": "08:30:00.000"}
         with (
-            patch.object(AlexaAPI, "update_alarm", return_value=True),
+            patch.object(
+                AlexaAPI, "update_alarm", return_value=True, side_effect=failure
+            ) as update,
             patch.object(
                 AlexaAPI, "get_notifications", return_value=[alarm.copy()]
             ) as read,
             patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
         ):
-            assert await services.update_alarm(
-                call(alarm_id="idx-1", time=datetime.time(8, 30))
-            )
+            req = call(alarm_id="idx-1", time=datetime.time(8, 30))
+            if failure:
+                with pytest.raises(
+                    asyncio.CancelledError
+                    if failure is asyncio.CancelledError
+                    else HomeAssistantError
+                ):
+                    await services.update_alarm(req)
+            else:
+                assert await services.update_alarm(req)
             await account["notifications_refresh_task"]
             with pytest.raises(HomeAssistantError, match="refresh"):
                 await services.enable_alarm(call(alarm_id="idx-1"))
             enable.assert_not_awaited()
+            await account["notifications_refresh_task"]
+            with pytest.raises(HomeAssistantError, match="refresh"):
+                await services.update_alarm(req)
+            assert update.await_count == 1
             read.return_value = [fresh]
             schedule(services.hass, login.email, SERIAL, "push")
             await account["notifications_refresh_task"]
             assert await services.enable_alarm(call(alarm_id="idx-1"))
             await account["notifications_refresh_task"]
             assert "08:30:00" in enable.await_args.args[2]
+
+
+@pytest.mark.asyncio
+async def test_compensation_uses_current_version():
+    """Capture the record at cancellation time after a superseded enable."""
+    services, login, _ = services_with_timezone(RECURRING_ALARM)
+    account = get_account(services.hass, login.email)
+
+    async def enable(*args):
+        assert await services.disable_alarm(call(alarm_id="idx-1"))
+        account["notifications"][SERIAL]["Alarm"]["idx-1"] = {
+            **RECURRING_ALARM,
+            "version": "42",
+        }
+        return True
+
+    with (
+        patch.object(AlexaAPI, "disable_alarm", return_value=True),
+        patch.object(AlexaAPI, "enable_alarm", side_effect=enable),
+        pytest.raises(HomeAssistantError, match="superseded"),
+    ):
+        await services.enable_alarm(call(alarm_id="idx-1"))
+    assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
+
+
+@pytest.mark.asyncio
+async def test_partial_deletion():
+    """Deletion on another Echo must reach its sensor during a superseded read."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        other = {**RECURRING_ALARM, "deviceSerialNumber": "other"}
+        account["notifications"]["other"] = {"Alarm": {"idx-1": other}}
+        schedule = account["schedule_notifications_refresh"]
+
+        async def fetch(*args):
+            if read.await_count == 1:
+                schedule(services.hass, login.email, SERIAL, "update_alarm")
+                return [alarm.copy()]
+            return None
+
+        with patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as read:
+            schedule(services.hass, login.email, "other", "push")
+            await account["notifications_refresh_task"]
+        assert not account["notifications"]["other"]["Alarm"]
+        assert account["notifications"][SERIAL]["Alarm"]["idx-1"] == alarm

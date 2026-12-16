@@ -1177,8 +1177,8 @@ class AlexaMediaServices:
                 pending = account["notifications_pending"] | account.get(
                     "notifications_fetching", set()
                 )
-                if (serial in pending or "*" in pending) and (
-                    not enabling or key in account.get("unsettled_edits", set())
+                if (enabling and key in account.get("unsettled_edits", set())) or (
+                    not enabling and (serial in pending or "*" in pending)
                 ):
                     if not task or task.done():
                         schedule = account.get("schedule_notifications_refresh")
@@ -1361,13 +1361,22 @@ class AlexaMediaServices:
             async with asyncio.timeout_at(
                 deadline - _CANCEL_RESERVE_SECONDS if disabled else None
             ):
-                return await self._change_alarm(
+                result = await self._change_alarm(
                     AlexaAPI.update_alarm(login_obj, index, when, recurrence, sound),
                     login_obj,
                     serial,
                     entity_id,
                     "update_alarm",
                 )
+                # A successful cloud read can still contain the pre-edit schedule.
+                account.setdefault("expected_alarm_schedules", {})[key] = (
+                    when[11:19],
+                    recurrence,
+                    when[:10] if not recurrence else None,
+                    alarm.get("id"),
+                    alarm.get("version"),
+                )
+                return result
         except TimeoutError as err:
             raise HomeAssistantError(
                 "Alarm update timed out. Check the Alexa app."
@@ -1376,11 +1385,18 @@ class AlexaMediaServices:
             # Even a timed-out PUT can activate the alarm after a concurrent cancel.
             if disabled or operation["cancel"]:
                 await self._restore_alarm_off(
-                    login_obj, index, serial, entity_id, deadline, target
+                    login_obj,
+                    index,
+                    serial,
+                    entity_id,
+                    deadline,
+                    target,
+                    account,
+                    alarm,
                 )
 
     async def _restore_alarm_off(
-        self, login, index, serial, entity_id, deadline, target
+        self, login, index, serial, entity_id, deadline, target, account, alarm
     ):
         """Share the ring deadline across both attempts, even after a late PUT."""
         loop = asyncio.get_running_loop()
@@ -1412,6 +1428,7 @@ class AlexaMediaServices:
                     or deadline - loop.time() > 2 * _CANCEL_RETRY_SECONDS
                 ):
                     await asyncio.sleep(_CANCEL_RETRY_SECONDS)
+        self._publish_alarm_off(login, serial, alarm, account)
         if deadline is not None and (
             loop.time() >= deadline
             or dt_util.now(datetime.UTC).astimezone(datetime.UTC) >= target
@@ -1440,7 +1457,7 @@ class AlexaMediaServices:
             finally:
                 if operation["cancel"]:
                     await self._restore_alarm_off(
-                        login, index, serial, entity_id, None, None
+                        login, index, serial, entity_id, None, None, account, alarm
                     )
 
             if operation["cancel"]:
@@ -1496,46 +1513,50 @@ class AlexaMediaServices:
                 entity_id,
                 SERVICE_DISABLE_ALARM,
             )
-            # Cancel the sensor callback without waiting for AlexaPy's read cooldown.
-            account = get_account_or_none(
-                self.hass, login_obj.email, getattr(login_obj, "url", None)
-            )
-            alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
-            index = alarm["notificationIndex"]
-            current = alarms.get(index)
-            if (
-                account is original_account
-                and current
-                and (
-                    current is alarm
-                    or (
-                        alarm.get("id")
-                        and current.get("id") == alarm["id"]
-                        and alarm.get("version") is not None
-                        and current.get("version") == alarm["version"]
-                        and current.get("status") == alarm.get("status")
-                    )
-                )
-            ):
-                snapshot = account["notifications"]
-                account["notifications"] = {
-                    **snapshot,
-                    serial: {
-                        **snapshot[serial],
-                        "Alarm": {**alarms, index: {**current, "status": "OFF"}},
-                    },
-                }
-                async_dispatcher_send(
-                    self.hass,
-                    f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
-                    {
-                        "alarm_changed": (serial, index),
-                        "notification_update": {
-                            "dopplerId": {"deviceSerialNumber": serial}
-                        },
-                    },
-                )
+            self._publish_alarm_off(login_obj, serial, alarm, original_account)
             return True
+
+    def _publish_alarm_off(self, login_obj, serial, alarm, original_account):
+        """Notify only the matching alarm in the original runtime."""
+        # Cancel the sensor callback without waiting for AlexaPy's read cooldown.
+        account = get_account_or_none(
+            self.hass, login_obj.email, getattr(login_obj, "url", None)
+        )
+        alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
+        index = alarm["notificationIndex"]
+        current = alarms.get(index)
+        if (
+            account is original_account
+            and current
+            and (
+                current is alarm
+                or (
+                    alarm.get("id")
+                    and current.get("id") == alarm["id"]
+                    and alarm.get("version") is not None
+                    and current.get("version") == alarm["version"]
+                    and current.get("status") == alarm.get("status")
+                )
+            )
+        ):
+            snapshot = account["notifications"]
+            account["notifications"] = {
+                **snapshot,
+                serial: {
+                    **snapshot[serial],
+                    "Alarm": {**alarms, index: {**current, "status": "OFF"}},
+                },
+            }
+            async_dispatcher_send(
+                self.hass,
+                f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
+                {
+                    "alarm_changed": (serial, index),
+                    "notification_update": {
+                        "dopplerId": {"deviceSerialNumber": serial}
+                    },
+                },
+            )
 
     async def skip_next_alarm(self, call: ServiceCall) -> bool:
         """Request skipping the next occurrence of an active recurring alarm."""

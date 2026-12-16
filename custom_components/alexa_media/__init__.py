@@ -134,7 +134,7 @@ from .helpers import (
 from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
-from .services import AlexaMediaServices
+from .services import AlexaMediaServices, alarm_days, alarm_recurrence
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2212,7 +2212,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         return last_good_entity_state
 
     def publish_cancellations(records, excluded):
-        """Apply visible OFF records for unaffected devices without replacing the snapshot."""
+        """Publish cancellations and dismissals for unaffected alarms."""
         if "*" in excluded:
             return
         for record in records:
@@ -2222,7 +2222,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 not serial
                 or not index
                 or serial in excluded
-                or record.get("status") != "OFF"
+                or record.get("status") not in ("OFF", "ON")
             ):
                 continue
             if (serial, index) in account_data.get("alarm_updates", set()):
@@ -2231,7 +2231,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             current = alarms.get(index)
             if (
                 current
-                and current.get("status") == "ON"
+                and current.get("status") in ("ON", "SNOOZED")
                 and record.get("type") in ("Alarm", "MusicAlarm")
                 and current.get("id") == record.get("id")
                 and current.get("type") == record.get("type")
@@ -2255,6 +2255,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         "alexa_media_alarm_dismissal_event",
                         event_data={"device": {"id": serial}, "event": updated},
                     )
+                elif record.get("status") != "OFF":
+                    continue
                 # A new snapshot identity invalidates older periodic reads.
                 snapshot = account_data["notifications"]
                 account_data["notifications"] = {
@@ -2334,7 +2336,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         # Keep only alarms currently being written at their last settled value.
         # The post-write refresh will reconcile them, including after a timeout.
         protected = account_dict.get("alarm_updates", set())
-        account_dict.setdefault("unsettled_edits", set()).intersection_update(protected)
 
         if raw_notifications is not None:
             for notification in raw_notifications:
@@ -2384,6 +2385,25 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     notifications[n_dev_id][n_type] = {}
                 notifications[n_dev_id][n_type][n_id] = notification
 
+        unsettled = account_dict.setdefault("unsettled_edits", set())
+        expected = account_dict.setdefault("expected_alarm_schedules", {})
+        for key in unsettled - protected:
+            serial, index = key
+            item = safe_get(notifications, [serial, "Alarm", index])
+            if item and key in expected:
+                clock, rule, date, alarm_id, version = expected[key]
+                if (
+                    item.get("id") == alarm_id
+                    and item.get("version") == version
+                    and (
+                        (item.get("originalTime") or "")[:8] != clock
+                        or alarm_recurrence(alarm_days(item)) != rule
+                        or (date and item.get("originalDate") != date)
+                    )
+                ):
+                    continue
+            unsettled.discard(key)
+            expected.pop(key, None)
         account_dict["notifications"] = notifications
         if periodic:
             account_dict["notifications_pending"].clear()
@@ -3192,6 +3212,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             ):
                 # Detach the batch before reading so a second request survives.
                 generation = account.get("notifications_generation", 0)
+                snapshot = account.get("notifications")
                 batch = account["notifications_pending"]
                 account["notifications_fetching"] = batch
                 account["notifications_pending"] = set()
@@ -3203,6 +3224,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         _LOGGER.warning(
                             "%s: get_notifications failed: %s", hide_email(email), ex
                         )
+                        data = None
+                    if snapshot is not account.get("notifications"):
+                        # Discard data older than a partial cancellation update.
                         data = None
                     if generation != account.get("notifications_generation", 0):
                         # Do not delay a cancellation on an unaffected Echo until retry.

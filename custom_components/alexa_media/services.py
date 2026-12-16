@@ -353,7 +353,7 @@ class AlarmExpectation:
     observed_original: bool = False
     restored_at: float | None = None
     observed_on: bool = False
-    before_enable: str | None = None
+    activation_version: str | None = None
     compensating_enable: bool = False
 
     def hold_off(self, alarm):
@@ -363,7 +363,7 @@ class AlarmExpectation:
         if alarm.get("status") == "OFF":
             if self.compensating_enable:
                 try:
-                    stale = int(alarm.get("version")) <= int(self.before_enable)
+                    stale = int(alarm.get("version")) <= int(self.activation_version)
                 except (TypeError, ValueError, OverflowError):
                     stale = True
                 if stale and monotonic() < self.restored_at + _UNCERTAIN_EDIT_GRACE:
@@ -373,6 +373,13 @@ class AlarmExpectation:
             return False
         if alarm.get("status") != "ON":
             return False
+        if self.compensating_enable:
+            try:
+                self.activation_version = max(
+                    int(alarm.get("version")), int(self.activation_version or 0)
+                )
+            except (ValueError, TypeError, OverflowError):
+                pass
         if self.observed_on and monotonic() >= self.restored_at + _UNCERTAIN_EDIT_GRACE:
             self.restored_at = None
             return False
@@ -1069,14 +1076,21 @@ class AlexaMediaServices:
             self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
         alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
+        matches = []
         for index, alarm in alarms.items():
             if isinstance(alarm.get("id"), (str, int)) and (
                 serial,
                 alarm.get("id"),
             ) in account.get("deleted_alarms", {}):
                 continue
-            if alarm_id in (index, alarm.get("id")):
-                return login_obj, serial, alarm, time_zone
+            if alarm_id in (index, alarm.get("id")) or (
+                type(alarm.get("id")) is int and str(alarm["id"]) == alarm_id
+            ):
+                matches.append(alarm)
+        if len(matches) == 1:
+            return login_obj, serial, matches[0], time_zone
+        if matches:
+            raise ServiceValidationError("Ambiguous alarm identifier")
         raise ServiceValidationError(f"Alarm {alarm_id} not found on {entity_id}")
 
     async def _change_alarm(
@@ -1599,7 +1613,6 @@ class AlexaMediaServices:
     ):
         """Share the ring deadline across both attempts, even after a late PUT."""
         loop = asyncio.get_running_loop()
-        before_enable = alarm.get("version")
         operation = account.get("alarm_writes", {}).get((serial, index), {})
         for attempt in range(2):
             if operation.get("deleted"):
@@ -1611,7 +1624,11 @@ class AlexaMediaServices:
                 if remaining > 0:
                     budget = min(budget, remaining if attempt else remaining / 2)
             current = safe_get(account, ["notifications", serial, "Alarm", index])
-            if current and current.get("id") == alarm.get("id"):
+            if operation.get("replaced") or (
+                current and current.get("id") != alarm.get("id")
+            ):
+                raise HomeAssistantError("Alarm replaced during cancellation")
+            if current:
                 alarm = current
             try:
                 async with asyncio.timeout(budget):
@@ -1625,6 +1642,10 @@ class AlexaMediaServices:
                 break
             except (HomeAssistantError, TimeoutError) as err:
                 if attempt:
+                    self.hass.bus.async_fire(
+                        "alexa_media_alarm_restore_failed",
+                        {"entity_id": entity_id, "alarm_id": index},
+                    )
                     raise HomeAssistantError(
                         "The alarm may be enabled because restoring its disabled "
                         "state failed. Check this alarm in the Alexa app."
@@ -1644,7 +1665,7 @@ class AlexaMediaServices:
                 alarm.get("id"),
                 (),
                 (),
-                before_enable=before_enable,
+                activation_version=None,
                 compensating_enable=True,
             )
             account.setdefault("expected_alarm_schedules", {})[key] = expected

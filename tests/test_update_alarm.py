@@ -2161,7 +2161,7 @@ async def test_stale_after_enable_compensation(prior):
                 AlexaAPI,
                 "get_notifications",
                 side_effect=[
-                    [alarm.copy()],
+                    [{**alarm, "version": "43"}],
                     [{**alarm, "status": "ON", "version": "44"}],
                     [{**alarm, "version": "46"}],
                     [{**alarm, "version": "46"}],
@@ -2179,7 +2179,7 @@ async def test_stale_after_enable_compensation(prior):
                     account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"]
                     == "OFF"
                 )
-                assert bool(account["unsettled_edits"]) is (pending or prior is None)
+                assert bool(account["unsettled_edits"]) is pending
             if prior is None:
                 clock.return_value += 61
                 account["schedule_notifications_refresh"](
@@ -2594,3 +2594,85 @@ async def test_past_time_on_preserved_date():
     with patch.object(AlexaAPI, "update_alarm", return_value=True) as update:
         await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(6, 30)))
     assert update.await_args.args[2] == "2026-10-21T06:30:00"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [True, False])
+async def test_new_identity_during_restore(invalid):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        other = {
+            **alarm,
+            "id": "replacement",
+            "version": "43",
+            "status": "ON",
+            "rRuleData": "broken" if invalid else {"byWeekDays": ["MO"]},
+        }
+
+        async def edit(*args):
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            return True
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=[other]),
+            patch.object(AlexaAPI, "update_alarm", side_effect=edit),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+            pytest.raises(HomeAssistantError, match="replaced"),
+        ):
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+        off.assert_not_awaited()
+        observed = (
+            account["notifications"].get(SERIAL, {}).get("Alarm", {}).get("idx-1")
+        )
+        if invalid:
+            assert not observed
+        else:
+            assert observed["id"] == "replacement" and observed["status"] == "ON"
+
+
+@pytest.mark.asyncio
+async def test_replacement_does_not_inherit_dismissal():
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        services.hass.bus.async_fire.reset_mock()
+        with (
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+            patch.object(
+                AlexaAPI,
+                "get_notifications",
+                return_value=[{**alarm, "id": "other", "version": "43"}],
+            ),
+        ):
+            await services.disable_alarm(call(alarm_id="idx-1"))
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            services.hass.bus.async_fire.assert_not_called()
+            assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "ON"
+
+
+@pytest.mark.asyncio
+async def test_failed_compensation_notifies_automation():
+    services, _, _ = services_with_timezone(RECURRING_ALARM)
+
+    async def edit(*args):
+        assert await services.disable_alarm(call(alarm_id="idx-1"))
+        return True
+
+    with (
+        patch.object(AlexaAPI, "update_alarm", side_effect=edit),
+        patch.object(AlexaAPI, "disable_alarm", side_effect=[True, False, False]),
+        patch("asyncio.sleep", new=AsyncMock()),
+        pytest.raises(HomeAssistantError, match="may be enabled"),
+    ):
+        await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(8, 30)))
+    services.hass.bus.async_fire.assert_any_call(
+        "alexa_media_alarm_restore_failed",
+        {"entity_id": ENTITY_ID, "alarm_id": "idx-1"},
+    )

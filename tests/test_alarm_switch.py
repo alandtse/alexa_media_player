@@ -245,9 +245,12 @@ async def alarm_services(hass, account_dict):
         yield
 
 
-async def test_turn_alarm_off_and_on(hass, entry, account_dict, alarm_services):
+@pytest.mark.parametrize("identity", ["idx-1", 0, 123])
+async def test_turn_alarm_off_and_on(
+    hass, entry, account_dict, alarm_services, identity
+):
     """The switch goes through the alarm services and shows the change at once."""
-    account_dict["notifications"] = snapshot(WEEKDAYS)
+    account_dict["notifications"] = snapshot({**WEEKDAYS, "id": identity})
     platform = await setup_switches(hass, entry)
     entity_id = alarm_entity(hass, "idx-1")
     alarm_switch = platform.entities[entity_id]
@@ -265,7 +268,9 @@ async def test_turn_alarm_off_and_on(hass, entry, account_dict, alarm_services):
         assert hass.states.get(entity_id).state == "on"
 
     # The next notifications snapshot is the source of truth again.
-    account_dict["notifications"] = snapshot({**WEEKDAYS, "status": "OFF"})
+    account_dict["notifications"] = snapshot(
+        {**WEEKDAYS, "id": identity, "status": "OFF"}
+    )
     async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
     await hass.async_block_till_done()
     assert hass.states.get(entity_id).state == "off"
@@ -321,3 +326,23 @@ async def test_reused_index_does_not_retarget_switch(hass, entry, account_dict):
     async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
     await hass.async_block_till_done()
     assert alarm_entity(hass, "idx-1") is None
+
+
+@pytest.mark.parametrize("matching", [True, False])
+async def test_retained_switch_after_reload(hass, entry, account_dict, matching):
+    registry = er.async_get(hass)
+    saved = registry.async_get_or_create(
+        "switch", DOMAIN, f"{SERIAL}_alarm_idx-1", config_entry=entry
+    )
+    registry.async_update_entity_options(
+        saved.entity_id, DOMAIN, {"alarm_id": "original"}
+    )
+    account_dict["notifications"] = snapshot(
+        {
+            **ONE_OFF,
+            "notificationIndex": "idx-1",
+            "id": "original" if matching else "new",
+        }
+    )
+    await setup_switches(hass, entry)
+    assert bool(alarm_entity(hass, "idx-1")) is matching

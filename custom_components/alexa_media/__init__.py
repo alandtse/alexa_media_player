@@ -2534,6 +2534,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         "deleted_id"
                     ) == notification.get("id"):
                         continue
+                    if previous_alarm and previous_alarm.get("id") != notification.get(
+                        "id"
+                    ):
+                        if operation:
+                            operation["replaced"] = True
+                        previous_alarm = {}
+                        notifications.get(n_dev_id, {}).get("Alarm", {}).pop(n_id, None)
                     updated = alarm_record(notification, previous_alarm)
                     if usable_schedule(notification) is None:
                         rejected.add(key)
@@ -2582,10 +2589,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         and expectation.hold_off(notification)
                     ):
                         notification = {**notification, "status": "OFF"}
-                    dismissed = baseline and alarm_just_dismissed(
-                        notification,
-                        baseline.get("status"),
-                        baseline.get("version"),
+                    dismissed = (
+                        baseline
+                        and baseline.get("id") == notification.get("id")
+                        and alarm_just_dismissed(
+                            notification,
+                            baseline.get("status"),
+                            baseline.get("version"),
+                        )
                     )
                     if dismissed:
                         if baseline is not previous_alarm:

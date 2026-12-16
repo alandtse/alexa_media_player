@@ -962,7 +962,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         # Keep its baseline independently of which alarm is selected next.
         if (
             isinstance(self._amz_id, (str, int))
-            and self._version
+            and self._version is not None
             and self._status in ("ON", "SNOOZED")
         ):
             self._pending_dismissals[self._amz_id] = (self._status, self._version)

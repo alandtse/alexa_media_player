@@ -467,7 +467,8 @@ def test_temperature_sensor_update_ignores_impossible_value() -> None:
     assert sensor._attr_native_value is None
 
 
-def test_dismissal_after_immediate_off():
+@pytest.mark.parametrize("initial", ["42", 0])
+def test_dismissal_after_immediate_off(initial):
     """Keep dismissal tracking while no alarm is active."""
     client = SimpleNamespace(
         unique_id="SERIAL123", device_serial_number="SERIAL123", assumed_state=False
@@ -481,10 +482,10 @@ def test_dismissal_after_immediate_off():
         patch("custom_components.alexa_media.sensor.async_track_point_in_utc_time"),
     ):
         for status, version in [
-            ("ON", "42"),
-            ("OFF", "42"),
-            ("OFF", "41"),
-            ("OFF", "43"),
+            ("ON", initial),
+            ("OFF", initial),
+            ("OFF", int(initial) - 1),
+            ("OFF", int(initial) + 1),
         ]:
             sensor._n_dict = {
                 "a": {
@@ -499,6 +500,6 @@ def test_dismissal_after_immediate_off():
             sensor._process_raw_notifications()
             if status == "OFF":
                 assert sensor._next is None
-            if version != "43":
+            if version != int(initial) + 1:
                 assert sensor._dismissed is None
         assert sensor._dismissed == now.isoformat()

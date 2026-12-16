@@ -148,6 +148,10 @@ The integration cannot distinguish a delayed write from a manual activation.
 If an enable and disable overlap, verify the final status before relying on a
 new enable. A delayed cancellation can also override that later request.
 A lost cancellation response also triggers a refresh.
+During an overlapping edit, disable confirms the immediate request. If both
+subsequent OFF attempts fail, the edit reports the failure and Home Assistant
+fires `alexa_media_alarm_restore_failed` with `entity_id` and the notification
+index in `alarm_id`. Check the alarm in Alexa before relying on its state.
 If AlexaPy suppresses the verification read, the service waits ten seconds
 and retries once. A second unavailable result stops the edit.
 

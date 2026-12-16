@@ -360,7 +360,9 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
         entries = list(
             er.async_entries_for_config_entry(registry, config_entry.entry_id)
         )
-        existing = {entry.unique_id for entry in entries if entry.domain == "switch"}
+        existing = {
+            entry.unique_id: entry for entry in entries if entry.domain == "switch"
+        }
         alarms = {}
         for client in clients:
             records = safe_get(
@@ -370,16 +372,29 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
             )
             for index, alarm in records.items():
                 uid = f"{client.unique_id}_alarm_{index}"
-                # Never rebind an active switch to another alarm at the same index.
-                if uid in added and added[uid].alarm_identity != alarm.get("id"):
-                    continue
-                if alarm_days(alarm) or uid in existing:
+                entry = existing.get(uid)
+                identity = alarm.get("id")
+                saved = (
+                    added[uid].alarm_identity
+                    if uid in added
+                    else (
+                        entry.options.get(ALEXA_DOMAIN, {}).get("alarm_id")
+                        if entry
+                        else None
+                    )
+                )
+                if saved is not None and saved != identity:
+                    if entry:
+                        registry.async_remove(entry.entity_id)
+                    added.pop(uid, None)
+                if alarm_days(alarm) or (saved is not None and saved == identity):
                     alarms[uid] = (client, index)
         prefixes = tuple(f"{client.unique_id}_alarm_" for client in clients)
         for entry in entries:
             if (
                 entry.domain == "switch"
                 and entry.unique_id.startswith(prefixes)
+                and registry.async_get(entry.entity_id) is not None
                 and entry.unique_id not in alarms
             ):
                 registry.async_remove(entry.entity_id)
@@ -995,6 +1010,16 @@ class AlarmSwitch(SwitchDevice):
 
     async def async_added_to_hass(self):
         """Follow the notifications snapshot and the Echo's availability."""
+        registry = er.async_get(self.hass)
+        entry = registry.async_get(self.entity_id)
+        if entry and isinstance(self.alarm_identity, (str, int)):
+            options = entry.options.get(ALEXA_DOMAIN, {})
+            if options.get("alarm_id") != self.alarm_identity:
+                registry.async_update_entity_options(
+                    self.entity_id,
+                    ALEXA_DOMAIN,
+                    {**options, "alarm_id": self.alarm_identity},
+                )
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,
@@ -1027,7 +1052,11 @@ class AlarmSwitch(SwitchDevice):
             service,
             {
                 ATTR_ENTITY_ID: self._client.entity_id,
-                ATTR_ALARM_ID: self.alarm_identity or self._index,
+                ATTR_ALARM_ID: (
+                    str(self.alarm_identity)
+                    if self.alarm_identity is not None
+                    else self._index
+                ),
             },
             blocking=True,
             context=self._context,

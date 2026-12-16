@@ -112,7 +112,11 @@ If the request times out, check the refreshed schedule before retrying.
 An older background poll cannot replace the updated list.
 Editing requires the Echo's timezone. Before writing, the service checks the
 alarm against AlexaPy and rejects a detected change or an unavailable list.
-Amazon may return cached data. Avoid simultaneous edits in the Alexa app.
+Amazon may return cached data. After changing an alarm in the Alexa app,
+wait until Home Assistant shows that change before editing. A stale ON
+record can reactivate an alarm. The account shares a read cooldown, so
+external or unacknowledged cancellations may reach sensors late. Avoid
+editing near a ring deadline, especially when automations rely on it.
 Converting a repeating alarm to a one-off keeps its existing switch.
 Before downgrading, restore the repeat days of converted alarms and back up
 the entity registry. Older versions remove switches for one-off alarms.
@@ -128,7 +132,7 @@ Amazon activates an alarm when updating its schedule. For a disabled alarm,
 the service subsequently turns it off again, including after an uncertain
 update response. Cancellation is retried once on failure. Disabled alarms
 require a ring time more than five minutes in the future. The service reserves
-two minutes for cancellation and reports late confirmation even if the request
+at least two minutes for cancellation and reports late confirmation even if the request
 succeeds. After two failed attempts, it warns that the alarm may be enabled.
 Check that alarm in the Alexa app before retrying. Updating a disabled alarm
 is a two-request operation and cannot guarantee its disabled state during an

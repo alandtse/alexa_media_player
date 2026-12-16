@@ -995,6 +995,13 @@ class AlarmSwitch(SwitchDevice):
 
     @callback
     def _handle_event(self, event):
+        if "alarm_changed" in event:
+            if event["alarm_changed"] != (
+                self._client.device_serial_number,
+                self._index,
+            ):
+                return
+            self._pending = None
         if "notifications_refreshed" in event:
             self._pending = None
             if self._alarm:

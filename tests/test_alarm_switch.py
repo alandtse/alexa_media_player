@@ -283,3 +283,24 @@ async def test_failed_change_keeps_state(hass, entry, account_dict, alarm_servic
     ):
         await platform.entities[entity_id].async_turn_off()
     assert hass.states.get(entity_id).state == "on"
+
+
+async def test_scoped_alarm_notification(hass, entry, account_dict):
+    """An acknowledged cancellation must not clear another switch's pending state."""
+    account_dict["notifications"] = snapshot(WEEKDAYS, WEEKENDS)
+    platform = await setup_switches(hass, entry)
+    first = platform.entities[alarm_entity(hass, "idx-1")]
+    second = platform.entities[alarm_entity(hass, "idx-3")]
+    first._pending = False
+    second._pending = True
+    async_dispatcher_send(
+        hass,
+        SIGNAL,
+        {
+            "alarm_changed": (SERIAL, "idx-1"),
+            "notification_update": {"dopplerId": {"deviceSerialNumber": SERIAL}},
+        },
+    )
+    await hass.async_block_till_done()
+    assert first._pending is None
+    assert second.is_on is True

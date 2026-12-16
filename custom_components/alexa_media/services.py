@@ -1291,6 +1291,8 @@ class AlexaMediaServices:
         index = alarm["notificationIndex"]
         if alarm.get("status") not in ("ON", "OFF"):
             raise ServiceValidationError("Alarm is neither active nor disabled")
+        if alarm.get("recurringPattern") == "P1M":
+            raise ServiceValidationError("Monthly alarms cannot be edited.")
         disabled = alarm["status"] == "OFF"
         if time_zone is None:
             raise ServiceValidationError(
@@ -1484,6 +1486,9 @@ class AlexaMediaServices:
             resolved,
         ):
             login_obj, serial, alarm, _ = resolved
+            original_account = get_account_or_none(
+                self.hass, login_obj.email, getattr(login_obj, "url", None)
+            )
             await self._change_alarm(
                 AlexaAPI.disable_alarm(login_obj, alarm["notificationIndex"]),
                 login_obj,
@@ -1498,8 +1503,28 @@ class AlexaMediaServices:
             alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
             index = alarm["notificationIndex"]
             current = alarms.get(index)
-            if current is alarm:
-                alarms[index] = {**current, "status": "OFF"}
+            if (
+                account is original_account
+                and current
+                and (
+                    current is alarm
+                    or (
+                        alarm.get("id")
+                        and current.get("id") == alarm["id"]
+                        and alarm.get("version") is not None
+                        and current.get("version") == alarm["version"]
+                        and current.get("status") == alarm.get("status")
+                    )
+                )
+            ):
+                snapshot = account["notifications"]
+                account["notifications"] = {
+                    **snapshot,
+                    serial: {
+                        **snapshot[serial],
+                        "Alarm": {**alarms, index: {**current, "status": "OFF"}},
+                    },
+                }
                 async_dispatcher_send(
                     self.hass,
                     f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],

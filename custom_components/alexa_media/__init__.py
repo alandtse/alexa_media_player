@@ -2236,7 +2236,31 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 and current.get("id") == record.get("id")
                 and current.get("type") == record.get("type")
             ):
-                alarms[index] = {**current, "status": "OFF"}
+                previous_version = current.get("version")
+                if previous_version is not None:
+                    try:
+                        if int(record.get("version")) <= int(previous_version):
+                            continue
+                    except (ValueError, TypeError):
+                        continue
+                date, clock = record.get("originalDate"), record.get("originalTime")
+                updated = {
+                    **record,
+                    "date_time": f"{date} {clock}" if date and clock else None,
+                }
+                if alarm_just_dismissed(
+                    updated, current.get("status"), previous_version
+                ):
+                    hass.bus.async_fire(
+                        "alexa_media_alarm_dismissal_event",
+                        event_data={"device": {"id": serial}, "event": updated},
+                    )
+                # A new snapshot identity invalidates older periodic reads.
+                snapshot = account_data["notifications"]
+                account_data["notifications"] = {
+                    **snapshot,
+                    serial: {**snapshot[serial], "Alarm": {**alarms, index: updated}},
+                }
                 async_dispatcher_send(
                     hass,
                     f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
@@ -2294,8 +2318,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if superseded():
                 return False
             raw_notifications = await AlexaAPI.get_notifications(login_obj)
-            if raw_notifications is None or superseded():
-                # Keep the last good snapshot, including a newer edit.
+            if raw_notifications is None:
+                return False
+            if superseded():
+                if account_dict.get("notifications") is snapshot:
+                    publish_cancellations(
+                        raw_notifications,
+                        account_dict["notifications_pending"]
+                        | account_dict.get("notifications_fetching", set()),
+                    )
                 return False
 
         previous = account_dict.get("notifications", {})
@@ -3179,8 +3210,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             publish_cancellations(
                                 data, account["notifications_pending"]
                             )
-                        continue
-                    if data is not None:
+                    elif data is not None:
                         processed = await process_notifications(
                             login, raw_notifications=data
                         )
@@ -3192,7 +3222,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     retries = account["notifications_retry_count"] = 0
                     continue
 
-                # If we get here, alexapy side returned None (cooldown / throttle)
+                # Bound retries for both throttled and superseded reads.
                 retries += 1
                 account["notifications_retry_count"] = retries
 

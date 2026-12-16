@@ -110,6 +110,10 @@ Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 After an edit, wait for the alarm list to refresh before editing again.
 If the request times out, check the refreshed schedule before retrying.
 An older background poll cannot replace the updated list.
+Monthly alarms (`P1M`) cannot be edited, even with explicit days.
+Wait for the next-alarm sensor to show the new time before relying on its
+events. The service result confirms the request before that sensor refresh.
+Retry an enable after any outstanding cancellation has finished.
 Editing requires the Echo's timezone. Before writing, the service checks the
 alarm against AlexaPy and rejects a detected change or an unavailable list.
 Amazon may return cached data. After changing an alarm in the Alexa app,

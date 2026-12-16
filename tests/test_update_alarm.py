@@ -1181,3 +1181,71 @@ async def test_other_echo_cancellation_during_read():
         assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "ON"
         assert account["notifications"]["other"]["Alarm"]["idx-1"]["status"] == "OFF"
         assert SERIAL in account["notifications_pending"]
+
+
+@pytest.mark.asyncio
+async def test_refreshed_disable_ack():
+    """An unchanged version survives a snapshot replacement while disabling."""
+    alarm = {**RECURRING_ALARM, "version": "42"}
+    services, login, _ = services_with_timezone(alarm)
+    account = get_account(services.hass, login.email)
+
+    async def disable(*args):
+        account["notifications"] = {SERIAL: {"Alarm": {"idx-1": alarm.copy()}}}
+        return True
+
+    with patch.object(AlexaAPI, "disable_alarm", side_effect=disable):
+        assert await services.disable_alarm(call(alarm_id="idx-1"))
+    assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("days", [None, [], ["mon"]])
+async def test_monthly_is_not_rewritten(days):
+    """Do not silently replace P1M with a one-off or weekly rule."""
+    services, _, _ = services_with_timezone(
+        {**RECURRING_ALARM, "recurringPattern": "P1M"}
+    )
+    args = {} if days is None else {"days": days}
+    with (
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        pytest.raises(ServiceValidationError, match="Monthly"),
+    ):
+        await services.update_alarm(
+            call(alarm_id="idx-1", time=datetime.time(8, 30), **args)
+        )
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["43", "44"])
+async def test_partial_dismissal(version):
+    """Keep the one-off dismissal event and invalidate older reads exactly once."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        other = {
+            **RECURRING_ALARM,
+            "deviceSerialNumber": "other",
+            "recurringPattern": None,
+            "version": "42",
+        }
+        account["notifications"]["other"] = {"Alarm": {"idx-1": other}}
+        before = account["notifications"]
+        services.hass.bus.async_fire.reset_mock()
+        del services._verify_alarm
+        with (
+            patch.object(
+                AlexaAPI,
+                "get_notifications",
+                return_value=[
+                    alarm.copy(),
+                    {**other, "status": "OFF", "version": version},
+                ],
+            ),
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+        ):
+            assert await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+        assert services.hass.bus.async_fire.call_count == int(version == "43")
+        assert account["notifications"] is not before
+        assert account["notifications"]["other"]["Alarm"]["idx-1"]["version"] == version

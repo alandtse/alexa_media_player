@@ -104,6 +104,7 @@ data:
 
 Omitting `days` keeps the existing recurrence and a future one-off date.
 Setting `days: []` schedules the next one-off occurrence of the requested time.
+This can move a future alarm to today.
 Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 `everyday` presets work as for `create_alarm`. Use each preset alone.
 
@@ -135,7 +136,11 @@ the entity registry. Older versions remove switches for one-off alarms.
 Editing and enabling share a lock per alarm. During a schedule edit, Home
 Assistant retains the last known state of that alarm while it remains listed.
 Disabling takes priority. An acknowledged cancellation updates Home Assistant
-immediately, and an in-flight schedule update is followed by another cancellation.
+immediately if the original alarm snapshot is still current. Otherwise wait
+for the refresh. A cancellation during a schedule write is repeated after
+that write. If a timed-out write reaches Amazon after a later cancellation,
+it may reactivate the alarm. Verify OFF in Alexa after a lost response.
+The integration cannot distinguish a delayed write from a manual activation.
 A lost cancellation response also triggers a refresh.
 If AlexaPy suppresses the verification read, the service waits ten seconds
 and retries once. A second unavailable result stops the edit.

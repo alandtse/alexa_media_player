@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
-from aiohttp import ClientPayloadError
+from aiohttp import ClientPayloadError, ClientResponseError
 from alexapy import AlexaAPI, AlexapyLoginError
 from alexapy.errors import AlexapyConnectionError, AlexapyTooManyRequestsError
 from homeassistant.exceptions import (
@@ -1567,6 +1567,8 @@ async def test_timezone_after_read(zone):
         AlexapyConnectionError,
         asyncio.CancelledError,
         AlexapyLoginError,
+        ClientResponseError(MagicMock(), ()),
+        ClientPayloadError("lost"),
         "timeout",
     ],
 )
@@ -1843,3 +1845,69 @@ async def test_cached_intermediate_on(later):
             await account["notifications_refresh_task"]
             assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == later
             assert not account["unsettled_edits"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", [True, False])
+async def test_restore_survives_interruption(interrupt):
+    """Keep the write lock until OFF completes even if the script stops."""
+    services, login, _ = services_with_timezone({**RECURRING_ALARM, "status": "OFF"})
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    completed = asyncio.Event()
+
+    async def restore(*args):
+        if not interrupt and disable.await_count == 1:
+            raise ClientResponseError(MagicMock(), ())
+        entered.set()
+        await release.wait()
+        completed.set()
+        return True
+
+    with (
+        patch.object(AlexaAPI, "update_alarm", return_value=True),
+        patch.object(AlexaAPI, "disable_alarm", side_effect=restore) as disable,
+    ):
+        task = asyncio.create_task(
+            services.update_alarm(call(alarm_id="idx-1", time=datetime.time(8, 30)))
+        )
+        try:
+            if interrupt:
+                await asyncio.wait_for(entered.wait(), 2)
+                for _ in range(2):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                assert get_account(services.hass, login.email)["alarm_writes"]
+        finally:
+            release.set()
+            if interrupt:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                assert await task
+        assert completed.is_set()
+        assert disable.await_count == (1 if interrupt else 2)
+
+
+@pytest.mark.asyncio
+async def test_verify_same_echo_other_alarm():
+    """A read for A can also deliver B's cancellation on the same Echo."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        other = {**alarm, "notificationIndex": "idx-2", "id": "other", "version": "42"}
+        account["notifications"][SERIAL]["Alarm"]["idx-2"] = other
+        del services._verify_alarm
+        with (
+            patch.object(
+                AlexaAPI,
+                "get_notifications",
+                return_value=[
+                    alarm.copy(),
+                    {**other, "status": "OFF", "version": "43"},
+                ],
+            ),
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+        ):
+            assert await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+        assert account["notifications"][SERIAL]["Alarm"]["idx-2"]["status"] == "OFF"

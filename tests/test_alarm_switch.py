@@ -293,6 +293,7 @@ async def test_scoped_alarm_notification(hass, entry, account_dict):
     second = platform.entities[alarm_entity(hass, "idx-3")]
     first._pending = False
     second._pending = True
+    first._alarm["originalTime"] = "08:45:00.000"
     async_dispatcher_send(
         hass,
         SIGNAL,
@@ -303,4 +304,5 @@ async def test_scoped_alarm_notification(hass, entry, account_dict):
     )
     await hass.async_block_till_done()
     assert first._pending is None
+    assert first.name == "Alarm 08:45"
     assert second.is_on is True

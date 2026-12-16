@@ -16,7 +16,7 @@ import logging
 from time import monotonic
 from typing import Any, Callable
 
-from aiohttp import ClientPayloadError
+from aiohttp import ClientError
 from alexapy import AlexaAPI, AlexapyLoginError, hide_email
 from alexapy.errors import (
     AlexapyConnectionError,
@@ -1047,6 +1047,7 @@ class AlexaMediaServices:
             AlexapyConnectionError,
             AlexapyTooManyRequestsError,
             TimeoutError,
+            ClientError,
         ) as err:
             raise HomeAssistantError(
                 f"Couldn't reach Amazon for {service} on {entity_id}"
@@ -1055,14 +1056,15 @@ class AlexaMediaServices:
             # Amazon may apply an edit even if its response never arrives.
             # Queue the refresh before releasing the alarm's write lock.
             schedule_refresh = self._functions.get("schedule_notifications_refresh")
-            uncertain = service in (
-                "update_alarm",
-                "update_alarm_restore_disabled",
-            ) or (
+            uncertain = service == "update_alarm" or (
                 service in (SERVICE_ENABLE_ALARM, SERVICE_DISABLE_ALARM)
                 and success is None
             )
-            if (success or uncertain) and callable(schedule_refresh):
+            if (
+                service != "update_alarm_restore_disabled"
+                and (success or uncertain)
+                and callable(schedule_refresh)
+            ):
                 schedule_refresh(
                     self.hass,
                     login_obj.email,
@@ -1287,7 +1289,7 @@ class AlexaMediaServices:
             AlexapyConnectionError,
             AlexapyTooManyRequestsError,
             TimeoutError,
-            ClientPayloadError,
+            ClientError,
         ) as err:
             raise HomeAssistantError("Could not verify the alarm with Amazon") from err
         if records is None:
@@ -1308,7 +1310,7 @@ class AlexaMediaServices:
         ):
             publish(
                 records,
-                {serial}
+                {(serial, alarm["notificationIndex"])}
                 | account["notifications_pending"]
                 | account.get("notifications_fetching", set()),
             )
@@ -1472,16 +1474,41 @@ class AlexaMediaServices:
         finally:
             # Even a timed-out PUT can activate the alarm after a concurrent cancel.
             if disabled or operation["cancel"]:
-                await self._restore_alarm_off(
-                    login_obj,
-                    index,
-                    serial,
-                    entity_id,
-                    deadline,
-                    target,
-                    account,
-                    alarm,
+                # The caller can stop while OFF or its retry is in flight.
+                # Hold the alarm lock through cleanup, including repeated stops.
+                restore = asyncio.create_task(
+                    self._restore_alarm_off(
+                        login_obj,
+                        index,
+                        serial,
+                        entity_id,
+                        deadline,
+                        target,
+                        account,
+                        alarm,
+                    )
                 )
+                try:
+                    interrupted = False
+                    while not restore.done():
+                        try:
+                            await asyncio.shield(restore)
+                        except asyncio.CancelledError:
+                            interrupted = True
+                    restore.result()
+                    if interrupted:
+                        raise asyncio.CancelledError
+                finally:
+                    # Schedule on the parent task so the worker runs after unlock.
+                    refresh = self._functions.get("schedule_notifications_refresh")
+                    if callable(refresh):
+                        refresh(
+                            self.hass,
+                            login_obj.email,
+                            device_serial=serial,
+                            reason="update_alarm_restore_disabled",
+                            url=getattr(login_obj, "url", None),
+                        )
 
     async def _restore_alarm_off(
         self, login, index, serial, entity_id, deadline, target, account, alarm

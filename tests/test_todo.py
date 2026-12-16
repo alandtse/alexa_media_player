@@ -1831,3 +1831,28 @@ async def test_a_usable_token_is_not_renewed_before_a_read(hass, api, entry, acc
 
     login.refresh_access_token.assert_not_awaited()
     assert hass.states.get(_entity_id(hass, entry, "shop-1")).state == "1"
+
+
+async def test_the_early_renewal_is_tried_once(hass, api, entry, account):
+    """The first read's retries don't renew again after a failed renewal."""
+    login = _expired_login(account, False)
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+    for delay in LISTS_DISCOVERY_RETRY_DELAYS:
+        await _advance(hass, delay + 1)
+
+    login.refresh_access_token.assert_awaited_once()
+
+
+async def test_the_early_renewal_waits_for_the_alexapy_backoff(
+    hass, api, entry, account
+):
+    """No renewal while AlexaPy waits after a failed refresh."""
+    login = _expired_login(account, True)
+    login._oauth_retry_at = time.monotonic() + 600
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+
+    login.refresh_access_token.assert_not_awaited()

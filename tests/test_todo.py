@@ -16,9 +16,9 @@ from alexapy.errors import (
     AlexapyLoginError,
     AlexapyTooManyRequestsError,
 )
+from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
 from homeassistant.components.todo import DOMAIN as TODO_DOMAIN
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
 from homeassistant.const import (
     CONF_EMAIL,
     CONF_URL,
@@ -37,7 +37,6 @@ from pytest_homeassistant_custom_component.common import (
 from runtime_test_helpers import attach_account, install_account
 
 import custom_components.alexa_media as alexa_media
-import custom_components.alexa_media.sensor as alexa_sensor
 from custom_components.alexa_media import (
     _register_account_device,
     account_device_identifier,
@@ -45,6 +44,7 @@ from custom_components.alexa_media import (
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
 from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.runtime_data import AlexaRuntimeData
+import custom_components.alexa_media.sensor as alexa_sensor
 from custom_components.alexa_media.todo import (
     ACCOUNT_KEY,
     ATTR_LAST_READ_ITEMS,

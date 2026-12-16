@@ -2211,6 +2211,34 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         )
         return last_good_entity_state
 
+    def settle_alarm_edit(key, item):
+        """Use the same reconciliation for partial and complete publications."""
+        expected = account_data.get("expected_alarm_schedules", {})
+        if item and key in expected and not expected[key].settled(item):
+            return
+        account_data.get("unsettled_edits", set()).discard(key)
+        expected.pop(key, None)
+
+    def prior_alarm(key, previous):
+        """Use the pre-disable status only for detecting a concurrent dismissal."""
+        baseline = account_data.get("alarm_before_disable", {}).get(key)
+        if (
+            baseline
+            and baseline.get("id") == previous.get("id")
+            and baseline.get("version") == previous.get("version")
+        ):
+            return baseline
+        return previous
+
+    def changed_devices(snapshot):
+        """Exclude only devices whose records have been replaced since a read started."""
+        current = account_data.get("notifications") or {}
+        return {
+            key
+            for key, device in current.items()
+            if (snapshot or {}).get(key) is not device
+        } | ((snapshot or {}).keys() - current.keys())
+
     def publish_cancellations(records, excluded, *, check_deleted=False):
         """Publish cancellations and dismissals for unaffected alarms."""
         if "*" in excluded:
@@ -2228,7 +2256,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if (serial, index) in account_data.get("alarm_updates", set()):
                 continue
             alarms = safe_get(account_data, ["notifications", serial, "Alarm"], {})
-            current = alarms.get(index)
+            current = prior_alarm((serial, index), alarms.get(index, {}))
             if (
                 current
                 and current.get("status") in ("ON", "SNOOZED")
@@ -2257,6 +2285,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     )
                 elif record.get("status") != "OFF":
                     continue
+                account_data.get("alarm_before_disable", {}).pop((serial, index), None)
+                settle_alarm_edit((serial, index), updated)
                 # A new snapshot identity invalidates older periodic reads.
                 snapshot = account_data["notifications"]
                 account_data["notifications"] = {
@@ -2360,13 +2390,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if raw_notifications is None:
                 return False
             if superseded():
-                if account_dict.get("notifications") is snapshot:
-                    publish_cancellations(
-                        raw_notifications,
-                        account_dict["notifications_pending"]
-                        | account_dict.get("notifications_fetching", set()),
-                        check_deleted=True,
-                    )
+                publish_cancellations(
+                    raw_notifications,
+                    changed_devices(snapshot)
+                    | account_dict["notifications_pending"]
+                    | account_dict.get("notifications_fetching", set()),
+                    check_deleted=True,
+                )
                 return False
 
         previous = account_dict.get("notifications", {})
@@ -2395,10 +2425,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         f"{n_date} {n_time}" if n_date and n_time else None
                     )
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
-                    dismissed = previous_alarm and alarm_just_dismissed(
+                    baseline = prior_alarm((n_dev_id, n_id), previous_alarm)
+                    dismissed = baseline and alarm_just_dismissed(
                         notification,
-                        previous_alarm.get("status"),
-                        previous_alarm.get("version"),
+                        baseline.get("status"),
+                        baseline.get("version"),
                     )
                     if dismissed:
                         hass.bus.async_fire(
@@ -2427,15 +2458,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     notifications[n_dev_id][n_type] = {}
                 notifications[n_dev_id][n_type][n_id] = notification
 
-        unsettled = account_dict.setdefault("unsettled_edits", set())
-        expected = account_dict.setdefault("expected_alarm_schedules", {})
-        for key in unsettled - protected:
+        for key in account_dict.get("unsettled_edits", set()) - protected:
             serial, index = key
-            item = safe_get(notifications, [serial, "Alarm", index])
-            if item and key in expected and not expected[key].settled(item):
-                continue
-            unsettled.discard(key)
-            expected.pop(key, None)
+            settle_alarm_edit(key, safe_get(notifications, [serial, "Alarm", index]))
+        account_dict.get("alarm_before_disable", {}).clear()
         account_dict["notifications"] = notifications
         if periodic:
             account_dict["notifications_pending"].clear()
@@ -3258,15 +3284,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             "%s: get_notifications failed: %s", hide_email(email), ex
                         )
                         data = None
-                    if snapshot is not account.get("notifications"):
-                        # Discard data older than a partial cancellation update.
-                        data = None
-                    if generation != account.get("notifications_generation", 0):
+                    if snapshot is not account.get(
+                        "notifications"
+                    ) or generation != account.get("notifications_generation", 0):
                         # Do not delay a cancellation on an unaffected Echo until retry.
                         if data is not None:
                             publish_cancellations(
                                 data,
-                                account["notifications_pending"],
+                                account["notifications_pending"]
+                                | changed_devices(snapshot),
                                 check_deleted=True,
                             )
                     elif data is not None:

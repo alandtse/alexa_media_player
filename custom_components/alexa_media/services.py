@@ -295,7 +295,7 @@ def alarm_recurrence(days: list[str]) -> dict[str, Any] | None:
     return None
 
 
-_REFUSED_EDIT_GRACE = 60
+_UNCERTAIN_EDIT_GRACE = 60
 
 
 class AlarmRefused(HomeAssistantError):
@@ -1431,8 +1431,8 @@ class AlexaMediaServices:
                     "update_alarm",
                 )
                 return result
-        except AlarmRefused:
-            expected.retry_after = monotonic() + _REFUSED_EDIT_GRACE
+        except (AlarmRefused, asyncio.CancelledError):
+            expected.retry_after = monotonic() + _UNCERTAIN_EDIT_GRACE
             raise
         except HomeAssistantError as err:
             # A rate-limit response confirms that the PUT was rejected. Transport
@@ -1440,8 +1440,11 @@ class AlexaMediaServices:
             if isinstance(err.__cause__, AlexapyTooManyRequestsError):
                 account["unsettled_edits"].discard(key)
                 account["expected_alarm_schedules"].pop(key, None)
+            else:
+                expected.retry_after = monotonic() + _UNCERTAIN_EDIT_GRACE
             raise
         except TimeoutError as err:
+            expected.retry_after = monotonic() + _UNCERTAIN_EDIT_GRACE
             raise HomeAssistantError(
                 "Alarm update timed out. Check the Alexa app."
             ) from err
@@ -1606,6 +1609,10 @@ class AlexaMediaServices:
                 )
             )
         ):
+            if current.get("status") in ("ON", "SNOOZED"):
+                account.setdefault("alarm_before_disable", {})[
+                    (serial, index)
+                ] = current
             snapshot = account["notifications"]
             account["notifications"] = {
                 **snapshot,

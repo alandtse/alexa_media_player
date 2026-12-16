@@ -109,9 +109,9 @@ Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 
 After an edit, wait for the alarm list to refresh before editing again.
 If the request times out, verify the schedule in Alexa and Home Assistant.
-AlexaPy can report a refusal without an HTTP status. In that case the
+After a timeout, lost response or refusal without an HTTP status, the
 service requires two unchanged reads, the last at least a minute after the
-refusal, before allowing another edit or enable. A dismissal alone does not
+failure, before allowing another edit or enable. A dismissal alone does not
 confirm the schedule. Avoid reloading the integration during a write. Reloading clears local
 coordination and cannot cancel a request already received by Amazon.
 An older background poll cannot replace the updated list.

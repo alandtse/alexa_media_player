@@ -1559,7 +1559,18 @@ async def test_timezone_after_read(zone):
 
 
 @pytest.mark.asyncio
-async def test_refused_edit_recovery():
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        AlexapyConnectionError,
+        asyncio.CancelledError,
+        AlexapyLoginError,
+        "timeout",
+    ],
+)
+@pytest.mark.parametrize("late", [False, True])
+async def test_refused_edit_recovery(failure, late):
     """AlexaPy collapses HTTP 400 and 5xx to a False result."""
     async with notification_workers() as (services, login, account, alarm, _):
         schedule = account["schedule_notifications_refresh"]
@@ -1569,11 +1580,20 @@ async def test_refused_edit_recovery():
             )
         )
         req = call(alarm_id="idx-1", time=datetime.time(8, 30))
+        login.test_loggedin = AsyncMock(return_value=True)
+
+        async def send(*args):
+            if put.await_count > 1:
+                return MagicMock(status=204)
+            if failure == "timeout":
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=0.01)
+            if failure:
+                raise failure
+            return None
+
         with (
             patch.object(AlexaAPI, "get_notifications", return_value=[alarm.copy()]),
-            patch.object(
-                AlexaAPI, "_alarm_request", side_effect=[None, MagicMock(status=204)]
-            ),
+            patch.object(AlexaAPI, "_alarm_request", side_effect=send) as put,
             patch.object(AlexaAPI, "enable_alarm", return_value=True),
             patch(
                 "custom_components.alexa_media.services.monotonic",
@@ -1581,13 +1601,20 @@ async def test_refused_edit_recovery():
                 return_value=1000,
             ) as clock,
         ):
-            with pytest.raises(HomeAssistantError):
+            with pytest.raises(
+                asyncio.CancelledError
+                if failure is asyncio.CancelledError
+                else HomeAssistantError
+            ):
                 await services.update_alarm(req)
+            if late:
+                clock.return_value += 61
             await account["notifications_refresh_task"]
             with pytest.raises(HomeAssistantError, match="refresh"):
                 await services.enable_alarm(call(alarm_id="idx-1"))
             await account["notifications_refresh_task"]
-            clock.return_value += 61
+            if not late:
+                clock.return_value += 61
             schedule(services.hass, login.email, SERIAL, "push")
             await account["notifications_refresh_task"]
             assert await services.enable_alarm(call(alarm_id="idx-1"))
@@ -1604,3 +1631,74 @@ def assert_dismissal(services, serial, version):
     assert data["device"] == {"id": serial}
     assert data["event"]["notificationIndex"] == "idx-1"
     assert data["event"]["version"] == version
+
+
+@pytest.mark.asyncio
+async def test_dismissal_during_disable():
+    """An immediate OFF must preserve the baseline for one dismissal event."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        services.hass.bus.async_fire.reset_mock()
+        schedule = account["schedule_notifications_refresh"]
+        with (
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+            patch.object(
+                AlexaAPI,
+                "get_notifications",
+                return_value=[{**alarm, "status": "OFF", "version": "43"}],
+            ),
+        ):
+            assert await services.disable_alarm(call(alarm_id="idx-1"))
+            for _ in range(2):
+                schedule(services.hass, login.email, SERIAL, "push")
+                await account["notifications_refresh_task"]
+            assert services.hass.bus.async_fire.call_count == 1
+            assert_dismissal(services, SERIAL, "43")
+
+
+@pytest.mark.asyncio
+async def test_partial_schedule_confirmation():
+    """A partial record with the requested time also releases both markers."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        with patch.object(AlexaAPI, "update_alarm", return_value=True):
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+        account["publish_alarm_cancellations"](
+            [
+                {
+                    **alarm,
+                    "status": "OFF",
+                    "version": "44",
+                    "originalTime": "08:30:00.000",
+                }
+            ],
+            set(),
+        )
+        assert not account["unsettled_edits"]
+        assert not account["expected_alarm_schedules"]
+
+
+@pytest.mark.asyncio
+async def test_two_echo_cancellations():
+    """An acknowledged OFF on A must not invalidate an OFF read for B."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        other = {**RECURRING_ALARM, "deviceSerialNumber": "other"}
+        account["notifications"]["other"] = {"Alarm": {"idx-1": other}}
+        schedule = account["schedule_notifications_refresh"]
+
+        async def fetch(*args):
+            if read.await_count == 1:
+                assert await services.disable_alarm(call(alarm_id="idx-1"))
+                return [alarm.copy(), {**other, "status": "OFF"}]
+            return None
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as read,
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+        ):
+            schedule(services.hass, login.email, "other", "push")
+            await account["notifications_refresh_task"]
+        for serial in (SERIAL, "other"):
+            assert account["notifications"][serial]["Alarm"]["idx-1"]["status"] == "OFF"

@@ -103,10 +103,7 @@ class AlexaRuntimeData:
 
     # Last called tracking
     last_called: dict[str, Any] | None = None
-    last_called_customer_history_ts: int = 0
     last_called_probe_task: asyncio.Task | None = None
-    last_called_probe_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    last_called_probe_last_run: float = 0.0
     last_push_activity: float = 0.0
 
     # Options (mirrored from config_entry)

@@ -18,7 +18,14 @@ from alexapy.errors import (
 )
 from homeassistant.components.todo import DOMAIN as TODO_DOMAIN
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.const import CONF_EMAIL, CONF_URL, STATE_UNAVAILABLE
+from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
+from homeassistant.const import (
+    CONF_EMAIL,
+    CONF_URL,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+    EntityCategory,
+)
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
@@ -30,6 +37,7 @@ from pytest_homeassistant_custom_component.common import (
 from runtime_test_helpers import attach_account, install_account
 
 import custom_components.alexa_media as alexa_media
+import custom_components.alexa_media.sensor as alexa_sensor
 from custom_components.alexa_media import (
     _register_account_device,
     account_device_identifier,
@@ -39,15 +47,14 @@ from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.runtime_data import AlexaRuntimeData
 from custom_components.alexa_media.todo import (
     ACCOUNT_KEY,
-    ATTR_LAST_READ,
     ATTR_LAST_READ_ITEMS,
     ATTR_OLDER_COMPLETED_UNREAD,
     LISTS_DISCOVERY_RETRY_DELAYS,
     LISTS_REFRESH_COOLDOWN,
     LISTS_SCAN_INTERVAL,
     LISTS_SCAN_INTERVAL_WITHOUT_PUSH,
+    AlexaListReadSensor,
     AlexaListsCoordinator,
-    AlexaTodoList,
     _access_token_usable,
 )
 
@@ -130,17 +137,27 @@ def account():
 
 @pytest.fixture
 async def entry(hass, account):
-    """Set up only the to-do platform of an Alexa account."""
+    """Set up only the to-do platform of an Alexa account.
+
+    With the read_sensors fixture, a stand-in sensor platform is set up first,
+    as the account setup does, so the lists get their read sensors.
+    """
     hass.config.components.update({"http", "persistent_notification"})
+    platforms: list[str] = []
 
     async def _setup_entry(hass, config_entry):
         attach_account(config_entry, account)
         _register_account_device(hass, config_entry)
-        await hass.config_entries.async_forward_entry_setups(config_entry, ["todo"])
+        platforms[:] = ["sensor", "todo"] if account.get(WITH_SENSORS) else ["todo"]
+        # One after the other, as the account setup forwards them.
+        for platform in platforms:
+            await hass.config_entries.async_forward_entry_setups(
+                config_entry, [platform]
+            )
         return True
 
     async def _unload_entry(hass, config_entry):
-        return await hass.config_entries.async_unload_platforms(config_entry, ["todo"])
+        return await hass.config_entries.async_unload_platforms(config_entry, platforms)
 
     config_entry = MockConfigEntry(
         domain=DOMAIN, data={CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
@@ -155,6 +172,39 @@ async def entry(hass, account):
         if config_entry.state is ConfigEntryState.LOADED:
             assert await hass.config_entries.async_unload(config_entry.entry_id)
             await hass.async_block_till_done()
+
+
+# Set on the account by the read_sensors fixture.
+WITH_SENSORS = "_test_with_sensors"
+
+
+@pytest.fixture
+def read_sensors(account, monkeypatch):
+    """Set up a stand-in sensor platform and enable the list read sensors.
+
+    The real sensor platform needs a whole account; the lists only use the
+    add callback it keeps on the account.
+    """
+
+    async def _setup_sensors(hass, config_entry, async_add_entities):
+        account["sensor_add_devices"] = async_add_entities
+        return True
+
+    monkeypatch.setattr(alexa_sensor, "async_setup_entry", _setup_sensors)
+    monkeypatch.setattr(
+        AlexaListReadSensor, "_attr_entity_registry_enabled_default", True
+    )
+    account[WITH_SENSORS] = True
+
+
+def _sensor_id(hass, config_entry, list_id):
+    return er.async_get(hass).async_get_entity_id(
+        SENSOR_DOMAIN, DOMAIN, f"{config_entry.entry_id}_list_{list_id}_last_read"
+    )
+
+
+def _read_at(hass, entity_id):
+    return dt_util.parse_datetime(hass.states.get(entity_id).state)
 
 
 async def _load(hass, config_entry):
@@ -1758,19 +1808,19 @@ async def test_a_renewed_token_that_ran_out_is_renewed_again(hass, api, entry, a
         report.assert_not_called()
 
 
-async def test_last_read_attributes_follow_complete_reads(
-    hass, api, entry, account, freezer
+async def test_last_read_sensors_follow_complete_reads(
+    hass, api, entry, account, read_sensors, freezer
 ):
     """A good read sets the read time and count; a failed read keeps both."""
     freezer.move_to("2026-01-05 08:00:00+00:00")
     first = dt_util.utcnow()
     await _load(hass, entry)
     coordinator = account[ACCOUNT_KEY]
-    shop = _entity_id(hass, entry, "shop-1")
-    custom = _entity_id(hass, entry, "custom-1")
+    shop = _sensor_id(hass, entry, "shop-1")
+    custom = _sensor_id(hass, entry, "custom-1")
 
+    assert _read_at(hass, shop) == first
     attributes = hass.states.get(shop).attributes
-    assert attributes[ATTR_LAST_READ] == first
     assert attributes[ATTR_LAST_READ_ITEMS] == 2
     assert attributes[ATTR_OLDER_COMPLETED_UNREAD] is False
 
@@ -1785,17 +1835,17 @@ async def test_last_read_attributes_follow_complete_reads(
         None if list_id == "shop-1" else deepcopy(api.items[list_id])
     )
     await coordinator.async_refresh()
-    assert hass.states.get(shop).attributes[ATTR_LAST_READ] == first
+    assert _read_at(hass, shop) == first
     assert hass.states.get(shop).attributes[ATTR_LAST_READ_ITEMS] == 2
-    assert hass.states.get(custom).attributes[ATTR_LAST_READ] == second
+    assert _read_at(hass, custom) == second
     assert hass.states.get(custom).attributes[ATTR_LAST_READ_ITEMS] == 2
 
     # The whole read fails: every list keeps its read time.
     freezer.tick(timedelta(minutes=15))
     api.get_lists.side_effect = AlexapyConnectionError("down")
     await coordinator.async_refresh()
-    assert hass.states.get(shop).attributes[ATTR_LAST_READ] == first
-    assert hass.states.get(custom).attributes[ATTR_LAST_READ] == second
+    assert _read_at(hass, shop) == first
+    assert _read_at(hass, custom) == second
 
     # Recovery moves the read time on.
     freezer.tick(timedelta(minutes=15))
@@ -1805,14 +1855,39 @@ async def test_last_read_attributes_follow_complete_reads(
         api.items[list_id]
     )
     await coordinator.async_refresh()
-    assert hass.states.get(shop).attributes[ATTR_LAST_READ] == third
+    assert _read_at(hass, shop) == third
 
 
-async def test_a_readback_after_a_write_sets_the_read_time(hass, api, entry, freezer):
+async def test_a_poll_with_the_same_items_leaves_the_list_entity_unchanged(
+    hass, api, entry, account, read_sensors, freezer
+):
+    """Only the read sensor moves; the to-do entity's state and attributes stay."""
+    freezer.move_to("2026-01-05 08:00:00+00:00")
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    shop = _entity_id(hass, entry, "shop-1")
+    before = hass.states.get(shop)
+
+    freezer.tick(timedelta(minutes=15))
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    after = hass.states.get(shop)
+    assert after.state == before.state
+    assert after.attributes == before.attributes
+    assert after.last_changed == before.last_changed
+    assert after.last_updated == before.last_updated
+    assert _read_at(hass, _sensor_id(hass, entry, "shop-1")) == dt_util.utcnow()
+
+
+async def test_a_readback_after_a_write_sets_the_read_time(
+    hass, api, entry, read_sensors, freezer
+):
     """The read after a change counts as a complete read."""
     freezer.move_to("2026-01-05 08:00:00+00:00")
     await _load(hass, entry)
     shop = _entity_id(hass, entry, "shop-1")
+    sensor = _sensor_id(hass, entry, "shop-1")
 
     freezer.tick(timedelta(minutes=1))
     api.items["shop-1"].append(
@@ -1825,9 +1900,8 @@ async def test_a_readback_after_a_write_sets_the_read_time(hass, api, entry, fre
         target={"entity_id": shop},
         blocking=True,
     )
-    attributes = hass.states.get(shop).attributes
-    assert attributes[ATTR_LAST_READ] == dt_util.utcnow()
-    assert attributes[ATTR_LAST_READ_ITEMS] == 3
+    assert _read_at(hass, sensor) == dt_util.utcnow()
+    assert hass.states.get(sensor).attributes[ATTR_LAST_READ_ITEMS] == 3
 
     # A readback that fails keeps the time of the read before it.
     before = dt_util.utcnow()
@@ -1840,41 +1914,68 @@ async def test_a_readback_after_a_write_sets_the_read_time(hass, api, entry, fre
         target={"entity_id": shop},
         blocking=True,
     )
-    assert hass.states.get(shop).attributes[ATTR_LAST_READ] == before
+    assert _read_at(hass, sensor) == before
 
 
-async def test_last_read_attributes_report_unread_completed_items(hass, api, entry):
+async def test_the_read_sensor_reports_unread_completed_items(
+    hass, api, entry, read_sensors
+):
     """A read that stops before older completed items says so."""
     records = _records("ACTIVE", 16, "open") + _records("COMPLETE", 400, "done")
     api.get_list_items_page.side_effect = _paged(records)
     await _load(hass, entry)
-    shop = _entity_id(hass, entry, "shop-1")
+    sensor = _sensor_id(hass, entry, "shop-1")
 
-    attributes = hass.states.get(shop).attributes
+    attributes = hass.states.get(sensor).attributes
     # Two pages of 100: the open items and the newest completed ones.
     assert attributes[ATTR_LAST_READ_ITEMS] == 200
     assert attributes[ATTR_OLDER_COMPLETED_UNREAD] is True
-    assert hass.states.get(shop).state == "16"
+    assert hass.states.get(_entity_id(hass, entry, "shop-1")).state == "16"
 
 
-async def test_a_list_never_read_has_no_last_read_attributes(hass, api, entry):
+async def test_a_list_never_read_has_no_read_time(hass, api, entry, read_sensors):
     """Without a complete read there is no read time to report."""
     api.read_items.side_effect = lambda login, list_id, **kwargs: (
         None if list_id == "shop-1" else deepcopy(api.items[list_id])
     )
     await _load(hass, entry)
-    shop = _entity_id(hass, entry, "shop-1")
-    custom = _entity_id(hass, entry, "custom-1")
+    shop = _sensor_id(hass, entry, "shop-1")
 
-    assert hass.states.get(shop).state == STATE_UNAVAILABLE
-    assert ATTR_LAST_READ not in hass.states.get(shop).attributes
-    assert ATTR_LAST_READ in hass.states.get(custom).attributes
+    assert hass.states.get(shop).state == STATE_UNKNOWN
+    assert ATTR_LAST_READ_ITEMS not in hass.states.get(shop).attributes
+    assert _read_at(hass, _sensor_id(hass, entry, "custom-1")) is not None
 
 
-def test_last_read_attributes_are_not_recorded():
-    """The read time changes with every poll, so the recorder skips it."""
-    assert AlexaTodoList._unrecorded_attributes >= {
-        ATTR_LAST_READ,
-        ATTR_LAST_READ_ITEMS,
-        ATTR_OLDER_COMPLETED_UNREAD,
-    }
+async def test_read_sensors_are_diagnostic_and_disabled_by_default(
+    hass, api, entry, account
+):
+    """Only people who need the read time enable it."""
+
+    async def _setup_sensors(hass, config_entry, async_add_entities):
+        account["sensor_add_devices"] = async_add_entities
+        return True
+
+    account[WITH_SENSORS] = True
+    with patch.object(alexa_sensor, "async_setup_entry", _setup_sensors):
+        await _load(hass, entry)
+
+    registry = er.async_get(hass)
+    for list_id in ("shop-1", "todo-1", "custom-1"):
+        entity = registry.async_get(_sensor_id(hass, entry, list_id))
+        assert entity.disabled_by is er.RegistryEntryDisabler.INTEGRATION
+        assert entity.entity_category is EntityCategory.DIAGNOSTIC
+        assert (
+            entity.device_id
+            == registry.async_get(_entity_id(hass, entry, list_id)).device_id
+        )
+    assert (
+        "last_read" not in hass.states.get(_entity_id(hass, entry, "shop-1")).attributes
+    )
+
+
+async def test_lists_without_the_sensor_platform_get_no_read_sensors(hass, api, entry):
+    """The to-do entities do not depend on the sensor platform."""
+    await _load(hass, entry)
+
+    assert _entity_id(hass, entry, "shop-1") is not None
+    assert _sensor_id(hass, entry, "shop-1") is None

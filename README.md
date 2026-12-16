@@ -110,6 +110,11 @@ Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 After an edit, wait for the alarm list to refresh before editing again.
 If the request times out, check the refreshed schedule before retrying.
 An older background poll cannot replace the updated list.
+Editing, enabling and disabling share a write lock per Alexa account.
+If another change is in progress, retry after it finishes. The refresh
+worker waits for the disabled state to be restored before fetching alarms,
+even when an update triggers a push. A lost cancellation response also
+triggers a refresh.
 
 Amazon activates an alarm when updating its schedule. For a disabled alarm,
 the service subsequently turns it off again, including after an uncertain

@@ -9,6 +9,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 
 import asyncio
 from collections.abc import Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import datetime
 import logging
@@ -506,7 +507,6 @@ class AlexaMediaServices:
     ):
         self.hass = hass
         self._functions = functions if functions is not None else {}
-        self._alarm_edit_locks: dict[str, asyncio.Lock] = {}
         # AlexaPy reads a group and writes the whole document back, so two
         # changes to one group must not overlap or the later one undoes the other.
         self._smart_home_group_locks: dict[str, asyncio.Lock] = {}
@@ -935,12 +935,13 @@ class AlexaMediaServices:
             ["devices", "media_player", serial, "timeZoneId"],
         )
         time_zone = None
-        if isinstance(time_zone_id, str) and time_zone_id:
+        if time_zone_id:
             try:
+                if not isinstance(time_zone_id, str):
+                    raise ValueError
                 time_zone = dt_util.get_time_zone(time_zone_id)
-            except ValueError:
-                # ZoneInfo rejects malformed keys before looking them up.
-                time_zone = None
+            except ValueError as err:
+                raise ServiceValidationError("Invalid Echo timezone") from err
         return login_obj, serial, device_type, time_zone
 
     def _resolve_alarm(self, entity_id, alarm_id):
@@ -959,10 +960,11 @@ class AlexaMediaServices:
         self, request, login_obj, serial, entity_id, service
     ) -> bool:
         """Send an alarm change and refresh the alarm list, or raise if it failed."""
-        success = False
+        success = None
         try:
             success = await request
         except AlexapyLoginError as err:
+            success = False
             if not await login_obj.test_loggedin():
                 report_relogin_required(self.hass, login_obj, login_obj.email)
             raise HomeAssistantError(
@@ -978,9 +980,16 @@ class AlexaMediaServices:
             ) from err
         finally:
             # Amazon may apply an edit even if its response never arrives.
-            # Queue the refresh before releasing the device's edit lock.
+            # Queue the refresh before releasing the account's write lock.
             schedule_refresh = self._functions.get("schedule_notifications_refresh")
-            if (success or service == "update_alarm") and callable(schedule_refresh):
+            uncertain = service in (
+                "update_alarm",
+                "update_alarm_restore_disabled",
+            ) or (
+                service in (SERVICE_ENABLE_ALARM, SERVICE_DISABLE_ALARM)
+                and success is None
+            )
+            if (success or uncertain) and callable(schedule_refresh):
                 schedule_refresh(
                     self.hass,
                     login_obj.email,
@@ -1118,16 +1127,24 @@ class AlexaMediaServices:
         result.sort(key=lambda a: (a["date"] or "", a["time"] or ""))
         return {"entity_id": entity_id, "alarms": result, "count": len(result)}
 
-    async def update_alarm(self, call: ServiceCall) -> bool:
-        """Change an alarm's schedule and restore its original activation state."""
+    @asynccontextmanager
+    async def _alarm_write(self, call: ServiceCall, *, needs_schedule: bool = True):
+        """Coordinate writes with the account-wide notification snapshot."""
         entity_id = call.data[ATTR_ENTITY_ID]
         await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
         login, serial, _, _ = self._resolve_alarm_device(entity_id)
-        async with self._alarm_edit_locks.setdefault(serial, asyncio.Lock()):
-            account = get_account_or_none(
-                self.hass, login.email, getattr(login, "url", None)
+        account = get_account_or_none(
+            self.hass, login.email, getattr(login, "url", None)
+        )
+        if not account:
+            raise ServiceValidationError("Alexa account is unavailable")
+        lock = account.setdefault("alarm_write_lock", asyncio.Lock())
+        if lock.locked():
+            raise HomeAssistantError(
+                "Another alarm change is in progress. Retry shortly."
             )
-            if account:
+        async with lock:
+            if needs_schedule:
                 task = account.get("notifications_refresh_task")
                 pending = account["notifications_pending"]
                 if (task and not task.done()) or serial in pending or "*" in pending:
@@ -1140,10 +1157,15 @@ class AlexaMediaServices:
                     raise HomeAssistantError(
                         "Wait for the alarm list to refresh and retry"
                     )
+            yield entity_id
+
+    async def update_alarm(self, call: ServiceCall) -> bool:
+        """Change an alarm's schedule and restore its original activation state."""
+        async with self._alarm_write(call) as entity_id:
             return await self._update_alarm_schedule(call, entity_id)
 
     async def _update_alarm_schedule(self, call: ServiceCall, entity_id: str) -> bool:
-        """Resolve the current alarm after acquiring the device lock."""
+        """Resolve the current alarm after acquiring the write lock."""
         login_obj, serial, alarm, time_zone = self._resolve_alarm(
             entity_id, call.data[ATTR_ALARM_ID]
         )
@@ -1232,8 +1254,11 @@ class AlexaMediaServices:
             call.ATTR_ALARM_ID {str} -- Alarm id or notificationIndex.
 
         """
-        entity_id = call.data.get(ATTR_ENTITY_ID)
-        await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
+        async with self._alarm_write(call) as entity_id:
+            return await self._enable_alarm(call, entity_id)
+
+    async def _enable_alarm(self, call: ServiceCall, entity_id: str) -> bool:
+        """Enable using a settled schedule."""
         login_obj, serial, alarm, time_zone = self._resolve_alarm(
             entity_id, call.data.get(ATTR_ALARM_ID)
         )
@@ -1268,18 +1293,17 @@ class AlexaMediaServices:
             call.ATTR_ALARM_ID {str} -- Alarm id or notificationIndex.
 
         """
-        entity_id = call.data.get(ATTR_ENTITY_ID)
-        await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
-        login_obj, serial, alarm, _ = self._resolve_alarm(
-            entity_id, call.data.get(ATTR_ALARM_ID)
-        )
-        return await self._change_alarm(
-            AlexaAPI.disable_alarm(login_obj, alarm["notificationIndex"]),
-            login_obj,
-            serial,
-            entity_id,
-            SERVICE_DISABLE_ALARM,
-        )
+        async with self._alarm_write(call, needs_schedule=False) as entity_id:
+            login_obj, serial, alarm, _ = self._resolve_alarm(
+                entity_id, call.data.get(ATTR_ALARM_ID)
+            )
+            return await self._change_alarm(
+                AlexaAPI.disable_alarm(login_obj, alarm["notificationIndex"]),
+                login_obj,
+                serial,
+                entity_id,
+                SERVICE_DISABLE_ALARM,
+            )
 
     async def skip_next_alarm(self, call: ServiceCall) -> bool:
         """Request skipping the next occurrence of an active recurring alarm."""

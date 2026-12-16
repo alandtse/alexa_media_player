@@ -517,6 +517,142 @@ async def test_delayed_periodic_snapshot(delay):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("zone", ["/invalid", 123])
+async def test_malformed_timezone_blocks_enable(zone):
+    """Malformed device preferences must not enable an alarm in HA local time."""
+    services, login, _ = make_services(ALARM)
+    get_account(services.hass, login.email)["devices"]["media_player"][SERIAL] = {
+        "timeZoneId": zone
+    }
+    with (
+        patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
+        pytest.raises(ServiceValidationError, match="timezone"),
+    ):
+        await services.enable_alarm(call(alarm_id=ALARM["id"]))
+    enable.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", ["ON", "OFF"])
+@pytest.mark.parametrize("edit_first", [False, True])
+async def test_overlapping_alarm_writes(initial, edit_first):
+    """Reject competing changes even when callers use different ID formats."""
+    services, _, _ = services_with_timezone({**RECURRING_ALARM, "status": initial})
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def write(*args):
+        if started.is_set():
+            return True
+        started.set()
+        await release.wait()
+        return True
+
+    def edit():
+        return services.update_alarm(
+            call(alarm_id=ALARM["id"], time=datetime.time(8, 30))
+        )
+
+    def toggle():
+        handler = services.enable_alarm if initial == "OFF" else services.disable_alarm
+        return handler(call(alarm_id="idx-1"))
+
+    first, second = (edit, toggle) if edit_first else (toggle, edit)
+    with (
+        patch.object(AlexaAPI, "update_alarm", side_effect=write),
+        patch.object(AlexaAPI, "enable_alarm", side_effect=write),
+        patch.object(AlexaAPI, "disable_alarm", side_effect=write),
+    ):
+        task = asyncio.create_task(first())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            with pytest.raises(HomeAssistantError, match="in progress"):
+                await asyncio.wait_for(second(), timeout=0.25)
+        finally:
+            release.set()
+            await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost", [False, True])
+async def test_restoration_refresh_barrier(lost):
+    """Never publish temporary ON, even on a push and two lost cancel replies."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["status"] = "OFF"
+        account["devices"]["media_player"][SERIAL] = {"timeZoneId": "UTC"}
+        schedule = account["schedule_notifications_refresh"]
+
+        def enqueue(hass, email, device_serial, reason, url):
+            schedule(hass, email, device_serial, reason)
+
+        services._functions["schedule_notifications_refresh"] = enqueue
+        seen = []
+        restored = False
+
+        async def fetch(_login):
+            seen.append(restored)
+            return None if restored else [{**alarm, "status": "ON"}]
+
+        async def restore(*args):
+            nonlocal restored
+            schedule(services.hass, login.email, SERIAL, "push")
+            await asyncio.sleep(0)
+            if lost:
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=0.01)
+            return True
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", side_effect=fetch),
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+            patch.object(AlexaAPI, "disable_alarm", side_effect=restore) as cancel,
+        ):
+            request = call(alarm_id=alarm["id"], time=datetime.time(8, 30))
+            if lost:
+                with pytest.raises(HomeAssistantError, match="may be enabled"):
+                    await services.update_alarm(request)
+            else:
+                assert await services.update_alarm(request)
+            restored = True
+            worker = account.get("notifications_refresh_task")
+            if worker:
+                await worker
+            assert cancel.await_count == (2 if lost else 1)
+            assert seen and all(seen)
+            assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
+            assert SERIAL in account["notifications_pending"]
+            with pytest.raises(HomeAssistantError, match="refresh"):
+                await services.update_alarm(request)
+            await account["notifications_refresh_task"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["enable_alarm", "disable_alarm"])
+async def test_uncertain_toggle_requests_refresh(operation):
+    """A subsequent edit must not reuse status after a lost toggle response."""
+    services, _, refresh = services_with_timezone(ALARM)
+    with (
+        patch.object(AlexaAPI, operation, side_effect=AlexapyConnectionError),
+        pytest.raises(HomeAssistantError),
+    ):
+        await getattr(services, operation)(call(alarm_id=ALARM["id"]))
+    assert refresh.call_args.kwargs["reason"] == operation
+
+
+@pytest.mark.asyncio
+async def test_uncertain_restoration_queues_refresh():
+    """Reconcile even when no push arrives after a failed cancellation."""
+    services, _, refresh = services_with_timezone(ALARM)
+    with (
+        patch.object(AlexaAPI, "update_alarm", return_value=True),
+        patch.object(AlexaAPI, "disable_alarm", side_effect=AlexapyConnectionError),
+        pytest.raises(HomeAssistantError, match="may be enabled"),
+    ):
+        await services.update_alarm(
+            call(alarm_id=ALARM["id"], time=datetime.time(8, 30))
+        )
+    assert refresh.call_args.kwargs["reason"] == "update_alarm_restore_disabled"
+
+
+@pytest.mark.asyncio
 async def test_pending_refresh_blocks_stale_edit():
     """A throttled refresh must not let a temporary ON become permanent."""
     services, login, _ = make_services(RECURRING_ALARM)

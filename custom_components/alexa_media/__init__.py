@@ -2243,8 +2243,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             def superseded() -> bool:
                 """Prefer a running or completed worker refresh."""
                 worker = account_dict.get("notifications_refresh_task")
-                return account_dict.get("notifications") is not snapshot or (
-                    worker is not None and not worker.done()
+                lock = account_dict.get("alarm_write_lock")
+                return (
+                    (lock is not None and lock.locked())
+                    or account_dict.get("notifications") is not snapshot
+                    or (worker is not None and not worker.done())
                 )
 
             account_dict["last_notif_poll"] = now
@@ -3101,10 +3104,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 account.get("notifications_pending", set())
                 and retries <= NOTIFY_REFRESH_MAX_RETRIES
             ):
-                # Detach the batch before yielding. The same serial can be
-                # queued again while Amazon is preparing this response.
-                batch = account["notifications_pending"]
-                account["notifications_pending"] = set()
+                # Wait through OFF restoration and detach the batch before
+                # fetching so the same serial can be queued again.
+                async with account.setdefault("alarm_write_lock", asyncio.Lock()):
+                    batch = account["notifications_pending"]
+                    account["notifications_pending"] = set()
                 processed = False
                 try:
                     try:

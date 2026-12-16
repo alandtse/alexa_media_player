@@ -104,9 +104,10 @@ jobs:
               data = json.loads(source.read_text(encoding="utf-8"))
               if target.exists():
                   local = json.loads(target.read_text(encoding="utf-8"))
-                  action = local["services"]["update_alarm"]
-                  merge(action, data.setdefault("services", {}).get("update_alarm") or {})
-                  data["services"]["update_alarm"] = action
+                  action = local.get("services", {}).get("update_alarm")
+                  if isinstance(action, dict):
+                      merge(action, data.setdefault("services", {}).get("update_alarm") or {})
+                      data["services"]["update_alarm"] = action
               target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
           PY
           else

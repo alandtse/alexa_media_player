@@ -143,7 +143,7 @@ def local_alarm_time(value):
     clock = cv.time(value)
     if clock.tzinfo is not None:
         raise vol.Invalid("Use a local alarm time without a timezone")
-    return clock
+    return clock.replace(microsecond=0)
 
 
 CREATE_ALARM_SCHEMA = vol.Schema(
@@ -257,6 +257,7 @@ def resolve_alarm_schedule(
     time_zone: datetime.tzinfo | None,
 ) -> tuple[str, dict[str, Any] | None]:
     """Resolve days/presets to an Alexa-local alarm time and repeat rule."""
+    alarm_time = alarm_time.replace(microsecond=0)
     presets = set(ALARM_DAY_PRESETS) | set(ALARM_DATE_PRESETS)
     selected = set(requested_days)
     if selected & presets:
@@ -402,7 +403,9 @@ def next_alarm_time(
     Amazon reads the time in the Echo's own time zone, so pass that if known.
     """
     now = dt_util.now(time_zone).replace(tzinfo=None)
-    when = datetime.datetime.combine(max(start or now.date(), now.date()), alarm_time)
+    when = datetime.datetime.combine(
+        max(start or now.date(), now.date()), alarm_time.replace(microsecond=0)
+    )
     while True:
         if when <= now or (days and ALARM_DAYS[when.weekday()] not in days):
             when += datetime.timedelta(days=1)
@@ -1234,7 +1237,12 @@ class AlexaMediaServices:
 
     @asynccontextmanager
     async def _alarm_write(
-        self, call: ServiceCall, *, needs_schedule: bool = True, enabling: bool = False
+        self,
+        call: ServiceCall,
+        *,
+        needs_schedule: bool = True,
+        enabling: bool = False,
+        deleting: bool = False,
     ):
         """Coordinate writes with the account-wide notification snapshot."""
         entity_id = call.data[ATTR_ENTITY_ID]
@@ -1255,7 +1263,8 @@ class AlexaMediaServices:
             if not needs_schedule:
                 # A cancellation must be sent immediately, even during preflight.
                 operation = writes[key]
-                operation["cancel"] = True
+                if not deleting:
+                    operation["cancel"] = True
                 operation["active"] += 1
                 try:
                     yield entity_id, resolved, account, operation
@@ -1800,33 +1809,28 @@ class AlexaMediaServices:
             call.ATTR_ALARM_ID {str} -- Alarm id or notificationIndex.
 
         """
-        entity_id = call.data.get(ATTR_ENTITY_ID)
-        await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
-        login_obj, serial, alarm, _ = self._resolve_alarm(
-            entity_id, call.data.get(ATTR_ALARM_ID)
-        )
-        # Send Amazon's own fields back. date_time is ours, and the sensors turn
-        # a snoozed alarm's snoozedToTime into a datetime, which isn't JSON.
-        notification = {
-            k: v
-            for k, v in alarm.items()
-            if k != "date_time" and not isinstance(v, datetime.datetime)
-        }
-        account = get_account_or_none(
-            self.hass, login_obj.email, getattr(login_obj, "url", None)
-        )
-        key = (serial, alarm.get("notificationIndex"))
-        operation = account.get("alarm_writes", {}).get(key) if account else None
-        result = await self._change_alarm(
-            AlexaAPI.delete_notification(login_obj, notification),
-            login_obj,
-            serial,
+        async with self._alarm_write(call, needs_schedule=False, deleting=True) as (
             entity_id,
-            SERVICE_DELETE_ALARM,
-        )
-        if operation and account.get("alarm_writes", {}).get(key) is operation:
+            resolved,
+            _,
+            operation,
+        ):
+            login_obj, serial, alarm, _ = resolved
+            # Exclude computed dates and converted snooze timestamps.
+            notification = {
+                k: v
+                for k, v in alarm.items()
+                if k != "date_time" and not isinstance(v, datetime.datetime)
+            }
+            result = await self._change_alarm(
+                AlexaAPI.delete_notification(login_obj, notification),
+                login_obj,
+                serial,
+                entity_id,
+                SERVICE_DELETE_ALARM,
+            )
             operation["deleted"] = True
-        return result
+            return result
 
     async def get_history_records(self, call: ServiceCall) -> bool:
         """Handle request to get history records and store them on the entity."""

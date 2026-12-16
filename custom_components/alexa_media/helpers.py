@@ -649,7 +649,7 @@ def alarm_just_dismissed(
     try:
         if int(alarm.get("version")) != 1 + int(previous_version):
             return False
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return False
 
     # It seems obvious that a check involving time should be necessary. It is not.

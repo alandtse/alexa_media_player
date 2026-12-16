@@ -1750,7 +1750,8 @@ async def test_two_echo_cancellations(other_serial):
 
 
 @pytest.mark.asyncio
-async def test_protected_disable_dismissal():
+@pytest.mark.parametrize("observed", ["ON", "OFF"])
+async def test_protected_disable_dismissal(observed):
     """An unchanged intermediate read must not consume the dismissal baseline."""
     async with notification_workers() as (services, login, account, alarm, _):
         alarm["version"] = "42"
@@ -1763,6 +1764,7 @@ async def test_protected_disable_dismissal():
                 schedule(services.hass, login.email, SERIAL, "push")
                 await account["notifications_refresh_task"]
             assert_dismissal(services, SERIAL, "43")
+            assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
             return True
 
         with (
@@ -1773,7 +1775,7 @@ async def test_protected_disable_dismissal():
                 "get_notifications",
                 side_effect=[
                     [alarm.copy()],
-                    [{**alarm, "status": "OFF", "version": "43"}],
+                    [{**alarm, "status": observed, "version": "43"}],
                 ],
             ),
         ):
@@ -2272,3 +2274,114 @@ async def test_delete_while_restoring(confirmed):
         else:
             assert await services.update_alarm(req)
         assert off.await_count == (1 if confirmed else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_delete_starts_first(confirmed):
+    services, login, _ = services_with_timezone(RECURRING_ALARM)
+
+    async def delete(*args):
+        with pytest.raises(HomeAssistantError, match="progress"):
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+        with pytest.raises(HomeAssistantError, match="progress"):
+            await services.enable_alarm(call(alarm_id="idx-1"))
+        return confirmed
+
+    with (
+        patch.object(AlexaAPI, "delete_notification", side_effect=delete),
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
+    ):
+        if confirmed:
+            assert await services.delete_alarm(call(alarm_id="idx-1"))
+        else:
+            with pytest.raises(HomeAssistantError, match="refused"):
+                await services.delete_alarm(call(alarm_id="idx-1"))
+        update.assert_not_awaited()
+        enable.assert_not_awaited()
+        assert not get_account(services.hass, login.email).get("alarm_writes")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [True, False])
+@pytest.mark.parametrize("missing", ["originalDate", "originalTime"])
+async def test_incomplete_cancellation(partial, missing):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "41"
+        off = {
+            **alarm,
+            "version": "43",
+            "status": "OFF",
+            missing: None,
+            "alarmTime": None,
+        }
+        if partial:
+            account["publish_alarm_cancellations"]([off], set())
+        else:
+            with patch.object(AlexaAPI, "get_notifications", return_value=[off]):
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+        updated = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+        assert updated["status"] == "OFF"
+        assert updated[missing] == alarm[missing]
+        assert updated["date_time"]
+
+
+@pytest.mark.asyncio
+async def test_version_overflow():
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "41"
+        account["publish_alarm_cancellations"](
+            [
+                {**alarm, "version": float("inf"), "status": "OFF"},
+                {**alarm, "version": "42", "status": "OFF"},
+            ],
+            set(),
+        )
+        assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
+
+
+def test_whole_second_schedule():
+    value = NOW.time().replace(microsecond=999999)
+    with pytest.raises(ServiceValidationError):
+        integration.services.resolve_alarm_schedule(value, ["today"], datetime.UTC)
+    assert (
+        integration.services.next_alarm_time(value, [], time_zone=datetime.UTC)[:10]
+        == (NOW.date() + datetime.timedelta(days=1)).isoformat()
+    )
+
+
+@pytest.mark.asyncio
+async def test_legacy_recurrence_local_weekday():
+    """A Sunday 23:30 local alarm is already Monday in UTC."""
+    from custom_components.alexa_media.sensor import AlarmSensor
+
+    zone = ZoneInfo("America/New_York")
+    sunday = datetime.datetime(2026, 12, 13, 23, 30, tzinfo=zone)
+    async with notification_workers() as (services, login, account, alarm, _):
+        legacy = {
+            **alarm,
+            "originalTime": None,
+            "alarmTime": int(sunday.timestamp() * 1000),
+            "rRuleData": {"byWeekDays": ["MO"]},
+        }
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=[legacy]),
+            patch.object(integration.dt, "DEFAULT_TIME_ZONE", zone),
+            patch.object(
+                integration.dt, "now", return_value=sunday + datetime.timedelta(hours=3)
+            ),
+        ):
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            record = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+            sensor = MagicMock(_sensor_property="date_time", _debug=False)
+            AlarmSensor._update_recurring_alarm(sensor, ("idx-1", record))
+            assert record["date_time"] == sunday + datetime.timedelta(days=1)

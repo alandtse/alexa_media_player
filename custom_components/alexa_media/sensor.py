@@ -977,7 +977,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 try:
                     if int(alarm.get("version")) <= int(version):
                         continue
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
             self._pending_dismissals.pop(alarm_id)
             if alarm_just_dismissed(alarm, status, version):

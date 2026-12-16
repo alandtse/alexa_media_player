@@ -2264,9 +2264,28 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if type(stamp) not in (int, float) or stamp <= 0:
             return None
         try:
-            return datetime.fromtimestamp(stamp / 1000, tz=dt.UTC)
+            return dt.as_local(datetime.fromtimestamp(stamp / 1000, tz=dt.UTC))
         except (OverflowError, OSError, ValueError):
             return None
+
+    def alarm_record(record, previous):
+        """Keep a known schedule for an explicit OFF with missing time fields."""
+        when = notification_time(record)
+        if when is not None:
+            return {**record, "date_time": when}
+        if (
+            record.get("status") == "OFF"
+            and previous
+            and previous.get("id") == record.get("id")
+            and notification_time(previous) is not None
+        ):
+            return {
+                **previous,
+                "status": "OFF",
+                "version": record.get("version"),
+                "date_time": notification_time(previous),
+            }
+        return None
 
     def publish_cancellations(records, excluded):
         """Publish cancellations and dismissals for unaffected alarms."""
@@ -2303,21 +2322,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     try:
                         if int(record.get("version")) <= int(previous_version):
                             continue
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, OverflowError):
                         continue
-                date_time = notification_time(record)
-                if date_time is None and not valid_alarm_clock(
-                    record.get("originalTime")
-                ):
+                updated = alarm_record(record, current)
+                if updated is None:
                     continue
-                updated = {
-                    **record,
-                    "date_time": date_time,
-                }
+                complete = notification_time(record) is not None
                 expectation = account_data.get("expected_alarm_schedules", {}).get(
                     (serial, index)
                 )
-                if expectation and expectation.hold_off(updated):
+                if complete and expectation and expectation.hold_off(updated):
                     continue
                 if alarm_just_dismissed(
                     updated, current.get("status"), previous_version
@@ -2326,10 +2340,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         "alexa_media_alarm_dismissal_event",
                         event_data={"device": {"id": serial}, "event": updated},
                     )
+                    if current is not alarms.get(index):
+                        updated = {**updated, "status": "OFF"}
                 elif record.get("status") != "OFF":
                     continue
                 account_data.get("alarm_before_disable", {}).pop((serial, index), None)
-                settle_alarm_edit((serial, index), updated)
+                if complete:
+                    settle_alarm_edit((serial, index), updated)
                 # A new snapshot identity invalidates older periodic reads.
                 snapshot = account_data["notifications"]
                 account_data["notifications"] = {
@@ -2452,21 +2469,18 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     n_type = "Alarm"
                 n_id = notification["notificationIndex"]
                 if n_type == "Alarm":
-                    n_time = notification.get("originalTime")
-                    notification["date_time"] = notification_time(notification)
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
                     key = (n_dev_id, n_id)
-                    if (
-                        notification["date_time"] is None
-                        and not valid_alarm_clock(n_time)
-                        and (n_time is not None or previous_alarm)
-                    ):
+                    updated = alarm_record(notification, previous_alarm)
+                    if notification_time(notification) is None:
+                        rejected.add(key)
+                    if updated is None:
                         if previous_alarm:
                             notifications.setdefault(n_dev_id, {}).setdefault(
                                 "Alarm", {}
                             )[n_id] = previous_alarm
-                        rejected.add(key)
                         continue
+                    notification = updated
                     baseline = prior_alarm(key, previous_alarm)
                     if (
                         baseline
@@ -2477,7 +2491,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             delta = int(notification.get("version")) - int(
                                 baseline["version"]
                             )
-                        except (TypeError, ValueError):
+                        except (TypeError, ValueError, OverflowError):
                             delta = None
                         if (delta is not None and delta < 0) or (
                             baseline is not previous_alarm and delta in (0, None)
@@ -2500,6 +2514,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         baseline.get("version"),
                     )
                     if dismissed:
+                        if baseline is not previous_alarm:
+                            notification = {**notification, "status": "OFF"}
                         hass.bus.async_fire(
                             "alexa_media_alarm_dismissal_event",
                             event_data={
@@ -2519,7 +2535,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             {
                                 **previous_alarm,
                                 "version": notification.get("version"),
-                                "status": notification.get("status"),
+                                "status": (
+                                    "OFF"
+                                    if previous_alarm.get("status") == "OFF"
+                                    else notification.get("status")
+                                ),
                             }
                             if dismissed
                             else previous_alarm

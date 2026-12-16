@@ -42,12 +42,13 @@ def frozen_update_time():
 
 
 def services_with_timezone(alarm):
-    """Provide device preferences for tests that edit disabled alarms."""
+    """Provide device preferences for alarm edits."""
     services, login, refresh = make_services(alarm)
     get_account(services.hass, login.email)["devices"]["media_player"][SERIAL] = {
         "deviceType": DEVICE_TYPE,
         "timeZoneId": "UTC",
     }
+    services._verify_alarm = AsyncMock()
     return services, login, refresh
 
 
@@ -75,9 +76,8 @@ async def test_registered_update_preserves_alarm(status, music, days, expected):
         "rRuleData": None,
     }
     original = copy.deepcopy(alarm)
-    services, login, refresh = (
-        services_with_timezone(alarm) if status == "OFF" else make_services(alarm)
-    )
+    services, login, refresh = services_with_timezone(alarm)
+    del services._verify_alarm
     await services.register()
     registered = {
         args[1]: (args[2], kwargs["schema"])
@@ -88,9 +88,16 @@ async def test_registered_update_preserves_alarm(status, music, days, expected):
     if days is not None:
         data["days"] = days
     response = MagicMock(status=204)
-    with patch.object(
-        AlexaAPI, "_alarm_request", new=AsyncMock(return_value=response)
-    ) as request:
+    with (
+        patch.object(
+            AlexaAPI,
+            "get_notifications",
+            return_value=[{**alarm, "deviceSerialNumber": SERIAL}],
+        ),
+        patch.object(
+            AlexaAPI, "_alarm_request", new=AsyncMock(return_value=response)
+        ) as request,
+    ):
         assert await handler(
             MagicMock(context=call().context, data=schema(call(**data).data))
         )
@@ -122,7 +129,7 @@ async def test_registered_update_preserves_alarm(status, music, days, expected):
 )
 async def test_invalid_alarm_never_calls_api(changes):
     """Reject incomplete metadata before the first write."""
-    services, _, refresh = make_services({**RECURRING_ALARM, **changes})
+    services, _, refresh = services_with_timezone({**RECURRING_ALARM, **changes})
     with patch.object(AlexaAPI, "update_alarm", new=AsyncMock()) as update:
         with pytest.raises(ServiceValidationError):
             await services.update_alarm(
@@ -184,7 +191,7 @@ async def test_restore_failure_is_explicit():
 @pytest.mark.asyncio
 async def test_permission_denial_and_missing_alarm():
     """Reject unauthorized requests and cross-device IDs before API invocation."""
-    services, _, _ = make_services(RECURRING_ALARM)
+    services, _, _ = services_with_timezone(RECURRING_ALARM)
     with patch.object(AlexaAPI, "update_alarm", new=AsyncMock()) as update:
         services._check_entity_permissions = AsyncMock(side_effect=Unauthorized)
         with pytest.raises(Unauthorized):
@@ -202,7 +209,7 @@ async def test_permission_denial_and_missing_alarm():
 @pytest.mark.asyncio
 async def test_one_off_future_date_is_kept():
     """Keep an explicitly dated future alarm when days is omitted."""
-    services, _, _ = make_services(
+    services, _, _ = services_with_timezone(
         {**ALARM, "status": "ON", "originalDate": "2026-10-25"}
     )
     with patch.object(
@@ -272,20 +279,21 @@ async def test_disabled_restoration_recovers_from_login_failure():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["ON", "OFF"])
 @pytest.mark.parametrize("zone", [None, "Invalid/Zone", "/invalid", 123])
 @pytest.mark.parametrize("recurring", [False, True])
-async def test_disabled_edit_requires_echo_timezone(zone, recurring):
+async def test_edit_requires_echo_timezone(zone, recurring, status):
     """HA at 06:59 UTC cannot safely assume a Berlin 08:01 alarm is an hour away."""
     alarm = {
         **(RECURRING_ALARM if recurring else ALARM),
         "originalDate": "2027-01-15",
-        "status": "OFF",
+        "status": status,
         "type": "MusicAlarm",
         "musicEntity": "Radio Bielefeld",
         "musicAlarmId": "00000000-0000-4000-8000-000000000001",
         "provider": None,
     }
-    services, login, refresh = make_services(alarm)
+    services, login, refresh = services_with_timezone(alarm)
     device = {"deviceType": DEVICE_TYPE}
     if zone is not None:
         device["timeZoneId"] = zone
@@ -317,7 +325,7 @@ async def test_disabled_edit_requires_echo_timezone(zone, recurring):
 @pytest.mark.asyncio
 async def test_disabled_alarm_spring_forward():
     """Two elapsed minutes across a DST gap are still too close."""
-    services, login, _ = make_services(ALARM)
+    services, login, _ = services_with_timezone(ALARM)
     zone = ZoneInfo("America/New_York")
     account = get_account(services.hass, login.email)
     account["devices"]["media_player"][SERIAL] = {"timeZoneId": zone.key}
@@ -344,7 +352,7 @@ async def notification_workers():
         "musicAlarmId": "00000000-0000-4000-8000-000000000001",
         "provider": None,
     }
-    services, login, _ = make_services(alarm)
+    services, login, _ = services_with_timezone(alarm)
     hass = services.hass
     login.url = "amazon.com"
     login.close_requested = login.session.closed = False
@@ -400,7 +408,9 @@ async def test_refresh_during_fetch(throttled):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("delay", ["settling", "response", "worker", "no_edit"])
+@pytest.mark.parametrize(
+    "delay", ["settling", "response", "worker", "no_edit", "failed_worker", "recovered"]
+)
 async def test_delayed_periodic_snapshot(delay):
     """A poll started before a weekend edit must not undo the new recurrence."""
     async with notification_workers() as (services, login, account, alarm, poll):
@@ -425,6 +435,8 @@ async def test_delayed_periodic_snapshot(delay):
                 return [{**alarm, "originalTime": "06:45:00.000"}]
             if delay == "worker":
                 await finish_worker.wait()
+            if delay == "failed_worker":
+                return None
             return [weekend.copy()]
 
         def background(coro, name, **kwargs):
@@ -474,11 +486,13 @@ async def test_delayed_periodic_snapshot(delay):
                     AlexaAPI, "_alarm_request", return_value=MagicMock(status=204)
                 )
             )
+            if delay == "recovered":
+                account["notifications_pending"].add(SERIAL)
             await poll()
             task = account["notifications_init_task"]
             try:
                 await asyncio.wait_for(started.wait(), timeout=2)
-                if delay != "no_edit":
+                if delay not in ("no_edit", "recovered"):
                     await services.update_alarm(
                         call(
                             alarm_id=alarm["id"],
@@ -498,7 +512,12 @@ async def test_delayed_periodic_snapshot(delay):
                 release.set()
                 finish_worker.set()
                 await task
-            if delay == "no_edit":
+            if delay == "failed_worker":
+                assert account["notifications"][SERIAL]["Alarm"]["idx-1"] == alarm
+                assert SERIAL in account["notifications_pending"]
+                return
+            if delay in ("no_edit", "recovered"):
+                assert not account["notifications_pending"]
                 assert (
                     account["notifications"][SERIAL]["Alarm"]["idx-1"]["originalTime"]
                     == "06:45:00.000"
@@ -517,6 +536,84 @@ async def test_delayed_periodic_snapshot(delay):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"status": "OFF"},
+        {"recurringPattern": "XXXX-WE"},
+        {"sound": {"id": "other"}},
+        {"deviceSerialNumber": "other"},
+    ],
+)
+async def test_external_disable_before_edit(changes):
+    """Reject a changed or missing alarm before writing."""
+    services, _, _ = services_with_timezone(RECURRING_ALARM)
+    del services._verify_alarm
+    with (
+        patch.object(
+            AlexaAPI,
+            "get_notifications",
+            return_value=[{**RECURRING_ALARM, **changes}],
+        ),
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        pytest.raises(HomeAssistantError, match="changed"),
+    ):
+        await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(8, 30)))
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("push", [True, False])
+async def test_unverified_alarm(push):
+    """Reject throttled reads and a push arriving during the preflight read."""
+    services, login, _ = services_with_timezone(RECURRING_ALARM)
+    del services._verify_alarm
+
+    async def fetch(_login):
+        if push:
+            get_account(services.hass, login.email)["notifications_pending"].add(SERIAL)
+            return [RECURRING_ALARM.copy()]
+        return None
+
+    with (
+        patch.object(AlexaAPI, "get_notifications", side_effect=fetch),
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        pytest.raises(HomeAssistantError, match="refresh" if push else "verify"),
+    ):
+        await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(8, 30)))
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_independent_echo_writes():
+    """An edit on another Echo must not block an authorized toggle."""
+    services, login, _ = services_with_timezone(RECURRING_ALARM)
+    account = get_account(services.hass, login.email)
+    account["notifications"]["other"] = {
+        "Alarm": {"idx-1": dict(RECURRING_ALARM, deviceSerialNumber="other")}
+    }
+    services._resolve_device.side_effect = lambda entity: (
+        login,
+        SERIAL if entity == ENTITY_ID else "other",
+        DEVICE_TYPE,
+    )
+
+    async def write(*args):
+        req = call(alarm_id="idx-1")
+        req.data["entity_id"] = "media_player.other"
+        return await services.disable_alarm(req)
+
+    with (
+        patch.object(AlexaAPI, "update_alarm", side_effect=write),
+        patch.object(AlexaAPI, "disable_alarm", return_value=True) as disable,
+    ):
+        assert await services.update_alarm(
+            call(alarm_id="idx-1", time=datetime.time(8, 30))
+        )
+    disable.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["enable_alarm", "disable_alarm", "update_alarm"])
 async def test_alarm_write_resolves_device_once(operation):
     """Keep the write on the same authorized device throughout."""
@@ -532,7 +629,7 @@ async def test_alarm_write_resolves_device_once(operation):
 @pytest.mark.parametrize("zone", ["/invalid", 123])
 async def test_malformed_timezone_blocks_enable(zone):
     """Malformed device preferences must not enable an alarm in HA local time."""
-    services, login, _ = make_services(ALARM)
+    services, login, _ = services_with_timezone(ALARM)
     get_account(services.hass, login.email)["devices"]["media_player"][SERIAL] = {
         "timeZoneId": zone
     }
@@ -667,7 +764,7 @@ async def test_uncertain_restoration_queues_refresh():
 @pytest.mark.asyncio
 async def test_pending_refresh_blocks_stale_edit():
     """A throttled refresh must not let a temporary ON become permanent."""
-    services, login, _ = make_services(RECURRING_ALARM)
+    services, login, _ = services_with_timezone(RECURRING_ALARM)
     account = get_account(services.hass, login.email)
     account["notifications_pending"].add(SERIAL)
     schedule = account["schedule_notifications_refresh"] = MagicMock()
@@ -693,7 +790,7 @@ async def test_uncertain_active_edit_requires_refresh(failure):
         "musicAlarmId": "00000000-0000-4000-8000-000000000001",
         "provider": None,
     }
-    services, login, refresh = make_services(alarm)
+    services, login, refresh = services_with_timezone(alarm)
     account = get_account(services.hass, login.email)
     await services.register()
     handler, schema = next(

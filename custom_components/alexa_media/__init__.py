@@ -2221,7 +2221,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         email: str = login_obj.email
         account_dict = account_data
 
-        if raw_notifications is None:
+        periodic = raw_notifications is None
+        if periodic:
             now = time.time()
             last = account_dict.get("last_notif_poll", 0.0)
             delta = now - last
@@ -2236,16 +2237,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 )
                 return False
 
-            # The service/push worker replaces the entire snapshot. Keep its
-            # identity across both awaits so a late poll cannot roll it back.
+            # Even a failed refresh invalidates older in-flight reads.
+            generation = account_dict.get("notifications_generation", 0)
             snapshot = account_dict.get("notifications")
 
             def superseded() -> bool:
                 """Prefer a running or completed worker refresh."""
                 worker = account_dict.get("notifications_refresh_task")
-                lock = account_dict.get("alarm_write_lock")
                 return (
-                    (lock is not None and lock.locked())
+                    bool(account_dict.get("alarm_writes"))
+                    or generation != account_dict.get("notifications_generation", 0)
                     or account_dict.get("notifications") is not snapshot
                     or (worker is not None and not worker.done())
                 )
@@ -2304,6 +2305,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 notifications[n_dev_id][n_type][n_id] = notification
 
         account_dict["notifications"] = notifications
+        if periodic:
+            account_dict["notifications_pending"].clear()
         _LOGGER.debug(
             "%s: Updated %s notifications for %s devices at %s",
             hide_email(email),
@@ -3060,6 +3063,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if not account:
             return
 
+        account["notifications_generation"] = (
+            account.get("notifications_generation", 0) + 1
+        )
         if device_serial:
             account["notifications_pending"].add(device_serial)
         else:
@@ -3106,9 +3112,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             ):
                 # Wait through OFF restoration and detach the batch before
                 # fetching so the same serial can be queued again.
-                async with account.setdefault("alarm_write_lock", asyncio.Lock()):
-                    batch = account["notifications_pending"]
-                    account["notifications_pending"] = set()
+                while writes := account.get("alarm_writes"):
+                    await asyncio.gather(*(event.wait() for event in writes.values()))
+                generation = account.get("notifications_generation", 0)
+                batch = account["notifications_pending"]
+                account["notifications_fetching"] = batch
+                account["notifications_pending"] = set()
                 processed = False
                 try:
                     try:
@@ -3118,11 +3127,17 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             "%s: get_notifications failed: %s", hide_email(email), ex
                         )
                         data = None
+                    if generation != account.get(
+                        "notifications_generation", 0
+                    ) or account.get("alarm_writes"):
+                        # Another change arrived during the read. Fetch both batches.
+                        continue
                     if data is not None:
                         processed = await process_notifications(
                             login, raw_notifications=data
                         )
                 finally:
+                    account["notifications_fetching"] = set()
                     if not processed:
                         account["notifications_pending"].update(batch)
                 if processed:

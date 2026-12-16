@@ -110,7 +110,11 @@ Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 After an edit, wait for the alarm list to refresh before editing again.
 If the request times out, check the refreshed schedule before retrying.
 An older background poll cannot replace the updated list.
-Editing, enabling and disabling share a write lock per Alexa account.
+Editing requires the Echo's timezone. Before writing, the service checks the
+alarm against AlexaPy and rejects a detected change or an unavailable list.
+Amazon may return cached data. Avoid simultaneous edits in the Alexa app.
+Converting a repeating alarm to a one-off keeps its existing switch.
+Editing, enabling and disabling share a write lock per Echo.
 If another change is in progress, retry after it finishes. The refresh
 worker waits for the disabled state to be restored before fetching alarms,
 even when an update triggers a push. A lost cancellation response also
@@ -118,10 +122,8 @@ triggers a refresh.
 
 Amazon activates an alarm when updating its schedule. For a disabled alarm,
 the service subsequently turns it off again, including after an uncertain
-update response. Cancellation is retried once on failure. This operation
-requires the Echo's timezone and a ring time more than five minutes in the
-future. If the timezone is unavailable, the service rejects the edit before
-sending any change to Amazon. If cancellation
+update response. Cancellation is retried once on failure. Disabled alarms
+require a ring time more than five minutes in the future. If cancellation
 fails twice, the service raises an error stating that the alarm may be enabled.
 Check that alarm in the Alexa app before retrying. Updating a disabled alarm
 is a two-request operation and cannot guarantee its disabled state during an

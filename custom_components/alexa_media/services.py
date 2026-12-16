@@ -980,7 +980,7 @@ class AlexaMediaServices:
             ) from err
         finally:
             # Amazon may apply an edit even if its response never arrives.
-            # Queue the refresh before releasing the account's write lock.
+            # Queue the refresh before releasing the Echo's write lock.
             schedule_refresh = self._functions.get("schedule_notifications_refresh")
             uncertain = service in (
                 "update_alarm",
@@ -1139,16 +1139,19 @@ class AlexaMediaServices:
         )
         if not account:
             raise ServiceValidationError("Alexa account is unavailable")
-        lock = account.setdefault("alarm_write_lock", asyncio.Lock())
-        if lock.locked():
+        writes = account.setdefault("alarm_writes", {})
+        if serial in writes:
             raise HomeAssistantError(
                 "Another alarm change is in progress. Retry shortly."
             )
-        async with lock:
+        writes[serial] = asyncio.Event()
+        try:
             if needs_schedule:
                 task = account.get("notifications_refresh_task")
-                pending = account["notifications_pending"]
-                if (task and not task.done()) or serial in pending or "*" in pending:
+                pending = account["notifications_pending"] | account.get(
+                    "notifications_fetching", set()
+                )
+                if serial in pending or "*" in pending:
                     if not task or task.done():
                         schedule = account.get("schedule_notifications_refresh")
                         if callable(schedule):
@@ -1159,6 +1162,64 @@ class AlexaMediaServices:
                         "Wait for the alarm list to refresh and retry"
                     )
             yield entity_id, resolved
+        finally:
+            writes.pop(serial).set()
+
+    async def _verify_alarm(self, login, serial, alarm):
+        """Refuse to overwrite changes already visible to AlexaPy."""
+        try:
+            records = await AlexaAPI.get_notifications(login)
+        except AlexapyLoginError as err:
+            if not await login.test_loggedin():
+                report_relogin_required(self.hass, login, login.email)
+            raise HomeAssistantError(
+                "Alexa login failed while checking the alarm"
+            ) from err
+        except (
+            AlexapyConnectionError,
+            AlexapyTooManyRequestsError,
+            TimeoutError,
+        ) as err:
+            raise HomeAssistantError("Could not verify the alarm with Amazon") from err
+        if records is None:
+            raise HomeAssistantError("Could not verify the alarm. Retry shortly.")
+        account = get_account_or_none(
+            self.hass, login.email, getattr(login, "url", None)
+        )
+        if not account or account["notifications_pending"].intersection({serial, "*"}):
+            raise HomeAssistantError("Wait for the alarm list to refresh and retry")
+        fields = (
+            "id",
+            "status",
+            "version",
+            "originalDate",
+            "originalTime",
+            "recurringPattern",
+            "rRuleData",
+            "musicAlarmId",
+            "musicEntity",
+            "sound",
+        )
+        for record in records:
+            if (
+                record.get("deviceSerialNumber") == serial
+                and record.get("notificationIndex") == alarm["notificationIndex"]
+                and record.get("type") == alarm.get("type")
+                and all(record.get(key) == alarm.get(key) for key in fields)
+            ):
+                return
+        schedule = self._functions.get("schedule_notifications_refresh")
+        if callable(schedule):
+            schedule(
+                self.hass,
+                login.email,
+                device_serial=serial,
+                reason="alarm_changed",
+                url=getattr(login, "url", None),
+            )
+        raise HomeAssistantError(
+            "The alarm changed or was deleted. Refresh the list and retry."
+        )
 
     async def update_alarm(self, call: ServiceCall) -> bool:
         """Change an alarm's schedule and restore its original activation state."""
@@ -1168,7 +1229,7 @@ class AlexaMediaServices:
     async def _update_alarm_schedule(
         self, call: ServiceCall, entity_id: str, resolved
     ) -> bool:
-        """Edit the resolved alarm while holding the account write lock."""
+        """Edit the resolved alarm while holding the Echo write lock."""
         login_obj, serial, alarm, time_zone = resolved
         index = alarm.get("notificationIndex")
         if not isinstance(index, str) or not index:
@@ -1176,10 +1237,10 @@ class AlexaMediaServices:
         if alarm.get("status") not in ("ON", "OFF"):
             raise ServiceValidationError("Alarm is neither active nor disabled")
         disabled = alarm["status"] == "OFF"
-        if disabled and time_zone is None:
+        if time_zone is None:
             raise ServiceValidationError(
                 "The Echo's timezone is unavailable. Check the Echo's timezone "
-                "settings before editing a disabled alarm."
+                "settings before editing an alarm."
             )
         days = call.data.get(ATTR_DAYS)
         if days is None:
@@ -1206,6 +1267,7 @@ class AlexaMediaServices:
             when, recurrence = resolve_alarm_schedule(
                 call.data[ATTR_TIME], days, time_zone
             )
+        await self._verify_alarm(login_obj, serial, alarm)
         # AlexaPy's update endpoint activates alarms. Leave time to cancel them.
         if disabled:
             now = dt_util.now(time_zone)

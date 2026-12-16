@@ -346,7 +346,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
         """Add a switch per repeating alarm and remove those of deleted alarms.
 
         One-off alarms stay in Amazon's list, turned off, after they ring, so
-        they get no switch and are left to the alarm services.
+        only keep existing switches when a repeating alarm becomes one-off.
         """
         if "notifications_refreshed" not in event:
             return
@@ -356,6 +356,11 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
             for client in account_dict["entities"]["media_player"].values()
             if client.entity_id
         ]
+        registry = er.async_get(hass)
+        entries = list(
+            er.async_entries_for_config_entry(registry, config_entry.entry_id)
+        )
+        existing = {entry.unique_id for entry in entries if entry.domain == "switch"}
         alarms = {
             f"{client.unique_id}_alarm_{index}": (client, index)
             for client in clients
@@ -364,11 +369,10 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
                 ["notifications", client.device_serial_number, "Alarm"],
                 {},
             ).items()
-            if alarm_days(alarm)
+            if alarm_days(alarm) or f"{client.unique_id}_alarm_{index}" in existing
         }
         prefixes = tuple(f"{client.unique_id}_alarm_" for client in clients)
-        registry = er.async_get(hass)
-        for entry in er.async_entries_for_config_entry(registry, config_entry.entry_id):
+        for entry in entries:
             if (
                 entry.domain == "switch"
                 and entry.unique_id.startswith(prefixes)

@@ -152,6 +152,23 @@ async def test_switch_per_repeating_alarm(hass, entry, account_dict):
     assert hass.states.get(weekends).attributes["time"] == "10:30"
 
 
+async def test_switch_survives_recurrence_edit(hass, entry, account_dict):
+    """Keep the original entity and registry settings through a one-off edit."""
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    await setup_switches(hass, entry)
+    original = alarm_entity(hass, "idx-1")
+    registry = er.async_get(hass)
+    registry.async_update_entity(original, name="Morning radio")
+    for pattern in (None, "XXXX-WD"):
+        account_dict["notifications"] = snapshot(
+            {**WEEKDAYS, "recurringPattern": pattern}
+        )
+        async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+        await hass.async_block_till_done()
+        assert alarm_entity(hass, "idx-1") == original
+        assert registry.async_get(original).name == "Morning radio"
+
+
 async def test_switch_follows_echo_connection(hass, entry, account_dict):
     """The switch goes unavailable with its Echo and comes back with it."""
     account_dict["notifications"] = snapshot(WEEKDAYS)

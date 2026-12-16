@@ -48,6 +48,8 @@ async def test_service_entity_permissions(
     login = MagicMock(email=EMAIL, url="amazon.com")
     alarm = {
         "notificationIndex": "idx",
+        "deviceSerialNumber": SERIAL,
+        "type": "Alarm",
         "originalDate": "2026-01-01",
         "originalTime": "06:30:00.000",
         "recurringPattern": "XXXX-WD",
@@ -62,7 +64,9 @@ async def test_service_entity_permissions(
             "login_obj": login,
             "notifications": {SERIAL: {"Alarm": {"idx": alarm}}},
             "entities": {"media_player": {SERIAL: MagicMock(unique_id=SERIAL)}},
-            "devices": {"media_player": {SERIAL: {"deviceType": "ECHO"}}},
+            "devices": {
+                "media_player": {SERIAL: {"deviceType": "ECHO", "timeZoneId": "UTC"}}
+            },
         },
     )
     hass.states.async_set(ENTITY_ID, "idle", {"previous_volume": 0.25})
@@ -108,6 +112,7 @@ async def test_service_entity_permissions(
         registry.return_value.async_get.return_value = MagicMock(
             platform=DOMAIN, unique_id=SERIAL
         )
+        amazon.get_notifications.return_value = [alarm]
         amazon.devices = {EMAIL: [{"serialNumber": SERIAL, "deviceType": "ECHO"}]}
         amazon.get_child_profiles.return_value = [
             {"firstName": "Alex", "directedId": "profile"}

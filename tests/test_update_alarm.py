@@ -1969,3 +1969,93 @@ async def test_invalid_prior_schedule():
         )
     update.assert_not_awaited()
     assert not get_account(services.hass, login.email).get("unsettled_edits")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [False, True])
+async def test_target_preflight_off(invalid):
+    """Propagate a confirmed cancellation before refusing the edit."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        del services._verify_alarm
+        records = [{**alarm, "version": "44", "status": "OFF"}]
+        if invalid:
+            records.insert(0, None)
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=records),
+            patch.object(AlexaAPI, "update_alarm") as put,
+            pytest.raises(HomeAssistantError, match="changed"),
+        ):
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+        put.assert_not_awaited()
+        assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
+
+
+@pytest.mark.asyncio
+async def test_missing_during_put():
+    """Only remove an omitted alarm after its edit completes."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        schedule = account["schedule_notifications_refresh"]
+
+        async def edit(*args):
+            schedule(services.hass, login.email, SERIAL, "push")
+            await account["notifications_refresh_task"]
+            assert account["notifications"][SERIAL]["Alarm"]["idx-1"] == alarm
+            return True
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=[]),
+            patch.object(AlexaAPI, "update_alarm", side_effect=edit),
+        ):
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            schedule(services.hass, login.email, SERIAL, "push")
+            await account["notifications_refresh_task"]
+            assert SERIAL not in account["notifications"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", ["older", "malformed"])
+async def test_rejected_read_not_confirmation(bad):
+    """An old record cannot confirm a synthetic OFF or settle the edit."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        schedule = account["schedule_notifications_refresh"]
+        active = {
+            **alarm,
+            "version": "44",
+            "status": "ON",
+            "originalTime": "08:30:00.000",
+        }
+        rejected = (
+            {**alarm, "version": "41"}
+            if bad == "older"
+            else {**alarm, "version": "45", "originalTime": 123}
+        )
+        with (
+            patch.object(
+                AlexaAPI,
+                "get_notifications",
+                side_effect=[
+                    [active],
+                    [rejected],
+                    [{**active, "status": "OFF", "version": "46"}],
+                ],
+            ),
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+        ):
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            for pending in (True, True, False):
+                schedule(services.hass, login.email, SERIAL, "push")
+                await account["notifications_refresh_task"]
+                assert bool(account["unsettled_edits"]) is pending
+                assert (
+                    account["notifications"][SERIAL]["Alarm"]["idx-1"]["originalTime"]
+                    == "08:30:00.000"
+                )

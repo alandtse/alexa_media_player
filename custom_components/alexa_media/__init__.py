@@ -2260,6 +2260,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if "*" in excluded:
             return
         for record in records:
+            if not isinstance(record, dict) or record.get("notificationIndex") is None:
+                continue
             serial = record.get("deviceSerialNumber")
             index = record.get("notificationIndex")
             if (
@@ -2289,6 +2291,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     except (ValueError, TypeError):
                         continue
                 date, clock = record.get("originalDate"), record.get("originalTime")
+                if clock is not None and not isinstance(clock, str):
+                    continue
                 updated = {
                     **record,
                     "date_time": f"{date} {clock}" if date and clock else None,
@@ -2390,9 +2394,22 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         # Keep only alarms currently being written at their last settled value.
         # The post-write refresh will reconcile them, including after a timeout.
         protected = account_dict.get("alarm_updates", set())
+        rejected = set()
+        for serial, index in protected:
+            prior = safe_get(previous, [serial, "Alarm", index])
+            operation = account_dict.get("alarm_writes", {}).get((serial, index), {})
+            if prior and not operation.get("deleted"):
+                notifications.setdefault(serial, {}).setdefault("Alarm", {})[
+                    index
+                ] = prior
 
         if raw_notifications is not None:
             for notification in raw_notifications:
+                if (
+                    not isinstance(notification, dict)
+                    or notification.get("notificationIndex") is None
+                ):
+                    continue
                 n_dev_id = notification.get("deviceSerialNumber")
                 if n_dev_id is None:
                     # skip notifications untied to a device for now
@@ -2412,6 +2429,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     )
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
                     key = (n_dev_id, n_id)
+                    if not isinstance(n_time, str) and (
+                        n_time is not None or previous_alarm
+                    ):
+                        if previous_alarm:
+                            notifications.setdefault(n_dev_id, {}).setdefault(
+                                "Alarm", {}
+                            )[n_id] = previous_alarm
+                        rejected.add(key)
+                        continue
                     baseline = prior_alarm(key, previous_alarm)
                     if (
                         baseline
@@ -2427,12 +2453,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         if (delta is not None and delta < 0) or (
                             baseline is not previous_alarm and delta in (0, None)
                         ):
+                            rejected.add(key)
                             notification = previous_alarm
                     expectation = account_dict.get("expected_alarm_schedules", {}).get(
                         key
                     )
                     if (
                         key not in protected
+                        and key not in rejected
                         and expectation
                         and expectation.hold_off(notification)
                     ):
@@ -2469,7 +2497,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     notifications[n_dev_id][n_type] = {}
                 notifications[n_dev_id][n_type][n_id] = notification
 
-        for key in account_dict.get("unsettled_edits", set()) - protected:
+        for key in account_dict.get("unsettled_edits", set()) - protected - rejected:
             serial, index = key
             settle_alarm_edit(key, safe_get(notifications, [serial, "Alarm", index]))
         baselines = account_dict.get("alarm_before_disable", {})

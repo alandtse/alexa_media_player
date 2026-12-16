@@ -111,8 +111,10 @@ Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 After an edit, wait for the alarm list to refresh before editing again.
 If the request times out, verify the schedule in Alexa and Home Assistant.
 After a timeout, lost response or refusal without an HTTP status, the
-service requires two unchanged reads, the last at least a minute after the
-failure, before allowing another edit or enable. After an acknowledged edit,
+service accepts a read showing the requested schedule or another changed
+schedule. If only the original schedule returns, the service requires two
+reads, the last at least a minute after the failure, before allowing another
+edit or enable. After an acknowledged edit,
 two reads of the original schedule can also indicate a reversion. The last
 must be at least five minutes after the acknowledgement. This is a recovery
 heuristic because Amazon does not distinguish cached results from reversions. A dismissal alone does not

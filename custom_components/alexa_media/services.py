@@ -346,7 +346,12 @@ class AlarmExpectation:
         """Require a schedule change, or repeated reads after a negative response."""
         if alarm.get("id") != self.alarm_id:
             return True
-        current = alarm_schedule(alarm)
+        if not isinstance(alarm.get("originalTime"), str):
+            return False
+        try:
+            current = alarm_schedule(alarm)
+        except (TypeError, ValueError, AttributeError):
+            return False
         if current == self.requested or current != self.original:
             return True
         if self.retry_after is None:
@@ -1311,8 +1316,7 @@ class AlexaMediaServices:
         ):
             publish(
                 records,
-                {(serial, alarm["notificationIndex"])}
-                | account["notifications_pending"]
+                account["notifications_pending"]
                 | account.get("notifications_fetching", set()),
             )
         fields = (
@@ -1329,7 +1333,8 @@ class AlexaMediaServices:
         )
         for record in records:
             if (
-                record.get("deviceSerialNumber") == serial
+                isinstance(record, dict)
+                and record.get("deviceSerialNumber") == serial
                 and record.get("notificationIndex") == alarm["notificationIndex"]
                 and record.get("type") == alarm.get("type")
                 and all(record.get(key) == alarm.get(key) for key in fields)
@@ -1433,7 +1438,7 @@ class AlexaMediaServices:
             raise HomeAssistantError("The alarm changed. Refresh the list and retry.")
         key = (serial, index)
         operation = account.get("alarm_writes", {}).get(key)
-        if not operation or operation["cancel"]:
+        if not operation or operation["cancel"] or operation.get("deleted"):
             raise HomeAssistantError("The alarm changed. Refresh the list and retry.")
         account["alarm_updates"].add(key)
         account.setdefault("unsettled_edits", set()).add(key)
@@ -1747,13 +1752,21 @@ class AlexaMediaServices:
             for k, v in alarm.items()
             if k != "date_time" and not isinstance(v, datetime.datetime)
         }
-        return await self._change_alarm(
+        account = get_account_or_none(
+            self.hass, login_obj.email, getattr(login_obj, "url", None)
+        )
+        key = (serial, alarm.get("notificationIndex"))
+        operation = account.get("alarm_writes", {}).get(key) if account else None
+        result = await self._change_alarm(
             AlexaAPI.delete_notification(login_obj, notification),
             login_obj,
             serial,
             entity_id,
             SERVICE_DELETE_ALARM,
         )
+        if operation and account.get("alarm_writes", {}).get(key) is operation:
+            operation["deleted"] = True
+        return result
 
     async def get_history_records(self, call: ServiceCall) -> bool:
         """Handle request to get history records and store them on the entity."""

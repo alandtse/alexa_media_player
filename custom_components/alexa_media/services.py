@@ -334,7 +334,11 @@ def alarm_schedule(alarm):
             timespec="seconds"
         ),
         rule,
-        alarm.get("originalDate") if not rule else None,
+        (
+            datetime.date.fromisoformat(alarm.get("originalDate")).isoformat()
+            if not rule
+            else None
+        ),
     )
 
 
@@ -349,12 +353,20 @@ class AlarmExpectation:
     observed_original: bool = False
     restored_at: float | None = None
     observed_on: bool = False
+    before_enable: str | None = None
 
     def hold_off(self, alarm):
         """Suppress the intermediate ON until OFF or repeated later ON reads."""
         if self.restored_at is None or alarm.get("id") != self.alarm_id:
             return False
         if alarm.get("status") == "OFF":
+            if self.before_enable is not None:
+                try:
+                    stale = int(alarm.get("version")) <= int(self.before_enable)
+                except (TypeError, ValueError, OverflowError):
+                    stale = True
+                if stale and monotonic() < self.restored_at + _UNCERTAIN_EDIT_GRACE:
+                    return False
             if self.settled(alarm):
                 self.restored_at = None
             return False
@@ -1414,7 +1426,9 @@ class AlexaMediaServices:
         try:
             original = alarm_schedule(alarm)
         except (TypeError, ValueError, AttributeError) as err:
-            raise ServiceValidationError("Invalid original alarm schedule") from err
+            raise ServiceValidationError(
+                "Invalid original date or alarm schedule"
+            ) from err
         days = call.data.get(ATTR_DAYS)
         if days is None:
             days = alarm_days(alarm)
@@ -1429,12 +1443,7 @@ class AlexaMediaServices:
             raise ServiceValidationError("Music alarm has no music asset ID")
         start = None
         if ATTR_DAYS not in call.data and not days:
-            try:
-                start = datetime.date.fromisoformat(alarm["originalDate"])
-            except (KeyError, TypeError, ValueError) as err:
-                raise ServiceValidationError(
-                    "Alarm has no valid original date"
-                ) from err
+            start = datetime.date.fromisoformat(original[2])
         # Compute the target after any cooldown, including a midnight rollover.
         await self._verify_alarm(login_obj, serial, alarm)
         account = get_account_or_none(
@@ -1584,6 +1593,7 @@ class AlexaMediaServices:
     ):
         """Share the ring deadline across both attempts, even after a late PUT."""
         loop = asyncio.get_running_loop()
+        before_enable = alarm.get("version")
         operation = account.get("alarm_writes", {}).get((serial, index), {})
         for attempt in range(2):
             if operation.get("deleted"):
@@ -1624,7 +1634,9 @@ class AlexaMediaServices:
         expected = account.get("expected_alarm_schedules", {}).get(key)
         if deadline is None and not expected:
             # No schedule changed. Only wait for confirmation of the final OFF.
-            expected = AlarmExpectation(alarm.get("id"), (), ())
+            expected = AlarmExpectation(
+                alarm.get("id"), (), (), before_enable=before_enable
+            )
             account.setdefault("expected_alarm_schedules", {})[key] = expected
             account.setdefault("unsettled_edits", set()).add(key)
         self._publish_alarm_off(login, serial, alarm, account)
@@ -1830,6 +1842,7 @@ class AlexaMediaServices:
                 SERVICE_DELETE_ALARM,
             )
             operation["deleted"] = True
+            operation["deleted_id"] = alarm.get("id")
             return result
 
     async def get_history_records(self, call: ServiceCall) -> bool:

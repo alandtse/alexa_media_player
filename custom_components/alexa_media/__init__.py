@@ -2258,8 +2258,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     def notification_time(record):
         """Older Echos report epoch milliseconds instead of a local clock."""
         date, clock = record.get("originalDate"), record.get("originalTime")
-        if date and valid_alarm_clock(clock):
-            return f"{date} {clock}"
+        if isinstance(date, str) and valid_alarm_clock(clock):
+            try:
+                return datetime.fromisoformat(f"{date} {clock}").isoformat(
+                    sep=" ", timespec="milliseconds"
+                )
+            except ValueError:
+                pass
         stamp = record.get("alarmTime")
         if type(stamp) not in (int, float) or stamp <= 0:
             return None
@@ -2317,6 +2322,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 and current.get("id") == record.get("id")
                 and current.get("type") == record.get("type")
             ):
+                operation = account_data.get("alarm_writes", {}).get(
+                    (serial, index), {}
+                )
+                if operation.get("deleted") and operation.get(
+                    "deleted_id"
+                ) == record.get("id"):
+                    continue
                 previous_version = current.get("version")
                 if previous_version is not None:
                     try:
@@ -2331,17 +2343,26 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 expectation = account_data.get("expected_alarm_schedules", {}).get(
                     (serial, index)
                 )
-                if complete and expectation and expectation.hold_off(updated):
-                    continue
-                if alarm_just_dismissed(
+                dismissed = alarm_just_dismissed(
                     updated, current.get("status"), previous_version
+                )
+                if (
+                    complete
+                    and expectation
+                    and expectation.hold_off(updated)
+                    and not dismissed
                 ):
+                    continue
+                if dismissed:
                     hass.bus.async_fire(
                         "alexa_media_alarm_dismissal_event",
                         event_data={"device": {"id": serial}, "event": updated},
                     )
                     if current is not alarms.get(index):
                         updated = {**updated, "status": "OFF"}
+                        account_data.setdefault("dismissed_while_off", {})[
+                            (serial, index)
+                        ] = (updated.get("id"), updated.get("version"))
                 elif record.get("status") != "OFF":
                     continue
                 account_data.get("alarm_before_disable", {}).pop((serial, index), None)
@@ -2471,6 +2492,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 if n_type == "Alarm":
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
                     key = (n_dev_id, n_id)
+                    operation = account_dict.get("alarm_writes", {}).get(key, {})
+                    if operation.get("deleted") and operation.get(
+                        "deleted_id"
+                    ) == notification.get("id"):
+                        continue
                     updated = alarm_record(notification, previous_alarm)
                     if notification_time(notification) is None:
                         rejected.add(key)
@@ -2481,6 +2507,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             )[n_id] = previous_alarm
                         continue
                     notification = updated
+                    held = account_dict.get("dismissed_while_off", {}).get(key)
+                    if held and held == (
+                        notification.get("id"),
+                        notification.get("version"),
+                    ):
+                        notification = {**notification, "status": "OFF"}
+                        rejected.add(key)
                     baseline = prior_alarm(key, previous_alarm)
                     if (
                         baseline
@@ -2516,6 +2549,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     if dismissed:
                         if baseline is not previous_alarm:
                             notification = {**notification, "status": "OFF"}
+                            account_dict.setdefault("dismissed_while_off", {})[key] = (
+                                notification.get("id"),
+                                notification.get("version"),
+                            )
                         hass.bus.async_fire(
                             "alexa_media_alarm_dismissal_event",
                             event_data={
@@ -2553,6 +2590,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         for key in account_dict.get("unsettled_edits", set()) - protected - rejected:
             serial, index = key
             settle_alarm_edit(key, safe_get(notifications, [serial, "Alarm", index]))
+        held_versions = account_dict.get("dismissed_while_off", {})
+        for key, held in list(held_versions.items()):
+            observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
+            if held != (observed.get("id"), observed.get("version")):
+                held_versions.pop(key, None)
         baselines = account_dict.get("alarm_before_disable", {})
         for key, prior in list(baselines.items()):
             serial, index = key

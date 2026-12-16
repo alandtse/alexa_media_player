@@ -243,6 +243,8 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 )
                 self.unsupported = True
                 return {}
+            if self.data is None:
+                await self._async_renew_expired_token(login)
             try:
                 records = await AlexaAPI.get_lists(login)
             except AlexapyLoginError as err:
@@ -282,6 +284,43 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 )
         self._set_interval()
         return lists
+
+    async def _async_renew_expired_token(self, login) -> None:
+        """Renew an access token that has run out before the first read.
+
+        After a restart the access token saved with the entry has often run
+        out, and AlexaPy refuses the list API without sending anything. With no
+        lists read yet, that failure is logged as an error and the lists wait
+        for a retry. Renewing first spares both. A failed renewal is left to
+        the read, which reports it as before; later reads keep the cached lists
+        and renew a refused token when it is refused.
+        """
+        if _access_token_usable(login) or not getattr(login, "refresh_token", None):
+            return
+        try:
+            renewed = await _async_renew_access_token(
+                login, getattr(login, "access_token", None)
+            )
+        except (
+            AlexapyError,
+            ClientError,
+            TimeoutError,
+            ValueError,
+            TypeError,
+            AttributeError,
+        ) as err:
+            renewed = False
+            _LOGGER.debug(
+                "%s: Unable to renew the expired access token: %s",
+                hide_email(self.email),
+                err,
+            )
+        if renewed:
+            self._renewed_token = getattr(login, "access_token", None)
+            _LOGGER.debug(
+                "%s: Renewed the expired access token before reading the lists",
+                hide_email(self.email),
+            )
 
     def _keep_or_fail(self, message: str) -> dict[str, AlexaList]:
         """Keep the cached lists on a transient failure, else fail."""

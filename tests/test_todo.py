@@ -1754,3 +1754,80 @@ async def test_a_renewed_token_that_ran_out_is_renewed_again(hass, api, entry, a
         assert login.refresh_access_token.await_count == 2
         assert login.access_token == "renewed again"  # nosec B105
         report.assert_not_called()
+
+
+def _expired_login(account, renewal):
+    """Give the account's login an access token that ran out while HA was stopped."""
+    login = account["login_obj"]
+    login.access_token = "expired"  # nosec B105
+    login.expires_in = time.time() - 60
+    login.refresh_token = "refresh"  # nosec B105
+
+    async def _refresh():
+        if isinstance(renewal, Exception):
+            raise renewal
+        if renewal:
+            login.access_token = "renewed"  # nosec B105
+            login.expires_in = time.time() + 3600
+        return renewal
+
+    login.refresh_access_token = AsyncMock(side_effect=_refresh)
+    return login
+
+
+def _lists_with_a_usable_token(login):
+    """Answer like AlexaPy: refuse the list API without a usable access token."""
+
+    def _get_lists(_login, **kwargs):
+        if login.access_token != "renewed":
+            raise AlexapyLoginError("List API requires an active OAuth session")
+        return deepcopy(LISTS)
+
+    return _get_lists
+
+
+async def test_an_expired_token_is_renewed_before_the_first_read(
+    hass, api, entry, account, caplog
+):
+    """After a restart the lists are read at once, without a failed first read."""
+    login = _expired_login(account, True)
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    login.refresh_access_token.assert_awaited_once()
+    api.get_lists.assert_awaited_once()
+    assert hass.states.get(_entity_id(hass, entry, "shop-1")).state == "1"
+    assert "Unable to read the Alexa lists" not in caplog.text
+
+
+@pytest.mark.parametrize("renewal", [False, AlexapyError("network")])
+async def test_a_failed_early_renewal_is_left_to_the_read(
+    hass, api, entry, account, renewal
+):
+    """When the early renewal fails, the read fails and is retried as before."""
+    login = _expired_login(account, renewal)
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+
+    assert entry.state is ConfigEntryState.LOADED
+    login.refresh_access_token.assert_awaited_once()
+    api.get_lists.assert_awaited_once()
+    assert _entity_id(hass, entry, "shop-1") is None
+
+
+async def test_a_usable_token_is_not_renewed_before_a_read(hass, api, entry, account):
+    """A token that has not run out is used as it is."""
+    login = account["login_obj"]
+    login.access_token = "renewed"  # nosec B105
+    login.expires_in = time.time() + 3600
+    login.refresh_token = "refresh"  # nosec B105
+    login.refresh_access_token = AsyncMock(return_value=True)
+
+    await _load(hass, entry)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    login.refresh_access_token.assert_not_awaited()
+    assert hass.states.get(_entity_id(hass, entry, "shop-1")).state == "1"

@@ -2266,12 +2266,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         # Keep only alarms currently being written at their last settled value.
         # The post-write refresh will reconcile them, including after a timeout.
         protected = account_dict.get("alarm_updates", set())
-        for serial, index in protected:
-            known = safe_get(previous, [serial, "Alarm", index])
-            if known is not None:
-                notifications.setdefault(serial, {}).setdefault("Alarm", {})[
-                    index
-                ] = known
+        account_dict.setdefault("unsettled_edits", set()).intersection_update(protected)
 
         if raw_notifications is not None:
             for notification in raw_notifications:
@@ -2288,7 +2283,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 n_id = notification["notificationIndex"]
                 if n_type == "Alarm":
                     if (n_dev_id, n_id) in protected:
-                        continue
+                        known = safe_get(previous, [n_dev_id, "Alarm", n_id])
+                        if known is not None and known.get("id") == notification.get(
+                            "id"
+                        ):
+                            notifications.setdefault(n_dev_id, {}).setdefault(
+                                "Alarm", {}
+                            )[n_id] = known
+                            continue
                     n_date = notification.get("originalDate")
                     n_time = notification.get("originalTime")
                     notification["date_time"] = (

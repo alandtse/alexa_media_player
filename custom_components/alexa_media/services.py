@@ -31,6 +31,7 @@ from homeassistant.exceptions import (
     UnknownUser,
 )
 from homeassistant.helpers import config_validation as cv, entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util, slugify
 import voluptuous as vol
 
@@ -1128,7 +1129,9 @@ class AlexaMediaServices:
         return {"entity_id": entity_id, "alarms": result, "count": len(result)}
 
     @asynccontextmanager
-    async def _alarm_write(self, call: ServiceCall, *, needs_schedule: bool = True):
+    async def _alarm_write(
+        self, call: ServiceCall, *, needs_schedule: bool = True, enabling: bool = False
+    ):
         """Coordinate writes with the account-wide notification snapshot."""
         entity_id = call.data[ATTR_ENTITY_ID]
         await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
@@ -1139,16 +1142,21 @@ class AlexaMediaServices:
         )
         if not account:
             raise ServiceValidationError("Alexa account is unavailable")
-        writes = account.setdefault("alarm_writes", set())
+        writes = account.setdefault("alarm_writes", {})
         index = alarm.get("notificationIndex")
         if not isinstance(index, str) or not index:
             raise ServiceValidationError("Alarm has no notification index")
         key = (serial, index)
         if key in writes:
+            if not needs_schedule:
+                # A cancellation must be sent immediately, even during preflight.
+                writes[key]["cancel"] = True
+                yield entity_id, resolved
+                return
             raise HomeAssistantError(
                 "Another alarm change is in progress. Retry shortly."
             )
-        writes.add(key)
+        writes[key] = {"cancel": False}
         protected = account.setdefault("alarm_updates", set())
         try:
             if needs_schedule:
@@ -1156,7 +1164,9 @@ class AlexaMediaServices:
                 pending = account["notifications_pending"] | account.get(
                     "notifications_fetching", set()
                 )
-                if serial in pending or "*" in pending:
+                if (serial in pending or "*" in pending) and (
+                    not enabling or key in account.get("unsettled_edits", set())
+                ):
                     if not task or task.done():
                         schedule = account.get("schedule_notifications_refresh")
                         if callable(schedule):
@@ -1168,7 +1178,7 @@ class AlexaMediaServices:
                     )
             yield entity_id, resolved
         finally:
-            writes.discard(key)
+            writes.pop(key)
             protected.discard(key)
 
     async def _verify_alarm(self, login, serial, alarm):
@@ -1283,15 +1293,22 @@ class AlexaMediaServices:
                 call.data[ATTR_TIME], days, time_zone
             )
         # AlexaPy's update endpoint activates alarms. Leave time to cancel them.
+        loop = asyncio.get_running_loop()
+        deadline = None
+        target = None
         if disabled:
             now = dt_util.now(time_zone)
-            target = datetime.datetime.fromisoformat(when).replace(tzinfo=now.tzinfo)
-            if target.astimezone(datetime.UTC) - now.astimezone(
-                datetime.UTC
-            ) <= datetime.timedelta(minutes=5):
+            target = (
+                datetime.datetime.fromisoformat(when)
+                .replace(tzinfo=now.tzinfo)
+                .astimezone(datetime.UTC)
+            )
+            remaining = (target - now.astimezone(datetime.UTC)).total_seconds()
+            if remaining <= 300:
                 raise ServiceValidationError(
                     "A disabled alarm must be scheduled more than five minutes ahead"
                 )
+            deadline = loop.time() + remaining
         account = get_account_or_none(
             self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
@@ -1300,37 +1317,70 @@ class AlexaMediaServices:
             or safe_get(account, ["notifications", serial, "Alarm", index]) != alarm
         ):
             raise HomeAssistantError("The alarm changed. Refresh the list and retry.")
-        account["alarm_updates"].add((serial, index))
+        key = (serial, index)
+        operation = account["alarm_writes"][key]
+        if operation["cancel"]:
+            raise HomeAssistantError("The alarm changed. Refresh the list and retry.")
+        account["alarm_updates"].add(key)
+        account.setdefault("unsettled_edits", set()).add(key)
         try:
-            return await self._change_alarm(
-                AlexaAPI.update_alarm(login_obj, index, when, recurrence, sound),
-                login_obj,
-                serial,
-                entity_id,
-                "update_alarm",
-            )
+            # Leave at least two minutes for cancellation and the retry.
+            async with asyncio.timeout_at(deadline - 120 if deadline else None):
+                return await self._change_alarm(
+                    AlexaAPI.update_alarm(login_obj, index, when, recurrence, sound),
+                    login_obj,
+                    serial,
+                    entity_id,
+                    "update_alarm",
+                )
+        except TimeoutError as err:
+            raise HomeAssistantError(
+                "Alarm update timed out. Check the Alexa app."
+            ) from err
         finally:
-            # A timed-out update may have reached Amazon. Restore OFF even then.
-            if disabled:
-                for attempt in range(2):
-                    try:
-                        await self._change_alarm(
-                            AlexaAPI.disable_alarm(login_obj, index),
-                            login_obj,
-                            serial,
-                            entity_id,
-                            "update_alarm_restore_disabled",
-                        )
-                        break
-                    except HomeAssistantError as err:
-                        if attempt:
-                            raise HomeAssistantError(
-                                "The alarm may be enabled because restoring its disabled "
-                                "state failed. Check this alarm in the Alexa app."
-                            ) from err
-                        # Cancellation is idempotent. A second attempt can recover
-                        # the intermittent 401 observed after an alarm update.
-                        await asyncio.sleep(1)
+            # Even a timed-out PUT can activate the alarm after a concurrent cancel.
+            if disabled or operation["cancel"]:
+                await self._restore_alarm_off(
+                    login_obj, index, serial, entity_id, deadline, target
+                )
+
+    async def _restore_alarm_off(
+        self, login, index, serial, entity_id, deadline, target
+    ):
+        """Share the ring deadline across both attempts, even after a late PUT."""
+        loop = asyncio.get_running_loop()
+        for attempt in range(2):
+            # If the deadline already passed, still make a bounded recovery attempt.
+            budget = 60
+            if deadline is not None:
+                remaining = deadline - loop.time()
+                if remaining > 0:
+                    budget = min(budget, remaining if attempt else remaining / 2)
+            try:
+                async with asyncio.timeout(budget):
+                    await self._change_alarm(
+                        AlexaAPI.disable_alarm(login, index),
+                        login,
+                        serial,
+                        entity_id,
+                        "update_alarm_restore_disabled",
+                    )
+                break
+            except (HomeAssistantError, TimeoutError) as err:
+                if attempt:
+                    raise HomeAssistantError(
+                        "The alarm may be enabled because restoring its disabled "
+                        "state failed. Check this alarm in the Alexa app."
+                    ) from err
+                if deadline is None or deadline - loop.time() > 2:
+                    await asyncio.sleep(1)
+        if deadline is not None and (
+            loop.time() >= deadline
+            or dt_util.now(datetime.UTC).astimezone(datetime.UTC) >= target
+        ):
+            raise HomeAssistantError(
+                "Cancellation was confirmed late. The alarm may have rung. Check the Alexa app."
+            )
 
     async def enable_alarm(self, call: ServiceCall) -> bool:
         """Turn an alarm on.
@@ -1340,8 +1390,20 @@ class AlexaMediaServices:
             call.ATTR_ALARM_ID {str} -- Alarm id or notificationIndex.
 
         """
-        async with self._alarm_write(call) as (entity_id, resolved):
-            return await self._enable_alarm(entity_id, resolved)
+        async with self._alarm_write(call, enabling=True) as (entity_id, resolved):
+            login, serial, alarm, _ = resolved
+            account = get_account_or_none(
+                self.hass, login.email, getattr(login, "url", None)
+            )
+            index = alarm["notificationIndex"]
+            operation = account["alarm_writes"][(serial, index)]
+            try:
+                return await self._enable_alarm(entity_id, resolved)
+            finally:
+                if operation["cancel"]:
+                    await self._restore_alarm_off(
+                        login, index, serial, entity_id, None, None
+                    )
 
     async def _enable_alarm(self, entity_id: str, resolved) -> bool:
         """Enable using a settled schedule."""
@@ -1382,13 +1444,32 @@ class AlexaMediaServices:
             resolved,
         ):
             login_obj, serial, alarm, _ = resolved
-            return await self._change_alarm(
+            await self._change_alarm(
                 AlexaAPI.disable_alarm(login_obj, alarm["notificationIndex"]),
                 login_obj,
                 serial,
                 entity_id,
                 SERVICE_DISABLE_ALARM,
             )
+            # Cancel the sensor callback without waiting for AlexaPy's read cooldown.
+            account = get_account_or_none(
+                self.hass, login_obj.email, getattr(login_obj, "url", None)
+            )
+            alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
+            index = alarm["notificationIndex"]
+            current = alarms.get(index)
+            if (
+                current
+                and current.get("id") == alarm.get("id")
+                and current.get("status") != "OFF"
+            ):
+                alarms[index] = {**current, "status": "OFF"}
+                async_dispatcher_send(
+                    self.hass,
+                    f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
+                    {"notifications_refreshed": True},
+                )
+            return True
 
     async def skip_next_alarm(self, call: ServiceCall) -> bool:
         """Request skipping the next occurrence of an active recurring alarm."""

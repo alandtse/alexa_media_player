@@ -676,8 +676,11 @@ async def test_overlapping_alarm_writes(initial, edit_first):
         task = asyncio.create_task(first())
         try:
             await asyncio.wait_for(started.wait(), timeout=2)
-            with pytest.raises(HomeAssistantError, match="in progress"):
-                await asyncio.wait_for(second(), timeout=0.25)
+            if edit_first and initial == "ON":
+                assert await asyncio.wait_for(second(), timeout=0.25)
+            else:
+                with pytest.raises(HomeAssistantError, match="in progress"):
+                    await asyncio.wait_for(second(), timeout=0.25)
         finally:
             release.set()
             await task
@@ -950,3 +953,120 @@ async def test_publish_unrelated_disable(other):
             finally:
                 if worker := account.get("notifications_refresh_task"):
                     await worker
+
+
+@pytest.mark.asyncio
+async def test_late_restore():
+    """A late acknowledgement must not be reported as a timely cancellation."""
+    services, _, _ = services_with_timezone({**RECURRING_ALARM, "status": "OFF"})
+    now = NOW.replace(tzinfo=datetime.UTC)
+
+    async def cancel(*args):
+        clock.return_value = now + datetime.timedelta(seconds=302)
+        return True
+
+    with (
+        patch(
+            "custom_components.alexa_media.services.dt_util.now", return_value=now
+        ) as clock,
+        patch.object(AlexaAPI, "update_alarm", return_value=True),
+        patch.object(AlexaAPI, "disable_alarm", side_effect=cancel) as off,
+        pytest.raises(HomeAssistantError, match="may have rung"),
+    ):
+        await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(7, 5, 1)))
+    off.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_disable_during_verification():
+    """An acknowledged cancellation supersedes a pending edit immediately."""
+    services, login, _ = services_with_timezone(RECURRING_ALARM)
+
+    async def verify(*args):
+        assert await services.disable_alarm(call(alarm_id=ALARM["id"]))
+
+    services._verify_alarm.side_effect = verify
+    with (
+        patch.object(AlexaAPI, "disable_alarm", return_value=True),
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        pytest.raises(HomeAssistantError, match="changed"),
+    ):
+        await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(8, 30)))
+    update.assert_not_awaited()
+    assert (
+        get_account(services.hass, login.email)["notifications"][SERIAL]["Alarm"][
+            "idx-1"
+        ]["status"]
+        == "OFF"
+    )
+
+
+@pytest.mark.asyncio
+async def test_enable_independent_alarm():
+    """A different alarm on this Echo can be enabled before the edit refresh."""
+    services, login, refresh = services_with_timezone(RECURRING_ALARM)
+    account = get_account(services.hass, login.email)
+    account["notifications"][SERIAL]["Alarm"]["idx-2"] = {
+        **ALARM,
+        "notificationIndex": "idx-2",
+    }
+    refresh.side_effect = lambda *a, **k: account["notifications_pending"].add(SERIAL)
+    with (
+        patch.object(AlexaAPI, "update_alarm", return_value=True),
+        patch.object(AlexaAPI, "enable_alarm", return_value=True),
+    ):
+        assert await services.update_alarm(
+            call(alarm_id="idx-1", time=datetime.time(8, 30))
+        )
+        assert await services.enable_alarm(call(alarm_id="idx-2"))
+        with pytest.raises(HomeAssistantError, match="refresh"):
+            await services.enable_alarm(call(alarm_id="idx-1"))
+
+
+@pytest.mark.asyncio
+async def test_delete_while_protected():
+    """An absent alarm must not be resurrected during a schedule edit."""
+    async with notification_workers() as (services, login, account, alarm, _):
+
+        async def edit(*args):
+            schedule = account["schedule_notifications_refresh"]
+            assert await services.delete_alarm(call(alarm_id="idx-1"))
+            schedule(services.hass, login.email, SERIAL, "delete_alarm")
+            await account["notifications_refresh_task"]
+            assert SERIAL not in account["notifications"]
+            return True
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=[]),
+            patch.object(AlexaAPI, "delete_notification", return_value=True),
+            patch.object(AlexaAPI, "update_alarm", side_effect=edit),
+        ):
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+
+
+@pytest.mark.asyncio
+async def test_shared_deadline():
+    """Force the actual timeout context to expire, then verify both cancellations."""
+    services, _, _ = services_with_timezone({**RECURRING_ALARM, "status": "OFF"})
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    real_timeout_at = asyncio.timeout_at
+
+    def expire(deadline):
+        assert deadline - start == pytest.approx(181, abs=1)
+        return real_timeout_at(loop.time())
+
+    async def hang(*args):
+        await asyncio.Event().wait()
+
+    with (
+        patch("asyncio.timeout_at", side_effect=expire),
+        patch("asyncio.sleep", new=AsyncMock()),
+        patch.object(AlexaAPI, "update_alarm", side_effect=hang),
+        patch.object(AlexaAPI, "disable_alarm", side_effect=[False, True]) as cancel,
+        pytest.raises(HomeAssistantError, match="timed out"),
+    ):
+        await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(7, 5, 1)))
+    assert cancel.await_count == 2

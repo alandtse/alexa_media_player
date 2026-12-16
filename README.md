@@ -116,17 +116,20 @@ Amazon may return cached data. Avoid simultaneous edits in the Alexa app.
 Converting a repeating alarm to a one-off keeps its existing switch.
 Before downgrading, restore the repeat days of converted alarms and back up
 the entity registry. Older versions remove switches for one-off alarms.
-Editing, enabling and disabling share a lock per alarm. During a write,
-Home Assistant keeps that alarm at its last known state while updating other
-alarms. A lost cancellation response also triggers a refresh.
+Editing and enabling share a lock per alarm. During a schedule edit, Home
+Assistant retains the last known state of that alarm while it remains listed.
+Disabling takes priority. An acknowledged cancellation updates Home Assistant
+immediately, and an in-flight schedule update is followed by another cancellation.
+A lost cancellation response also triggers a refresh.
 If AlexaPy suppresses the verification read, the service waits ten seconds
 and retries once. A second unavailable result stops the edit.
 
 Amazon activates an alarm when updating its schedule. For a disabled alarm,
 the service subsequently turns it off again, including after an uncertain
 update response. Cancellation is retried once on failure. Disabled alarms
-require a ring time more than five minutes in the future. If cancellation
-fails twice, the service raises an error stating that the alarm may be enabled.
+require a ring time more than five minutes in the future. The service reserves
+two minutes for cancellation and reports late confirmation even if the request
+succeeds. After two failed attempts, it warns that the alarm may be enabled.
 Check that alarm in the Alexa app before retrying. Updating a disabled alarm
 is a two-request operation and cannot guarantee its disabled state during an
 Amazon outage or a Home Assistant shutdown between requests.

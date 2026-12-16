@@ -311,8 +311,9 @@ async def test_alias_refresh_reconciles_cached_last_called(hass, account):
 
 
 async def test_last_active_writes_states_before_event_without_moving_notify(
-    hass, account
+    hass, account, caplog
 ):
+    caplog.set_level("DEBUG", logger="custom_components.alexa_media.last_called")
     runtime, previous, current, notify = account
     events = []
 
@@ -360,3 +361,7 @@ async def test_last_active_writes_states_before_event_without_moving_notify(
     assert current.extra_state_attributes["last_active_timestamp"] == TIMESTAMP + 1
     assert previous.extra_state_attributes["last_called"] is True
     assert current.extra_state_attributes["last_called"] is False
+    assert "Published alexa_media_last_called_event:" in caplog.text
+    assert "Last Called unchanged: no eligible voice activity" in caplog.text
+    assert "Published alexa_media_last_active_event:" in caplog.text
+    assert "good night" not in caplog.text

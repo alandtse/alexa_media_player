@@ -107,6 +107,73 @@ def voice(runtime):
     ]
 
 
+async def test_activity_diagnostics_redact_and_distinguish_decisions(runtime, caplog):
+    serial = "PRIVATE_DEVICE_012345"
+    secret = "private transcript"
+    response = "private response"
+    unknown = "private unknown type"
+    records = [
+        record(serial, NOW, secret, response=response),
+        record(serial, NOW + 1, secret, "ROUTINES_3P"),
+        record(serial, NOW + 2, secret, "ASR_TIMEOUT"),
+        record(serial, NOW + 3, secret, unknown),
+        record(serial, NOW + 4, "", "GENERAL"),
+        record("UNMATCHED_DEVICE_6789", NOW + 5, secret),
+        None,
+    ]
+    runtime.history.return_value = records
+    with caplog.at_level(logging.DEBUG, logger="custom_components.alexa_media"):
+        queue(runtime.worker, serial, NOW)
+        await runtime.worker.task
+        # Replay the same eligible rows, then a delayed older voice record.
+        await runtime.worker.publish(records[:2])
+        await runtime.worker.publish([record(serial, NOW - 1, secret)])
+
+    log = caplog.text
+    assert "type=GENERAL eligibility=eligible hint_matches=1" in log
+    assert "type=ROUTINES_3P eligibility=eligible hint_matches=1" in log
+    assert "type=ASR_TIMEOUT eligibility=unsupported_utterance_type" in log
+    assert "type=UNKNOWN eligibility=unsupported_utterance_type" in log
+    assert "eligibility=invalid_summary" in log
+    assert "eligibility=malformed_record hint_matches=0" in log
+    assert "type=GENERAL eligibility=eligible hint_matches=0" in log
+    assert "Activity publication rejected" in log
+    assert "Activity publication deduplicated" in log
+    assert "Published alexa_media_activity:" in log
+    assert "Published alexa_media_voice_command:" in log
+    assert "Published alexa_media_last_active_event:" in log
+    assert "Last Called unchanged:" in log
+    assert "Last Active unchanged:" in log
+    assert "first_publication_attempt=1 clean=True timing_sample=True" in log
+    assert [event["timestamp"] for event in voice(runtime)] == [NOW, NOW - 1]
+    assert runtime.account["last_called"]["timestamp"] == NOW
+    assert runtime.account["last_active"]["timestamp"] == NOW + 1
+    for value in (
+        serial,
+        secret,
+        response,
+        unknown,
+        EMAIL,
+        CUSTOMER,
+        records[0]["recordKey"],
+    ):
+        assert value not in log
+
+
+async def test_activity_diagnostics_report_exhaustion(runtime, caplog):
+    with caplog.at_level(
+        logging.DEBUG, logger="custom_components.alexa_media.activity"
+    ):
+        queue(runtime.worker, ECHO, NOW)
+        await runtime.worker.task
+    assert "Activity retry exhausted: outcome=miss misses=3 retiring=1" in caplog.text
+    assert (
+        "attempts=3 first_publication_attempt=None clean=False timing_sample=False"
+        in caplog.text
+    )
+    assert not runtime.hass.bus.async_fire.called
+
+
 def test_adaptive_interval_bounds_and_streak():
     timing = activity.ActivityTiming(3.0)
     assert [timing.record_success(1) for _ in range(5)] == [False] * 4 + [True]

@@ -3,7 +3,13 @@
 import asyncio
 import logging
 
-from alexapy import AlexaAPI, AlexapyConnectionError, AlexapyLoginError, hide_email
+from alexapy import (
+    AlexaAPI,
+    AlexapyConnectionError,
+    AlexapyLoginError,
+    hide_email,
+    hide_serial,
+)
 from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
@@ -11,6 +17,8 @@ from homeassistant.helpers.dispatcher import async_dispatcher_send
 from .activity import (
     VOICE_ACTIVITY_TYPES,
     activity_key,
+    activity_log_fields,
+    activity_rejection_reason,
     eligible_activity,
     history_request,
     timestamp_ms,
@@ -58,6 +66,9 @@ async def publish_last_called(
     serial = last_called.get("serialNumber")
     ts = timestamp_ms(last_called.get("timestamp"))
     if not isinstance(serial, str) or not serial or ts <= 0:
+        _LOGGER.debug(
+            "%s: Last Called skipped: invalid identity or timestamp", hide_email(email)
+        )
         return
     payload = {**last_called, "timestamp": ts}
 
@@ -68,7 +79,15 @@ async def publish_last_called(
             return
 
         previous = account.get("last_called") or {}
-        if ts <= timestamp_ms(previous.get("timestamp")):
+        previous_ts = timestamp_ms(previous.get("timestamp"))
+        if ts <= previous_ts:
+            _LOGGER.debug(
+                "%s: Last Called unchanged: device=%s timestamp_ms=%d previous_ms=%d",
+                hide_email(email),
+                hide_serial(serial),
+                ts,
+                previous_ts,
+            )
             return
 
         players = tuple(
@@ -91,6 +110,16 @@ async def publish_last_called(
 
         if not account_is_live():
             return
+        _LOGGER.debug(
+            "%s: Last Called advanced: device=%s timestamp_ms=%d previous_ms=%d "
+            "winner_ready=%s players_changed=%d",
+            hide_email(email),
+            hide_serial(serial),
+            ts,
+            previous_ts,
+            winner is not None and winner.last_called_ready,
+            len(changed),
+        )
         if changed and winner is not None and winner.last_called_ready:
             hass.bus.async_fire(
                 "alexa_media_last_called_event",
@@ -102,6 +131,17 @@ async def publish_last_called(
                     "response": payload.get("response"),
                     "entity_id": winner.entity_id,
                 },
+            )
+            _LOGGER.debug(
+                "%s: Published alexa_media_last_called_event: device=%s timestamp_ms=%d",
+                hide_email(email),
+                hide_serial(winner.device_serial_number),
+                ts,
+            )
+        else:
+            _LOGGER.debug(
+                "%s: Last Called event skipped: no changed ready winner",
+                hide_email(email),
             )
         async_dispatcher_send(
             hass,
@@ -135,7 +175,15 @@ async def publish_last_active(hass, account, login, payload) -> None:
         if not account_is_live():
             return
         previous = account.get("last_active") or {}
-        if payload["timestamp"] <= timestamp_ms(previous.get("timestamp")):
+        previous_ts = timestamp_ms(previous.get("timestamp"))
+        if payload["timestamp"] <= previous_ts:
+            _LOGGER.debug(
+                "%s: Last Active unchanged: device=%s timestamp_ms=%d previous_ms=%d",
+                hide_email(login.email),
+                hide_serial(payload["serialNumber"]),
+                payload["timestamp"],
+                previous_ts,
+            )
             return
         account["last_active"] = dict(payload)
         players = tuple(
@@ -144,9 +192,21 @@ async def publish_last_active(hass, account, login, payload) -> None:
             if player is not None and player.last_called_ready
         )
         winner = last_called_player(players, payload["serialNumber"])
+        changed = 0
         for player in players:
             if player.apply_last_active(payload, player is winner):
                 player.async_write_ha_state()
+                changed += 1
+        _LOGGER.debug(
+            "%s: Last Active advanced: device=%s timestamp_ms=%d previous_ms=%d "
+            "winner_ready=%s players_changed=%d",
+            hide_email(login.email),
+            hide_serial(payload["serialNumber"]),
+            payload["timestamp"],
+            previous_ts,
+            winner is not None,
+            changed,
+        )
         hass.bus.async_fire(
             "alexa_media_last_active_event",
             {
@@ -160,6 +220,15 @@ async def publish_last_active(hass, account, login, payload) -> None:
                 "response": payload["response"],
                 "utterance_type": payload["utterance_type"],
             },
+        )
+        _LOGGER.debug(
+            "%s: Published alexa_media_last_active_event: device=%s timestamp_ms=%d type=%s",
+            hide_email(login.email),
+            hide_serial(
+                winner.device_serial_number if winner else payload["serialNumber"]
+            ),
+            payload["timestamp"],
+            payload["utterance_type"],
         )
 
 
@@ -183,7 +252,20 @@ async def refresh_last_called(hass, login_obj, email, last_called=None):
     if not isinstance(last_called, dict) or not valid_summary(
         last_called.get("summary")
     ):
+        _LOGGER.debug(
+            "%s: Historical Last Called skipped: no usable summary", hide_email(email)
+        )
         return
+    _LOGGER.debug(
+        "%s: Historical Last Called candidate: device=%s timestamp_ms=%d",
+        hide_email(email),
+        (
+            hide_serial(last_called.get("serialNumber"))
+            if isinstance(last_called.get("serialNumber"), str)
+            else ""
+        ),
+        timestamp_ms(last_called.get("timestamp")),
+    )
     await publish_last_called(
         hass, email, last_called, account=account, login_obj=login_obj
     )
@@ -204,11 +286,26 @@ async def publish_activity(hass, account, login, records, update_dnd_state) -> b
     found = []
     for record in records:
         if (payload := eligible_activity(record)) is None:
+            if _LOGGER.isEnabledFor(logging.DEBUG):
+                _LOGGER.debug(
+                    "%s: Activity publication rejected: device=%s timestamp_ms=%d type=%s reason=%s",
+                    hide_email(login.email),
+                    *activity_log_fields(record),
+                    activity_rejection_reason(record),
+                )
             continue
         key = activity_key(record, payload)
         if key not in seen:
             seen.add(key)
             found.append(payload)
+        else:
+            _LOGGER.debug(
+                "%s: Activity publication deduplicated: device=%s timestamp_ms=%d type=%s",
+                hide_email(login.email),
+                hide_serial(payload["serialNumber"]),
+                payload["timestamp"],
+                payload["utterance_type"],
+            )
     if not found:
         return False
     found.sort(key=lambda payload: payload["timestamp"])
@@ -228,11 +325,25 @@ async def publish_activity(hass, account, login, records, update_dnd_state) -> b
         player = last_called_player(players, event["serial"])
         event["entity_id"] = getattr(player, "entity_id", None)
         hass.bus.async_fire("alexa_media_activity", event)
+        _LOGGER.debug(
+            "%s: Published alexa_media_activity: device=%s timestamp_ms=%d type=%s resolved=%s",
+            hide_email(login.email),
+            hide_serial(event["serial"]),
+            event["timestamp"],
+            event["utterance_type"],
+            player is not None,
+        )
         if payload["utterance_type"] in VOICE_ACTIVITY_TYPES:
             # Preserve the legacy Voice Command event schema.
             voice = dict(event)
             voice.pop("utterance_type")
             hass.bus.async_fire("alexa_media_voice_command", voice)
+            _LOGGER.debug(
+                "%s: Published alexa_media_voice_command: device=%s timestamp_ms=%d",
+                hide_email(login.email),
+                hide_serial(event["serial"]),
+                event["timestamp"],
+            )
             voices.append(
                 {
                     key: value
@@ -243,6 +354,11 @@ async def publish_activity(hass, account, login, records, update_dnd_state) -> b
     if voices:
         await publish_last_called(
             hass, login.email, voices[-1], account=account, login_obj=login
+        )
+    else:
+        _LOGGER.debug(
+            "%s: Last Called unchanged: no eligible voice activity",
+            hide_email(login.email),
         )
     await publish_last_active(hass, account, login, found[-1])
     if any(is_dnd_voice_toggle(voice) for voice in voices):

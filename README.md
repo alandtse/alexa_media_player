@@ -177,6 +177,25 @@ activity can explain why no event was emitted. In an Echo Dot validation trial,
 both AMP and an independent client missed the same interaction. A later command
 appeared in Amazon history and both clients detected it without an AMP reload.
 
+For live troubleshooting, enable DEBUG for only the acquisition and publication
+modules to limit unrelated log traffic:
+
+```yaml
+logger:
+  logs:
+    custom_components.alexa_media.activity: debug
+    custom_components.alexa_media.last_called: debug
+```
+
+Each probe reports the timestamp, redacted device serial, known utterance type,
+eligibility reason and hint-match count for each returned record. Publication
+logs distinguish rejected and duplicate records from actual events, and report
+whether the latest selections advance or remain unchanged. Cycle summaries show
+the attempt of the first publication, retry exhaustion, and whether adaptive
+timing accepted the cycle as a sample. Hint-match counts are not unique record
+or event counts. These diagnostics omit transcripts, responses, profile IDs,
+record keys and device names.
+
 A newly discovered eligible record within the live hint window can emit an
 individual event even if a newer interaction on that device has already
 been published. Only a record newer than its device watermark can retire

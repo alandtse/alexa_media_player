@@ -2,6 +2,7 @@
 
 import asyncio
 from asyncio import timeout
+from collections import Counter
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -9,7 +10,13 @@ import logging
 import random
 import time
 
-from alexapy import AlexaAPI, AlexapyConnectionError, AlexapyLoginError, hide_email
+from alexapy import (
+    AlexaAPI,
+    AlexapyConnectionError,
+    AlexapyLoginError,
+    hide_email,
+    hide_serial,
+)
 from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
@@ -71,25 +78,52 @@ def valid_summary(summary: object) -> bool:
     return isinstance(summary, str) and any(ch.isalnum() for ch in summary)
 
 
+def activity_rejection_reason(record: object) -> str | None:
+    """Explain eligibility using the same rules as activity publication."""
+    if not isinstance(record, dict):
+        return "malformed_record"
+    serial = record.get("deviceSerialNumber")
+    kind = record.get("utteranceType")
+    description = record.get("description")
+    summary = description.get("summary") if isinstance(description, dict) else None
+    if not isinstance(serial, str) or not serial.strip():
+        return "missing_serial"
+    if not isinstance(kind, str) or kind not in MEANINGFUL_ACTIVITY_TYPES:
+        return "unsupported_utterance_type"
+    if kind in VOICE_ACTIVITY_TYPES and not valid_summary(summary):
+        return "invalid_summary"
+    if timestamp_ms(record.get("creationTimestamp")) <= 0:
+        return "invalid_timestamp"
+    return None
+
+
+def activity_log_fields(record: object) -> tuple:
+    """Return only bounded, redacted metadata; never log raw RVH fields."""
+    if not isinstance(record, dict):
+        return ("", 0, "UNKNOWN")
+    serial = record.get("deviceSerialNumber")
+    kind = record.get("utteranceType")
+    known_types = MEANINGFUL_ACTIVITY_TYPES | {
+        "DEVICE_ARBITRATION",
+        "ASR_TIMEOUT",
+        "WAKE_WORD_ONLY",
+    }
+    return (
+        hide_serial(serial) if isinstance(serial, str) else "",
+        timestamp_ms(record.get("creationTimestamp")),
+        kind if isinstance(kind, str) and kind in known_types else "UNKNOWN",
+    )
+
+
 def eligible_activity(record):
     """Normalize meaningful parent activity without inventing a transcript."""
-    if not isinstance(record, dict):
+    if activity_rejection_reason(record) is not None:
         return None
     serial = record.get("deviceSerialNumber")
     kind = record.get("utteranceType")
     description = record.get("description")
     summary = description.get("summary") if isinstance(description, dict) else None
-    if (
-        not isinstance(serial, str)
-        or not serial.strip()
-        or not isinstance(kind, str)
-        or kind not in MEANINGFUL_ACTIVITY_TYPES
-        or (kind in VOICE_ACTIVITY_TYPES and not valid_summary(summary))
-    ):
-        return None
     timestamp = timestamp_ms(record.get("creationTimestamp"))
-    if timestamp <= 0:
-        return None
     return {
         "serialNumber": serial,
         "timestamp": timestamp,
@@ -390,6 +424,12 @@ class ActivityWorker:
                 for hint in self.pending
             )
         ):
+            _LOGGER.debug(
+                "%s: Activity hint coalesced: device=%s pending=%d",
+                self.email,
+                hide_serial(serial),
+                len(self.pending),
+            )
             return
 
         start_worker = self.task is None or self.task.done()
@@ -401,16 +441,19 @@ class ActivityWorker:
             self.cycle_clean = True
         elif (serial, customer) != self.cycle_key:
             self.cycle_clean = False
-        self.pending.append(ActivityHint(serial, customer, int(time.time() * 1000)))
+        receipt_ms = int(time.time() * 1000)
+        self.pending.append(ActivityHint(serial, customer, receipt_ms))
         self.deadline = time.monotonic() + self.cycle_interval
         if start_worker:
             self.task = self.hass.async_create_background_task(
                 self.run(), f"alexa_media.activity.{self.email}"
             )
         _LOGGER.debug(
-            "%s: Activity hint accepted (%s): pending=%d",
+            "%s: Activity hint accepted (%s): device=%s receipt_ms=%d pending=%d",
             self.email,
             reason,
+            hide_serial(serial),
+            receipt_ms,
             len(self.pending),
         )
 
@@ -479,6 +522,13 @@ class ActivityWorker:
                 else LAST_CALLED_RETRY_LIMIT
             )
             if self.misses > limit:
+                _LOGGER.debug(
+                    "%s: Activity retry exhausted: outcome=%s misses=%d retiring=%d",
+                    self.email,
+                    outcome,
+                    self.misses,
+                    len(self.pending),
+                )
                 self.cycle_clean = False
                 self.pending.clear()
                 self.misses = 0
@@ -490,12 +540,34 @@ class ActivityWorker:
             len(self.pending),
             outcome,
         )
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            match_counts = Counter(map(id, matched))
+            for record in records:
+                serial, timestamp, kind = activity_log_fields(record)
+                _LOGGER.debug(
+                    "%s: RVH record: device=%s timestamp_ms=%d type=%s "
+                    "eligibility=%s hint_matches=%d",
+                    self.email,
+                    serial,
+                    timestamp,
+                    kind,
+                    activity_rejection_reason(record) or "eligible",
+                    match_counts[id(record)],
+                )
         return matched
 
     async def run(self) -> None:
         """Own the debounce and retries in one cancellable account task."""
         attempts = 0
         first_success = None
+        learned = False
+        finished = False
+        _LOGGER.debug(
+            "%s: Activity cycle started: interval=%.2f s pending=%d",
+            self.email,
+            self.cycle_interval,
+            len(self.pending),
+        )
         try:
             while self.pending:
                 deadline = self.deadline
@@ -523,6 +595,7 @@ class ActivityWorker:
                 if matched and await self.publish(matched) and first_success is None:
                     first_success = attempts
             if self.cycle_clean and first_success in (1, 2, 3):
+                learned = True
                 if self.timing.record_success(first_success):
                     _LOGGER.info(
                         "%s: Activity acquisition interval %.2f -> %.2f s (%s)",
@@ -540,11 +613,26 @@ class ActivityWorker:
                     self.account.get("activity_timing_listeners", ())
                 ):
                     listener()
+            finished = True
         except Exception as error:
             _LOGGER.debug(
                 "%s: Activity worker stopped (%s)", self.email, type(error).__name__
             )
         finally:
+            _LOGGER.debug(
+                "%s: Activity cycle ended: completed=%s attempts=%d "
+                "first_publication_attempt=%s clean=%s timing_sample=%s "
+                "interval=%.2f s first_probe_successes=%d pending=%d",
+                self.email,
+                finished,
+                attempts,
+                first_success,
+                self.cycle_clean,
+                learned,
+                self.timing.interval,
+                self.timing.first_probe_successes,
+                len(self.pending),
+            )
             self.pending.clear()
             self.deadline = None
             self.misses = 0

@@ -108,7 +108,9 @@ Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 `everyday` presets work as for `create_alarm`. Use each preset alone.
 
 After an edit, wait for the alarm list to refresh before editing again.
-If the request times out, check the refreshed schedule before retrying.
+If the request times out, verify the schedule in Alexa and Home Assistant.
+Avoid reloading the integration during a write. Reloading clears local
+coordination and cannot cancel a request already received by Amazon.
 An older background poll cannot replace the updated list.
 Monthly alarms (`P1M`) cannot be edited, even with explicit days.
 Wait for the next-alarm sensor to show the new time before relying on its

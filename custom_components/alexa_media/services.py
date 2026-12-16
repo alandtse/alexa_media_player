@@ -1377,6 +1377,13 @@ class AlexaMediaServices:
                     "update_alarm",
                 )
                 return result
+        except HomeAssistantError as err:
+            # A rate-limit response confirms that the PUT was rejected. Transport
+            # failures and task cancellation leave the outcome unknown.
+            if isinstance(err.__cause__, AlexapyTooManyRequestsError):
+                account["unsettled_edits"].discard(key)
+                account["expected_alarm_schedules"].pop(key, None)
+            raise
         except TimeoutError as err:
             raise HomeAssistantError(
                 "Alarm update timed out. Check the Alexa app."

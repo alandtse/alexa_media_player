@@ -526,7 +526,7 @@
     },
     "update_alarm": {
       "name": "Wecker bearbeiten",
-      "description": "Ändert die Weckzeit und erhält Weckton, Musik oder Radiosender. Amazon aktiviert deaktivierte Wecker kurzzeitig, anschließend werden sie wieder ausgeschaltet. Schlägt das fehl, den Wecker in Alexa prüfen.",
+      "description": "Ändert die Weckzeit oder die Wiederholung und erhält Weckton, Musik oder Radiosender. Amazon aktiviert deaktivierte Wecker kurzzeitig, anschließend werden sie wieder ausgeschaltet. Schlägt das fehl, den Wecker in Alexa prüfen.",
       "fields": {
         "entity_id": {
           "name": "Entität",

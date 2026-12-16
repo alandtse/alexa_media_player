@@ -5,6 +5,7 @@ from contextlib import ExitStack, asynccontextmanager
 import copy
 import datetime
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
@@ -517,6 +518,8 @@ async def test_delayed_periodic_snapshot(delay):
                 release.set()
                 finish_worker.set()
                 await task
+            if delay == "settling":
+                assert not account.get("last_notif_poll")
             if delay == "failed_worker":
                 assert account["notifications"][SERIAL]["Alarm"]["idx-1"] == alarm
                 assert SERIAL in account["notifications_pending"]
@@ -1403,8 +1406,115 @@ async def test_partial_deletion():
                 return [alarm.copy()]
             return None
 
-        with patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as read:
+        with (
+            patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as read,
+            patch.object(integration, "async_dispatcher_send") as send,
+        ):
             schedule(services.hass, login.email, "other", "push")
             await account["notifications_refresh_task"]
+        assert (
+            send.call_args.args[2]["notification_update"]["dopplerId"][
+                "deviceSerialNumber"
+            ]
+            == "other"
+        )
         assert not account["notifications"]["other"]["Alarm"]
         assert account["notifications"][SERIAL]["Alarm"]["idx-1"] == alarm
+
+
+@pytest.mark.asyncio
+async def test_rejected_alarm_retry():
+    """Only a definitive refusal releases the target before an unchanged read."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        schedule = account["schedule_notifications_refresh"]
+        services._functions["schedule_notifications_refresh"] = (
+            lambda hass, email, device_serial, reason, url: schedule(
+                hass, email, device_serial, reason
+            )
+        )
+        req = call(alarm_id="idx-1", time=datetime.time(8, 30))
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=[alarm.copy()]),
+            patch.object(
+                AlexaAPI,
+                "update_alarm",
+                side_effect=[AlexapyTooManyRequestsError, True],
+            ),
+            patch.object(AlexaAPI, "enable_alarm", return_value=True),
+        ):
+            with pytest.raises(HomeAssistantError):
+                await services.update_alarm(req)
+            await account["notifications_refresh_task"]
+            assert await services.enable_alarm(call(alarm_id="idx-1"))
+            await account["notifications_refresh_task"]
+            assert await services.update_alarm(req)
+            await account["notifications_refresh_task"]
+
+
+@pytest.mark.asyncio
+async def test_push_on_last_attempt():
+    """An arrival during the last read gets a fresh bounded worker."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        schedule = account["schedule_notifications_refresh"]
+
+        async def fetch(*args):
+            if read.await_count == 1:
+                schedule(services.hass, login.email, SERIAL, "push")
+                return None
+            return [alarm.copy()]
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as read,
+            patch.object(integration, "NOTIFY_REFRESH_MAX_RETRIES", 0),
+            patch.object(integration, "asyncio", wraps=asyncio) as clock,
+        ):
+            clock.sleep = AsyncMock()
+            schedule(services.hass, login.email, SERIAL, "push")
+            await account["notifications_refresh_task"]
+            if worker := account.get("notifications_refresh_task"):
+                await worker
+            assert read.await_count == 2
+            assert not account["notifications_pending"]
+            clock.sleep.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_dismissal_during_edit():
+    """Publish the recurring dismissal once while the edited record is protected."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        schedule = account["schedule_notifications_refresh"]
+        services.hass.bus.async_fire.reset_mock()
+
+        async def edit(*args):
+            for _ in range(2):
+                schedule(services.hass, login.email, SERIAL, "push")
+                await account["notifications_refresh_task"]
+            assert services.hass.bus.async_fire.call_count == 1
+            return True
+
+        with (
+            patch.object(
+                AlexaAPI, "get_notifications", return_value=[{**alarm, "version": "43"}]
+            ),
+            patch.object(AlexaAPI, "update_alarm", side_effect=edit),
+        ):
+            assert await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            schedule(services.hass, login.email, SERIAL, "push")
+            await account["notifications_refresh_task"]
+            assert services.hass.bus.async_fire.call_count == 1
+
+
+def test_update_alarm_locales():
+    """Every locale with alarm creation must also describe editing."""
+    base = Path(integration.__file__).parent
+    for path in (base / "translations").glob("*.json"):
+        services = json.loads(path.read_text(encoding="utf-8"))["services"]
+        if "create_alarm" in services:
+            action = services["update_alarm"]
+            fields = action["fields"]
+            assert set(fields) == {"entity_id", "alarm_id", "time", "days"}, path
+            for item in (action, *fields.values()):
+                assert item["name"].strip() and item["description"].strip(), path

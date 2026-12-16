@@ -229,6 +229,28 @@
       },
       "name": "Activer Amazon Kids"
     },
+    "update_alarm": {
+      "name": "Modifier le réveil",
+      "description": "Modifie l’heure ou la répétition et conserve la sonnerie, la musique ou la station. Amazon active brièvement les réveils désactivés. Vérifiez Alexa si la désactivation échoue.",
+      "fields": {
+        "entity_id": {
+          "name": "Appareil",
+          "description": "Echo associé au réveil."
+        },
+        "alarm_id": {
+          "name": "ID du réveil",
+          "description": "ID ou notificationIndex de sorted_all du capteur du prochain réveil."
+        },
+        "time": {
+          "name": "Heure",
+          "description": "Nouvelle heure dans le fuseau de l’Echo. Ce fuseau doit être connu."
+        },
+        "days": {
+          "name": "Jours",
+          "description": "Omettre pour conserver la répétition et la date future. Une liste vide définit une seule occurrence. Utilisez chaque préréglage seul. Les réveils mensuels sont exclus. Prévoyez plus de cinq minutes pour un réveil désactivé."
+        }
+      }
+    },
     "create_alarm": {
       "description": "Crée une alarme sur un Echo.",
       "fields": {

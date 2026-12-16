@@ -2353,6 +2353,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             # Small delay to let Alexa settle if we're polling explicitly
             await asyncio.sleep(4)
             if superseded():
+                if account_dict.get("last_notif_poll") == now:
+                    account_dict["last_notif_poll"] = last
                 return False
             raw_notifications = await AlexaAPI.get_notifications(login_obj)
             if raw_notifications is None:
@@ -2387,26 +2389,18 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     n_type = "Alarm"
                 n_id = notification["notificationIndex"]
                 if n_type == "Alarm":
-                    if (n_dev_id, n_id) in protected:
-                        known = safe_get(previous, [n_dev_id, "Alarm", n_id])
-                        if known is not None and known.get("id") == notification.get(
-                            "id"
-                        ):
-                            notifications.setdefault(n_dev_id, {}).setdefault(
-                                "Alarm", {}
-                            )[n_id] = known
-                            continue
                     n_date = notification.get("originalDate")
                     n_time = notification.get("originalTime")
                     notification["date_time"] = (
                         f"{n_date} {n_time}" if n_date and n_time else None
                     )
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
-                    if previous_alarm and alarm_just_dismissed(
+                    dismissed = previous_alarm and alarm_just_dismissed(
                         notification,
                         previous_alarm.get("status"),
                         previous_alarm.get("version"),
-                    ):
+                    )
+                    if dismissed:
                         hass.bus.async_fire(
                             "alexa_media_alarm_dismissal_event",
                             event_data={
@@ -2415,6 +2409,18 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             },
                         )
 
+                    if (
+                        (n_dev_id, n_id) in protected
+                        and previous_alarm
+                        and previous_alarm.get("id") == notification.get("id")
+                    ):
+                        # Keep the settled schedule, but consume the dismissal version
+                        # so repeated reads cannot emit the same event twice.
+                        notification = (
+                            {**previous_alarm, "version": notification.get("version")}
+                            if dismissed
+                            else previous_alarm
+                        )
                 if n_dev_id not in notifications:
                     notifications[n_dev_id] = {}
                 if n_type not in notifications[n_dev_id]:
@@ -3240,6 +3246,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if not login:
             return
 
+        handoff = False
         try:
             retries = 0
             while (
@@ -3288,6 +3295,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 retries += 1
                 account["notifications_retry_count"] = retries
 
+                if retries > NOTIFY_REFRESH_MAX_RETRIES:
+                    handoff = generation != account.get("notifications_generation", 0)
+                    break
                 if not account["notifications_pending"]:
                     # Nothing to do anymore, bail early
                     break
@@ -3316,6 +3326,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         finally:
             # Always clear the task pointer so future pushes can schedule again
             account["notifications_refresh_task"] = None
+            if (
+                handoff
+                and account["notifications_pending"]
+                and _owned_account() is account
+            ):
+                account["notifications_refresh_task"] = hass.async_create_task(
+                    _run_notifications_refresh(hass, email)
+                )
 
     async def http2_connect() -> HTTP2EchoClient:
         """Open HTTP2 Push connection.

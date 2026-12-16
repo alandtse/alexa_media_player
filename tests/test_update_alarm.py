@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
+from aiohttp import ClientPayloadError
 from alexapy import AlexaAPI, AlexapyLoginError
 from alexapy.errors import AlexapyConnectionError, AlexapyTooManyRequestsError
 from homeassistant.exceptions import (
@@ -508,7 +509,7 @@ async def test_delayed_periodic_snapshot(delay):
                     )
                     if delay == "worker":
                         release.set()
-                        await task
+                        await asyncio.wait_for(asyncio.shield(task), timeout=2)
                         assert (
                             account["notifications"][SERIAL]["Alarm"]["idx-1"] == alarm
                         )
@@ -1776,3 +1777,69 @@ async def test_schedule_reverted_after_ack():
             await account["notifications_refresh_task"]
             assert await services.enable_alarm(call(alarm_id="idx-1"))
             await account["notifications_refresh_task"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["reload", "payload"])
+async def test_interrupted_preflight(failure):
+    """Stop before PUT when the read is truncated or the entry has reloaded."""
+    services, login, _ = services_with_timezone(RECURRING_ALARM)
+    del services._verify_alarm
+
+    async def fetch(*args):
+        if failure == "payload":
+            raise ClientPayloadError("truncated")
+        get_account(services.hass, login.email)["alarm_writes"] = {}
+        return [RECURRING_ALARM.copy()]
+
+    with (
+        patch.object(AlexaAPI, "get_notifications", side_effect=fetch),
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        pytest.raises(
+            HomeAssistantError, match="verify" if failure == "payload" else "retry"
+        ),
+    ):
+        await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(8, 30)))
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later", ["OFF", "ON"])
+async def test_cached_intermediate_on(later):
+    """Do not rearm the sensor from the PUT snapshot after confirmed restoration."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["status"] = "OFF"
+        schedule = account["schedule_notifications_refresh"]
+        services._functions["schedule_notifications_refresh"] = (
+            lambda hass, email, device_serial, reason, url: schedule(
+                hass, email, device_serial, reason
+            )
+        )
+        active = {
+            **alarm,
+            "status": "ON",
+            "originalTime": "08:30:00.000",
+            "version": "43",
+        }
+        with (
+            patch(
+                "custom_components.alexa_media.services.monotonic", return_value=1000
+            ) as clock,
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+            patch.object(
+                AlexaAPI, "get_notifications", return_value=[active.copy()]
+            ) as read,
+        ):
+            assert await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            await account["notifications_refresh_task"]
+            assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
+            assert (SERIAL, "idx-1") in account["unsettled_edits"]
+            clock.return_value += 61
+            read.return_value = [{**active, "status": later, "version": "45"}]
+            schedule(services.hass, login.email, SERIAL, "push")
+            await account["notifications_refresh_task"]
+            assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == later
+            assert not account["unsettled_edits"]

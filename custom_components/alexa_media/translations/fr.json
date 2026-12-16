@@ -247,7 +247,7 @@
         },
         "days": {
           "name": "Jours",
-          "description": "Omettre pour conserver la répétition et la date future. Une liste vide définit une seule occurrence. Utilisez chaque préréglage seul. Les réveils mensuels sont exclus. Prévoyez plus de cinq minutes pour un réveil désactivé."
+          "description": "Omettre pour conserver la répétition et la date future. Une liste vide sélectionne la prochaine occurrence unique, éventuellement aujourd’hui. Utilisez chaque préréglage seul. Les réveils mensuels sont exclus. Prévoyez plus de cinq minutes pour un réveil désactivé."
         }
       }
     },

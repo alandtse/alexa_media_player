@@ -200,7 +200,7 @@ update_alarm:
       name: Alarm days
       description:
         Omit to keep the current recurrence and a future one-off date.
-        Send an empty list for the next one-off occurrence. Presets must be used alone.
+        An empty list selects the next one-off occurrence, which may move a future alarm to today. Presets must be used alone.
         Monthly alarms cannot be edited. All edits require the Echo's timezone. Disabled alarms require a ring time more than five minutes in the future.
       required: false
       selector:

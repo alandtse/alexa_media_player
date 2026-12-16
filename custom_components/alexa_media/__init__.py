@@ -2214,7 +2214,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     def settle_alarm_edit(key, item):
         """Use the same reconciliation for partial and complete publications."""
         expected = account_data.get("expected_alarm_schedules", {})
-        if item and key in expected and not expected[key].settled(item):
+        if (
+            item
+            and key in expected
+            and (
+                expected[key].restored_at is not None or not expected[key].settled(item)
+            )
+        ):
             return
         account_data.get("unsettled_edits", set()).discard(key)
         expected.pop(key, None)
@@ -2287,6 +2293,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     **record,
                     "date_time": f"{date} {clock}" if date and clock else None,
                 }
+                expectation = account_data.get("expected_alarm_schedules", {}).get(
+                    (serial, index)
+                )
+                if expectation and expectation.hold_off(updated):
+                    continue
                 if alarm_just_dismissed(
                     updated, current.get("status"), previous_version
                 ):
@@ -2437,6 +2448,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         f"{n_date} {n_time}" if n_date and n_time else None
                     )
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
+                    key = (n_dev_id, n_id)
+                    expectation = account_dict.get("expected_alarm_schedules", {}).get(
+                        key
+                    )
+                    if (
+                        key not in protected
+                        and expectation
+                        and expectation.hold_off(notification)
+                    ):
+                        notification = {**notification, "status": "OFF"}
                     baseline = prior_alarm((n_dev_id, n_id), previous_alarm)
                     dismissed = baseline and alarm_just_dismissed(
                         notification,

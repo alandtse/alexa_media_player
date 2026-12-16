@@ -140,6 +140,10 @@ A lost cancellation response also triggers a refresh.
 If AlexaPy suppresses the verification read, the service waits ten seconds
 and retries once. A second unavailable result stops the edit.
 
+After confirmed cancellation, a cached active result can briefly disagree
+with Alexa. Home Assistant keeps the alarm off until it sees OFF or observes
+ON twice, the last time at least a minute after cancellation.
+
 Amazon activates an alarm when updating its schedule. For a disabled alarm,
 the service subsequently turns it off again, including after an uncertain
 update response. Cancellation is retried once on failure. Disabled alarms

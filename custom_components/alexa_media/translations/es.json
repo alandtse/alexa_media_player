@@ -247,7 +247,7 @@
         },
         "days": {
           "name": "Días",
-          "description": "Omitir conserva la repetición y la fecha futura. Una lista vacía crea una sola activación. Usa cada opción predefinida por separado. Sin alarmas mensuales. Las desactivadas requieren más de cinco minutos de margen."
+          "description": "Omitir conserva la repetición y la fecha futura. Una lista vacía elige la próxima activación única, que puede ser hoy. Usa cada opción predefinida por separado. Sin alarmas mensuales. Las desactivadas requieren más de cinco minutos de margen."
         }
       }
     },

@@ -16,6 +16,7 @@ import logging
 from time import monotonic
 from typing import Any, Callable
 
+from aiohttp import ClientPayloadError
 from alexapy import AlexaAPI, AlexapyLoginError, hide_email
 from alexapy.errors import (
     AlexapyConnectionError,
@@ -322,6 +323,23 @@ class AlarmExpectation:
     requested: tuple
     retry_after: float | None = None
     observed_original: bool = False
+    restored_at: float | None = None
+    observed_on: bool = False
+
+    def hold_off(self, alarm):
+        """Suppress the intermediate ON until OFF or repeated later ON reads."""
+        if self.restored_at is None or alarm.get("id") != self.alarm_id:
+            return False
+        if alarm.get("status") == "OFF":
+            self.restored_at = None
+            return False
+        if alarm.get("status") != "ON":
+            return False
+        if self.observed_on and monotonic() >= self.restored_at + _UNCERTAIN_EDIT_GRACE:
+            self.restored_at = None
+            return False
+        self.observed_on = True
+        return True
 
     def settled(self, alarm):
         """Require a schedule change, or repeated reads after a negative response."""
@@ -1269,6 +1287,7 @@ class AlexaMediaServices:
             AlexapyConnectionError,
             AlexapyTooManyRequestsError,
             TimeoutError,
+            ClientPayloadError,
         ) as err:
             raise HomeAssistantError("Could not verify the alarm with Amazon") from err
         if records is None:
@@ -1406,8 +1425,8 @@ class AlexaMediaServices:
         ):
             raise HomeAssistantError("The alarm changed. Refresh the list and retry.")
         key = (serial, index)
-        operation = account["alarm_writes"][key]
-        if operation["cancel"]:
+        operation = account.get("alarm_writes", {}).get(key)
+        if not operation or operation["cancel"]:
             raise HomeAssistantError("The alarm changed. Refresh the list and retry.")
         account["alarm_updates"].add(key)
         account.setdefault("unsettled_edits", set()).add(key)
@@ -1500,6 +1519,9 @@ class AlexaMediaServices:
                     or deadline - loop.time() > 2 * _CANCEL_RETRY_SECONDS
                 ):
                     await asyncio.sleep(_CANCEL_RETRY_SECONDS)
+        expected = account.get("expected_alarm_schedules", {}).get((serial, index))
+        if expected and expected.alarm_id == alarm.get("id"):
+            expected.restored_at = monotonic()
         self._publish_alarm_off(login, serial, alarm, account)
         if deadline is not None and (
             loop.time() >= deadline

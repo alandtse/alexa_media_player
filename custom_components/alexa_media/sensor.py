@@ -960,9 +960,17 @@ class AlexaMediaNotificationSensor(SensorEntity):
 
         # A local OFF may precede the cloud version that confirms dismissal.
         # Keep its baseline independently of which alarm is selected next.
-        if self._amz_id and self._version and self._status in ("ON", "SNOOZED"):
+        if (
+            isinstance(self._amz_id, (str, int))
+            and self._version
+            and self._status in ("ON", "SNOOZED")
+        ):
             self._pending_dismissals[self._amz_id] = (self._status, self._version)
-        records = {record.get("id"): record for _, record in self._all}
+        records = {
+            record["id"]: record
+            for _, record in self._all
+            if isinstance(record.get("id"), (str, int))
+        }
         for alarm_id, (status, version) in tuple(self._pending_dismissals.items()):
             alarm = records.get(alarm_id)
             if alarm and alarm.get("status") == "OFF":

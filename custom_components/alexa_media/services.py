@@ -137,10 +137,19 @@ ALARM_DAY_OPTIONS = (*ALARM_DAYS, *ALARM_DAY_PRESETS, *ALARM_DATE_PRESETS)
 MUSIC_ALARM_TYPES = ("default", "music")
 LIST_ALARMS_SCHEMA = vol.Schema({vol.Required(ATTR_ENTITY_ID): cv.entity_id})
 
+
+def local_alarm_time(value):
+    """Alarm times are wall clock values in the Echo timezone."""
+    clock = cv.time(value)
+    if clock.tzinfo is not None:
+        raise vol.Invalid("Use a local alarm time without a timezone")
+    return clock
+
+
 CREATE_ALARM_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
-        vol.Required(ATTR_TIME): cv.time,
+        vol.Required(ATTR_TIME): local_alarm_time,
         vol.Optional(ATTR_DAYS, default=[]): vol.All(
             cv.ensure_list, [vol.In(ALARM_DAY_OPTIONS)]
         ),
@@ -153,7 +162,7 @@ UPDATE_ALARM_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
         vol.Required(ATTR_ALARM_ID): cv.string,
-        vol.Required(ATTR_TIME): cv.time,
+        vol.Required(ATTR_TIME): local_alarm_time,
         vol.Optional(ATTR_DAYS): vol.All(cv.ensure_list, [vol.In(ALARM_DAY_OPTIONS)]),
     }
 )
@@ -320,7 +329,9 @@ def alarm_schedule(alarm):
     """Compare local clock, normalized days and one-off date, excluding versions."""
     rule = alarm_recurrence(alarm_days(alarm))
     return (
-        (alarm.get("originalTime") or "")[:8],
+        datetime.time.fromisoformat(alarm["originalTime"]).isoformat(
+            timespec="seconds"
+        ),
         rule,
         alarm.get("originalDate") if not rule else None,
     )
@@ -1052,10 +1063,11 @@ class AlexaMediaServices:
     ) -> bool:
         """Send an alarm change and refresh the alarm list, or raise if it failed."""
         success = None
+        login_failed = False
         try:
             success = await request
         except AlexapyLoginError as err:
-            success = False
+            login_failed = True
             if not await login_obj.test_loggedin():
                 report_relogin_required(self.hass, login_obj, login_obj.email)
             raise HomeAssistantError(
@@ -1076,7 +1088,7 @@ class AlexaMediaServices:
             schedule_refresh = self._functions.get("schedule_notifications_refresh")
             uncertain = service == "update_alarm" or (
                 service in (SERVICE_ENABLE_ALARM, SERVICE_DISABLE_ALARM)
-                and success is None
+                and not login_failed
             )
             if (
                 service != "update_alarm_restore_disabled"
@@ -1388,6 +1400,8 @@ class AlexaMediaServices:
                 "The Echo's timezone is unavailable. Check the Echo's timezone "
                 "settings before editing an alarm."
             )
+        if not valid_alarm_clock(alarm.get("originalTime")):
+            raise ServiceValidationError("Invalid original alarm time")
         try:
             original = alarm_schedule(alarm)
         except (TypeError, ValueError, AttributeError) as err:
@@ -1468,6 +1482,7 @@ class AlexaMediaServices:
                 (when[11:19], recurrence, when[:10] if not recurrence else None),
             )
         )
+        rejected = False
         try:
             # Leave at least two minutes for cancellation and the retry.
             async with asyncio.timeout_at(
@@ -1489,6 +1504,7 @@ class AlexaMediaServices:
             # A rate-limit response confirms that the PUT was rejected. Transport
             # failures and task cancellation leave the outcome unknown.
             if isinstance(err.__cause__, AlexapyTooManyRequestsError):
+                rejected = True
                 account["unsettled_edits"].discard(key)
                 account["expected_alarm_schedules"].pop(key, None)
             else:
@@ -1501,7 +1517,9 @@ class AlexaMediaServices:
             ) from err
         finally:
             # Even a timed-out PUT can activate the alarm after a concurrent cancel.
-            if disabled or operation["cancel"]:
+            if operation.get("deleted"):
+                raise HomeAssistantError("Alarm deleted during update")
+            if not rejected and (disabled or operation["cancel"]):
                 await self._finish_alarm_off(
                     login_obj,
                     index,
@@ -1557,7 +1575,10 @@ class AlexaMediaServices:
     ):
         """Share the ring deadline across both attempts, even after a late PUT."""
         loop = asyncio.get_running_loop()
+        operation = account.get("alarm_writes", {}).get((serial, index), {})
         for attempt in range(2):
+            if operation.get("deleted"):
+                raise HomeAssistantError("Alarm deleted during cancellation")
             # If the deadline already passed, still make a bounded recovery attempt.
             budget = _CANCEL_ATTEMPT_SECONDS
             if deadline is not None:
@@ -1588,6 +1609,8 @@ class AlexaMediaServices:
                     or deadline - loop.time() > 2 * _CANCEL_RETRY_SECONDS
                 ):
                     await asyncio.sleep(_CANCEL_RETRY_SECONDS)
+        if operation.get("deleted"):
+            raise HomeAssistantError("Alarm deleted during cancellation")
         key = (serial, index)
         expected = account.get("expected_alarm_schedules", {}).get(key)
         if deadline is None and not expected:
@@ -1595,8 +1618,6 @@ class AlexaMediaServices:
             expected = AlarmExpectation(alarm.get("id"), (), ())
             account.setdefault("expected_alarm_schedules", {})[key] = expected
             account.setdefault("unsettled_edits", set()).add(key)
-        if expected and expected.alarm_id == alarm.get("id"):
-            expected.restored_at = monotonic()
         self._publish_alarm_off(login, serial, alarm, account)
         if deadline is not None and (
             loop.time() >= deadline
@@ -1630,6 +1651,8 @@ class AlexaMediaServices:
             try:
                 result = await self._enable_alarm(entity_id, resolved)
             finally:
+                if operation.get("deleted"):
+                    raise HomeAssistantError("Alarm deleted during enable")
                 if operation["cancel"]:
                     await self._finish_alarm_off(
                         login, index, serial, entity_id, None, None, account, alarm
@@ -1643,7 +1666,11 @@ class AlexaMediaServices:
         """Enable using a settled schedule."""
         login_obj, serial, alarm, time_zone = resolved
         try:
-            alarm_time = datetime.time.fromisoformat(alarm["originalTime"][:8])
+            if not valid_alarm_clock(alarm.get("originalTime")):
+                raise ValueError("Invalid local alarm time")
+            alarm_time = datetime.time.fromisoformat(alarm["originalTime"]).replace(
+                microsecond=0
+            )
             start = datetime.date.fromisoformat(alarm["originalDate"])
         except (KeyError, TypeError, ValueError) as err:
             raise ServiceValidationError(
@@ -1699,6 +1726,11 @@ class AlexaMediaServices:
         alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
         index = alarm["notificationIndex"]
         current = alarms.get(index)
+        if account is original_account and account:
+            expected = account.get("expected_alarm_schedules", {}).get((serial, index))
+            if expected and expected.alarm_id == alarm.get("id"):
+                expected.restored_at = monotonic()
+                expected.observed_on = False
         if (
             account is original_account
             and current

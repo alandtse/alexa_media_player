@@ -960,7 +960,8 @@ class AlarmSwitch(SwitchDevice):
 
     @property
     def _time(self) -> str:
-        return (self._alarm.get("originalTime") or "")[:5]
+        clock = self._alarm.get("originalTime")
+        return clock[:5] if isinstance(clock, str) else ""
 
     @property
     def available(self):

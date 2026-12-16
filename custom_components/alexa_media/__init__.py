@@ -2255,6 +2255,19 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             )
         return changed
 
+    def notification_time(record):
+        """Older Echos report epoch milliseconds instead of a local clock."""
+        date, clock = record.get("originalDate"), record.get("originalTime")
+        if date and valid_alarm_clock(clock):
+            return f"{date} {clock}"
+        stamp = record.get("alarmTime")
+        if type(stamp) not in (int, float) or stamp <= 0:
+            return None
+        try:
+            return datetime.fromtimestamp(stamp / 1000, tz=dt.UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+
     def publish_cancellations(records, excluded):
         """Publish cancellations and dismissals for unaffected alarms."""
         if "*" in excluded:
@@ -2265,7 +2278,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             serial = record.get("deviceSerialNumber")
             index = record.get("notificationIndex")
             if (
-                not serial
+                not isinstance(serial, str)
+                or not serial
+                or not isinstance(index, str)
                 or not index
                 or serial in excluded
                 or (serial, index) in excluded
@@ -2290,12 +2305,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             continue
                     except (ValueError, TypeError):
                         continue
-                date, clock = record.get("originalDate"), record.get("originalTime")
-                if not valid_alarm_clock(clock):
+                date_time = notification_time(record)
+                if date_time is None and not valid_alarm_clock(
+                    record.get("originalTime")
+                ):
                     continue
                 updated = {
                     **record,
-                    "date_time": f"{date} {clock}" if date and clock else None,
+                    "date_time": date_time,
                 }
                 expectation = account_data.get("expected_alarm_schedules", {}).get(
                     (serial, index)
@@ -2408,7 +2425,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             # deletions. A complete empty list is still authoritative.
             if not isinstance(raw_notifications, list) or any(
                 not isinstance(row, dict)
-                or not isinstance(row.get("notificationIndex"), (str, int))
+                or not isinstance(row.get("notificationIndex"), str)
                 or row.get("notificationIndex") == ""
                 or not isinstance(row.get("type"), str)
                 or not row["type"]
@@ -2435,15 +2452,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     n_type = "Alarm"
                 n_id = notification["notificationIndex"]
                 if n_type == "Alarm":
-                    n_date = notification.get("originalDate")
                     n_time = notification.get("originalTime")
-                    notification["date_time"] = (
-                        f"{n_date} {n_time}" if n_date and n_time else None
-                    )
+                    notification["date_time"] = notification_time(notification)
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
                     key = (n_dev_id, n_id)
-                    if not valid_alarm_clock(n_time) and (
-                        n_time is not None or previous_alarm
+                    if (
+                        notification["date_time"] is None
+                        and not valid_alarm_clock(n_time)
+                        and (n_time is not None or previous_alarm)
                     ):
                         if previous_alarm:
                             notifications.setdefault(n_dev_id, {}).setdefault(
@@ -3357,6 +3373,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             publish_cancellations(
                                 data,
                                 account["notifications_pending"]
+                                | batch
                                 | changed_alarms(snapshot),
                             )
                     elif data is not None:

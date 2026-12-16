@@ -495,6 +495,7 @@ def test_dismissal_after_immediate_off():
                     "date_time": now + datetime.timedelta(hours=1),
                 }
             }
+            sensor._n_dict["bad"] = {**sensor._n_dict["a"], "id": [], "status": "OFF"}
             sensor._process_raw_notifications()
             if status == "OFF":
                 assert sensor._next is None

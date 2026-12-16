@@ -134,7 +134,7 @@ from .helpers import (
 from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
-from .services import AlexaMediaServices, alarm_days, alarm_recurrence
+from .services import AlexaMediaServices
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2432,18 +2432,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         for key in unsettled - protected:
             serial, index = key
             item = safe_get(notifications, [serial, "Alarm", index])
-            if item and key in expected:
-                clock, rule, date, alarm_id, version = expected[key]
-                if (
-                    item.get("id") == alarm_id
-                    and item.get("version") == version
-                    and (
-                        (item.get("originalTime") or "")[:8] != clock
-                        or alarm_recurrence(alarm_days(item)) != rule
-                        or (date and item.get("originalDate") != date)
-                    )
-                ):
-                    continue
+            if item and key in expected and not expected[key].settled(item):
+                continue
             unsettled.discard(key)
             expected.pop(key, None)
         account_dict["notifications"] = notifications

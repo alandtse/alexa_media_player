@@ -1267,6 +1267,8 @@ async def test_partial_dismissal(version, prior, status):
                 call(alarm_id="idx-1", time=datetime.time(8, 30))
             )
         assert services.hass.bus.async_fire.call_count == int(version == "43")
+        if version == "43":
+            assert_dismissal(services, "other", version)
         assert account["notifications"] is not before
         assert account["notifications"]["other"]["Alarm"]["idx-1"]["version"] == version
 
@@ -1300,6 +1302,11 @@ async def test_compensating_ack():
     """A lost standalone response followed by confirmed compensation publishes OFF."""
     services, login, _ = services_with_timezone(RECURRING_ALARM)
 
+    async def cancel(*args):
+        if off.await_count == 1:
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=0.01)
+        return True
+
     async def write(*args):
         with pytest.raises(HomeAssistantError):
             await services.disable_alarm(call(alarm_id="idx-1"))
@@ -1307,7 +1314,7 @@ async def test_compensating_ack():
 
     with (
         patch.object(AlexaAPI, "update_alarm", side_effect=write),
-        patch.object(AlexaAPI, "disable_alarm", side_effect=[TimeoutError, True]),
+        patch.object(AlexaAPI, "disable_alarm", side_effect=cancel) as off,
     ):
         assert await services.update_alarm(
             call(alarm_id="idx-1", time=datetime.time(8, 30))
@@ -1333,13 +1340,21 @@ async def test_cached_schedule_does_not_rearm(failure):
                 hass, email, device_serial, reason
             )
         )
+        alarm["version"] = "42"
+
+        async def timeout(*args):
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=0.01)
+
         fresh = {**alarm, "originalTime": "08:30:00.000"}
         with (
             patch.object(
-                AlexaAPI, "update_alarm", return_value=True, side_effect=failure
+                AlexaAPI,
+                "update_alarm",
+                return_value=True,
+                side_effect=timeout if failure is TimeoutError else failure,
             ) as update,
             patch.object(
-                AlexaAPI, "get_notifications", return_value=[alarm.copy()]
+                AlexaAPI, "get_notifications", return_value=[{**alarm, "version": "43"}]
             ) as read,
             patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
         ):
@@ -1491,6 +1506,7 @@ async def test_dismissal_during_edit():
                 schedule(services.hass, login.email, SERIAL, "push")
                 await account["notifications_refresh_task"]
             assert services.hass.bus.async_fire.call_count == 1
+            assert_dismissal(services, SERIAL, "43")
             return True
 
         with (
@@ -1505,6 +1521,7 @@ async def test_dismissal_during_edit():
             schedule(services.hass, login.email, SERIAL, "push")
             await account["notifications_refresh_task"]
             assert services.hass.bus.async_fire.call_count == 1
+            assert_dismissal(services, SERIAL, "43")
 
 
 def test_update_alarm_locales():
@@ -1518,3 +1535,72 @@ def test_update_alarm_locales():
             assert set(fields) == {"entity_id", "alarm_id", "time", "days"}, path
             for item in (action, *fields.values()):
                 assert item["name"].strip() and item["description"].strip(), path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("zone", [None, "America/New_York"])
+async def test_timezone_after_read(zone):
+    """Do not write using a stale timezone after a preflight delay."""
+    services, login, _ = services_with_timezone({**RECURRING_ALARM, "status": "OFF"})
+
+    async def verify(*args):
+        get_account(services.hass, login.email)["devices"]["media_player"][SERIAL][
+            "timeZoneId"
+        ] = zone
+
+    services._verify_alarm.side_effect = verify
+    with (
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        patch.object(AlexaAPI, "disable_alarm", return_value=True),
+        pytest.raises(ServiceValidationError, match="timezone"),
+    ):
+        await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(8, 30)))
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_refused_edit_recovery():
+    """AlexaPy collapses HTTP 400 and 5xx to a False result."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        schedule = account["schedule_notifications_refresh"]
+        services._functions["schedule_notifications_refresh"] = (
+            lambda hass, email, device_serial, reason, url: schedule(
+                hass, email, device_serial, reason
+            )
+        )
+        req = call(alarm_id="idx-1", time=datetime.time(8, 30))
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=[alarm.copy()]),
+            patch.object(
+                AlexaAPI, "_alarm_request", side_effect=[None, MagicMock(status=204)]
+            ),
+            patch.object(AlexaAPI, "enable_alarm", return_value=True),
+            patch(
+                "custom_components.alexa_media.services.monotonic",
+                create=True,
+                return_value=1000,
+            ) as clock,
+        ):
+            with pytest.raises(HomeAssistantError):
+                await services.update_alarm(req)
+            await account["notifications_refresh_task"]
+            with pytest.raises(HomeAssistantError, match="refresh"):
+                await services.enable_alarm(call(alarm_id="idx-1"))
+            await account["notifications_refresh_task"]
+            clock.return_value += 61
+            schedule(services.hass, login.email, SERIAL, "push")
+            await account["notifications_refresh_task"]
+            assert await services.enable_alarm(call(alarm_id="idx-1"))
+            await account["notifications_refresh_task"]
+            assert await services.update_alarm(req)
+            await account["notifications_refresh_task"]
+
+
+def assert_dismissal(services, serial, version):
+    """Verify the exact event delivered to automations."""
+    fired = services.hass.bus.async_fire.call_args
+    assert fired.args == ("alexa_media_alarm_dismissal_event",)
+    data = fired.kwargs["event_data"]
+    assert data["device"] == {"id": serial}
+    assert data["event"]["notificationIndex"] == "idx-1"
+    assert data["event"]["version"] == version

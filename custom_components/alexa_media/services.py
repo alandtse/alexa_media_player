@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import datetime
 import logging
+from time import monotonic
 from typing import Any, Callable
 
 from alexapy import AlexaAPI, AlexapyLoginError, hide_email
@@ -292,6 +293,47 @@ def alarm_recurrence(days: list[str]) -> dict[str, Any] | None:
         by_day = [day[:2].upper() for day in ALARM_DAYS if day in days]
         return {"freq": "WEEKLY", "byDay": by_day, "interval": 1}
     return None
+
+
+_REFUSED_EDIT_GRACE = 60
+
+
+class AlarmRefused(HomeAssistantError):
+    """AlexaPy returned False without an HTTP status."""
+
+
+def alarm_schedule(alarm):
+    """Compare local clock, normalized days and one-off date, excluding versions."""
+    rule = alarm_recurrence(alarm_days(alarm))
+    return (
+        (alarm.get("originalTime") or "")[:8],
+        rule,
+        alarm.get("originalDate") if not rule else None,
+    )
+
+
+@dataclass
+class AlarmExpectation:
+    """An old schedule can reappear with a newer dismissal version."""
+
+    alarm_id: str | None
+    original: tuple
+    requested: tuple
+    retry_after: float | None = None
+    observed_original: bool = False
+
+    def settled(self, alarm):
+        """Require a schedule change, or repeated reads after a negative response."""
+        if alarm.get("id") != self.alarm_id:
+            return True
+        current = alarm_schedule(alarm)
+        if current == self.requested or current != self.original:
+            return True
+        if self.retry_after is None:
+            return False
+        confirmed = self.observed_original and monotonic() >= self.retry_after
+        self.observed_original = True
+        return confirmed
 
 
 def alarm_sound(alarm: dict[str, Any]) -> str | None:
@@ -937,6 +979,11 @@ class AlexaMediaServices:
         account = get_account_or_none(
             self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
+        return login_obj, serial, device_type, self._echo_timezone(account, serial)
+
+    @staticmethod
+    def _echo_timezone(account, serial):
+        """Read the preference for the already authorized Echo."""
         time_zone_id = safe_get(
             account,
             ["devices", "media_player", serial, "timeZoneId"],
@@ -949,7 +996,7 @@ class AlexaMediaServices:
                 time_zone = dt_util.get_time_zone(time_zone_id)
             except ValueError as err:
                 raise ServiceValidationError("Invalid Echo timezone") from err
-        return login_obj, serial, device_type, time_zone
+        return time_zone
 
     def _resolve_alarm(self, entity_id, alarm_id):
         """Resolve a media_player entity_id and alarm id to (login_obj, serial, alarm, time_zone)."""
@@ -1005,7 +1052,7 @@ class AlexaMediaServices:
                     url=getattr(login_obj, "url", None),
                 )
         if not success:
-            raise HomeAssistantError(f"Amazon refused {service} for {entity_id}")
+            raise AlarmRefused(f"Amazon refused {service} for {entity_id}")
         return True
 
     @staticmethod
@@ -1321,6 +1368,13 @@ class AlexaMediaServices:
                 ) from err
         # Compute the target after any cooldown, including a midnight rollover.
         await self._verify_alarm(login_obj, serial, alarm)
+        account = get_account_or_none(
+            self.hass, login_obj.email, getattr(login_obj, "url", None)
+        )
+        if not account or self._echo_timezone(account, serial) != time_zone:
+            raise ServiceValidationError(
+                "Echo timezone changed. Refresh the list and retry."
+            )
         if start is not None:
             when = next_alarm_time(call.data[ATTR_TIME], [], start, time_zone)
             recurrence = None
@@ -1357,12 +1411,12 @@ class AlexaMediaServices:
         account["alarm_updates"].add(key)
         account.setdefault("unsettled_edits", set()).add(key)
         # A successful cloud read can still contain the pre-edit schedule.
-        account.setdefault("expected_alarm_schedules", {})[key] = (
-            when[11:19],
-            recurrence,
-            when[:10] if not recurrence else None,
-            alarm.get("id"),
-            alarm.get("version"),
+        expected = account.setdefault("expected_alarm_schedules", {})[key] = (
+            AlarmExpectation(
+                alarm.get("id"),
+                alarm_schedule(alarm),
+                (when[11:19], recurrence, when[:10] if not recurrence else None),
+            )
         )
         try:
             # Leave at least two minutes for cancellation and the retry.
@@ -1377,6 +1431,9 @@ class AlexaMediaServices:
                     "update_alarm",
                 )
                 return result
+        except AlarmRefused:
+            expected.retry_after = monotonic() + _REFUSED_EDIT_GRACE
+            raise
         except HomeAssistantError as err:
             # A rate-limit response confirms that the PUT was rejected. Transport
             # failures and task cancellation leave the outcome unknown.

@@ -170,6 +170,10 @@ succeeds. After two failed attempts, it warns that the alarm may be enabled.
 Check that alarm in the Alexa app before retrying. Updating a disabled alarm
 is a two-request operation and cannot guarantee its disabled state during an
 Amazon outage or a Home Assistant shutdown between requests.
+AlexaPy targets cancellation by notification index. A replacement already
+visible to Home Assistant stops restoration. If Amazon reuses an index before
+Home Assistant sees the change, the request cannot check the alarm ID on the
+server. Avoid deleting and recreating an alarm while editing it.
 
 ## Smart-home groups and devices
 

@@ -330,6 +330,16 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     return True
 
 
+def _remember_alarm_identity(registry, entry, identity):
+    """Preserve existing options, including when HA skips a disabled entity."""
+    if entry and isinstance(identity, (str, int)):
+        options = entry.options.get(ALEXA_DOMAIN, {})
+        if options.get("alarm_id") != identity:
+            registry.async_update_entity_options(
+                entry.entity_id, ALEXA_DOMAIN, {**options, "alarm_id": identity}
+            )
+
+
 async def async_setup_entry(hass, config_entry, async_add_devices):
     """Set up the Alexa switch platform by config_entry."""
     config = config_entry_config(config_entry)
@@ -387,7 +397,9 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
                     if entry:
                         registry.async_remove(entry.entity_id)
                     added.pop(uid, None)
+                    entry = None
                 if alarm_days(alarm) or (saved is not None and saved == identity):
+                    _remember_alarm_identity(registry, entry, identity)
                     alarms[uid] = (client, index)
         prefixes = tuple(f"{client.unique_id}_alarm_" for client in clients)
         for entry in entries:
@@ -1012,14 +1024,7 @@ class AlarmSwitch(SwitchDevice):
         """Follow the notifications snapshot and the Echo's availability."""
         registry = er.async_get(self.hass)
         entry = registry.async_get(self.entity_id)
-        if entry and isinstance(self.alarm_identity, (str, int)):
-            options = entry.options.get(ALEXA_DOMAIN, {})
-            if options.get("alarm_id") != self.alarm_identity:
-                registry.async_update_entity_options(
-                    self.entity_id,
-                    ALEXA_DOMAIN,
-                    {**options, "alarm_id": self.alarm_identity},
-                )
+        _remember_alarm_identity(registry, entry, self.alarm_identity)
         self.async_on_remove(
             async_dispatcher_connect(
                 self.hass,

@@ -346,3 +346,22 @@ async def test_retained_switch_after_reload(hass, entry, account_dict, matching)
     )
     await setup_switches(hass, entry)
     assert bool(alarm_entity(hass, "idx-1")) is matching
+
+
+async def test_disabled_alarm_identity(hass, entry, account_dict):
+    """Discovery stores identity without the entity being added to HA."""
+    registry = er.async_get(hass)
+    saved = registry.async_get_or_create(
+        "switch",
+        DOMAIN,
+        f"{SERIAL}_alarm_idx-1",
+        config_entry=entry,
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    registry.async_update_entity(saved.entity_id, name="Morning radio")
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    await setup_switches(hass, entry)
+    tracked = registry.async_get(saved.entity_id)
+    assert tracked.options[DOMAIN]["alarm_id"] == WEEKDAYS["id"]
+    assert tracked.disabled_by == er.RegistryEntryDisabler.USER
+    assert tracked.name == "Morning radio"

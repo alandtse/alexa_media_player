@@ -339,7 +339,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
         raise PlatformNotReady("Unable to schedule Alexa switches")
     account = config[CONF_EMAIL]
     account_dict = get_account_for_entry_or_email(hass, config_entry)
-    added: set[str] = set()
+    added: dict[str, AlarmSwitch] = {}
 
     @callback
     def update_alarm_switches(event) -> None:
@@ -361,16 +361,20 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
             er.async_entries_for_config_entry(registry, config_entry.entry_id)
         )
         existing = {entry.unique_id for entry in entries if entry.domain == "switch"}
-        alarms = {
-            f"{client.unique_id}_alarm_{index}": (client, index)
-            for client in clients
-            for index, alarm in safe_get(
+        alarms = {}
+        for client in clients:
+            records = safe_get(
                 account_dict,
                 ["notifications", client.device_serial_number, "Alarm"],
                 {},
-            ).items()
-            if alarm_days(alarm) or f"{client.unique_id}_alarm_{index}" in existing
-        }
+            )
+            for index, alarm in records.items():
+                uid = f"{client.unique_id}_alarm_{index}"
+                # Never rebind an active switch to another alarm at the same index.
+                if uid in added and added[uid].alarm_identity != alarm.get("id"):
+                    continue
+                if alarm_days(alarm) or uid in existing:
+                    alarms[uid] = (client, index)
         prefixes = tuple(f"{client.unique_id}_alarm_" for client in clients)
         for entry in entries:
             if (
@@ -379,13 +383,13 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
                 and entry.unique_id not in alarms
             ):
                 registry.async_remove(entry.entity_id)
-                added.discard(entry.unique_id)
+                added.pop(entry.unique_id, None)
         new = [
             AlarmSwitch(account_dict, client, index)
             for unique_id, (client, index) in alarms.items()
             if unique_id not in added
         ]
-        added.update(switch.unique_id for switch in new)
+        added.update((switch.unique_id, switch) for switch in new)
         async_add_devices(new)
 
     config_entry.async_on_unload(
@@ -944,6 +948,7 @@ class AlarmSwitch(SwitchDevice):
         self._account_dict = account_dict
         self._client = client
         self._index = index
+        self.alarm_identity = self._alarm.get("id")
         self._attr_unique_id = f"{client.unique_id}_alarm_{index}"
         self._attr_device_info = {"identifiers": {(ALEXA_DOMAIN, client.unique_id)}}
         self._attr_name = f"Alarm {self._time}"
@@ -966,7 +971,11 @@ class AlarmSwitch(SwitchDevice):
     @property
     def available(self):
         """Return whether the alarm still exists."""
-        return self._client.available and bool(self._alarm)
+        return (
+            self._client.available
+            and bool(self._alarm)
+            and self._alarm.get("id") == self.alarm_identity
+        )
 
     @property
     def is_on(self):
@@ -1011,10 +1020,15 @@ class AlarmSwitch(SwitchDevice):
         self.schedule_update_ha_state()
 
     async def _set_alarm(self, service: str, state: bool) -> None:
+        if not self._alarm or self._alarm.get("id") != self.alarm_identity:
+            raise HomeAssistantError("The alarm has changed. Refresh the list.")
         await self.hass.services.async_call(
             ALEXA_DOMAIN,
             service,
-            {ATTR_ENTITY_ID: self._client.entity_id, ATTR_ALARM_ID: self._index},
+            {
+                ATTR_ENTITY_ID: self._client.entity_id,
+                ATTR_ALARM_ID: self.alarm_identity or self._index,
+            },
             blocking=True,
             context=self._context,
         )

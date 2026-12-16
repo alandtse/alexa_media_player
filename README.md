@@ -103,6 +103,8 @@ data:
 ```
 
 Omitting `days` keeps the existing recurrence and a future one-off date.
+If the requested time has passed on the original date, Alexa uses the next
+occurrence of that time, which can move the alarm to a later date.
 Setting `days: []` schedules the next one-off occurrence of the requested time.
 This can move a future alarm to today.
 Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and

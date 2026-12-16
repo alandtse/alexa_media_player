@@ -354,13 +354,14 @@ class AlarmExpectation:
     restored_at: float | None = None
     observed_on: bool = False
     before_enable: str | None = None
+    compensating_enable: bool = False
 
     def hold_off(self, alarm):
         """Suppress the intermediate ON until OFF or repeated later ON reads."""
         if self.restored_at is None or alarm.get("id") != self.alarm_id:
             return False
         if alarm.get("status") == "OFF":
-            if self.before_enable is not None:
+            if self.compensating_enable:
                 try:
                     stale = int(alarm.get("version")) <= int(self.before_enable)
                 except (TypeError, ValueError, OverflowError):
@@ -1069,6 +1070,11 @@ class AlexaMediaServices:
         )
         alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
         for index, alarm in alarms.items():
+            if isinstance(alarm.get("id"), (str, int)) and (
+                serial,
+                alarm.get("id"),
+            ) in account.get("deleted_alarms", {}):
+                continue
             if alarm_id in (index, alarm.get("id")):
                 return login_obj, serial, alarm, time_zone
         raise ServiceValidationError(f"Alarm {alarm_id} not found on {entity_id}")
@@ -1635,7 +1641,11 @@ class AlexaMediaServices:
         if deadline is None and not expected:
             # No schedule changed. Only wait for confirmation of the final OFF.
             expected = AlarmExpectation(
-                alarm.get("id"), (), (), before_enable=before_enable
+                alarm.get("id"),
+                (),
+                (),
+                before_enable=before_enable,
+                compensating_enable=True,
             )
             account.setdefault("expected_alarm_schedules", {})[key] = expected
             account.setdefault("unsettled_edits", set()).add(key)
@@ -1824,7 +1834,7 @@ class AlexaMediaServices:
         async with self._alarm_write(call, needs_schedule=False, deleting=True) as (
             entity_id,
             resolved,
-            _,
+            account,
             operation,
         ):
             login_obj, serial, alarm, _ = resolved
@@ -1843,6 +1853,12 @@ class AlexaMediaServices:
             )
             operation["deleted"] = True
             operation["deleted_id"] = alarm.get("id")
+            # Bound deleted identities to this runtime, independent of index reuse.
+            if isinstance(alarm.get("id"), (str, int)):
+                deleted = account.setdefault("deleted_alarms", {})
+                deleted[(serial, alarm["id"])] = None
+                if len(deleted) > 128:
+                    deleted.pop(next(iter(deleted)))
             return result
 
     async def get_history_records(self, call: ServiceCall) -> bool:

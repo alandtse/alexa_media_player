@@ -1094,7 +1094,11 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if r_rule_data:
             next_trigger_times = r_rule_data.get("nextTriggerTimes")
             weekdays = r_rule_data.get("byWeekDays")
-            if next_trigger_times:
+            if (
+                next_trigger_times
+                and isinstance(next_trigger_times[0], datetime.datetime)
+                and next_trigger_times[0].tzinfo is not None
+            ):
                 alarm = next_trigger_times[0]
             elif weekdays:
                 for day in weekdays:

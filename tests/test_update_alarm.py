@@ -2141,16 +2141,20 @@ async def test_incomplete_cloud_snapshot(bad):
 
 
 @pytest.mark.asyncio
-async def test_stale_after_enable_compensation():
+@pytest.mark.parametrize("prior", ["42", None])
+async def test_stale_after_enable_compensation(prior):
     """The superseded enable can still appear in the next cloud snapshot."""
     async with notification_workers() as (services, login, account, alarm, _):
-        alarm.update(status="OFF", version="42")
+        alarm.update(status="OFF", version=prior)
 
         async def enable(*args):
             assert await services.disable_alarm(call(alarm_id="idx-1"))
             return True
 
         with (
+            patch(
+                "custom_components.alexa_media.services.monotonic", return_value=1000
+            ) as clock,
             patch.object(AlexaAPI, "enable_alarm", side_effect=enable),
             patch.object(AlexaAPI, "disable_alarm", return_value=True),
             patch.object(
@@ -2159,6 +2163,7 @@ async def test_stale_after_enable_compensation():
                 side_effect=[
                     [alarm.copy()],
                     [{**alarm, "status": "ON", "version": "44"}],
+                    [{**alarm, "version": "46"}],
                     [{**alarm, "version": "46"}],
                 ],
             ),
@@ -2174,7 +2179,14 @@ async def test_stale_after_enable_compensation():
                     account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"]
                     == "OFF"
                 )
-                assert bool(account["unsettled_edits"]) is pending
+                assert bool(account["unsettled_edits"]) is (pending or prior is None)
+            if prior is None:
+                clock.return_value += 61
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                assert not account["unsettled_edits"]
 
 
 def test_local_time_schema():
@@ -2447,10 +2459,25 @@ async def test_repeated_dismissal_after_disable(partial, edited):
                     await account["notifications_refresh_task"]
                 assert services.hass.bus.async_fire.call_count == 1
                 assert (
+                    services.hass.bus.async_fire.call_args.kwargs["event_data"][
+                        "event"
+                    ]["status"]
+                    == "ON"
+                )
+                assert (
                     account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"]
                     == "OFF"
                 )
             if not edited:
+                read.return_value = [{**event, "version": "bad"}]
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                assert (
+                    account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"]
+                    == "OFF"
+                )
                 read.return_value = [{**event, "version": "45"}]
                 account["schedule_notifications_refresh"](
                     services.hass, login.email, SERIAL, "push"
@@ -2489,3 +2516,81 @@ async def test_invalid_date_does_not_confirm():
                     account["notifications"][SERIAL]["Alarm"]["idx-1"]["originalDate"]
                     != "2026-02-31"
                 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted", [True, False])
+async def test_alarm_replacement_after_write(deleted):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(status="OFF", version="42")
+        other = {**alarm, "id": "replacement", "status": "ON", "version": "1"}
+        with (
+            patch.object(AlexaAPI, "delete_notification", return_value=True),
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+            patch.object(
+                AlexaAPI, "get_notifications", return_value=[alarm.copy()]
+            ) as read,
+        ):
+            if deleted:
+                await services.delete_alarm(call(alarm_id="idx-1"))
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                assert not account["notifications"].get(SERIAL, {}).get("Alarm")
+            else:
+                await services.update_alarm(
+                    call(alarm_id="idx-1", time=datetime.time(8, 30))
+                )
+            read.return_value = [other]
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            assert (
+                account["notifications"][SERIAL]["Alarm"]["idx-1"]["id"]
+                == "replacement"
+            )
+            assert not account.get("unsettled_edits")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [True, False])
+@pytest.mark.parametrize(
+    "rule",
+    [
+        {"byWeekDays": ["XX"]},
+        {"byWeekDays": 1},
+        "bad",
+        {"nextTriggerTimes": 42},
+        {"byWeekDays": ["SU"]},
+    ],
+)
+async def test_recurrence_publication(partial, rule):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="41", rRuleData={"byWeekDays": ["MO"]})
+        changed = {**alarm, "status": "OFF", "version": "43", "rRuleData": rule}
+        if partial:
+            account["publish_alarm_cancellations"]([changed], set())
+        else:
+            with patch.object(AlexaAPI, "get_notifications", return_value=[changed]):
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+        updated = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+        assert updated["status"] == "OFF"
+        assert updated["rRuleData"] == (
+            rule if rule == {"byWeekDays": ["SU"]} else alarm["rRuleData"]
+        )
+
+
+@pytest.mark.asyncio
+async def test_past_time_on_preserved_date():
+    services, _, _ = services_with_timezone(
+        {**ALARM, "originalDate": "2026-10-20", "status": "ON"}
+    )
+    with patch.object(AlexaAPI, "update_alarm", return_value=True) as update:
+        await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(6, 30)))
+    assert update.await_args.args[2] == "2026-10-21T06:30:00"

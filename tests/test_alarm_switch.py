@@ -306,3 +306,18 @@ async def test_scoped_alarm_notification(hass, entry, account_dict):
     assert first._pending is None
     assert first.name == "Alarm 08:45"
     assert second.is_on is True
+
+
+async def test_reused_index_does_not_retarget_switch(hass, entry, account_dict):
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    platform = await setup_switches(hass, entry)
+    entity = platform.entities[alarm_entity(hass, "idx-1")]
+    account_dict["notifications"] = snapshot(
+        {**ONE_OFF, "notificationIndex": "idx-1", "id": "other"}
+    )
+    assert not entity.available
+    with pytest.raises(HomeAssistantError):
+        await entity.async_turn_on()
+    async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+    await hass.async_block_till_done()
+    assert alarm_entity(hass, "idx-1") is None

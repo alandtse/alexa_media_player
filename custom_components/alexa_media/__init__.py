@@ -112,6 +112,7 @@ from .const import (
     NOTIFICATION_COOLDOWN,
     NOTIFY_REFRESH_BACKOFF,
     NOTIFY_REFRESH_MAX_RETRIES,
+    RECURRING_DAY,
     SCAN_INTERVAL,
     STARTUP_MESSAGE,
 )
@@ -2217,6 +2218,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if (
             item
             and key in expected
+            and expected[key].alarm_id == item.get("id")
             and (
                 expected[key].restored_at is not None or not expected[key].settled(item)
             )
@@ -2273,22 +2275,50 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         except (OverflowError, OSError, ValueError):
             return None
 
+    def usable_schedule(record):
+        """Check the fields consumed by the recurring alarm sensor."""
+        rule = record.get("rRuleData")
+        if rule is not None:
+            if not isinstance(rule, dict):
+                return None
+            days = rule.get("byWeekDays")
+            if days is not None and (
+                not isinstance(days, list)
+                or any(
+                    not isinstance(day, str) or day not in RECURRING_DAY for day in days
+                )
+            ):
+                return None
+            triggers = rule.get("nextTriggerTimes")
+            if triggers is not None and not isinstance(triggers, list):
+                return None
+        if not isinstance(record.get("recurringPattern"), (str, type(None))):
+            return None
+        return notification_time(record)
+
+    def deleted_alarm(serial, record):
+        alarm_id = record.get("id")
+        return isinstance(alarm_id, (str, int)) and (
+            serial,
+            alarm_id,
+        ) in account_data.get("deleted_alarms", {})
+
     def alarm_record(record, previous):
         """Keep a known schedule for an explicit OFF with missing time fields."""
-        when = notification_time(record)
+        when = usable_schedule(record)
         if when is not None:
             return {**record, "date_time": when}
         if (
             record.get("status") == "OFF"
             and previous
             and previous.get("id") == record.get("id")
-            and notification_time(previous) is not None
+            and usable_schedule(previous) is not None
         ):
             return {
                 **previous,
                 "status": "OFF",
                 "version": record.get("version"),
-                "date_time": notification_time(previous),
+                "date_time": usable_schedule(previous),
             }
         return None
 
@@ -2306,6 +2336,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 or not serial
                 or not isinstance(index, str)
                 or not index
+                or deleted_alarm(serial, record)
                 or serial in excluded
                 or (serial, index) in excluded
                 or record.get("status") not in ("OFF", "ON")
@@ -2339,7 +2370,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 updated = alarm_record(record, current)
                 if updated is None:
                     continue
-                complete = notification_time(record) is not None
+                complete = usable_schedule(record) is not None
                 expectation = account_data.get("expected_alarm_schedules", {}).get(
                     (serial, index)
                 )
@@ -2453,7 +2484,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         for serial, index in protected:
             prior = safe_get(previous, [serial, "Alarm", index])
             operation = account_dict.get("alarm_writes", {}).get((serial, index), {})
-            if prior and not operation.get("deleted"):
+            if (
+                prior
+                and not operation.get("deleted")
+                and not deleted_alarm(serial, prior)
+            ):
                 notifications.setdefault(serial, {}).setdefault("Alarm", {})[
                     index
                 ] = prior
@@ -2490,6 +2525,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     n_type = "Alarm"
                 n_id = notification["notificationIndex"]
                 if n_type == "Alarm":
+                    if deleted_alarm(n_dev_id, notification):
+                        continue
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
                     key = (n_dev_id, n_id)
                     operation = account_dict.get("alarm_writes", {}).get(key, {})
@@ -2498,7 +2535,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     ) == notification.get("id"):
                         continue
                     updated = alarm_record(notification, previous_alarm)
-                    if notification_time(notification) is None:
+                    if usable_schedule(notification) is None:
                         rejected.add(key)
                     if updated is None:
                         if previous_alarm:
@@ -2506,7 +2543,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 "Alarm", {}
                             )[n_id] = previous_alarm
                         continue
-                    notification = updated
+                    observed_alarm = notification = updated
                     held = account_dict.get("dismissed_while_off", {}).get(key)
                     if held and held == (
                         notification.get("id"),
@@ -2527,7 +2564,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         except (TypeError, ValueError, OverflowError):
                             delta = None
                         if (delta is not None and delta < 0) or (
-                            baseline is not previous_alarm and delta in (0, None)
+                            (
+                                baseline is not previous_alarm
+                                or (held and held[0] == notification.get("id"))
+                            )
+                            and delta in (0, None)
                         ):
                             rejected.add(key)
                             notification = previous_alarm
@@ -2557,7 +2598,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             "alexa_media_alarm_dismissal_event",
                             event_data={
                                 "device": {"id": n_dev_id},
-                                "event": notification,
+                                "event": observed_alarm,
                             },
                         )
 

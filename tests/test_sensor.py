@@ -465,3 +465,39 @@ def test_temperature_sensor_update_ignores_impossible_value() -> None:
         sensor._handle_coordinator_update()
 
     assert sensor._attr_native_value is None
+
+
+def test_dismissal_after_immediate_off():
+    """Keep dismissal tracking while no alarm is active."""
+    client = SimpleNamespace(
+        unique_id="SERIAL123", device_serial_number="SERIAL123", assumed_state=False
+    )
+    sensor = AlarmSensor(client, {}, "test@example.com")
+    sensor.hass = MagicMock()
+    sensor.entity_id = "sensor.echo_next_alarm"
+    now = datetime.datetime(2026, 12, 14, 8, 0, tzinfo=datetime.UTC)
+    with (
+        patch("custom_components.alexa_media.sensor.dt.now", return_value=now),
+        patch("custom_components.alexa_media.sensor.async_track_point_in_utc_time"),
+    ):
+        for status, version in [
+            ("ON", "42"),
+            ("OFF", "42"),
+            ("OFF", "42"),
+            ("OFF", "43"),
+        ]:
+            sensor._n_dict = {
+                "a": {
+                    "id": "a",
+                    "type": "Alarm",
+                    "status": status,
+                    "version": version,
+                    "date_time": now + datetime.timedelta(hours=1),
+                }
+            }
+            sensor._process_raw_notifications()
+            if status == "OFF":
+                assert sensor._next is None
+            if version == "42":
+                assert sensor._dismissed is None
+        assert sensor._dismissed == now.isoformat()

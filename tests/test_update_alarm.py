@@ -1681,11 +1681,19 @@ async def test_partial_schedule_confirmation():
 
 
 @pytest.mark.asyncio
-async def test_two_echo_cancellations():
+@pytest.mark.parametrize("other_serial", [SERIAL, "other"])
+async def test_two_echo_cancellations(other_serial):
     """An acknowledged OFF on A must not invalidate an OFF read for B."""
     async with notification_workers() as (services, login, account, alarm, _):
-        other = {**RECURRING_ALARM, "deviceSerialNumber": "other"}
-        account["notifications"]["other"] = {"Alarm": {"idx-1": other}}
+        other = {
+            **RECURRING_ALARM,
+            "deviceSerialNumber": other_serial,
+            "notificationIndex": "idx-2",
+            "id": "second",
+        }
+        account["notifications"].setdefault(other_serial, {"Alarm": {}})["Alarm"][
+            "idx-2"
+        ] = other
         schedule = account["schedule_notifications_refresh"]
 
         async def fetch(*args):
@@ -1700,5 +1708,71 @@ async def test_two_echo_cancellations():
         ):
             schedule(services.hass, login.email, "other", "push")
             await account["notifications_refresh_task"]
-        for serial in (SERIAL, "other"):
-            assert account["notifications"][serial]["Alarm"]["idx-1"]["status"] == "OFF"
+        assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
+        assert (
+            account["notifications"][other_serial]["Alarm"]["idx-2"]["status"] == "OFF"
+        )
+
+
+@pytest.mark.asyncio
+async def test_protected_disable_dismissal():
+    """An unchanged intermediate read must not consume the dismissal baseline."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        services.hass.bus.async_fire.reset_mock()
+        schedule = account["schedule_notifications_refresh"]
+
+        async def edit(*args):
+            assert await services.disable_alarm(call(alarm_id="idx-1"))
+            for _ in range(2):
+                schedule(services.hass, login.email, SERIAL, "push")
+                await account["notifications_refresh_task"]
+            assert_dismissal(services, SERIAL, "43")
+            return True
+
+        with (
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+            patch.object(AlexaAPI, "update_alarm", side_effect=edit),
+            patch.object(
+                AlexaAPI,
+                "get_notifications",
+                side_effect=[
+                    [alarm.copy()],
+                    [{**alarm, "status": "OFF", "version": "43"}],
+                ],
+            ),
+        ):
+            assert await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            assert services.hass.bus.async_fire.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_schedule_reverted_after_ack():
+    """Require repeated evidence after the longer acknowledgement grace period."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        schedule = account["schedule_notifications_refresh"]
+        services._functions["schedule_notifications_refresh"] = (
+            lambda hass, email, device_serial, reason, url: schedule(
+                hass, email, device_serial, reason
+            )
+        )
+        with (
+            patch(
+                "custom_components.alexa_media.services.monotonic", return_value=1000
+            ) as clock,
+            patch.object(AlexaAPI, "get_notifications", return_value=[alarm.copy()]),
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+            patch.object(AlexaAPI, "enable_alarm", return_value=True),
+        ):
+            assert await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            clock.return_value += 301
+            await account["notifications_refresh_task"]
+            with pytest.raises(HomeAssistantError, match="refresh"):
+                await services.enable_alarm(call(alarm_id="idx-1"))
+            await account["notifications_refresh_task"]
+            assert await services.enable_alarm(call(alarm_id="idx-1"))
+            await account["notifications_refresh_task"]

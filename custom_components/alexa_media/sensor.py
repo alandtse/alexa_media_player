@@ -750,6 +750,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._dismissed: Optional[datetime.datetime] = None
         self._status: Optional[str] = None
         self._amz_id: Optional[str] = None
+        self._pending_dismissals: dict[str, tuple[str, str]] = {}
         self._version: Optional[str] = None
 
     def _coerce_datetime(self, value) -> Optional[datetime.datetime]:
@@ -957,13 +958,22 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 len(self._all),
             )
 
-        # Track dismissal and schedule events (existing behavior)
-        alarm = next(
-            (alarm[1] for alarm in self._all if alarm[1].get("id") == self._amz_id),
-            None,
-        )
-        if alarm_just_dismissed(alarm, self._status, self._version):
-            self._dismissed = dt.now().isoformat()
+        # A local OFF may precede the cloud version that confirms dismissal.
+        # Keep its baseline independently of which alarm is selected next.
+        if self._amz_id and self._version and self._status in ("ON", "SNOOZED"):
+            self._pending_dismissals[self._amz_id] = (self._status, self._version)
+        records = {record.get("id"): record for _, record in self._all}
+        for alarm_id, (status, version) in tuple(self._pending_dismissals.items()):
+            alarm = records.get(alarm_id)
+            if (
+                alarm
+                and alarm.get("status") == "OFF"
+                and alarm.get("version") == version
+            ):
+                continue
+            self._pending_dismissals.pop(alarm_id)
+            if alarm_just_dismissed(alarm, status, version):
+                self._dismissed = dt.now().isoformat()
 
         self._attr_native_value = self._process_state(self._next)
         self._status = self._next.get("status", "OFF") if self._next else "OFF"

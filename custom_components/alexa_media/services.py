@@ -296,6 +296,7 @@ def alarm_recurrence(days: list[str]) -> dict[str, Any] | None:
 
 
 _UNCERTAIN_EDIT_GRACE = 60
+_REVERTED_EDIT_GRACE = 5 * 60
 
 
 class AlarmRefused(HomeAssistantError):
@@ -1234,7 +1235,7 @@ class AlexaMediaServices:
                                 self.hass, login.email, serial, "update_alarm_retry"
                             )
                     raise HomeAssistantError(
-                        "Wait for the alarm list to refresh and retry"
+                        "Check the schedule in Alexa. Wait for the alarm list to refresh and retry."
                     )
             yield entity_id, resolved
         finally:
@@ -1430,6 +1431,7 @@ class AlexaMediaServices:
                     entity_id,
                     "update_alarm",
                 )
+                expected.retry_after = monotonic() + _REVERTED_EDIT_GRACE
                 return result
         except (AlarmRefused, asyncio.CancelledError):
             expected.retry_after = monotonic() + _UNCERTAIN_EDIT_GRACE

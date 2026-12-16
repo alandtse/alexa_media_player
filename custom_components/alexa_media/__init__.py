@@ -2230,14 +2230,24 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             return baseline
         return previous
 
-    def changed_devices(snapshot):
-        """Exclude only devices whose records have been replaced since a read started."""
+    def changed_alarms(snapshot):
+        """Keep unaffected alarms eligible on a partially updated Echo."""
+        before = snapshot or {}
         current = account_data.get("notifications") or {}
-        return {
-            key
-            for key, device in current.items()
-            if (snapshot or {}).get(key) is not device
-        } | ((snapshot or {}).keys() - current.keys())
+        changed = set()
+        for serial in before.keys() | current.keys():
+            if serial == "process_timestamp" or before.get(serial) is current.get(
+                serial
+            ):
+                continue
+            old = safe_get(before, [serial, "Alarm"], {})
+            new = safe_get(current, [serial, "Alarm"], {})
+            changed.update(
+                (serial, index)
+                for index in old.keys() | new.keys()
+                if old.get(index) is not new.get(index)
+            )
+        return changed
 
     def publish_cancellations(records, excluded, *, check_deleted=False):
         """Publish cancellations and dismissals for unaffected alarms."""
@@ -2250,6 +2260,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 not serial
                 or not index
                 or serial in excluded
+                or (serial, index) in excluded
                 or record.get("status") not in ("OFF", "ON")
             ):
                 continue
@@ -2320,6 +2331,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 index: alarm
                 for index, alarm in alarms.items()
                 if (serial, index) in present
+                or (serial, index) in excluded
                 or (serial, index) in account_data.get("alarm_writes", {})
             }
             if len(kept) == len(alarms):
@@ -2392,7 +2404,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if superseded():
                 publish_cancellations(
                     raw_notifications,
-                    changed_devices(snapshot)
+                    changed_alarms(snapshot)
                     | account_dict["notifications_pending"]
                     | account_dict.get("notifications_fetching", set()),
                     check_deleted=True,
@@ -2461,7 +2473,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         for key in account_dict.get("unsettled_edits", set()) - protected:
             serial, index = key
             settle_alarm_edit(key, safe_get(notifications, [serial, "Alarm", index]))
-        account_dict.get("alarm_before_disable", {}).clear()
+        baselines = account_dict.get("alarm_before_disable", {})
+        for key, prior in list(baselines.items()):
+            serial, index = key
+            observed = safe_get(notifications, [serial, "Alarm", index])
+            if (
+                not observed
+                or observed.get("id") != prior.get("id")
+                or observed.get("version") != prior.get("version")
+            ):
+                baselines.pop(key, None)
         account_dict["notifications"] = notifications
         if periodic:
             account_dict["notifications_pending"].clear()
@@ -3292,7 +3313,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             publish_cancellations(
                                 data,
                                 account["notifications_pending"]
-                                | changed_devices(snapshot),
+                                | changed_alarms(snapshot),
                                 check_deleted=True,
                             )
                     elif data is not None:

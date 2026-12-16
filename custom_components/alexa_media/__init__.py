@@ -2245,8 +2245,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 """Prefer a running or completed worker refresh."""
                 worker = account_dict.get("notifications_refresh_task")
                 return (
-                    bool(account_dict.get("alarm_writes"))
-                    or generation != account_dict.get("notifications_generation", 0)
+                    generation != account_dict.get("notifications_generation", 0)
                     or account_dict.get("notifications") is not snapshot
                     or (worker is not None and not worker.done())
                 )
@@ -2264,6 +2263,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         previous = account_dict.get("notifications", {})
         notifications = {"process_timestamp": dt.utcnow()}
+        # Keep only alarms currently being written at their last settled value.
+        # The post-write refresh will reconcile them, including after a timeout.
+        protected = account_dict.get("alarm_updates", set())
+        for serial, index in protected:
+            known = safe_get(previous, [serial, "Alarm", index])
+            if known is not None:
+                notifications.setdefault(serial, {}).setdefault("Alarm", {})[
+                    index
+                ] = known
 
         if raw_notifications is not None:
             for notification in raw_notifications:
@@ -2279,6 +2287,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     n_type = "Alarm"
                 n_id = notification["notificationIndex"]
                 if n_type == "Alarm":
+                    if (n_dev_id, n_id) in protected:
+                        continue
                     n_date = notification.get("originalDate")
                     n_time = notification.get("originalTime")
                     notification["date_time"] = (
@@ -3110,10 +3120,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 account.get("notifications_pending", set())
                 and retries <= NOTIFY_REFRESH_MAX_RETRIES
             ):
-                # Wait through OFF restoration and detach the batch before
-                # fetching so the same serial can be queued again.
-                while writes := account.get("alarm_writes"):
-                    await asyncio.gather(*(event.wait() for event in writes.values()))
+                # Detach the batch before reading so a second request survives.
                 generation = account.get("notifications_generation", 0)
                 batch = account["notifications_pending"]
                 account["notifications_fetching"] = batch
@@ -3127,9 +3134,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             "%s: get_notifications failed: %s", hide_email(email), ex
                         )
                         data = None
-                    if generation != account.get(
-                        "notifications_generation", 0
-                    ) or account.get("alarm_writes"):
+                    if generation != account.get("notifications_generation", 0):
                         # Another change arrived during the read. Fetch both batches.
                         continue
                     if data is not None:

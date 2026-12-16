@@ -980,7 +980,7 @@ class AlexaMediaServices:
             ) from err
         finally:
             # Amazon may apply an edit even if its response never arrives.
-            # Queue the refresh before releasing the Echo's write lock.
+            # Queue the refresh before releasing the alarm's write lock.
             schedule_refresh = self._functions.get("schedule_notifications_refresh")
             uncertain = service in (
                 "update_alarm",
@@ -1133,18 +1133,23 @@ class AlexaMediaServices:
         entity_id = call.data[ATTR_ENTITY_ID]
         await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
         resolved = self._resolve_alarm(entity_id, call.data[ATTR_ALARM_ID])
-        login, serial, _, _ = resolved
+        login, serial, alarm, _ = resolved
         account = get_account_or_none(
             self.hass, login.email, getattr(login, "url", None)
         )
         if not account:
             raise ServiceValidationError("Alexa account is unavailable")
-        writes = account.setdefault("alarm_writes", {})
-        if serial in writes:
+        writes = account.setdefault("alarm_writes", set())
+        index = alarm.get("notificationIndex")
+        if not isinstance(index, str) or not index:
+            raise ServiceValidationError("Alarm has no notification index")
+        key = (serial, index)
+        if key in writes:
             raise HomeAssistantError(
                 "Another alarm change is in progress. Retry shortly."
             )
-        writes[serial] = asyncio.Event()
+        writes.add(key)
+        protected = account.setdefault("alarm_updates", set())
         try:
             if needs_schedule:
                 task = account.get("notifications_refresh_task")
@@ -1163,12 +1168,17 @@ class AlexaMediaServices:
                     )
             yield entity_id, resolved
         finally:
-            writes.pop(serial).set()
+            writes.discard(key)
+            protected.discard(key)
 
     async def _verify_alarm(self, login, serial, alarm):
         """Refuse to overwrite changes already visible to AlexaPy."""
         try:
             records = await AlexaAPI.get_notifications(login)
+            if records is None:
+                # AlexaPy suppresses reads for ten seconds after any attempt.
+                await asyncio.sleep(10)
+                records = await AlexaAPI.get_notifications(login)
         except AlexapyLoginError as err:
             if not await login.test_loggedin():
                 report_relogin_required(self.hass, login, login.email)
@@ -1186,7 +1196,10 @@ class AlexaMediaServices:
         account = get_account_or_none(
             self.hass, login.email, getattr(login, "url", None)
         )
-        if not account or account["notifications_pending"].intersection({serial, "*"}):
+        if not account or (
+            account["notifications_pending"]
+            | account.get("notifications_fetching", set())
+        ).intersection({serial, "*"}):
             raise HomeAssistantError("Wait for the alarm list to refresh and retry")
         fields = (
             "id",
@@ -1229,11 +1242,9 @@ class AlexaMediaServices:
     async def _update_alarm_schedule(
         self, call: ServiceCall, entity_id: str, resolved
     ) -> bool:
-        """Edit the resolved alarm while holding the Echo write lock."""
+        """Edit the resolved alarm while holding the alarm write lock."""
         login_obj, serial, alarm, time_zone = resolved
-        index = alarm.get("notificationIndex")
-        if not isinstance(index, str) or not index:
-            raise ServiceValidationError("Alarm has no notification index")
+        index = alarm["notificationIndex"]
         if alarm.get("status") not in ("ON", "OFF"):
             raise ServiceValidationError("Alarm is neither active nor disabled")
         disabled = alarm["status"] == "OFF"
@@ -1254,6 +1265,7 @@ class AlexaMediaServices:
             alarm.get("type") == "MusicAlarm" or alarm.get("musicEntity")
         ) and not alarm.get("musicAlarmId"):
             raise ServiceValidationError("Music alarm has no music asset ID")
+        start = None
         if ATTR_DAYS not in call.data and not days:
             try:
                 start = datetime.date.fromisoformat(alarm["originalDate"])
@@ -1261,13 +1273,15 @@ class AlexaMediaServices:
                 raise ServiceValidationError(
                     "Alarm has no valid original date"
                 ) from err
+        # Compute the target after any cooldown, including a midnight rollover.
+        await self._verify_alarm(login_obj, serial, alarm)
+        if start is not None:
             when = next_alarm_time(call.data[ATTR_TIME], [], start, time_zone)
             recurrence = None
         else:
             when, recurrence = resolve_alarm_schedule(
                 call.data[ATTR_TIME], days, time_zone
             )
-        await self._verify_alarm(login_obj, serial, alarm)
         # AlexaPy's update endpoint activates alarms. Leave time to cancel them.
         if disabled:
             now = dt_util.now(time_zone)
@@ -1278,6 +1292,15 @@ class AlexaMediaServices:
                 raise ServiceValidationError(
                     "A disabled alarm must be scheduled more than five minutes ahead"
                 )
+        account = get_account_or_none(
+            self.hass, login_obj.email, getattr(login_obj, "url", None)
+        )
+        if (
+            not account
+            or safe_get(account, ["notifications", serial, "Alarm", index]) != alarm
+        ):
+            raise HomeAssistantError("The alarm changed. Refresh the list and retry.")
+        account["alarm_updates"].add((serial, index))
         try:
             return await self._change_alarm(
                 AlexaAPI.update_alarm(login_obj, index, when, recurrence, sound),

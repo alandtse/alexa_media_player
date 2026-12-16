@@ -114,11 +114,13 @@ Editing requires the Echo's timezone. Before writing, the service checks the
 alarm against AlexaPy and rejects a detected change or an unavailable list.
 Amazon may return cached data. Avoid simultaneous edits in the Alexa app.
 Converting a repeating alarm to a one-off keeps its existing switch.
-Editing, enabling and disabling share a write lock per Echo.
-If another change is in progress, retry after it finishes. The refresh
-worker waits for the disabled state to be restored before fetching alarms,
-even when an update triggers a push. A lost cancellation response also
-triggers a refresh.
+Before downgrading, restore the repeat days of converted alarms and back up
+the entity registry. Older versions remove switches for one-off alarms.
+Editing, enabling and disabling share a lock per alarm. During a write,
+Home Assistant keeps that alarm at its last known state while updating other
+alarms. A lost cancellation response also triggers a refresh.
+If AlexaPy suppresses the verification read, the service waits ten seconds
+and retries once. A second unavailable result stops the edit.
 
 Amazon activates an alarm when updating its schedule. For a disabled alarm,
 the service subsequently turns it off again, including after an uncertain

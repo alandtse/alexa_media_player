@@ -4,6 +4,7 @@ import asyncio
 from contextlib import ExitStack, asynccontextmanager
 import copy
 import datetime
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
@@ -577,6 +578,7 @@ async def test_unverified_alarm(push):
 
     with (
         patch.object(AlexaAPI, "get_notifications", side_effect=fetch),
+        patch("asyncio.sleep", new=AsyncMock()),
         patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
         pytest.raises(HomeAssistantError, match="refresh" if push else "verify"),
     ):
@@ -705,6 +707,7 @@ async def test_restoration_refresh_barrier(lost):
             nonlocal restored
             schedule(services.hass, login.email, SERIAL, "push")
             await asyncio.sleep(0)
+            assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
             if lost:
                 await asyncio.wait_for(asyncio.Event().wait(), timeout=0.01)
             return True
@@ -725,7 +728,7 @@ async def test_restoration_refresh_barrier(lost):
             if worker:
                 await worker
             assert cancel.await_count == (2 if lost else 1)
-            assert seen and all(seen)
+            assert any(seen)
             assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
             assert SERIAL in account["notifications_pending"]
             with pytest.raises(HomeAssistantError, match="refresh"):
@@ -841,3 +844,109 @@ async def test_uncertain_active_edit_requires_refresh(failure):
         account["notifications_pending"].clear()
         assert await edit()
         assert remote["rRuleData"]["byWeekDays"] == ["SA", "SU"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", [False, True])
+async def test_real_cooldown(changed):
+    """Use AlexaPy's actual ten-second per-account throttle after a refresh."""
+    services, login, _ = services_with_timezone(RECURRING_ALARM)
+    del services._verify_alarm
+    login.session.closed = False
+    now = 1000.0
+    alarm = {k: v for k, v in RECURRING_ALARM.items() if k != "date_time"}
+    response = MagicMock(status=200)
+    response.text = AsyncMock(
+        side_effect=[
+            json.dumps({"notifications": [alarm]}),
+            json.dumps(
+                {"notifications": [{**alarm, "status": "OFF" if changed else "ON"}]}
+            ),
+        ]
+    )
+
+    async def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    with (
+        patch.object(AlexaAPI, "_notif_last_call", {}, create=True),
+        patch.object(
+            AlexaAPI, "_get_alexa_api_base", return_value="https://alexa.example.com"
+        ),
+        patch(
+            "alexapy.alexaapi.send_request", new=AsyncMock(return_value=response)
+        ) as send,
+        patch("time.time", side_effect=lambda: now),
+        patch("asyncio.sleep", side_effect=advance) as wait,
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as write,
+    ):
+        assert await AlexaAPI.get_notifications(login)
+        request = call(alarm_id="idx-1", time=datetime.time(8, 30))
+        if changed:
+            with pytest.raises(HomeAssistantError, match="changed"):
+                await services.update_alarm(request)
+            write.assert_not_awaited()
+        else:
+            assert await services.update_alarm(request)
+        wait.assert_awaited_once_with(10)
+        assert send.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other", [SERIAL, "other"])
+async def test_publish_unrelated_disable(other):
+    """Publish a second cancellation while the edited alarm is temporarily ON."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["status"] = "OFF"
+        second = {
+            **RECURRING_ALARM,
+            "deviceSerialNumber": other,
+            "notificationIndex": "idx-2",
+            "id": "second",
+        }
+        account["notifications"].setdefault(other, {"Alarm": {}})["Alarm"][
+            "idx-2"
+        ] = second
+        services._resolve_device.side_effect = lambda entity: (
+            login,
+            SERIAL if entity == ENTITY_ID else other,
+            DEVICE_TYPE,
+        )
+        schedule = account["schedule_notifications_refresh"]
+        services._functions["schedule_notifications_refresh"] = (
+            lambda hass, email, device_serial, reason, url: schedule(
+                hass, email, device_serial, reason
+            )
+        )
+
+        async def edit(*args):
+            req = call(alarm_id="idx-2")
+            req.data["entity_id"] = "media_player.other"
+            assert await services.disable_alarm(req)
+            await asyncio.wait_for(
+                asyncio.shield(account["notifications_refresh_task"]), timeout=0.5
+            )
+            assert account["notifications"][other]["Alarm"]["idx-2"]["status"] == "OFF"
+            assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
+            return True
+
+        with (
+            patch.object(
+                AlexaAPI,
+                "get_notifications",
+                side_effect=[
+                    [{**alarm, "status": "ON"}, {**second, "status": "OFF"}],
+                    [alarm.copy(), {**second, "status": "OFF"}],
+                ],
+            ),
+            patch.object(AlexaAPI, "update_alarm", side_effect=edit),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+        ):
+            try:
+                assert await services.update_alarm(
+                    call(alarm_id="idx-1", time=datetime.time(8, 30))
+                )
+            finally:
+                if worker := account.get("notifications_refresh_task"):
+                    await worker

@@ -114,7 +114,9 @@ An older background poll cannot replace the updated list.
 Amazon activates an alarm when updating its schedule. For a disabled alarm,
 the service subsequently turns it off again, including after an uncertain
 update response. Cancellation is retried once on failure. This operation
-requires a ring time more than five minutes in the future. If cancellation
+requires the Echo's timezone and a ring time more than five minutes in the
+future. If the timezone is unavailable, the service rejects the edit before
+sending any change to Amazon. If cancellation
 fails twice, the service raises an error stating that the alarm may be enabled.
 Check that alarm in the Alexa app before retrying. Updating a disabled alarm
 is a two-request operation and cannot guarantee its disabled state during an

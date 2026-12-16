@@ -34,8 +34,21 @@ from custom_components.alexa_media.services import UPDATE_ALARM_SCHEMA
 @pytest.fixture(autouse=True)
 def frozen_update_time():
     """Keep schedule calculations deterministic."""
-    with patch("custom_components.alexa_media.services.dt_util.now", return_value=NOW):
+    with patch(
+        "custom_components.alexa_media.services.dt_util.now",
+        return_value=NOW.replace(tzinfo=datetime.UTC),
+    ):
         yield
+
+
+def services_with_timezone(alarm):
+    """Provide device preferences for tests that edit disabled alarms."""
+    services, login, refresh = make_services(alarm)
+    get_account(services.hass, login.email)["devices"]["media_player"][SERIAL] = {
+        "deviceType": DEVICE_TYPE,
+        "timeZoneId": "UTC",
+    }
+    return services, login, refresh
 
 
 @pytest.mark.asyncio
@@ -62,7 +75,9 @@ async def test_registered_update_preserves_alarm(status, music, days, expected):
         "rRuleData": None,
     }
     original = copy.deepcopy(alarm)
-    services, login, refresh = make_services(alarm)
+    services, login, refresh = (
+        services_with_timezone(alarm) if status == "OFF" else make_services(alarm)
+    )
     await services.register()
     registered = {
         args[1]: (args[2], kwargs["schema"])
@@ -131,7 +146,7 @@ async def test_invalid_alarm_never_calls_api(changes):
 )
 async def test_failed_update_restores_disabled(status, failure):
     """Restore OFF after an uncertain or refused update and surface the error."""
-    services, _, _ = make_services({**RECURRING_ALARM, "status": status})
+    services, _, _ = services_with_timezone({**RECURRING_ALARM, "status": status})
 
     async def timeout(*_args):
         """Let a real bounded wait expire while the request is pending."""
@@ -157,7 +172,7 @@ async def test_failed_update_restores_disabled(status, failure):
 @pytest.mark.asyncio
 async def test_restore_failure_is_explicit():
     """Warn that a disabled alarm may now be active if the second write fails."""
-    services, _, _ = make_services({**RECURRING_ALARM, "status": "OFF"})
+    services, _, _ = services_with_timezone({**RECURRING_ALARM, "status": "OFF"})
     with (
         patch.object(AlexaAPI, "update_alarm", new=AsyncMock(return_value=True)),
         patch.object(AlexaAPI, "disable_alarm", new=AsyncMock(return_value=False)),
@@ -198,13 +213,14 @@ async def test_one_off_future_date_is_kept():
 
 
 @pytest.mark.asyncio
-async def test_disabled_alarm_too_close_is_rejected():
+@pytest.mark.parametrize("minute", [3, 5])
+async def test_disabled_alarm_too_close_is_rejected(minute):
     """Avoid briefly enabling an alarm whose ring is imminent."""
-    services, _, _ = make_services({**RECURRING_ALARM, "status": "OFF"})
+    services, _, _ = services_with_timezone({**RECURRING_ALARM, "status": "OFF"})
     with patch.object(AlexaAPI, "update_alarm", new=AsyncMock()) as update:
         with pytest.raises(ServiceValidationError, match="five minutes"):
             await services.update_alarm(
-                call(alarm_id="idx-1", time=datetime.time(7, 3))
+                call(alarm_id="idx-1", time=datetime.time(7, minute))
             )
     update.assert_not_called()
 
@@ -220,7 +236,7 @@ def test_schema_keeps_omitted_days_distinct():
 @pytest.mark.parametrize("date", [None, "invalid"])
 async def test_one_off_missing_date_is_rejected(date):
     """Avoid replacing an unrecognized one-off date with an invented one."""
-    services, _, _ = make_services({**ALARM, "originalDate": date})
+    services, _, _ = services_with_timezone({**ALARM, "originalDate": date})
     with patch.object(AlexaAPI, "update_alarm", new=AsyncMock()) as update:
         with pytest.raises(ServiceValidationError, match="original date"):
             await services.update_alarm(
@@ -232,7 +248,9 @@ async def test_one_off_missing_date_is_rejected(date):
 @pytest.mark.asyncio
 async def test_disabled_restoration_recovers_from_login_failure():
     """Recover the intermittent 401 observed while cancelling a live test alarm."""
-    services, login, refresh = make_services({**RECURRING_ALARM, "status": "OFF"})
+    services, login, refresh = services_with_timezone(
+        {**RECURRING_ALARM, "status": "OFF"}
+    )
     login.test_loggedin = AsyncMock(return_value=True)
     with (
         patch.object(AlexaAPI, "update_alarm", new=AsyncMock(return_value=True)),
@@ -251,6 +269,49 @@ async def test_disabled_restoration_recovers_from_login_failure():
     assert disable.await_count == 2
     sleep.assert_awaited_once_with(1)
     assert refresh.called
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("zone", [None, "Invalid/Zone", "/invalid", 123])
+@pytest.mark.parametrize("recurring", [False, True])
+async def test_disabled_edit_requires_echo_timezone(zone, recurring):
+    """HA at 06:59 UTC cannot safely assume a Berlin 08:01 alarm is an hour away."""
+    alarm = {
+        **(RECURRING_ALARM if recurring else ALARM),
+        "originalDate": "2027-01-15",
+        "status": "OFF",
+        "type": "MusicAlarm",
+        "musicEntity": "Radio Bielefeld",
+        "musicAlarmId": "00000000-0000-4000-8000-000000000001",
+        "provider": None,
+    }
+    services, login, refresh = make_services(alarm)
+    device = {"deviceType": DEVICE_TYPE}
+    if zone is not None:
+        device["timeZoneId"] = zone
+    get_account(services.hass, login.email)["devices"]["media_player"][SERIAL] = device
+    await services.register()
+    handler, schema = next(
+        (args[2], kwargs["schema"])
+        for args, kwargs in services.hass.services.async_register.call_args_list
+        if args[1] == "update_alarm"
+    )
+    request = call(alarm_id=alarm["id"], time="08:01:00")
+    request.data = schema(request.data)
+    with (
+        patch(
+            "custom_components.alexa_media.services.dt_util.now",
+            return_value=datetime.datetime(2027, 1, 15, 6, 59, tzinfo=datetime.UTC),
+        ) as now,
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        patch.object(AlexaAPI, "disable_alarm", return_value=True) as cancel,
+        pytest.raises(ServiceValidationError, match="timezone"),
+    ):
+        await handler(request)
+    now.assert_not_called()
+    update.assert_not_called()
+    cancel.assert_not_called()
+    refresh.assert_not_called()
 
 
 @pytest.mark.asyncio

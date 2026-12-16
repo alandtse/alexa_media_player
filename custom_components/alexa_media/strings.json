@@ -453,7 +453,7 @@
         },
         "days": {
           "name": "Alarm days",
-          "description": "Omit to keep the current recurrence and a future one-off date. Send an empty list for the next one-off occurrence. Presets must be used alone. Disabled alarms must be more than five minutes in the future."
+          "description": "Omit to keep the current recurrence and a future one-off date. Send an empty list for the next one-off occurrence. Presets must be used alone. Disabled alarms require the Echo's timezone and a ring time more than five minutes in the future."
         }
       }
     }

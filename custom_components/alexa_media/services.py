@@ -934,7 +934,13 @@ class AlexaMediaServices:
             account,
             ["devices", "media_player", serial, "timeZoneId"],
         )
-        time_zone = dt_util.get_time_zone(time_zone_id) if time_zone_id else None
+        time_zone = None
+        if isinstance(time_zone_id, str) and time_zone_id:
+            try:
+                time_zone = dt_util.get_time_zone(time_zone_id)
+            except ValueError:
+                # ZoneInfo rejects malformed keys before looking them up.
+                time_zone = None
         return login_obj, serial, device_type, time_zone
 
     def _resolve_alarm(self, entity_id, alarm_id):
@@ -1146,6 +1152,12 @@ class AlexaMediaServices:
             raise ServiceValidationError("Alarm has no notification index")
         if alarm.get("status") not in ("ON", "OFF"):
             raise ServiceValidationError("Alarm is neither active nor disabled")
+        disabled = alarm["status"] == "OFF"
+        if disabled and time_zone is None:
+            raise ServiceValidationError(
+                "The Echo's timezone is unavailable. Check the Echo's timezone "
+                "settings before editing a disabled alarm."
+            )
         days = call.data.get(ATTR_DAYS)
         if days is None:
             days = alarm_days(alarm)
@@ -1171,7 +1183,6 @@ class AlexaMediaServices:
             when, recurrence = resolve_alarm_schedule(
                 call.data[ATTR_TIME], days, time_zone
             )
-        disabled = alarm["status"] == "OFF"
         # AlexaPy's update endpoint activates alarms. Leave time to cancel them.
         if disabled:
             now = dt_util.now(time_zone)

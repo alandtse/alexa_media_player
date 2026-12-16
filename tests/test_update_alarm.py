@@ -517,6 +517,18 @@ async def test_delayed_periodic_snapshot(delay):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["enable_alarm", "disable_alarm", "update_alarm"])
+async def test_alarm_write_resolves_device_once(operation):
+    """Keep the write on the same authorized device throughout."""
+    services, _, _ = services_with_timezone(RECURRING_ALARM)
+    with patch.object(AlexaAPI, operation, return_value=True):
+        assert await getattr(services, operation)(
+            call(alarm_id=RECURRING_ALARM["id"], time=datetime.time(8, 30))
+        )
+    services._resolve_device.assert_called_once_with(ENTITY_ID)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("zone", ["/invalid", 123])
 async def test_malformed_timezone_blocks_enable(zone):
     """Malformed device preferences must not enable an alarm in HA local time."""

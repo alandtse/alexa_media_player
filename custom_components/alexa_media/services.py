@@ -1132,7 +1132,8 @@ class AlexaMediaServices:
         """Coordinate writes with the account-wide notification snapshot."""
         entity_id = call.data[ATTR_ENTITY_ID]
         await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
-        login, serial, _, _ = self._resolve_alarm_device(entity_id)
+        resolved = self._resolve_alarm(entity_id, call.data[ATTR_ALARM_ID])
+        login, serial, _, _ = resolved
         account = get_account_or_none(
             self.hass, login.email, getattr(login, "url", None)
         )
@@ -1157,18 +1158,18 @@ class AlexaMediaServices:
                     raise HomeAssistantError(
                         "Wait for the alarm list to refresh and retry"
                     )
-            yield entity_id
+            yield entity_id, resolved
 
     async def update_alarm(self, call: ServiceCall) -> bool:
         """Change an alarm's schedule and restore its original activation state."""
-        async with self._alarm_write(call) as entity_id:
-            return await self._update_alarm_schedule(call, entity_id)
+        async with self._alarm_write(call) as (entity_id, resolved):
+            return await self._update_alarm_schedule(call, entity_id, resolved)
 
-    async def _update_alarm_schedule(self, call: ServiceCall, entity_id: str) -> bool:
-        """Resolve the current alarm after acquiring the write lock."""
-        login_obj, serial, alarm, time_zone = self._resolve_alarm(
-            entity_id, call.data[ATTR_ALARM_ID]
-        )
+    async def _update_alarm_schedule(
+        self, call: ServiceCall, entity_id: str, resolved
+    ) -> bool:
+        """Edit the resolved alarm while holding the account write lock."""
+        login_obj, serial, alarm, time_zone = resolved
         index = alarm.get("notificationIndex")
         if not isinstance(index, str) or not index:
             raise ServiceValidationError("Alarm has no notification index")
@@ -1254,14 +1255,12 @@ class AlexaMediaServices:
             call.ATTR_ALARM_ID {str} -- Alarm id or notificationIndex.
 
         """
-        async with self._alarm_write(call) as entity_id:
-            return await self._enable_alarm(call, entity_id)
+        async with self._alarm_write(call) as (entity_id, resolved):
+            return await self._enable_alarm(entity_id, resolved)
 
-    async def _enable_alarm(self, call: ServiceCall, entity_id: str) -> bool:
+    async def _enable_alarm(self, entity_id: str, resolved) -> bool:
         """Enable using a settled schedule."""
-        login_obj, serial, alarm, time_zone = self._resolve_alarm(
-            entity_id, call.data.get(ATTR_ALARM_ID)
-        )
+        login_obj, serial, alarm, time_zone = resolved
         try:
             alarm_time = datetime.time.fromisoformat(alarm["originalTime"][:8])
             start = datetime.date.fromisoformat(alarm["originalDate"])
@@ -1293,10 +1292,11 @@ class AlexaMediaServices:
             call.ATTR_ALARM_ID {str} -- Alarm id or notificationIndex.
 
         """
-        async with self._alarm_write(call, needs_schedule=False) as entity_id:
-            login_obj, serial, alarm, _ = self._resolve_alarm(
-                entity_id, call.data.get(ATTR_ALARM_ID)
-            )
+        async with self._alarm_write(call, needs_schedule=False) as (
+            entity_id,
+            resolved,
+        ):
+            login_obj, serial, alarm, _ = resolved
             return await self._change_alarm(
                 AlexaAPI.disable_alarm(login_obj, alarm["notificationIndex"]),
                 login_obj,

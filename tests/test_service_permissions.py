@@ -22,6 +22,12 @@ SERIAL = "SERIAL"
     [
         ("create_alarm", {"time": "06:30"}, POLICY_CONTROL, "create_alarm"),
         ("list_alarms", {}, POLICY_READ, None),
+        (
+            "update_alarm",
+            {"alarm_id": "idx", "time": "08:30"},
+            POLICY_CONTROL,
+            "update_alarm",
+        ),
         ("enable_alarm", {"alarm_id": "idx"}, POLICY_CONTROL, "enable_alarm"),
         ("disable_alarm", {"alarm_id": "idx"}, POLICY_CONTROL, "disable_alarm"),
         ("skip_next_alarm", {"alarm_id": "idx"}, POLICY_CONTROL, "skip_next_alarm"),
@@ -46,6 +52,7 @@ async def test_service_entity_permissions(
         "originalTime": "06:30:00.000",
         "recurringPattern": "XXXX-WD",
         "status": "ON",
+        "sound": {"id": "system_alerts_melodic_02"},
     }
     install_account(
         hass,

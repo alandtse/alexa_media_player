@@ -314,6 +314,13 @@ class AlarmRefused(HomeAssistantError):
     """AlexaPy returned False without an HTTP status."""
 
 
+def valid_alarm_id(value):
+    """Only compare persistent identities when Alexa supplied a usable ID."""
+    return (isinstance(value, str) and bool(value.strip())) or (
+        isinstance(value, int) and not isinstance(value, bool)
+    )
+
+
 def valid_alarm_clock(value):
     """Only accept local clock readings from the notification service."""
     try:
@@ -1567,10 +1574,20 @@ class AlexaMediaServices:
                     target,
                     account,
                     alarm,
+                    operation,
                 )
 
     async def _finish_alarm_off(
-        self, login_obj, index, serial, entity_id, deadline, target, account, alarm
+        self,
+        login_obj,
+        index,
+        serial,
+        entity_id,
+        deadline,
+        target,
+        account,
+        alarm,
+        operation,
     ):
         """Hold the alarm lock through cleanup, including repeated stops."""
         # The caller can stop while OFF or its retry is in flight.
@@ -1584,6 +1601,7 @@ class AlexaMediaServices:
                 target,
                 account,
                 alarm,
+                operation,
             )
         )
         try:
@@ -1609,12 +1627,41 @@ class AlexaMediaServices:
                 )
 
     async def _restore_alarm_off(
-        self, login, index, serial, entity_id, deadline, target, account, alarm
+        self,
+        login,
+        index,
+        serial,
+        entity_id,
+        deadline,
+        target,
+        account,
+        alarm,
+        operation,
     ):
         """Share the ring deadline across both attempts, even after a late PUT."""
         loop = asyncio.get_running_loop()
-        operation = account.get("alarm_writes", {}).get((serial, index), {})
+        key = (serial, index)
+
+        def check_owner():
+            # Shielded cleanup can outlive the account or its write lock.
+            current_account = get_account_or_none(
+                self.hass, login.email, getattr(login, "url", None)
+            )
+            if (
+                current_account is not account
+                or account.get("alarm_writes", {}).get(key) is not operation
+            ):
+                self.hass.bus.async_fire(
+                    "alexa_media_alarm_restore_failed",
+                    {"entity_id": entity_id, "alarm_id": index},
+                )
+                raise HomeAssistantError(
+                    "Account reloaded during cancellation. The alarm may be enabled. "
+                    "Check this alarm in the Alexa app."
+                )
+
         for attempt in range(2):
+            check_owner()
             if operation.get("deleted"):
                 raise HomeAssistantError("Alarm deleted during cancellation")
             # If the deadline already passed, still make a bounded recovery attempt.
@@ -1641,6 +1688,7 @@ class AlexaMediaServices:
                     )
                 break
             except (HomeAssistantError, TimeoutError) as err:
+                check_owner()
                 if attempt:
                     self.hass.bus.async_fire(
                         "alexa_media_alarm_restore_failed",
@@ -1657,7 +1705,7 @@ class AlexaMediaServices:
                     await asyncio.sleep(_CANCEL_RETRY_SECONDS)
         if operation.get("deleted"):
             raise HomeAssistantError("Alarm deleted during cancellation")
-        key = (serial, index)
+        check_owner()
         expected = account.get("expected_alarm_schedules", {}).get(key)
         if deadline is None and not expected:
             # No schedule changed. Only wait for confirmation of the final OFF.
@@ -1707,7 +1755,15 @@ class AlexaMediaServices:
                     raise HomeAssistantError("Alarm deleted during enable")
                 if operation["cancel"]:
                     await self._finish_alarm_off(
-                        login, index, serial, entity_id, None, None, account, alarm
+                        login,
+                        index,
+                        serial,
+                        entity_id,
+                        None,
+                        None,
+                        account,
+                        alarm,
+                        operation,
                     )
 
             if operation["cancel"]:

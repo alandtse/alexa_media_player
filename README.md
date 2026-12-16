@@ -121,7 +121,8 @@ two reads of the original schedule can also indicate a reversion. The last
 must be at least five minutes after the acknowledgement. This is a recovery
 heuristic because Amazon does not distinguish cached results from reversions. A dismissal alone does not
 confirm the schedule. Avoid reloading the integration during a write. Reloading clears local
-coordination and cannot cancel a request already received by Amazon.
+coordination. Pending OFF retries stop when the account reloads, but Amazon
+may still apply a request already sent. Verify the alarm in Alexa after a reload.
 An older background poll cannot replace the updated list.
 Monthly alarms (`P1M`) cannot be edited, even with explicit days.
 Wait for the next-alarm sensor to show the new time before relying on its

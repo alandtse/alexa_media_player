@@ -135,7 +135,7 @@ from .helpers import (
 from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
-from .services import AlexaMediaServices, valid_alarm_clock
+from .services import AlexaMediaServices, valid_alarm_clock, valid_alarm_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2504,7 +2504,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 or not row["type"]
                 or (
                     row["type"] in ("Alarm", "MusicAlarm")
-                    and not row.get("deviceSerialNumber")
+                    and (
+                        not row.get("deviceSerialNumber")
+                        or not valid_alarm_id(row.get("id"))
+                    )
                 )
                 or not isinstance(row.get("deviceSerialNumber"), (str, type(None)))
                 for row in raw_notifications

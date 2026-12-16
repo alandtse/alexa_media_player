@@ -365,3 +365,31 @@ async def test_disabled_alarm_identity(hass, entry, account_dict):
     assert tracked.options[DOMAIN]["alarm_id"] == WEEKDAYS["id"]
     assert tracked.disabled_by == er.RegistryEntryDisabler.USER
     assert tracked.name == "Morning radio"
+
+
+@pytest.mark.parametrize("identity", [None, "", " ", False, []])
+async def test_incomplete_alarm_identity(hass, entry, account_dict, identity):
+    """An incomplete snapshot must not erase a customized, disabled switch."""
+    registry = er.async_get(hass)
+    saved = registry.async_get_or_create(
+        "switch",
+        DOMAIN,
+        f"{SERIAL}_alarm_idx-1",
+        config_entry=entry,
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    registry.async_update_entity(saved.entity_id, name="Morning radio")
+    options = {"alarm_id": WEEKDAYS["id"], "other": 1}
+    registry.async_update_entity_options(saved.entity_id, DOMAIN, options)
+    account_dict["notifications"] = snapshot({**WEEKDAYS, "id": identity})
+    await setup_switches(hass, entry)
+    for record in (WEEKDAYS, {**WEEKDAYS, "id": identity}):
+        tracked = registry.async_get(saved.entity_id)
+        assert tracked is not None
+        assert tracked.options[DOMAIN] == options
+        assert tracked.disabled_by == er.RegistryEntryDisabler.USER
+        assert tracked.name == "Morning radio"
+        account_dict["notifications"] = snapshot(record)
+        async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+        await hass.async_block_till_done()
+    assert registry.async_get(saved.entity_id).options[DOMAIN] == options

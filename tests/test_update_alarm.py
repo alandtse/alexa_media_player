@@ -2127,6 +2127,8 @@ async def test_rejected_read_not_confirmation(bad):
         {},
         {"type": "Alarm", "deviceSerialNumber": SERIAL},
         {**RECURRING_ALARM, "notificationIndex": 5},
+        {k: v for k, v in RECURRING_ALARM.items() if k != "id"},
+        {**RECURRING_ALARM, "type": "MusicAlarm", "id": " "},
     ],
 )
 async def test_incomplete_cloud_snapshot(bad):
@@ -2676,3 +2678,73 @@ async def test_failed_compensation_notifies_automation():
         "alexa_media_alarm_restore_failed",
         {"entity_id": ENTITY_ID, "alarm_id": "idx-1"},
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["edit", "retry", "response"])
+@pytest.mark.parametrize("reuse_account", [True, False])
+async def test_reload_during_alarm_restore(stage, reuse_account):
+    """A replacement runtime can enable this alarm before old cleanup resumes."""
+    services, login, _ = services_with_timezone({**RECURRING_ALARM, "status": "OFF"})
+    account = get_account(services.hass, login.email)
+
+    def reload_entry():
+        if reuse_account:
+            account["alarm_writes"] = {}
+        else:
+            # Even a shallow copy retaining the old locks is a new account.
+            lookup.return_value = dict(account)
+
+    async def edit(*args, **kwargs):
+        if stage == "edit":
+            reload_entry()
+        return True
+
+    async def cancel(*args, **kwargs):
+        reload_entry()
+        return stage != "retry"
+
+    with (
+        patch(
+            "custom_components.alexa_media.services.get_account_or_none",
+            return_value=account,
+        ) as lookup,
+        patch.object(AlexaAPI, "update_alarm", side_effect=edit),
+        patch.object(AlexaAPI, "disable_alarm", side_effect=cancel) as off,
+        patch("asyncio.sleep", new=AsyncMock()),
+        pytest.raises(HomeAssistantError, match="reload"),
+    ):
+        await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(8, 30)))
+    assert off.await_count == (0 if stage == "edit" else 1)
+    services.hass.bus.async_fire.assert_any_call(
+        "alexa_media_alarm_restore_failed",
+        {"entity_id": ENTITY_ID, "alarm_id": "idx-1"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_reload_during_superseded_enable():
+    """Only the explicit cancellation may send OFF before a new enable."""
+    services, login, _ = services_with_timezone({**RECURRING_ALARM, "status": "OFF"})
+    account = get_account(services.hass, login.email)
+    commands = []
+
+    async def enable(*args):
+        commands.append("ON")
+        if len(commands) == 1:
+            assert await services.disable_alarm(call(alarm_id="idx-1"))
+            account["alarm_writes"] = {}
+            assert await services.enable_alarm(call(alarm_id="idx-1"))
+        return True
+
+    async def cancel(*args):
+        commands.append("OFF")
+        return True
+
+    with (
+        patch.object(AlexaAPI, "enable_alarm", side_effect=enable),
+        patch.object(AlexaAPI, "disable_alarm", side_effect=cancel),
+        pytest.raises(HomeAssistantError, match="reload"),
+    ):
+        await services.enable_alarm(call(alarm_id="idx-1"))
+    assert commands == ["ON", "OFF", "ON"]

@@ -72,7 +72,7 @@ from .helpers import (
     get_account_or_none,
     safe_get,
 )
-from .services import alarm_days
+from .services import alarm_days, valid_alarm_id
 
 try:
     from homeassistant.components.switch import SwitchEntity as SwitchDevice
@@ -332,7 +332,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
 
 def _remember_alarm_identity(registry, entry, identity):
     """Preserve existing options, including when HA skips a disabled entity."""
-    if entry and isinstance(identity, (str, int)):
+    if entry and valid_alarm_id(identity):
         options = entry.options.get(ALEXA_DOMAIN, {})
         if options.get("alarm_id") != identity:
             registry.async_update_entity_options(
@@ -374,6 +374,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
             entry.unique_id: entry for entry in entries if entry.domain == "switch"
         }
         alarms = {}
+        deferred = set()
         for client in clients:
             records = safe_get(
                 account_dict,
@@ -384,6 +385,9 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
                 uid = f"{client.unique_id}_alarm_{index}"
                 entry = existing.get(uid)
                 identity = alarm.get("id")
+                if not valid_alarm_id(identity):
+                    deferred.add(uid)
+                    continue
                 saved = (
                     added[uid].alarm_identity
                     if uid in added
@@ -393,7 +397,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
                         else None
                     )
                 )
-                if saved is not None and saved != identity:
+                if valid_alarm_id(saved) and saved != identity:
                     if entry:
                         registry.async_remove(entry.entity_id)
                     added.pop(uid, None)
@@ -407,6 +411,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
                 entry.domain == "switch"
                 and entry.unique_id.startswith(prefixes)
                 and registry.async_get(entry.entity_id) is not None
+                and entry.unique_id not in deferred
                 and entry.unique_id not in alarms
             ):
                 registry.async_remove(entry.entity_id)

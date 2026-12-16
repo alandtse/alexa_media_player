@@ -2127,8 +2127,6 @@ async def test_rejected_read_not_confirmation(bad):
         {},
         {"type": "Alarm", "deviceSerialNumber": SERIAL},
         {**RECURRING_ALARM, "notificationIndex": 5},
-        {k: v for k, v in RECURRING_ALARM.items() if k != "id"},
-        {**RECURRING_ALARM, "type": "MusicAlarm", "id": " "},
     ],
 )
 async def test_incomplete_cloud_snapshot(bad):
@@ -2748,3 +2746,27 @@ async def test_reload_during_superseded_enable():
     ):
         await services.enable_alarm(call(alarm_id="idx-1"))
     assert commands == ["ON", "OFF", "ON"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_partial_alarm_identity_refresh(legacy):
+    """Keep known identities, update legacy sensors and process sibling alarms."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        if legacy:
+            alarm.pop("id")
+        incomplete = {k: v for k, v in alarm.items() if k != "id"}
+        sibling = {**alarm, "id": "other", "notificationIndex": "idx-2"}
+        with patch.object(
+            AlexaAPI,
+            "get_notifications",
+            return_value=[{**incomplete, "status": "OFF"}, sibling],
+        ):
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+        records = account["notifications"][SERIAL]["Alarm"]
+        assert records["idx-2"]["id"] == "other"
+        assert records["idx-1"].get("id") == alarm.get("id")
+        assert records["idx-1"]["status"] == ("OFF" if legacy else "ON")

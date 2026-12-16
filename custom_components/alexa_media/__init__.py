@@ -2504,10 +2504,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 or not row["type"]
                 or (
                     row["type"] in ("Alarm", "MusicAlarm")
-                    and (
-                        not row.get("deviceSerialNumber")
-                        or not valid_alarm_id(row.get("id"))
-                    )
+                    and not row.get("deviceSerialNumber")
                 )
                 or not isinstance(row.get("deviceSerialNumber"), (str, type(None)))
                 for row in raw_notifications
@@ -2528,10 +2525,21 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     n_type = "Alarm"
                 n_id = notification["notificationIndex"]
                 if n_type == "Alarm":
-                    if deleted_alarm(n_dev_id, notification):
-                        continue
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
                     key = (n_dev_id, n_id)
+                    if not valid_alarm_id(notification.get("id")):
+                        # Legacy records without IDs still feed the sensor. Never
+                        # infer replacement or confirm an edit from such a row.
+                        rejected.add(key)
+                        if valid_alarm_id(previous_alarm.get("id")):
+                            if not deleted_alarm(n_dev_id, previous_alarm):
+                                notifications.setdefault(n_dev_id, {}).setdefault(
+                                    "Alarm", {}
+                                )[n_id] = previous_alarm
+                            continue
+                        notification = {**notification, "id": None}
+                    if deleted_alarm(n_dev_id, notification):
+                        continue
                     operation = account_dict.get("alarm_writes", {}).get(key, {})
                     if operation.get("deleted") and operation.get(
                         "deleted_id"

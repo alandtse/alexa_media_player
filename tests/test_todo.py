@@ -1779,7 +1779,7 @@ def _lists_with_a_usable_token(login):
     """Answer like AlexaPy: refuse the list API without a usable access token."""
 
     def _get_lists(_login, **kwargs):
-        if login.access_token != "renewed":
+        if login.access_token != "renewed":  # nosec B105
             raise AlexapyLoginError("List API requires an active OAuth session")
         return deepcopy(LISTS)
 

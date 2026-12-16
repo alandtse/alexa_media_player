@@ -331,7 +331,8 @@ class AlarmExpectation:
         if self.restored_at is None or alarm.get("id") != self.alarm_id:
             return False
         if alarm.get("status") == "OFF":
-            self.restored_at = None
+            if self.settled(alarm):
+                self.restored_at = None
             return False
         if alarm.get("status") != "ON":
             return False
@@ -1368,6 +1369,10 @@ class AlexaMediaServices:
                 "The Echo's timezone is unavailable. Check the Echo's timezone "
                 "settings before editing an alarm."
             )
+        try:
+            original = alarm_schedule(alarm)
+        except (TypeError, ValueError, AttributeError) as err:
+            raise ServiceValidationError("Invalid original alarm schedule") from err
         days = call.data.get(ATTR_DAYS)
         if days is None:
             days = alarm_days(alarm)
@@ -1436,7 +1441,7 @@ class AlexaMediaServices:
         expected = account.setdefault("expected_alarm_schedules", {})[key] = (
             AlarmExpectation(
                 alarm.get("id"),
-                alarm_schedule(alarm),
+                original,
                 (when[11:19], recurrence, when[:10] if not recurrence else None),
             )
         )
@@ -1474,41 +1479,56 @@ class AlexaMediaServices:
         finally:
             # Even a timed-out PUT can activate the alarm after a concurrent cancel.
             if disabled or operation["cancel"]:
-                # The caller can stop while OFF or its retry is in flight.
-                # Hold the alarm lock through cleanup, including repeated stops.
-                restore = asyncio.create_task(
-                    self._restore_alarm_off(
-                        login_obj,
-                        index,
-                        serial,
-                        entity_id,
-                        deadline,
-                        target,
-                        account,
-                        alarm,
-                    )
+                await self._finish_alarm_off(
+                    login_obj,
+                    index,
+                    serial,
+                    entity_id,
+                    deadline,
+                    target,
+                    account,
+                    alarm,
                 )
+
+    async def _finish_alarm_off(
+        self, login_obj, index, serial, entity_id, deadline, target, account, alarm
+    ):
+        """Hold the alarm lock through cleanup, including repeated stops."""
+        # The caller can stop while OFF or its retry is in flight.
+        # Hold the alarm lock through cleanup, including repeated stops.
+        restore = asyncio.create_task(
+            self._restore_alarm_off(
+                login_obj,
+                index,
+                serial,
+                entity_id,
+                deadline,
+                target,
+                account,
+                alarm,
+            )
+        )
+        try:
+            interrupted = False
+            while not restore.done():
                 try:
-                    interrupted = False
-                    while not restore.done():
-                        try:
-                            await asyncio.shield(restore)
-                        except asyncio.CancelledError:
-                            interrupted = True
-                    restore.result()
-                    if interrupted:
-                        raise asyncio.CancelledError
-                finally:
-                    # Schedule on the parent task so the worker runs after unlock.
-                    refresh = self._functions.get("schedule_notifications_refresh")
-                    if callable(refresh):
-                        refresh(
-                            self.hass,
-                            login_obj.email,
-                            device_serial=serial,
-                            reason="update_alarm_restore_disabled",
-                            url=getattr(login_obj, "url", None),
-                        )
+                    await asyncio.shield(restore)
+                except asyncio.CancelledError:
+                    interrupted = True
+            restore.result()
+            if interrupted:
+                raise asyncio.CancelledError
+        finally:
+            # Schedule on the parent task so the worker runs after unlock.
+            refresh = self._functions.get("schedule_notifications_refresh")
+            if callable(refresh):
+                refresh(
+                    self.hass,
+                    login_obj.email,
+                    device_serial=serial,
+                    reason="update_alarm_restore_disabled",
+                    url=getattr(login_obj, "url", None),
+                )
 
     async def _restore_alarm_off(
         self, login, index, serial, entity_id, deadline, target, account, alarm
@@ -1577,7 +1597,7 @@ class AlexaMediaServices:
                 result = await self._enable_alarm(entity_id, resolved)
             finally:
                 if operation["cancel"]:
-                    await self._restore_alarm_off(
+                    await self._finish_alarm_off(
                         login, index, serial, entity_id, None, None, account, alarm
                     )
 

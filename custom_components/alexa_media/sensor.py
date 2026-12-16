@@ -965,12 +965,12 @@ class AlexaMediaNotificationSensor(SensorEntity):
         records = {record.get("id"): record for _, record in self._all}
         for alarm_id, (status, version) in tuple(self._pending_dismissals.items()):
             alarm = records.get(alarm_id)
-            if (
-                alarm
-                and alarm.get("status") == "OFF"
-                and alarm.get("version") == version
-            ):
-                continue
+            if alarm and alarm.get("status") == "OFF":
+                try:
+                    if int(alarm.get("version")) <= int(version):
+                        continue
+                except (TypeError, ValueError):
+                    continue
             self._pending_dismissals.pop(alarm_id)
             if alarm_just_dismissed(alarm, status, version):
                 self._dismissed = dt.now().isoformat()

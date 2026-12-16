@@ -483,7 +483,7 @@ def test_dismissal_after_immediate_off():
         for status, version in [
             ("ON", "42"),
             ("OFF", "42"),
-            ("OFF", "42"),
+            ("OFF", "41"),
             ("OFF", "43"),
         ]:
             sensor._n_dict = {
@@ -498,6 +498,6 @@ def test_dismissal_after_immediate_off():
             sensor._process_raw_notifications()
             if status == "OFF":
                 assert sensor._next is None
-            if version == "42":
+            if version != "43":
                 assert sensor._dismissed is None
         assert sensor._dismissed == now.isoformat()

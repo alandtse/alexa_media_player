@@ -348,17 +348,13 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
         One-off alarms stay in Amazon's list, turned off, after they ring, so
         only keep existing switches when a repeating alarm becomes one-off.
         """
-        if "notifications_refreshed" not in event and "alarm_removed" not in event:
+        if "notifications_refreshed" not in event:
             return
         # A media player without an entity id isn't added yet; its alarms wait.
         clients = [
             client
             for client in account_dict["entities"]["media_player"].values()
             if client.entity_id
-            and (
-                "alarm_removed" not in event
-                or event["alarm_removed"] == client.device_serial_number
-            )
         ]
         registry = er.async_get(hass)
         entries = list(

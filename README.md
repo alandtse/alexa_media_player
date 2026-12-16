@@ -141,11 +141,13 @@ for the refresh. A cancellation during a schedule write is repeated after
 that write. If a timed-out write reaches Amazon after a later cancellation,
 it may reactivate the alarm. Verify OFF in Alexa after a lost response.
 The integration cannot distinguish a delayed write from a manual activation.
+If an enable and disable overlap, verify the final status before relying on a
+new enable. A delayed cancellation can also override that later request.
 A lost cancellation response also triggers a refresh.
 If AlexaPy suppresses the verification read, the service waits ten seconds
 and retries once. A second unavailable result stops the edit.
 
-After confirmed cancellation, a cached active result can briefly disagree
+After confirmed cancellation during a schedule edit, a cached active result can briefly disagree
 with Alexa. Home Assistant keeps the alarm off until it sees OFF or observes
 ON twice, the last time at least a minute after cancellation.
 

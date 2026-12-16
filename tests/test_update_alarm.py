@@ -1104,7 +1104,7 @@ async def test_shared_deadline():
 @pytest.mark.asyncio
 async def test_superseded_enable():
     """The switch must not optimistically show ON after compensation."""
-    services, _, _ = services_with_timezone(RECURRING_ALARM)
+    services, _, refresh = services_with_timezone(RECURRING_ALARM)
 
     async def enable(*args):
         assert await services.disable_alarm(call(alarm_id="idx-1"))
@@ -1117,6 +1117,7 @@ async def test_superseded_enable():
     ):
         await services.enable_alarm(call(alarm_id="idx-1"))
     assert off.await_count == 2
+    assert refresh.call_args.kwargs["reason"] == "update_alarm_restore_disabled"
 
 
 @pytest.mark.asyncio
@@ -1377,7 +1378,12 @@ async def test_cached_schedule_does_not_rearm(failure):
             with pytest.raises(HomeAssistantError, match="refresh"):
                 await services.update_alarm(req)
             assert update.await_count == 1
+            # A requested time with a regressed version cannot confirm an edit.
             read.return_value = [fresh]
+            schedule(services.hass, login.email, SERIAL, "push")
+            await account["notifications_refresh_task"]
+            assert (SERIAL, "idx-1") in account["unsettled_edits"]
+            read.return_value = [{**fresh, "version": "45"}]
             schedule(services.hass, login.email, SERIAL, "push")
             await account["notifications_refresh_task"]
             assert await services.enable_alarm(call(alarm_id="idx-1"))
@@ -1410,7 +1416,7 @@ async def test_compensation_uses_current_version():
 
 @pytest.mark.asyncio
 async def test_partial_deletion():
-    """Deletion on another Echo must reach its sensor during a superseded read."""
+    """Only a current read can confirm deletion on another Echo."""
     async with notification_workers() as (services, login, account, alarm, _):
         other = {**RECURRING_ALARM, "deviceSerialNumber": "other"}
         account["notifications"]["other"] = {"Alarm": {"idx-1": other}}
@@ -1428,14 +1434,13 @@ async def test_partial_deletion():
         ):
             schedule(services.hass, login.email, "other", "push")
             await account["notifications_refresh_task"]
-        assert (
-            send.call_args.args[2]["notification_update"]["dopplerId"][
-                "deviceSerialNumber"
-            ]
-            == "other"
-        )
-        assert not account["notifications"]["other"]["Alarm"]
-        assert account["notifications"][SERIAL]["Alarm"]["idx-1"] == alarm
+        assert account["notifications"]["other"]["Alarm"]["idx-1"] == other
+        assert not any("alarm_removed" in c.args[2] for c in send.call_args_list)
+        with patch.object(AlexaAPI, "get_notifications", return_value=[alarm.copy()]):
+            schedule(services.hass, login.email, "other", "push")
+            await account["notifications_refresh_task"]
+        assert not account["notifications"].get("other", {}).get("Alarm")
+        assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["id"] == alarm["id"]
 
 
 @pytest.mark.asyncio
@@ -1807,7 +1812,8 @@ async def test_interrupted_preflight(failure):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("later", ["OFF", "ON"])
-async def test_cached_intermediate_on(later):
+@pytest.mark.parametrize("old_first", [False, True])
+async def test_cached_intermediate_on(later, old_first):
     """Do not rearm the sensor from the PUT snapshot after confirmed restoration."""
     async with notification_workers() as (services, login, account, alarm, _):
         alarm["status"] = "OFF"
@@ -1830,13 +1836,19 @@ async def test_cached_intermediate_on(later):
             patch.object(AlexaAPI, "update_alarm", return_value=True),
             patch.object(AlexaAPI, "disable_alarm", return_value=True),
             patch.object(
-                AlexaAPI, "get_notifications", return_value=[active.copy()]
+                AlexaAPI,
+                "get_notifications",
+                return_value=[alarm.copy() if old_first else active.copy()],
             ) as read,
         ):
             assert await services.update_alarm(
                 call(alarm_id="idx-1", time=datetime.time(8, 30))
             )
             await account["notifications_refresh_task"]
+            if old_first:
+                read.return_value = [active.copy()]
+                schedule(services.hass, login.email, SERIAL, "push")
+                await account["notifications_refresh_task"]
             assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
             assert (SERIAL, "idx-1") in account["unsettled_edits"]
             clock.return_value += 61
@@ -1911,3 +1923,49 @@ async def test_verify_same_echo_other_alarm():
                 call(alarm_id="idx-1", time=datetime.time(8, 30))
             )
         assert account["notifications"][SERIAL]["Alarm"]["idx-2"]["status"] == "OFF"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["41", "42"])
+async def test_pre_disable_read(version):
+    """Stale data cannot rearm a callback or consume a dismissal."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        services.hass.bus.async_fire.reset_mock()
+        schedule = account["schedule_notifications_refresh"]
+        with (
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+            patch.object(
+                AlexaAPI,
+                "get_notifications",
+                side_effect=[
+                    [{**alarm, "version": version}],
+                    [{**alarm, "status": "OFF", "version": "43"}],
+                ],
+            ),
+        ):
+            assert await services.disable_alarm(call(alarm_id="idx-1"))
+            schedule(services.hass, login.email, SERIAL, "push")
+            await account["notifications_refresh_task"]
+            assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
+            services.hass.bus.async_fire.assert_not_called()
+            schedule(services.hass, login.email, SERIAL, "push")
+            await account["notifications_refresh_task"]
+            assert_dismissal(services, SERIAL, "43")
+
+
+@pytest.mark.asyncio
+async def test_invalid_prior_schedule():
+    """Reject malformed cloud data without blocking future edits."""
+    services, login, _ = services_with_timezone(
+        {**RECURRING_ALARM, "rRuleData": {"byWeekDays": 1}}
+    )
+    with (
+        patch.object(AlexaAPI, "update_alarm") as update,
+        pytest.raises(ServiceValidationError),
+    ):
+        await services.update_alarm(
+            call(alarm_id="idx-1", time=datetime.time(8, 30), days=["mon"])
+        )
+    update.assert_not_awaited()
+    assert not get_account(services.hass, login.email).get("unsettled_edits")

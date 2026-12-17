@@ -4022,9 +4022,16 @@ async def test_dismissal_in_restore_window(recurring, partial, followup, clock):
             patch.object(AlexaAPI, "update_alarm", side_effect=edit),
         ):
             services.hass.bus.async_fire.reset_mock()
-            await services.update_alarm(
-                call(alarm_id="idx-1", time=datetime.time(8, 30))
-            )
+            request = call(alarm_id="idx-1", time=datetime.time(8, 30))
+            if followup == "during":
+                with pytest.raises(HomeAssistantError, match="may be enabled"):
+                    await services.update_alarm(request)
+                services.hass.bus.async_fire.assert_any_call(
+                    "alexa_media_alarm_restore_failed",
+                    {"entity_id": ENTITY_ID, "alarm_id": "idx-1"},
+                )
+            else:
+                await services.update_alarm(request)
             if partial:
                 account["publish_alarm_cancellations"]([row], {SERIAL})
             elif followup != "during":
@@ -4032,8 +4039,13 @@ async def test_dismissal_in_restore_window(recurring, partial, followup, clock):
                     services.hass, login.email, SERIAL, "push"
                 )
                 await account["notifications_refresh_task"]
-            services.hass.bus.async_fire.assert_called_once()
-            assert_dismissal(services, SERIAL, "43")
+            events = [
+                item
+                for item in services.hass.bus.async_fire.call_args_list
+                if item.args[0] == "alexa_media_alarm_dismissal_event"
+            ]
+            assert len(events) == 1
+            assert events[0].kwargs["event_data"]["event"]["version"] == "43"
             current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
             assert (current["status"], current["version"]) == ("OFF", "43")
             assert account["unsettled_edits"]
@@ -4051,7 +4063,9 @@ async def test_dismissal_in_restore_window(recurring, partial, followup, clock):
                     account["notifications"][SERIAL]["Alarm"]["idx-1"]["originalTime"]
                     == row["originalTime"]
                 )
-                services.hass.bus.async_fire.assert_called_once()
+                assert services.hass.bus.async_fire.call_count == 1 + int(
+                    followup == "during"
+                )
 
 
 @pytest.mark.asyncio
@@ -4087,3 +4101,93 @@ async def test_other_echo_recurring_dismissal(clock):
                 assert current["originalTime"] == complete["originalTime"]
                 services.hass.bus.async_fire.assert_called_once()
             assert (SERIAL, "idx-1") not in account["unverified_alarm_ids"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("with_floor", [False, True])
+async def test_identified_recurring_dismissal_without_clock(partial, with_floor):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="ON")
+        if with_floor:
+            observed = {**alarm, "version": "44"}
+            observed.pop("id")
+            with patch.object(AlexaAPI, "get_notifications", return_value=[observed]):
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+        version = "45" if with_floor else "43"
+        row = {**alarm, "version": version}
+        for field in ("originalTime", "originalDate", "date_time"):
+            row.pop(field, None)
+        services.hass.bus.async_fire.reset_mock()
+        with patch.object(AlexaAPI, "get_notifications") as read:
+            for index, record in enumerate(
+                [
+                    row,
+                    row,
+                    {**alarm, "version": version},
+                    {**alarm, "version": str(int(version) + 2)},
+                ]
+            ):
+                if partial and index == 0:
+                    account["publish_alarm_cancellations"]([record], set())
+                else:
+                    read.return_value = [record]
+                    account["schedule_notifications_refresh"](
+                        services.hass, login.email, SERIAL, "push"
+                    )
+                    await account["notifications_refresh_task"]
+                services.hass.bus.async_fire.assert_called_once()
+                assert_dismissal(services, SERIAL, version)
+                current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+                assert current["originalTime"] == alarm["originalTime"]
+                assert current["version"] == record["version"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [True, False])
+async def test_unverified_successor_during_restore(retry):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        successor = {
+            **alarm,
+            "version": "1",
+            "status": "ON",
+            "originalTime": "11:15:00.000",
+        }
+        successor.pop("id")
+
+        async def change(*args):
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            return not retry
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=[successor]),
+            patch.object(
+                AlexaAPI,
+                "update_alarm",
+                side_effect=None if retry else change,
+                return_value=True,
+            ),
+            patch.object(
+                AlexaAPI,
+                "disable_alarm",
+                side_effect=change if retry else None,
+                return_value=True,
+            ) as off,
+            patch("asyncio.sleep", new=AsyncMock()),
+        ):
+            with pytest.raises(HomeAssistantError, match="may be enabled"):
+                await services.update_alarm(
+                    call(alarm_id="idx-1", time=datetime.time(8, 30))
+                )
+            assert off.await_count == int(retry)
+            services.hass.bus.async_fire.assert_any_call(
+                "alexa_media_alarm_restore_failed",
+                {"entity_id": ENTITY_ID, "alarm_id": "idx-1"},
+            )

@@ -2445,6 +2445,30 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             "status": "OFF" if hold else record["status"],
         }
 
+    def incomplete_dismissal(key, record, previous):
+        """Keep an identified dismissal even when the schedule is missing."""
+        if (
+            not previous
+            or record.get("id") != previous.get("id")
+            or record.get("type") != previous.get("type")
+            or usable_schedule(record) is not None
+        ):
+            return None
+        baseline = prior_alarm(key, previous)
+        prior = baseline.get("version")
+        floor = confirmed_schedules.get(key)
+        if floor and floor[0] == previous.get("id"):
+            try:
+                prior = max(int(prior), floor[1])
+            except (TypeError, ValueError, OverflowError):
+                prior = floor[1]
+        if not alarm_just_dismissed(record, baseline.get("status"), prior):
+            return None
+        marker = unverified_ids.get(key)
+        if marker and marker[1] is not None and int(record["version"]) < marker[1]:
+            return None
+        return consume_dismissal(key, previous, record, None, None, baseline)
+
     def index_observation(key, record, previous, *, confirm=False, full=False):
         """Use fresh index observations without guessing a replacement identity."""
         floor = confirmed_schedules.get(key)
@@ -2731,6 +2755,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 if retained != previous or was_unverified != (key in unverified_ids):
                     publish_alarm(serial, index, alarms, retained)
                 continue
+            incomplete = incomplete_dismissal(key, record, previous)
+            if incomplete is not None:
+                publish_alarm(serial, index, alarms, incomplete)
+                continue
             current = prior_alarm((serial, index), previous)
             if (
                 current
@@ -2935,6 +2963,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         notifications.setdefault(n_dev_id, {}).setdefault("Alarm", {})[
                             n_id
                         ] = retained
+                        continue
+                    incomplete = incomplete_dismissal(key, notification, previous_alarm)
+                    if incomplete is not None:
+                        rejected.add(key)
+                        notifications.setdefault(n_dev_id, {}).setdefault("Alarm", {})[
+                            n_id
+                        ] = incomplete
                         continue
                     updated = alarm_record(notification, previous_alarm)
                     if usable_schedule(notification) is None:

@@ -193,7 +193,9 @@ If Amazon reassigns that index after verification, an edit can change the
 replacement alarm and activate it with the original alarm's sound. A cancellation can also reach the replacement if a
 disable overlaps an enable and the integration sends a final OFF after the
 enable finishes. A visible replacement stops restoration. A missing alarm
-also stops that final OFF after an enable. If an index-only alarm gains
+or an unconfirmed identity also stops the final OFF, including retries after
+an edit. Home Assistant reports that the alarm may still be enabled. Check
+the alarm in Alexa immediately. If an index-only alarm gains
 an ID during the operation, Home Assistant cannot distinguish it from a
 replacement and reports that restoration failed. Check Alexa immediately.
 If Amazon reuses an index before

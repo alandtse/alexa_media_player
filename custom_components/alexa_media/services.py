@@ -1734,9 +1734,7 @@ class AlexaMediaServices:
                 if remaining > 0:
                     budget = min(budget, remaining if attempt else remaining / 2)
             current = safe_get(account, ["notifications", serial, "Alarm", index])
-            uncertain = deadline is None and (
-                not current or key in account.get("unverified_alarm_ids", {})
-            )
+            uncertain = not current or key in account.get("unverified_alarm_ids", {})
             if (
                 operation.get("replaced")
                 or (current and current.get("id") != alarm.get("id"))

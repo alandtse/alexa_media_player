@@ -1168,6 +1168,14 @@ class AlexaMediaNotificationSensor(SensorEntity):
         except AttributeError:
             pass
 
+        if "alarm_dismissed" in event:
+            serial, alarm_id = event["alarm_dismissed"]
+            if self._type == "Alarm" and serial == self._client.device_serial_number:
+                self._pending_dismissals.pop(alarm_id, None)
+                self._dismissed = dt.now().isoformat()
+                self.schedule_update_ha_state()
+            return
+
         # Global refresh: any time we rebuild the notifications snapshot
         if "notifications_refreshed" in event:
             _LOGGER.debug("Force-refreshing notification sensor %s", self)

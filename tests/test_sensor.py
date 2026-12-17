@@ -503,3 +503,20 @@ def test_dismissal_after_immediate_off(initial):
             if version != int(initial) + 1:
                 assert sensor._dismissed is None
         assert sensor._dismissed == now.isoformat()
+
+
+def test_dismissal_after_immediate_off_signal():
+    client = SimpleNamespace(
+        unique_id="SERIAL123", device_serial_number="SERIAL123", assumed_state=False
+    )
+    sensor = AlarmSensor(client, {}, "test@example.com")
+    sensor.hass = MagicMock()
+    sensor.entity_id = "sensor.echo_next_alarm"
+    sensor._pending_dismissals["a"] = ("ON", "42")
+    with patch.object(sensor, "schedule_update_ha_state") as notify:
+        sensor._handle_event({"alarm_dismissed": ("other", "a")})
+        assert sensor._dismissed is None
+        sensor._handle_event({"alarm_dismissed": ("SERIAL123", "a")})
+        assert sensor._dismissed is not None
+        assert "a" not in sensor._pending_dismissals
+        notify.assert_called_once()

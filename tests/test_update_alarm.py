@@ -2898,8 +2898,20 @@ async def test_idless_schedule_confirmation(initial, partial):
                     assert (SERIAL, "idx-1") in account["unsettled_edits"]
                     enable.assert_not_awaited()
             services.hass.bus.async_fire.reset_mock()
-            for version in ("43", "43", "44", "46"):
-                older = {**alarm, "version": version, "status": "ON"}
+            integration.async_dispatcher_send.reset_mock()
+            for version, state in [
+                ("43", "ON"),
+                ("43", "ON"),
+                ("44", "OFF"),
+                ("44", "ON"),
+                ("46", "ON"),
+            ]:
+                older = {
+                    **alarm,
+                    "version": version,
+                    "status": state,
+                    "originalTime": "07:30:00.000",
+                }
                 if partial:
                     account["publish_alarm_cancellations"](
                         [{**older, "status": "OFF"}], set()
@@ -2915,6 +2927,12 @@ async def test_idless_schedule_confirmation(initial, partial):
             assert services.hass.bus.async_fire.call_count == int(initial == "ON")
             if initial == "ON":
                 assert_dismissal(services, SERIAL, "43")
+                signals = [
+                    item.args[2]["alarm_dismissed"]
+                    for item in integration.async_dispatcher_send.call_args_list
+                    if "alarm_dismissed" in item.args[2]
+                ]
+                assert signals == [(SERIAL, alarm["id"])]
             assert await services.enable_alarm(call(alarm_id="idx-1"))
             assert enable.await_args.args[2].endswith("T08:30:00")
             assert enable.await_args.args[3] == "MUSIC-" + alarm["musicAlarmId"]
@@ -2972,3 +2990,49 @@ async def test_idless_recovery(kind):
                     account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"]
                     == "OFF"
                 )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+async def test_idless_confirmation_after_relogin(partial):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        confirmed = {**alarm, "version": "46", "originalTime": "08:30:00.000"}
+        incomplete = {**confirmed}
+        incomplete.pop("id")
+        with (
+            patch.object(
+                AlexaAPI, "get_notifications", return_value=[incomplete]
+            ) as read,
+            patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+        ):
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            old_publisher = account["publish_alarm_cancellations"]
+            entry = MagicMock(data={"email": login.email, "url": login.url}, options={})
+            with patch.object(integration, "AlexaMediaCoordinator", MagicMock):
+                await integration.setup_alexa(services.hass, entry, login)
+            for record in [{**alarm, "version": "44"}, confirmed]:
+                read.return_value = [record]
+                if partial:
+                    account["publish_alarm_cancellations"]([record], set())
+                else:
+                    account["schedule_notifications_refresh"](
+                        services.hass, login.email, SERIAL, "push"
+                    )
+                    await account["notifications_refresh_task"]
+                old_publisher([{**alarm, "version": "44"}], set())
+                current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+                assert current["originalTime"] == "08:30:00.000"
+            assert current["version"] == "46"
+            del services._verify_alarm
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(9, 30))
+            )
+            assert update.await_args.args[2].endswith("T09:30:00")

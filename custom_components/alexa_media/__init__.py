@@ -2330,18 +2330,19 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
     # An index-only confirmation advances the schedule but does not prove
     # a dismissal. Keep that version independent of the last identified row.
-    confirmed_schedules = {}
+    confirmed_schedules = account_data.setdefault("confirmed_alarm_schedules", {})
 
-    def already_confirmed(key, record, previous):
+    def confirmed_snapshot(key, record, previous):
         """Keep older schedule data out of both notification paths."""
         floor = confirmed_schedules.get(key)
         if not floor or floor[0] != record.get("id") or floor[0] != previous.get("id"):
-            return False
+            return None
         try:
-            if int(record.get("version")) > floor[1]:
-                return False
+            version = int(record.get("version"))
+            if version > floor[1]:
+                return None
         except (TypeError, ValueError, OverflowError):
-            return True
+            return previous
         baseline = prior_alarm(key, previous)
         if (
             baseline is not previous
@@ -2353,11 +2354,31 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             updated = alarm_record(record, baseline)
             if updated:
                 account_data["alarm_before_disable"].pop(key, None)
+                async_dispatcher_send(
+                    hass,
+                    f"{DOMAIN}_{hide_email(email)}"[:32],
+                    {"alarm_dismissed": (key[0], record["id"])},
+                )
                 hass.bus.async_fire(
                     "alexa_media_alarm_dismissal_event",
                     event_data={"device": {"id": key[0]}, "event": updated},
                 )
-        return True
+        if (
+            version == floor[1]
+            and record.get("status") == previous.get("status") == "OFF"
+            and record.get("type") == previous.get("type")
+            and usable_schedule(record) is not None
+            and valid_alarm_clock(record.get("originalTime"))
+            and key not in account_data.get("alarm_updates", set())
+        ):
+            try:
+                date.fromisoformat(record["originalDate"])
+                if alarm_schedule(record) == alarm_schedule(previous):
+                    # An identified read can now satisfy the next edit preflight.
+                    return {**previous, **record, "date_time": usable_schedule(record)}
+            except (KeyError, TypeError, ValueError, AttributeError):
+                pass
+        return previous
 
     def incomplete_off(key, record, previous, *, confirm=False):
         """Apply an index-only OFF without consuming a later dismissal version."""
@@ -2467,7 +2488,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     if updated != previous:
                         publish_alarm(serial, index, alarms, updated)
                 continue
-            if already_confirmed((serial, index), record, previous):
+            retained = confirmed_snapshot((serial, index), record, previous)
+            if retained is not None:
+                if retained != previous:
+                    publish_alarm(serial, index, alarms, retained)
                 continue
             current = prior_alarm((serial, index), previous)
             if (
@@ -2665,11 +2689,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             operation["replaced"] = True
                         previous_alarm = {}
                         notifications.get(n_dev_id, {}).get("Alarm", {}).pop(n_id, None)
-                    if already_confirmed(key, notification, previous_alarm):
+                    retained = confirmed_snapshot(key, notification, previous_alarm)
+                    if retained is not None:
                         rejected.add(key)
                         notifications.setdefault(n_dev_id, {}).setdefault("Alarm", {})[
                             n_id
-                        ] = previous_alarm
+                        ] = retained
                         continue
                     updated = alarm_record(notification, previous_alarm)
                     if usable_schedule(notification) is None:

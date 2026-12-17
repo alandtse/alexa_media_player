@@ -1543,6 +1543,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     metrics = get_metrics(hass)
     email = login_obj.email
     account_data = get_account_for_entry_or_email(hass, config_entry)
+    account_data.pop("display_reload_scheduled", None)
     _register_account_device(hass, config_entry)
 
     def _owned_account():
@@ -2533,9 +2534,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         rejected.add(key)
                         if valid_alarm_id(previous_alarm.get("id")):
                             if not deleted_alarm(n_dev_id, previous_alarm):
+                                # Respect cancellation by index without adopting
+                                # unknown metadata or confirming the edit.
+                                retained = previous_alarm
+                                if notification.get("status") == "OFF":
+                                    retained = {**previous_alarm, "status": "OFF"}
                                 notifications.setdefault(n_dev_id, {}).setdefault(
                                     "Alarm", {}
-                                )[n_id] = previous_alarm
+                                )[n_id] = retained
                             continue
                         notification = {**notification, "id": None}
                     if deleted_alarm(n_dev_id, notification):
@@ -4271,12 +4277,14 @@ async def async_unload_entry(hass, entry) -> bool:
                 "%s: Error unloading the Alexa lists; keeping the account loaded",
                 hide_email(email),
             )
+            account.pop("display_reload_scheduled", None)
             return False
         if not todo_unloaded:
             _LOGGER.error(
                 "%s: Unable to unload the Alexa lists; keeping the account loaded",
                 hide_email(email),
             )
+            account.pop("display_reload_scheduled", None)
             return False
         account.pop("todo_forwarded", None)
     account["last_called_service_unloading"] = True

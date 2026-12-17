@@ -2769,4 +2769,56 @@ async def test_partial_alarm_identity_refresh(legacy):
         records = account["notifications"][SERIAL]["Alarm"]
         assert records["idx-2"]["id"] == "other"
         assert records["idx-1"].get("id") == alarm.get("id")
-        assert records["idx-1"]["status"] == ("OFF" if legacy else "ON")
+        assert records["idx-1"]["status"] == "OFF"
+
+
+@pytest.mark.asyncio
+async def test_display_retry_during_alarm_edit():
+    """Defer display recovery through OFF, then close the scheduling gap."""
+    from custom_components.alexa_media import display
+
+    services, login, _ = services_with_timezone({**RECURRING_ALARM, "status": "OFF"})
+    account = get_account(services.hass, login.email)
+    account["config_entry"] = MagicMock(entry_id="display-test")
+    account["devices"]["media_player"][SERIAL].update(
+        serialNumber=SERIAL,
+        deviceAccountId="test-account",
+        accountName="Kitchen Echo",
+        deviceFamily="ECHO_SHOW",
+    )
+    account["display_probe_pending"] = {SERIAL}
+    entries = services.hass.config_entries
+    entries.async_get_entry = MagicMock(return_value=MagicMock(disabled_by=None))
+    entries.async_schedule_reload = MagicMock()
+    attempts = []
+
+    async def write(*args):
+        later.call_args.args[2](None)
+        attempts.append(entries.async_schedule_reload.call_count)
+        return True
+
+    with (
+        patch.object(display, "_DISPLAY_RELOAD_BUDGET", {}),
+        patch.object(display, "_DISPLAY_PENDING", {}),
+        patch.object(display, "async_call_later") as later,
+        patch.object(AlexaAPI, "update_alarm", side_effect=write) as update,
+        patch.object(AlexaAPI, "disable_alarm", side_effect=write),
+    ):
+        display._schedule_display_reload(services.hass, account)
+        await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(8, 30)))
+        assert attempts == [0, 0]
+        assert later.call_count == 3
+        later.call_args.args[2](None)
+        entries.async_schedule_reload.assert_called_once_with("display-test")
+        with pytest.raises(HomeAssistantError, match="reload"):
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(9, 30))
+            )
+        update.assert_awaited_once()
+        account["todo_forwarded"] = True
+        entry = account["config_entry"]
+        entry.data = {"email": login.email}
+        entry.runtime_data = account
+        entries.async_forward_entry_unload = AsyncMock(return_value=False)
+        assert not await integration.async_unload_entry(services.hass, entry)
+        assert not account.get("display_reload_scheduled")

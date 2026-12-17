@@ -385,9 +385,6 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
                 uid = f"{client.unique_id}_alarm_{index}"
                 entry = existing.get(uid)
                 identity = alarm.get("id")
-                if not valid_alarm_id(identity):
-                    deferred.add(uid)
-                    continue
                 saved = (
                     added[uid].alarm_identity
                     if uid in added
@@ -397,6 +394,15 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
                         else None
                     )
                 )
+                if not valid_alarm_id(identity):
+                    if not valid_alarm_id(saved) and alarm_days(alarm):
+                        alarms[uid] = (client, index)
+                    else:
+                        deferred.add(uid)
+                    continue
+                if uid in added and not valid_alarm_id(saved):
+                    # An index-only switch has acquired its first stable ID.
+                    added[uid].alarm_identity = saved = identity
                 if valid_alarm_id(saved) and saved != identity:
                     if entry:
                         registry.async_remove(entry.entity_id)
@@ -1064,7 +1070,7 @@ class AlarmSwitch(SwitchDevice):
                 ATTR_ENTITY_ID: self._client.entity_id,
                 ATTR_ALARM_ID: (
                     str(self.alarm_identity)
-                    if self.alarm_identity is not None
+                    if valid_alarm_id(self.alarm_identity)
                     else self._index
                 ),
             },

@@ -135,7 +135,11 @@ wait until Home Assistant shows that change before editing. A stale ON
 record can reactivate an alarm. The account shares a read cooldown, so
 external or unacknowledged cancellations may reach sensors late. Avoid
 editing near a ring deadline, especially when automations rely on it.
+Automatic display recovery waits for alarm writes to finish. Once the reload
+is queued, wait for the integration to return before editing or enabling.
 Converting a repeating alarm to a one-off keeps its existing switch.
+Legacy repeating alarms without an ID use their notification index until
+an ID appears. A saved ID is never replaced by a missing one.
 Before downgrading, restore the repeat days of converted alarms and back up
 the entity registry. Older versions remove switches for one-off alarms.
 Editing and enabling share a lock per alarm. During a schedule edit, Home

@@ -1293,6 +1293,8 @@ class AlexaMediaServices:
         )
         if not account:
             raise ServiceValidationError("Alexa account is unavailable")
+        if needs_schedule and account.get("display_reload_scheduled"):
+            raise HomeAssistantError("Display reload pending. Retry shortly.")
         writes = account.setdefault("alarm_writes", {})
         index = alarm.get("notificationIndex")
         if not isinstance(index, str) or not index:

@@ -245,7 +245,7 @@ async def alarm_services(hass, account_dict):
         yield
 
 
-@pytest.mark.parametrize("identity", ["idx-1", 0, 123])
+@pytest.mark.parametrize("identity", ["idx-1", 0, 123, None])
 async def test_turn_alarm_off_and_on(
     hass, entry, account_dict, alarm_services, identity
 ):
@@ -393,3 +393,18 @@ async def test_incomplete_alarm_identity(hass, entry, account_dict, identity):
         async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
         await hass.async_block_till_done()
     assert registry.async_get(saved.entity_id).options[DOMAIN] == options
+
+
+async def test_legacy_switch_learns_identity(hass, entry, account_dict):
+    account_dict["notifications"] = snapshot({**WEEKDAYS, "id": None})
+    platform = await setup_switches(hass, entry)
+    uid = alarm_entity(hass, "idx-1")
+    entity = platform.entities[uid]
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+    await hass.async_block_till_done()
+    assert entity.available
+    assert entity.alarm_identity == WEEKDAYS["id"]
+    assert (
+        er.async_get(hass).async_get(uid).options[DOMAIN]["alarm_id"] == WEEKDAYS["id"]
+    )

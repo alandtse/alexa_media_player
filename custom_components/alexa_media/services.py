@@ -1105,9 +1105,14 @@ class AlexaMediaServices:
                 alarm.get("id"),
             ) in account.get("deleted_alarms", {}):
                 continue
-            if alarm_id in (index, alarm.get("id")) or (
+            by_id = alarm_id == alarm.get("id") or (
                 type(alarm.get("id")) is int and str(alarm["id"]) == alarm_id
-            ):
+            )
+            if by_id and (serial, index) in account.get("unverified_alarm_ids", {}):
+                raise ServiceValidationError(
+                    "Alexa has not confirmed this alarm ID. Refresh the list and retry."
+                )
+            if by_id or alarm_id == index:
                 matches.append(alarm)
         if len(matches) == 1:
             return login_obj, serial, matches[0], time_zone
@@ -1700,13 +1705,16 @@ class AlexaMediaServices:
                 if remaining > 0:
                     budget = min(budget, remaining if attempt else remaining / 2)
             current = safe_get(account, ["notifications", serial, "Alarm", index])
+            uncertain = deadline is None and (
+                not current or key in account.get("unverified_alarm_ids", {})
+            )
             if (
                 operation.get("replaced")
                 or (current and current.get("id") != alarm.get("id"))
-                or (deadline is None and not current)
+                or uncertain
             ):
                 if not valid_alarm_id(alarm.get("id")) or (
-                    not current and not operation.get("replaced")
+                    uncertain and not operation.get("replaced")
                 ):
                     self.hass.bus.async_fire(
                         "alexa_media_alarm_restore_failed",

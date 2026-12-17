@@ -3357,9 +3357,13 @@ async def test_skip_during_other_alarm_refresh(in_flight):
 
 
 @pytest.mark.asyncio
-async def test_missing_alarm_during_enable_compensation():
+@pytest.mark.parametrize("missing", [True, False])
+async def test_missing_alarm_during_enable_compensation(missing):
     async with notification_workers() as (services, login, account, alarm, _):
         alarm["status"] = "OFF"
+
+        row = {**alarm, "status": "ON", "version": "47"}
+        row.pop("id")
 
         async def enable(*args):
             await services.disable_alarm(call(alarm_id="idx-1"))
@@ -3370,7 +3374,9 @@ async def test_missing_alarm_during_enable_compensation():
             return True
 
         with (
-            patch.object(AlexaAPI, "get_notifications", return_value=[]),
+            patch.object(
+                AlexaAPI, "get_notifications", return_value=[] if missing else [row]
+            ),
             patch.object(AlexaAPI, "enable_alarm", side_effect=enable),
             patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
             pytest.raises(HomeAssistantError, match="may be enabled"),
@@ -3381,3 +3387,63 @@ async def test_missing_alarm_during_enable_compensation():
             "alexa_media_alarm_restore_failed",
             {"entity_id": ENTITY_ID, "alarm_id": "idx-1"},
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("identity", ["old-id", 123])
+async def test_remembered_id_cannot_target_successor(partial, identity):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(id=identity, version="42")
+        row = {
+            **alarm,
+            "version": "44",
+            "originalTime": "09:15:00.000",
+            "status": "OFF",
+        }
+        row.pop("id")
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=[row]) as read,
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+        ):
+            for record in (row, {**alarm, "version": "43"}, {**row, "id": identity}):
+                if partial:
+                    account["publish_alarm_cancellations"]([record], set())
+                else:
+                    read.return_value = [record]
+                    account["schedule_notifications_refresh"](
+                        services.hass, login.email, SERIAL, "push"
+                    )
+                    await account["notifications_refresh_task"]
+                if record.get("version") == "44" and "id" in record:
+                    assert await services.disable_alarm(call(alarm_id=str(identity)))
+                else:
+                    with pytest.raises(HomeAssistantError, match="ID"):
+                        await services.disable_alarm(call(alarm_id=str(identity)))
+                    off.assert_not_awaited()
+            off.assert_awaited_once_with(login, "idx-1")
+
+
+@pytest.mark.asyncio
+async def test_consecutive_index_only_dismissal():
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="ON")
+        row = {**alarm, "originalTime": "08:30:00.000"}
+        row.pop("id")
+        services.hass.bus.async_fire.reset_mock()
+        with patch.object(AlexaAPI, "get_notifications") as read:
+            for version, identified, count in [
+                ("44", False, 0),
+                ("45", False, 1),
+                ("45", True, 1),
+            ]:
+                current = {**row, "version": version}
+                if identified:
+                    current["id"] = alarm["id"]
+                read.return_value = [current]
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                assert services.hass.bus.async_fire.call_count == count
+            assert_dismissal(services, SERIAL, "45")

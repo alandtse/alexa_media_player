@@ -2332,6 +2332,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # An index-only confirmation advances the schedule but does not prove
     # a dismissal. Keep that version independent of the last identified row.
     confirmed_schedules = account_data.setdefault("confirmed_alarm_schedules", {})
+    unverified_ids = account_data.setdefault("unverified_alarm_ids", {})
 
     def confirmed_snapshot(key, record, previous):
         """Keep older schedule data out of both notification paths."""
@@ -2376,6 +2377,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 date.fromisoformat(record["originalDate"])
                 if alarm_schedule(record) == alarm_schedule(previous):
                     # An identified read can now satisfy the next edit preflight.
+                    unverified_ids.pop(key, None)
                     return {**previous, **record, "date_time": usable_schedule(record)}
             except (KeyError, TypeError, ValueError, AttributeError):
                 pass
@@ -2406,12 +2408,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 if previous.get("version") is not None
                 else None
             )
+            identified_version = prior
             if floor and floor[0] == previous.get("id"):
                 prior = max(prior, floor[1]) if prior is not None else floor[1]
             if prior is not None and (version is None or version < prior):
                 return previous
         except (TypeError, ValueError, OverflowError):
             return previous
+        unverified_ids[key] = previous["id"]
         off = record["status"] == "OFF"
         if off and previous.get("status") in ("ON", "SNOOZED"):
             account_data.setdefault("alarm_before_disable", {}).setdefault(
@@ -2460,11 +2464,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 if (
                     record["status"] == "ON"
                     and alarm_days(record)
-                    and alarm_just_dismissed(
-                        record, previous.get("status"), previous.get("version")
-                    )
+                    and alarm_just_dismissed(record, previous.get("status"), prior)
                 ):
                     account_data.get("alarm_before_disable", {}).pop(key, None)
+                    if prior != identified_version:
+                        async_dispatcher_send(
+                            hass,
+                            f"{DOMAIN}_{hide_email(email)}"[:32],
+                            {"alarm_dismissed": (key[0], previous["id"])},
+                        )
                     hass.bus.async_fire(
                         "alexa_media_alarm_dismissal_event",
                         event_data={
@@ -2610,6 +2618,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     continue
                 account_data.get("alarm_before_disable", {}).pop((serial, index), None)
                 if complete:
+                    unverified_ids.pop((serial, index), None)
                     settle_alarm_edit((serial, index), updated)
                 publish_alarm(serial, index, alarms, updated)
 
@@ -2802,6 +2811,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     expectation = account_dict.get("expected_alarm_schedules", {}).get(
                         key
                     )
+                    if key not in protected and key not in rejected:
+                        unverified_ids.pop(key, None)
                     if (
                         key not in protected
                         and key not in rejected
@@ -2867,6 +2878,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
             if held != (observed.get("id"), observed.get("version")):
                 held_versions.pop(key, None)
+        for key, identity in list(unverified_ids.items()):
+            observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
+            if observed.get("id") != identity:
+                unverified_ids.pop(key)
         for key, (identity, version) in list(confirmed_schedules.items()):
             observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
             try:

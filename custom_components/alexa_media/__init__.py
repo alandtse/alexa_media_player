@@ -2404,7 +2404,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             observed[field] = record.get(field)
         return observed
 
-    def index_observation(key, record, previous, *, confirm=False, full=False):
+    def index_observation(
+        key, record, previous, *, confirm=False, full=False, dismissal_only=False
+    ):
         """Use fresh index observations without guessing a replacement identity."""
         floor = confirmed_schedules.get(key)
         try:
@@ -2471,19 +2473,19 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if version == prior and not (
                 expected
                 and full
-                and schedule == alarm_schedule(previous)
                 and (
-                    (
+                    expected.dismissal_observation
+                    == (version, record["status"], schedule)
+                    or (
                         record["status"] == "ON"
+                        and schedule == alarm_schedule(previous)
                         and (expected.observed_on or previous.get("status") == "ON")
                     )
-                    or (off and version == expected.dismissal_version)
                 )
             ):
                 return retained
             if (
                 expected
-                and full
                 and dismissed
                 and expected.restored_at is None
                 and expected.alarm_id == previous["id"]
@@ -2491,7 +2493,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             ):
                 # Dismissal consumes a version, not the pending edit. Keep the
                 # schedule guarded until another complete observation.
-                expected.dismissal_version = version
+                expected.dismissal_observation = (version, record["status"], schedule)
                 account_data.get("alarm_before_disable", {}).pop(key, None)
                 hass.bus.async_fire(
                     "alexa_media_alarm_dismissal_event",
@@ -2501,6 +2503,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     },
                 )
                 return {**retained, "version": record["version"]}
+            if dismissal_only:
+                return retained
             if expected and not off:
                 if (
                     not full
@@ -2610,7 +2614,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 or not index
                 or record.get("type") not in ("Alarm", "MusicAlarm")
                 or deleted_alarm(serial, record)
-                or serial in excluded
                 or (serial, index) in excluded
                 or record.get("status") not in ("OFF", "ON")
             ):
@@ -2621,6 +2624,72 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             previous = alarms.get(index, {})
             key = (serial, index)
             was_unverified = key in unverified_ids
+            if serial in excluded:
+                # A sibling write can invalidate the whole Echo's snapshot.
+                # Preserve a single dismissal on an unchanged alarm without
+                # adopting the superseded schedule or clearing edit guards.
+                baseline = prior_alarm(key, previous)
+                when = usable_schedule(record)
+                if (
+                    not previous
+                    or when is None
+                    or record.get("type") != previous.get("type")
+                    or deleted_alarm(serial, previous)
+                    or (
+                        valid_alarm_id(record.get("id"))
+                        and record["id"] != previous.get("id")
+                    )
+                    or not alarm_just_dismissed(
+                        record, baseline.get("status"), baseline.get("version")
+                    )
+                    or (
+                        record["status"] == "OFF"
+                        and (previous.get("recurringPattern") or alarm_days(previous))
+                    )
+                    or (
+                        record["status"] == "ON"
+                        and not (
+                            alarm_days(record)
+                            or record.get("recurringPattern") == "P1M"
+                        )
+                    )
+                    or key in confirmed_schedules
+                ):
+                    continue
+                if not valid_alarm_id(record.get("id")) and valid_alarm_id(
+                    previous.get("id")
+                ):
+                    if key in account_data.get("expected_alarm_schedules", {}):
+                        updated = index_observation(
+                            key, record, previous, confirm=True, dismissal_only=True
+                        )
+                        if updated != previous or was_unverified != (
+                            key in unverified_ids
+                        ):
+                            publish_alarm(serial, index, alarms, updated)
+                        continue
+                    index_observation(key, record, previous)
+                account_data.get("alarm_before_disable", {}).pop(key, None)
+                hass.bus.async_fire(
+                    "alexa_media_alarm_dismissal_event",
+                    event_data={
+                        "device": {"id": serial},
+                        "event": {**record, "date_time": when},
+                    },
+                )
+                publish_alarm(
+                    serial,
+                    index,
+                    alarms,
+                    {
+                        **previous,
+                        "version": record["version"],
+                        "status": (
+                            "OFF" if baseline is not previous else record["status"]
+                        ),
+                    },
+                )
+                continue
             if valid_alarm_id(previous.get("id")) and not valid_alarm_id(
                 record.get("id")
             ):

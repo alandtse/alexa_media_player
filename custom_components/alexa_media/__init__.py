@@ -2282,12 +2282,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         except (OverflowError, OSError, ValueError):
             return None
 
-    def usable_schedule(record):
+    def valid_recurrence(record):
         """Check the fields consumed by the recurring alarm sensor."""
         rule = record.get("rRuleData")
         if rule is not None:
             if not isinstance(rule, dict):
-                return None
+                return False
             days = rule.get("byWeekDays")
             if days is not None and (
                 not isinstance(days, list)
@@ -2295,13 +2295,17 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     not isinstance(day, str) or day not in RECURRING_DAY for day in days
                 )
             ):
-                return None
+                return False
             triggers = rule.get("nextTriggerTimes")
             if triggers is not None and not isinstance(triggers, list):
-                return None
+                return False
         if not isinstance(record.get("recurringPattern"), (str, type(None))):
-            return None
-        return notification_time(record)
+            return False
+        return True
+
+    def usable_schedule(record):
+        """Keep event timestamps independent of recurrence validation."""
+        return notification_time(record) if valid_recurrence(record) else None
 
     def deleted_alarm(serial, record):
         alarm_id = record.get("id")
@@ -2457,6 +2461,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             not previous
             or record.get("id") != previous.get("id")
             or record.get("type") != previous.get("type")
+            or not valid_recurrence(record)
             or usable_schedule(record) is not None
         ):
             return None
@@ -2514,7 +2519,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         retained = {**previous, "status": "OFF"} if off else previous
         expected = account_data.get("expected_alarm_schedules", {}).get(key)
         when = usable_schedule(record)
-        if version is None:
+        if version is None or not valid_recurrence(record):
             return retained
         schedule = None
         if when is not None and valid_alarm_clock(record.get("originalTime")):
@@ -2685,7 +2690,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 or not index
                 or record.get("type") not in ("Alarm", "MusicAlarm")
                 or deleted_alarm(serial, record)
-                or (serial, index) in excluded
                 or record.get("status") not in ("OFF", "ON")
             ):
                 continue
@@ -2693,10 +2697,23 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             previous = alarms.get(index, {})
             key = (serial, index)
             was_unverified = key in unverified_ids
-            if serial in excluded or key in account_data.get("alarm_updates", set()):
+            if key in excluded and not (
+                previous.get("status") == "OFF"
+                and prior_alarm(key, previous) is not previous
+                and valid_alarm_id(record.get("id"))
+                and record["id"] == previous.get("id")
+            ):
+                continue
+            if (
+                key in excluded
+                or serial in excluded
+                or key in account_data.get("alarm_updates", set())
+            ):
                 # A sibling write can invalidate the whole Echo's snapshot.
                 # Preserve a single dismissal on an unchanged alarm without
                 # adopting the superseded schedule or clearing edit guards.
+                if not valid_recurrence(record):
+                    continue
                 baseline = prior_alarm(key, previous)
                 when = usable_schedule(record)
                 marker = unverified_ids.get(key)
@@ -2898,8 +2915,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 ] = prior
 
         if raw_notifications is not None:
-            # Validate the whole response before publishing events or inferring
-            # deletions. A complete empty list is still authoritative.
+            # Incomplete lists can supply independent cancellations, but
+            # cannot establish absence or replace the account snapshot.
             if not isinstance(raw_notifications, list) or any(
                 not isinstance(row, dict)
                 or not isinstance(row.get("notificationIndex"), str)
@@ -2913,21 +2930,27 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 or not isinstance(row.get("deviceSerialNumber"), (str, type(None)))
                 for row in raw_notifications
             ):
+                if isinstance(raw_notifications, list):
+                    publish_cancellations(raw_notifications, set())
                 if periodic:
                     account_dict["last_notif_poll"] = last
                 return False
             # A protected snapshot preserves the display during a write.
             # An accepted full list is independent evidence of disappearance.
-            if protected:
+            writes = account_dict.get("alarm_writes", {})
+            if writes:
                 listed = {
                     (row.get("deviceSerialNumber"), row["notificationIndex"])
                     for row in raw_notifications
                     if row["type"] in ("Alarm", "MusicAlarm")
                 }
-                for missing in protected - listed:
-                    operation = account_dict.get("alarm_writes", {}).get(missing)
-                    if operation is not None:
-                        operation["missing"] = True
+                for missing in writes.keys() - listed:
+                    writes[missing]["missing"] = True
+                    if missing in protected:
+                        serial, index = missing
+                        cached = safe_get(previous, [serial, "Alarm", index], {})
+                        if valid_alarm_id(cached.get("id")):
+                            unverified_ids.setdefault(missing, (cached["id"], None))
             for notification in raw_notifications:
                 n_dev_id = notification.get("deviceSerialNumber")
                 if n_dev_id is None:

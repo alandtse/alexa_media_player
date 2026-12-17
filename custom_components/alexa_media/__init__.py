@@ -2406,15 +2406,22 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
     def index_observation(key, record, previous, *, confirm=False, full=False):
         """Use fresh index observations without guessing a replacement identity."""
-        if record.get("status") not in ("OFF", "ON", "SNOOZED") or record.get(
-            "type"
-        ) != previous.get("type"):
-            return previous
         floor = confirmed_schedules.get(key)
         try:
             version = int(record.get("version"))
         except (TypeError, ValueError, OverflowError):
             version = None
+        # Rejecting an old or different schedule does not prove that the
+        # remembered ID still owns this index. Keep the highest observation.
+        marker = unverified_ids.get(key)
+        if marker and marker[0] == previous["id"] and marker[1] is not None:
+            if version is None or version < marker[1]:
+                return previous
+        unverified_ids[key] = (previous["id"], version)
+        if record.get("status") not in ("OFF", "ON", "SNOOZED") or record.get(
+            "type"
+        ) != previous.get("type"):
+            return previous
         try:
             prior = (
                 int(previous["version"])
@@ -2428,13 +2435,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 return previous
         except (TypeError, ValueError, OverflowError):
             return previous
-        # A partial ON row is evidence about identity even when it cannot
-        # advance the schedule. Keep the two version checks independent.
-        marker = unverified_ids.get(key)
-        if marker and marker[0] == previous["id"] and marker[1] is not None:
-            if version is None or version < marker[1]:
-                return previous
-        unverified_ids[key] = (previous["id"], version)
         off = record["status"] == "OFF"
         if off and previous.get("status") in ("ON", "SNOOZED"):
             account_data.setdefault("alarm_before_disable", {}).setdefault(
@@ -2487,9 +2487,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     and not alarm_days(previous)
                     and not alarm_days(record)
                 )
+                recurring = record.get("recurringPattern") == "P1M" or alarm_days(
+                    record
+                )
+                # A sparse OFF can precede the complete row at the same version.
+                baseline = prior_alarm(key, previous) if one_off_stopped else previous
                 if (
-                    one_off_stopped or (record["status"] == "ON" and alarm_days(record))
-                ) and alarm_just_dismissed(record, previous.get("status"), prior):
+                    one_off_stopped or (record["status"] == "ON" and recurring)
+                ) and alarm_just_dismissed(record, baseline.get("status"), prior):
                     account_data.get("alarm_before_disable", {}).pop(key, None)
                     if prior != identified_version:
                         async_dispatcher_send(
@@ -2564,6 +2569,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 or not serial
                 or not isinstance(index, str)
                 or not index
+                or record.get("type") not in ("Alarm", "MusicAlarm")
                 or deleted_alarm(serial, record)
                 or serial in excluded
                 or (serial, index) in excluded

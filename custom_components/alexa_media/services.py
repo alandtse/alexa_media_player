@@ -405,6 +405,9 @@ class AlarmExpectation:
         if self.observed_on and monotonic() >= self.restored_at + _UNCERTAIN_EDIT_GRACE:
             self.restored_at = None
             return False
+        # A held ON is still an observation of the original schedule.
+        # Count it now so both recovery checks can finish on the second read.
+        self.settled(alarm)
         self.observed_on = True
         return True
 

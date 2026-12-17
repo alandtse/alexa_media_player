@@ -3603,3 +3603,116 @@ async def test_one_off_dismissal_without_id(partial, status, version):
                     ]
                     assert "id" not in event
                     assert event["musicAlarmId"] == alarm["musicAlarmId"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["monthly", "incomplete"])
+async def test_index_dismissal_follow_up(kind):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(
+            version="42",
+            status="ON",
+            recurringPattern="P1M" if kind == "monthly" else None,
+        )
+        row = {**alarm, "version": "43", "status": "ON" if kind == "monthly" else "OFF"}
+        row.pop("id")
+        first = row.copy()
+        if kind == "incomplete":
+            first.pop("originalTime")
+            first.pop("originalDate")
+            first.pop("date_time")
+        services.hass.bus.async_fire.reset_mock()
+        with patch.object(AlexaAPI, "get_notifications") as read:
+            for index, record in enumerate(
+                [first, row, row, {**row, "id": alarm["id"]}]
+            ):
+                read.return_value = [record]
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                if index or kind == "monthly":
+                    services.hass.bus.async_fire.assert_called_once()
+                    assert_dismissal(services, SERIAL, "43")
+                    assert (
+                        "id"
+                        not in services.hass.bus.async_fire.call_args.kwargs[
+                            "event_data"
+                        ]["event"]
+                    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("kind", ["different_type", "lower_version"])
+async def test_index_successor_revokes_identity(partial, kind):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="ON")
+        row = {**alarm, "version": "1" if kind == "lower_version" else "43"}
+        row.pop("id")
+        if kind == "different_type":
+            row.update(type="Alarm", musicEntity=None, musicAlarmId=None)
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=[row]),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+        ):
+            if partial:
+                account["publish_alarm_cancellations"]([row], set())
+            else:
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+            with pytest.raises(HomeAssistantError, match="ID"):
+                await services.disable_alarm(call(alarm_id=alarm["id"]))
+            off.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identified", [True, False])
+async def test_original_on_after_uncertain_edit(identified):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        row = {**alarm, "version": "46", "status": "ON"}
+        if not identified:
+            row.pop("id")
+        with (
+            patch(
+                "custom_components.alexa_media.services.monotonic", return_value=1000
+            ) as clock,
+            patch.object(AlexaAPI, "get_notifications", return_value=[row]),
+            patch.object(AlexaAPI, "update_alarm", side_effect=TimeoutError),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+        ):
+            with pytest.raises(HomeAssistantError):
+                await services.update_alarm(
+                    call(alarm_id="idx-1", time=datetime.time(8, 30))
+                )
+            for status in ("OFF", "ON"):
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                assert (
+                    account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"]
+                    == status
+                )
+                clock.return_value += 61
+            assert not account["unsettled_edits"]
+
+
+@pytest.mark.asyncio
+async def test_partial_timer_cannot_revoke_alarm_identity():
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="ON")
+        timer = {
+            "type": "Timer",
+            "status": "ON",
+            "notificationIndex": "idx-1",
+            "version": "44",
+            "deviceSerialNumber": SERIAL,
+        }
+        account["publish_alarm_cancellations"]([timer], set())
+        with patch.object(AlexaAPI, "disable_alarm", return_value=True) as off:
+            assert await services.disable_alarm(call(alarm_id=alarm["id"]))
+            off.assert_awaited_once_with(login, "idx-1")

@@ -188,7 +188,10 @@ Amazon outage or a Home Assistant shutdown between requests.
 AlexaPy targets cancellation by notification index. This also applies if a
 disable overlaps an enable and the integration sends a final OFF after the
 enable finishes. A visible replacement stops restoration. A missing alarm
-also stops that final OFF after an enable. If Amazon reuses an index before
+also stops that final OFF after an enable. If an index-only alarm gains
+an ID during the operation, Home Assistant cannot distinguish it from a
+replacement and reports that restoration failed. Check Alexa immediately.
+If Amazon reuses an index before
 Home Assistant sees the change, the request cannot check the alarm ID on the
 server. Avoid deleting and recreating an alarm during these operations.
 Verify the final state in Alexa after overlapping enable and disable requests.

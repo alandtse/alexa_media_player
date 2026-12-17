@@ -146,7 +146,9 @@ Converting a repeating alarm to a one-off keeps its existing switch.
 Legacy repeating alarms without an ID use their notification index until
 an ID appears. A saved ID can preserve switch settings, but commands
 targeting that ID wait for Alexa to confirm it again after an index-only
-observation. Editing and deleting require a confirmed ID even when selecting
+observation. A switch bound to that ID becomes unavailable in the meantime.
+Automations using it cannot silence the alarm. Use Alexa or verify the
+current index before disabling directly. Editing and deleting require a confirmed ID even when selecting
 by index. An explicit index still allows immediate cancellation. Enabling or
 skipping by index requires a current schedule at that position.
 Before downgrading, restore the repeat days of converted alarms and back up

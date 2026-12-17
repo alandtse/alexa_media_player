@@ -2456,8 +2456,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if version == prior and not (
                 expected
                 and full
-                and record["status"] == previous.get("status") == "ON"
-                and schedule == alarm_schedule(previous) == expected.original
+                and record["status"] == "ON"
+                and (expected.observed_on or previous.get("status") == "ON")
+                and schedule == alarm_schedule(previous)
             ):
                 return retained
             if expected and not off:
@@ -2479,14 +2480,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     return observed_schedule(previous, record, when)
                 expected = None
             if not expected:
-                if (
-                    (not off and not full)
-                    or key in account_data.get("alarm_writes", {})
-                    or key in account_data.get("unsettled_edits", set())
-                ):
-                    return retained
-                observed = observed_schedule(previous, record, when)
-                confirmed_schedules[key] = (previous["id"], version)
                 # A dismissed one-off turns OFF. A recurring alarm can stay ON.
                 # Publish the provider row without claiming it included an ID.
                 one_off_stopped = (
@@ -2501,9 +2494,23 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 )
                 # A sparse OFF can precede the complete row at the same version.
                 baseline = prior_alarm(key, previous) if one_off_stopped else previous
-                if (
+                dismissed = (
                     one_off_stopped or (record["status"] == "ON" and recurring)
-                ) and alarm_just_dismissed(record, baseline.get("status"), prior):
+                ) and alarm_just_dismissed(record, baseline.get("status"), prior)
+                # A complete dismissal can race a standalone write. Consume
+                # its version now even if a later read skips that revision.
+                if (
+                    (not off and not full)
+                    or (
+                        key in account_data.get("alarm_writes", {})
+                        and not (full and dismissed)
+                    )
+                    or key in account_data.get("unsettled_edits", set())
+                ):
+                    return retained
+                observed = observed_schedule(previous, record, when)
+                confirmed_schedules[key] = (previous["id"], version)
+                if dismissed:
                     account_data.get("alarm_before_disable", {}).pop(key, None)
                     if prior != identified_version:
                         async_dispatcher_send(

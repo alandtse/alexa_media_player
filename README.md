@@ -147,7 +147,8 @@ Legacy repeating alarms without an ID use their notification index until
 an ID appears. A saved ID is never replaced by a missing one.
 Before downgrading, restore the repeat days of converted alarms and back up
 the entity registry. Older versions remove switches for one-off alarms.
-Editing and enabling share a lock per alarm. During a schedule edit, Home
+Editing, enabling and skipping share a lock per alarm. After editing, wait
+for the new schedule to appear before skipping the next occurrence. During a schedule edit, Home
 Assistant retains the last known state of that alarm while it remains listed.
 Disabling takes priority. An acknowledged cancellation updates Home Assistant
 immediately if the original alarm snapshot is still current. Otherwise wait

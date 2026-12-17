@@ -3263,3 +3263,50 @@ async def test_manual_correction_after_edit(partial, lost):
             assert await services.enable_alarm(call(alarm_id="idx-1"))
             assert enable.await_args.args[2].endswith("T09:15:00")
             assert enable.await_args.args[3] == "MUSIC-" + alarm["musicAlarmId"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit_first", [True, False])
+async def test_skip_and_edit_share_alarm_lock(edit_first):
+    async with notification_workers() as (services, login, account, alarm, _):
+        edit_call = call(alarm_id="idx-1", time=datetime.time(8, 30))
+        skip_call = call(alarm_id=alarm["id"])
+
+        async def first(*args):
+            with pytest.raises(HomeAssistantError, match="in progress"):
+                if edit_first:
+                    await services.skip_next_alarm(skip_call)
+                else:
+                    await services.update_alarm(edit_call)
+            return True
+
+        with (
+            patch.object(
+                AlexaAPI,
+                "update_alarm",
+                side_effect=first if edit_first else None,
+                return_value=True,
+            ) as update,
+            patch.object(
+                AlexaAPI,
+                "skip_next_alarm",
+                side_effect=None if edit_first else first,
+                return_value=True,
+            ) as skip,
+            patch.object(
+                AlexaAPI,
+                "get_notifications",
+                return_value=[{**alarm, "originalTime": "08:30:00.000"}],
+            ),
+        ):
+            if edit_first:
+                await services.update_alarm(edit_call)
+                with pytest.raises(HomeAssistantError, match="refresh"):
+                    await services.skip_next_alarm(skip_call)
+                skip.assert_not_awaited()
+                await account["notifications_refresh_task"]
+                assert await services.skip_next_alarm(skip_call)
+            else:
+                assert await services.skip_next_alarm(skip_call)
+                update.assert_not_awaited()
+            skip.assert_awaited_once_with(login, "idx-1")

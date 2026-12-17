@@ -1916,27 +1916,20 @@ class AlexaMediaServices:
 
     async def skip_next_alarm(self, call: ServiceCall) -> bool:
         """Request skipping the next occurrence of an active recurring alarm."""
-        entity_id = call.data[ATTR_ENTITY_ID]
-        await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
-        login_obj, serial, alarm, _ = self._resolve_alarm(
-            entity_id, call.data[ATTR_ALARM_ID]
-        )
-        index = alarm.get("notificationIndex")
-        if not isinstance(index, str) or not index:
-            raise ServiceValidationError(
-                f"Alarm on {entity_id} has no notification index"
+        async with self._alarm_write(call) as (entity_id, resolved, _, _):
+            login_obj, serial, alarm, _ = resolved
+            index = alarm["notificationIndex"]
+            if alarm.get("status") != "ON" or not alarm_days(alarm):
+                raise ServiceValidationError(
+                    f"Only active recurring alarms can be skipped on {entity_id}"
+                )
+            return await self._change_alarm(
+                AlexaAPI.skip_next_alarm(login_obj, index),
+                login_obj,
+                serial,
+                entity_id,
+                SERVICE_SKIP_NEXT_ALARM,
             )
-        if alarm.get("status") != "ON" or not alarm_days(alarm):
-            raise ServiceValidationError(
-                f"Only active recurring alarms can be skipped on {entity_id}"
-            )
-        return await self._change_alarm(
-            AlexaAPI.skip_next_alarm(login_obj, index),
-            login_obj,
-            serial,
-            entity_id,
-            SERVICE_SKIP_NEXT_ALARM,
-        )
 
     async def delete_alarm(self, call: ServiceCall) -> bool:
         """Delete an alarm.

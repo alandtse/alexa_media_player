@@ -3084,3 +3084,54 @@ async def test_idless_external_change(status, music):
                 assert await services.enable_alarm(call(alarm_id="idx-1"))
                 assert enable.await_args.args[2].endswith("T08:30:00")
                 assert enable.await_args.args[3] == sound
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("initial", ["ON", "OFF"])
+async def test_idless_active_dismissal(initial, partial):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status=initial)
+        identified = {
+            **alarm,
+            "status": "ON",
+            "version": "43",
+            "originalTime": "08:30:00.000",
+        }
+        missing = {**identified}
+        missing.pop("id")
+        services.hass.bus.async_fire.reset_mock()
+        del services._verify_alarm
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=[missing]) as read,
+            patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        ):
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            services.hass.bus.async_fire.assert_not_called()
+            for _ in range(2):
+                read.return_value = [identified]
+                if partial:
+                    account["publish_alarm_cancellations"]([identified], set())
+                else:
+                    account["schedule_notifications_refresh"](
+                        services.hass, login.email, SERIAL, "push"
+                    )
+                    await account["notifications_refresh_task"]
+                current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+                assert (
+                    current["originalTime"] == "08:30:00.000"
+                    and current["status"] == "ON"
+                )
+                assert current["version"] == "43"
+                assert services.hass.bus.async_fire.call_count == int(initial == "ON")
+            if initial == "ON":
+                assert_dismissal(services, SERIAL, "43")
+            read.return_value = [missing]
+            with pytest.raises(HomeAssistantError, match="ID"):
+                await services.update_alarm(
+                    call(alarm_id="idx-1", time=datetime.time(9, 30))
+                )
+            update.assert_not_awaited()

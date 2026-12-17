@@ -1405,15 +1405,20 @@ class AlexaMediaServices:
             "musicEntity",
             "sound",
         )
+        missing_id = False
         for record in records:
             if (
                 isinstance(record, dict)
                 and record.get("deviceSerialNumber") == serial
                 and record.get("notificationIndex") == alarm["notificationIndex"]
                 and record.get("type") == alarm.get("type")
-                and all(record.get(key) == alarm.get(key) for key in fields)
             ):
-                return
+                if valid_alarm_id(alarm.get("id")) and not valid_alarm_id(
+                    record.get("id")
+                ):
+                    missing_id = True
+                elif all(record.get(key) == alarm.get(key) for key in fields):
+                    return
         schedule = self._functions.get("schedule_notifications_refresh")
         if callable(schedule):
             schedule(
@@ -1422,6 +1427,10 @@ class AlexaMediaServices:
                 device_serial=serial,
                 reason="alarm_changed",
                 url=getattr(login, "url", None),
+            )
+        if missing_id:
+            raise HomeAssistantError(
+                "Alexa did not confirm the alarm ID. Wait for the ID to return before editing."
             )
         raise HomeAssistantError(
             "The alarm changed or was deleted. Refresh the list and retry."

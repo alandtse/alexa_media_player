@@ -2365,7 +2365,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 )
         if (
             version == floor[1]
-            and record.get("status") == previous.get("status") == "OFF"
+            and record.get("status") == previous.get("status")
             and record.get("type") == previous.get("type")
             and usable_schedule(record) is not None
             and valid_alarm_clock(record.get("originalTime"))
@@ -2405,7 +2405,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             return previous
         off = record["status"] == "OFF"
         if off and previous.get("status") in ("ON", "SNOOZED"):
-            account_data.setdefault("alarm_before_disable", {})[key] = previous
+            account_data.setdefault("alarm_before_disable", {}).setdefault(
+                key, previous
+            )
         retained = {**previous, "status": "OFF"} if off else previous
         expected = account_data.get("expected_alarm_schedules", {}).get(key)
         when = usable_schedule(record)
@@ -2436,9 +2438,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 # A one-off may omit both recurrence fields entirely.
                 for field in ("recurringPattern", "rRuleData"):
                     observed[field] = record.get(field)
-                if off:
-                    # Preserve the last identified version for dismissal detection.
-                    confirmed_schedules[key] = (previous["id"], version)
+                confirmed_schedules[key] = (previous["id"], version)
+                # A repeating alarm can stay ON after dismissal. Preserve the
+                # last identified active observation until the ID returns.
+                if previous.get("status") in ("ON", "SNOOZED"):
+                    account_data.setdefault("alarm_before_disable", {}).setdefault(
+                        key, previous
+                    )
+                if off or key in account_data.get("alarm_before_disable", {}):
                     observed["version"] = previous.get("version")
                 return observed
             if not off or expected.alarm_id != previous.get("id"):

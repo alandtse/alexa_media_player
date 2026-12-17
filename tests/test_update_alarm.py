@@ -3502,3 +3502,70 @@ async def test_partial_identity_requires_current_confirmation(path):
             assert switch.available
             assert await services.disable_alarm(call(alarm_id=alarm["id"]))
             off.assert_awaited_once_with(login, "idx-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_index", [False, True])
+@pytest.mark.parametrize("during", [False, True])
+async def test_partial_identity_blocks_edit(by_index, during):
+    """The selector cannot waive identity confirmation, even mid-preflight."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="ON")
+        del services._verify_alarm
+        row = {**alarm, "version": "44", "originalTime": "09:15:00.000"}
+        row.pop("id")
+        publish = account["publish_alarm_cancellations"]
+        request = call(
+            alarm_id="idx-1" if by_index else alarm["id"], time=datetime.time(10, 30)
+        )
+
+        async def stale(_login):
+            if during:
+                publish([row], set())
+            return [alarm.copy()]
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", side_effect=stale) as read,
+            patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        ):
+            if not during:
+                publish([row], set())
+            with pytest.raises(HomeAssistantError, match="ID"):
+                await services.update_alarm(request)
+            update.assert_not_awaited()
+            read.side_effect = None
+            read.return_value = [{**row, "id": alarm["id"]}]
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            assert await services.update_alarm(request)
+            update.assert_awaited_once()
+            assert update.await_args.args[2].endswith("T10:30:00")
+            assert update.await_args.args[4] == "MUSIC-" + alarm["musicAlarmId"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "action,method",
+    [
+        ("delete_alarm", "delete_notification"),
+        ("enable_alarm", "enable_alarm"),
+        ("skip_next_alarm", "skip_next_alarm"),
+        ("disable_alarm", "disable_alarm"),
+    ],
+)
+async def test_partial_identity_index_commands(action, method):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="ON")
+        row = {**alarm, "version": "44", "originalTime": "09:15:00.000"}
+        row.pop("id")
+        account["publish_alarm_cancellations"]([row], set())
+        with patch.object(AlexaAPI, method, return_value=True) as command:
+            if action == "disable_alarm":
+                assert await services.disable_alarm(call(alarm_id="idx-1"))
+                command.assert_awaited_once_with(login, "idx-1")
+            else:
+                with pytest.raises(HomeAssistantError, match="ID|refresh"):
+                    await getattr(services, action)(call(alarm_id="idx-1"))
+                command.assert_not_awaited()

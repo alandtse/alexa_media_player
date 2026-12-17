@@ -1294,6 +1294,24 @@ class AlexaMediaServices:
         result.sort(key=lambda a: (a["date"] or "", a["time"] or ""))
         return {"entity_id": entity_id, "alarms": result, "count": len(result)}
 
+    @staticmethod
+    def _require_alarm_identity(account, key, alarm, *, schedule_only=False):
+        """Check the evidence needed by the endpoint, regardless of selector."""
+        marker = account.get("unverified_alarm_ids", {}).get(key)
+        if marker is None:
+            return
+        # Enable and skip address an index. They can use a schedule confirmed
+        # at that index, but never one older than the latest ID-less row.
+        if (
+            schedule_only
+            and account.get("confirmed_alarm_schedules", {}).get(key) == marker
+            and marker[0] == alarm.get("id")
+        ):
+            return
+        raise ServiceValidationError(
+            "Alexa has not confirmed this alarm ID. Wait for the list to refresh."
+        )
+
     @asynccontextmanager
     async def _alarm_write(
         self,
@@ -1320,6 +1338,11 @@ class AlexaMediaServices:
         if not isinstance(index, str) or not index:
             raise ServiceValidationError("Alarm has no notification index")
         key = (serial, index)
+        if deleting:
+            # AlexaPy deletes by ID even when the caller supplied an index.
+            if not valid_alarm_id(alarm.get("id")):
+                raise ServiceValidationError("Deleting requires a stable alarm ID.")
+            self._require_alarm_identity(account, key, alarm)
         if key in writes:
             if not needs_schedule:
                 # A cancellation must be sent immediately, even during preflight.
@@ -1357,6 +1380,9 @@ class AlexaMediaServices:
                     raise HomeAssistantError(
                         "Check the schedule in Alexa. Wait for the alarm list to refresh and retry."
                     )
+                self._require_alarm_identity(
+                    account, key, alarm, schedule_only=not require_fresh_list
+                )
             yield entity_id, resolved, account, operation
         finally:
             operation["active"] -= 1
@@ -1550,6 +1576,8 @@ class AlexaMediaServices:
             or operation.get("deleted")
         ):
             raise HomeAssistantError("The alarm changed. Refresh the list and retry.")
+        # A concurrent ID-less observation can leave the snapshot unchanged.
+        self._require_alarm_identity(account, key, alarm)
         account["alarm_updates"].add(key)
         account.setdefault("unsettled_edits", set()).add(key)
         # A successful cloud read can still contain the pre-edit schedule.

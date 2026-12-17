@@ -247,7 +247,7 @@
         },
         "days": {
           "name": "Dias",
-          "description": "Omita para manter a repetição e a data futura. Uma lista vazia seleciona a próxima ocorrência única, que pode ser hoje. Use cada predefinição isoladamente. Alarmes mensais não são suportados. Alarmes desativados exigem mais de cinco minutos de antecedência."
+          "description": "Omita para manter a repetição e a data futura. Uma lista vazia seleciona a próxima ocorrência única, que pode ser hoje. Use cada predefinição isoladamente. Alarmes mensais não são suportados. Todas as alterações exigem mais de cinco minutos de antecedência."
         }
       }
     },

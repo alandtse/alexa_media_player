@@ -247,7 +247,7 @@
         },
         "days": {
           "name": "Días",
-          "description": "Omitir conserva la repetición y la fecha futura. Si la hora ya ha pasado en la fecha original, se usa la siguiente hora posible. Una lista vacía elige la próxima activación única, que puede ser hoy. Usa cada opción predefinida por separado. Sin alarmas mensuales. Las desactivadas requieren más de cinco minutos de margen."
+          "description": "Omitir conserva la repetición y la fecha futura. Si la hora ya ha pasado en la fecha original, se usa la siguiente hora posible. Una lista vacía elige la próxima activación única, que puede ser hoy. Usa cada opción predefinida por separado. Sin alarmas mensuales. Todos los cambios requieren más de cinco minutos de margen."
         }
       }
     },

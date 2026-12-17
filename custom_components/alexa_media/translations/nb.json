@@ -247,7 +247,7 @@
         },
         "days": {
           "name": "Dager",
-          "description": "Utelat for å beholde gjentakelse og fremtidig dato. En tom liste velger neste enkeltforekomst, som kan være i dag. Bruk hvert forhåndsvalg alene. Månedlige alarmer støttes ikke. Avslåtte alarmer må ligge mer enn fem minutter frem i tid."
+          "description": "Utelat for å beholde gjentakelse og fremtidig dato. En tom liste velger neste enkeltforekomst, som kan være i dag. Bruk hvert forhåndsvalg alene. Månedlige alarmer støttes ikke. Det nye tidspunktet må ligge mer enn fem minutter frem i tid."
         }
       }
     },

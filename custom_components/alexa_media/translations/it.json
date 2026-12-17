@@ -247,7 +247,7 @@
         },
         "days": {
           "name": "Giorni",
-          "description": "Ometti per mantenere ripetizione e data futura. Una lista vuota seleziona la prossima occorrenza singola, anche oggi. Usa le preimpostazioni singolarmente. Le sveglie mensili sono escluse. Per quelle disattivate servono più di cinque minuti di anticipo."
+          "description": "Ometti per mantenere ripetizione e data futura. Una lista vuota seleziona la prossima occorrenza singola, anche oggi. Usa le preimpostazioni singolarmente. Le sveglie mensili sono escluse. Per ogni modifica servono più di cinque minuti di anticipo."
         }
       }
     },

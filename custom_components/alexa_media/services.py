@@ -364,6 +364,7 @@ class AlarmExpectation:
     compensating_enable: bool = False
     edit_acknowledged: bool = False
     observed_correction: tuple | None = None
+    dismissal_version: int | None = None
 
     def accepts_index_schedule(self, schedule):
         """Require repeated evidence for an unexpected change after success."""
@@ -1558,9 +1559,9 @@ class AlexaMediaServices:
             .astimezone(datetime.UTC)
         )
         remaining = (target - now.astimezone(datetime.UTC)).total_seconds()
-        if disabled and remaining <= _ALARM_MIN_LEAD_SECONDS:
+        if remaining <= _ALARM_MIN_LEAD_SECONDS:
             raise ServiceValidationError(
-                "A disabled alarm must be scheduled more than five minutes ahead"
+                "An edited alarm must be scheduled more than five minutes ahead"
             )
         deadline = loop.time() + remaining
         account = get_account_or_none(
@@ -1594,9 +1595,7 @@ class AlexaMediaServices:
         rejected = False
         try:
             # Leave at least two minutes for cancellation and the retry.
-            async with asyncio.timeout_at(
-                deadline - _CANCEL_RESERVE_SECONDS if disabled else None
-            ):
+            async with asyncio.timeout_at(deadline - _CANCEL_RESERVE_SECONDS):
                 result = await self._change_alarm(
                     AlexaAPI.update_alarm(login_obj, index, when, recurrence, sound),
                     login_obj,

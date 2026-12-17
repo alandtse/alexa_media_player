@@ -2453,14 +2453,54 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         try:
             date.fromisoformat(record["originalDate"])
             schedule = alarm_schedule(record)
+            # A dismissed one-off turns OFF. A recurring alarm can stay ON.
+            # Publish the provider row without claiming it included an ID.
+            one_off_stopped = (
+                off
+                and not previous.get("recurringPattern")
+                and not record.get("recurringPattern")
+                and not alarm_days(previous)
+                and not alarm_days(record)
+            )
+            recurring = record.get("recurringPattern") == "P1M" or alarm_days(record)
+            # A sparse OFF can precede the complete row at the same version.
+            baseline = prior_alarm(key, previous) if one_off_stopped else previous
+            dismissed = (
+                one_off_stopped or (record["status"] == "ON" and recurring)
+            ) and alarm_just_dismissed(record, baseline.get("status"), prior)
             if version == prior and not (
                 expected
                 and full
-                and record["status"] == "ON"
-                and (expected.observed_on or previous.get("status") == "ON")
                 and schedule == alarm_schedule(previous)
+                and (
+                    (
+                        record["status"] == "ON"
+                        and (expected.observed_on or previous.get("status") == "ON")
+                    )
+                    or (off and version == expected.dismissal_version)
+                )
             ):
                 return retained
+            if (
+                expected
+                and full
+                and dismissed
+                and expected.restored_at is None
+                and expected.alarm_id == previous["id"]
+                and key not in account_data.get("alarm_writes", {})
+            ):
+                # Dismissal consumes a version, not the pending edit. Keep the
+                # schedule guarded until another complete observation.
+                expected.dismissal_version = version
+                account_data.get("alarm_before_disable", {}).pop(key, None)
+                hass.bus.async_fire(
+                    "alexa_media_alarm_dismissal_event",
+                    event_data={
+                        "device": {"id": key[0]},
+                        "event": {**record, "date_time": when},
+                    },
+                )
+                return {**retained, "version": record["version"]}
             if expected and not off:
                 if (
                     not full
@@ -2480,23 +2520,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     return observed_schedule(previous, record, when)
                 expected = None
             if not expected:
-                # A dismissed one-off turns OFF. A recurring alarm can stay ON.
-                # Publish the provider row without claiming it included an ID.
-                one_off_stopped = (
-                    off
-                    and not previous.get("recurringPattern")
-                    and not record.get("recurringPattern")
-                    and not alarm_days(previous)
-                    and not alarm_days(record)
-                )
-                recurring = record.get("recurringPattern") == "P1M" or alarm_days(
-                    record
-                )
-                # A sparse OFF can precede the complete row at the same version.
-                baseline = prior_alarm(key, previous) if one_off_stopped else previous
-                dismissed = (
-                    one_off_stopped or (record["status"] == "ON" and recurring)
-                ) and alarm_just_dismissed(record, baseline.get("status"), prior)
                 # A complete dismissal can race a standalone write. Consume
                 # its version now even if a later read skips that revision.
                 if (

@@ -180,8 +180,9 @@ ON twice, the last time at least a minute after cancellation.
 Amazon activates an alarm when updating its schedule. For a disabled alarm,
 the service subsequently turns it off again, including after an uncertain
 update response. Cancellation is retried once on failure. A confirmed deletion stops
-retries. A rate-limited edit needs no compensating cancellation. Disabled alarms
-require a ring time more than five minutes in the future. The service reserves
+retries. A rate-limited edit needs no compensating cancellation. All edits
+require a new ring time more than five minutes in the future because a
+concurrent disable can arrive while an active alarm is being edited. The service reserves
 at least two minutes for cancellation and reports late confirmation even if the request
 succeeds. After two failed attempts, it warns that the alarm may be enabled.
 Check that alarm in the Alexa app before retrying. Updating a disabled alarm

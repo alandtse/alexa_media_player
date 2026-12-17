@@ -247,7 +247,7 @@
         },
         "days": {
           "name": "Dagen",
-          "description": "Weglaten behoudt de herhaling en toekomstige datum. Een lege lijst kiest het eerstvolgende eenmalige tijdstip, mogelijk vandaag. Gebruik elke voorinstelling apart. Maandelijkse wekkers worden niet ondersteund. Uitgeschakelde wekkers vereisen meer dan vijf minuten aanlooptijd."
+          "description": "Weglaten behoudt de herhaling en toekomstige datum. Een lege lijst kiest het eerstvolgende eenmalige tijdstip, mogelijk vandaag. Gebruik elke voorinstelling apart. Maandelijkse wekkers worden niet ondersteund. Alle wijzigingen vereisen meer dan vijf minuten aanlooptijd."
         }
       }
     },

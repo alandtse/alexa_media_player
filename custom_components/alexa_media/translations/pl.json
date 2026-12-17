@@ -247,7 +247,7 @@
         },
         "days": {
           "name": "Dni",
-          "description": "Pominięcie zachowuje powtarzanie i przyszłą datę. Pusta lista wybiera najbliższy pojedynczy termin, być może dzisiaj. Używaj ustawień wstępnych osobno. Budziki miesięczne nie są obsługiwane. Wyłączony budzik wymaga ponad pięciu minut zapasu."
+          "description": "Pominięcie zachowuje powtarzanie i przyszłą datę. Pusta lista wybiera najbliższy pojedynczy termin, być może dzisiaj. Używaj ustawień wstępnych osobno. Budziki miesięczne nie są obsługiwane. Każda zmiana wymaga ponad pięciu minut zapasu."
         }
       }
     },

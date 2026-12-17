@@ -202,7 +202,7 @@ update_alarm:
         Omit to keep the current recurrence and a future one-off date.
         A time already past on the original date rolls forward to the next occurrence.
         An empty list selects the next one-off occurrence, which may move a future alarm to today. Presets must be used alone.
-        Monthly alarms cannot be edited. All edits require the Echo's timezone. Disabled alarms require a ring time more than five minutes in the future.
+        Monthly alarms cannot be edited. All edits require the Echo's timezone. All edits require a ring time more than five minutes in the future.
       required: false
       selector:
         select:

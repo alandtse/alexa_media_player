@@ -247,7 +247,7 @@
         },
         "days": {
           "name": "Dagar",
-          "description": "Utelämna för att behålla upprepning och framtida datum. En tom lista väljer nästa enskilda tillfälle, som kan vara i dag. Använd varje förval separat. Månadslarm stöds inte. Avstängda larm måste ligga mer än fem minuter framåt i tiden."
+          "description": "Utelämna för att behålla upprepning och framtida datum. En tom lista väljer nästa enskilda tillfälle, som kan vara i dag. Använd varje förval separat. Månadslarm stöds inte. Den nya tiden måste ligga mer än fem minuter framåt i tiden."
         }
       }
     },

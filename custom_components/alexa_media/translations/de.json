@@ -542,7 +542,7 @@
         },
         "days": {
           "name": "Wecktage",
-          "description": "Weglassen erhält Wiederholung und ein zukünftiges Einmaldatum. Ist die Uhrzeit am bisherigen Datum schon vorbei, gilt der nächste mögliche Termin. Eine leere Liste wählt den nächsten einmaligen Termin und kann einen künftigen Wecker auf heute vorziehen. Vorgaben einzeln verwenden. Monatliche Wecker lassen sich nicht bearbeiten. Die Zeitzone des Echo muss bekannt sein. Bei deaktivierten Weckern muss die Weckzeit mehr als fünf Minuten in der Zukunft liegen."
+          "description": "Weglassen erhält Wiederholung und ein zukünftiges Einmaldatum. Ist die Uhrzeit am bisherigen Datum schon vorbei, gilt der nächste mögliche Termin. Eine leere Liste wählt den nächsten einmaligen Termin und kann einen künftigen Wecker auf heute vorziehen. Vorgaben einzeln verwenden. Monatliche Wecker lassen sich nicht bearbeiten. Die Zeitzone des Echo muss bekannt sein. Die neue Weckzeit muss mehr als fünf Minuten in der Zukunft liegen."
         }
       }
     }

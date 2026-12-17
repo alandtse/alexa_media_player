@@ -228,9 +228,10 @@ async def test_one_off_future_date_is_kept():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("minute", [3, 5])
-async def test_disabled_alarm_too_close_is_rejected(minute):
-    """Avoid briefly enabling an alarm whose ring is imminent."""
-    services, _, _ = services_with_timezone({**RECURRING_ALARM, "status": "OFF"})
+@pytest.mark.parametrize("status", ["ON", "OFF"])
+async def test_alarm_edit_too_close_is_rejected(minute, status):
+    """Reserve time for a concurrent disable even when initially active."""
+    services, _, _ = services_with_timezone({**RECURRING_ALARM, "status": status})
     with patch.object(AlexaAPI, "update_alarm", new=AsyncMock()) as update:
         with pytest.raises(ServiceValidationError, match="five minutes"):
             await services.update_alarm(
@@ -1101,9 +1102,10 @@ async def test_delete_while_protected(status, cached):
 
 
 @pytest.mark.asyncio
-async def test_shared_deadline():
-    """Force the actual timeout context to expire, then verify both cancellations."""
-    services, _, _ = services_with_timezone({**RECURRING_ALARM, "status": "OFF"})
+@pytest.mark.parametrize("status", ["ON", "OFF"])
+async def test_shared_deadline(status):
+    """Reserve time for OFF even when disable races an active edit."""
+    services, _, _ = services_with_timezone({**RECURRING_ALARM, "status": status})
     loop = asyncio.get_running_loop()
     start = loop.time()
     real_timeout_at = asyncio.timeout_at
@@ -1113,17 +1115,23 @@ async def test_shared_deadline():
         return real_timeout_at(loop.time())
 
     async def hang(*args):
+        if status == "ON":
+            assert await services.disable_alarm(call(alarm_id="idx-1"))
         await asyncio.Event().wait()
 
     with (
         patch("asyncio.timeout_at", side_effect=expire),
         patch("asyncio.sleep", new=AsyncMock()),
         patch.object(AlexaAPI, "update_alarm", side_effect=hang),
-        patch.object(AlexaAPI, "disable_alarm", side_effect=[False, True]) as cancel,
+        patch.object(
+            AlexaAPI,
+            "disable_alarm",
+            side_effect=([True] if status == "ON" else []) + [False, True],
+        ) as cancel,
         pytest.raises(HomeAssistantError, match="timed out"),
     ):
         await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(7, 5, 1)))
-    assert cancel.await_count == 2
+    assert cancel.await_count == (3 if status == "ON" else 2)
 
 
 @pytest.mark.asyncio
@@ -3800,3 +3808,46 @@ async def test_index_dismissal_across_disable(during):
                 read.return_value = [{**row, "version": version, "id": alarm["id"]}]
                 await refresh()
                 services.hass.bus.async_fire.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recurring", [False, True])
+async def test_dismissal_during_reversion_guard(recurring):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        if not recurring:
+            alarm["recurringPattern"] = None
+        active = {**alarm, "version": "46", "status": "ON"}
+        active.pop("id")
+        stopped = {**active, "status": "ON" if recurring else "OFF", "version": "47"}
+        with (
+            patch(
+                "custom_components.alexa_media.services.monotonic", return_value=1000
+            ) as clock,
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+        ):
+            assert await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            services.hass.bus.async_fire.reset_mock()
+            for elapsed, row in [
+                (0, active),
+                (61, active),
+                (70, stopped),
+                (71, stopped),
+                (301, stopped),
+            ]:
+                clock.return_value = 1000 + elapsed
+                read.return_value = [row]
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+                if elapsed >= 70:
+                    services.hass.bus.async_fire.assert_called_once()
+                    assert_dismissal(services, SERIAL, "47")
+                    assert current["version"] == "47"
+                assert bool(account["unsettled_edits"]) == (elapsed < 300)

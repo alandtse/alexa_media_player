@@ -2446,7 +2446,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if (
             not confirm
             or version is None
-            or version == prior
             or not valid_alarm_clock(record.get("originalTime"))
             or when is None
         ):
@@ -2454,6 +2453,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         try:
             date.fromisoformat(record["originalDate"])
             schedule = alarm_schedule(record)
+            if version == prior and not (
+                expected
+                and full
+                and record["status"] == previous.get("status") == "ON"
+                and schedule == alarm_schedule(previous) == expected.original
+            ):
+                return retained
             if expected and not off:
                 if (
                     not full
@@ -2467,7 +2473,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     return retained
                 settle_alarm_edit(key, active)
                 if key in account_data.get("unsettled_edits", set()):
-                    return retained
+                    # Publish a confirmed activation while the original schedule
+                    # still awaits reversion confirmation. Recheck the same ON
+                    # version on later full reads until the edit settles.
+                    return observed_schedule(previous, record, when)
                 expected = None
             if not expected:
                 if (

@@ -3670,7 +3670,13 @@ async def test_index_successor_revokes_identity(partial, kind):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("identified", [True, False])
-async def test_original_on_after_uncertain_edit(identified):
+@pytest.mark.parametrize("acknowledged", [False, True])
+async def test_original_on_after_edit(identified, acknowledged):
+    async def edit(*args):
+        if not acknowledged:
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=0.01)
+        return True
+
     async with notification_workers() as (services, login, account, alarm, _):
         alarm.update(version="42", status="OFF")
         row = {**alarm, "version": "46", "status": "ON"}
@@ -3681,14 +3687,17 @@ async def test_original_on_after_uncertain_edit(identified):
                 "custom_components.alexa_media.services.monotonic", return_value=1000
             ) as clock,
             patch.object(AlexaAPI, "get_notifications", return_value=[row]),
-            patch.object(AlexaAPI, "update_alarm", side_effect=TimeoutError),
+            patch.object(AlexaAPI, "update_alarm", side_effect=edit),
             patch.object(AlexaAPI, "disable_alarm", return_value=True),
         ):
-            with pytest.raises(HomeAssistantError):
-                await services.update_alarm(
-                    call(alarm_id="idx-1", time=datetime.time(8, 30))
-                )
-            for status in ("OFF", "ON"):
+            request = call(alarm_id="idx-1", time=datetime.time(8, 30))
+            if acknowledged:
+                assert await services.update_alarm(request)
+            else:
+                with pytest.raises(HomeAssistantError):
+                    await services.update_alarm(request)
+            for elapsed, status in [(0, "OFF"), (61, "ON"), (301, "ON")]:
+                clock.return_value = 1000 + elapsed
                 account["schedule_notifications_refresh"](
                     services.hass, login.email, SERIAL, "push"
                 )
@@ -3697,8 +3706,9 @@ async def test_original_on_after_uncertain_edit(identified):
                     account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"]
                     == status
                 )
-                clock.return_value += 61
-            assert not account["unsettled_edits"]
+                assert bool(account["unsettled_edits"]) == (
+                    elapsed == 0 or (acknowledged and elapsed < 300)
+                )
 
 
 @pytest.mark.asyncio
@@ -3716,3 +3726,37 @@ async def test_partial_timer_cannot_revoke_alarm_identity():
         with patch.object(AlexaAPI, "disable_alarm", return_value=True) as off:
             assert await services.disable_alarm(call(alarm_id=alarm["id"]))
             off.assert_awaited_once_with(login, "idx-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_index", [True, False])
+async def test_music_alarm_edit_after_full_refresh(by_index):
+    async with notification_workers() as (services, login, account, alarm, _):
+        del services._verify_alarm
+        row = {**alarm, "version": "42"}
+        account["notifications"] = {}
+        with (
+            patch.object(
+                AlexaAPI, "get_notifications", return_value=[row.copy()]
+            ) as read,
+            patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        ):
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            assert (
+                account["notifications"][SERIAL]["Alarm"]["idx-1"]["type"]
+                == "MusicAlarm"
+            )
+            read.return_value = [row.copy()]
+            assert await services.update_alarm(
+                call(
+                    alarm_id="idx-1" if by_index else row["id"],
+                    time=datetime.time(8, 30),
+                )
+            )
+            assert read.await_count == 2
+            update.assert_awaited_once()
+            assert update.await_args.args[1] == "idx-1"
+            assert update.await_args.args[4] == "MUSIC-" + row["musicAlarmId"]

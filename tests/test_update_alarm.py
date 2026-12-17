@@ -2822,3 +2822,67 @@ async def test_display_retry_during_alarm_edit():
         entries.async_forward_entry_unload = AsyncMock(return_value=False)
         assert not await integration.async_unload_entry(services.hass, entry)
         assert not account.get("display_reload_scheduled")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["41", "42", "43"])
+@pytest.mark.parametrize("partial", [True, False])
+@pytest.mark.parametrize("first_partial", [True, False])
+async def test_idless_off_then_confirmed_dismissal(version, partial, first_partial):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        services.hass.bus.async_fire.reset_mock()
+        incomplete = {**alarm, "status": "OFF", "version": version}
+        incomplete.pop("id")
+        complete = {**alarm, "status": "OFF", "version": "43"}
+        with patch.object(AlexaAPI, "get_notifications") as read:
+            for index, row in enumerate([incomplete, incomplete, complete, complete]):
+                if (partial and index == 2) or (first_partial and index < 2):
+                    account["publish_alarm_cancellations"]([row], set())
+                else:
+                    read.return_value = [row]
+                    account["schedule_notifications_refresh"](
+                        services.hass, login.email, SERIAL, "push"
+                    )
+                    await account["notifications_refresh_task"]
+                observed = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+                assert observed["status"] == (
+                    "ON" if index < 2 and version == "41" else "OFF"
+                )
+                assert services.hass.bus.async_fire.call_count == int(index >= 2)
+        assert_dismissal(services, SERIAL, "43")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("initial", ["ON", "OFF"])
+@pytest.mark.parametrize("partial", [True, False])
+async def test_idless_schedule_confirmation(initial, partial):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status=initial)
+        incomplete = {**alarm, "status": "OFF", "version": "46"}
+        incomplete.pop("id")
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+            patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
+        ):
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            for clock in ("07:30:00.000", "08:30:00.000"):
+                read.return_value = [{**incomplete, "originalTime": clock}]
+                if partial:
+                    account["publish_alarm_cancellations"](read.return_value, set())
+                else:
+                    account["schedule_notifications_refresh"](
+                        services.hass, login.email, SERIAL, "push"
+                    )
+                    await account["notifications_refresh_task"]
+                if clock.startswith("07"):
+                    with pytest.raises(HomeAssistantError, match="refresh"):
+                        await services.enable_alarm(call(alarm_id="idx-1"))
+                    enable.assert_not_awaited()
+            assert await services.enable_alarm(call(alarm_id="idx-1"))
+            assert enable.await_args.args[2].endswith("T08:30:00")
+            assert enable.await_args.args[3] == "MUSIC-" + alarm["musicAlarmId"]

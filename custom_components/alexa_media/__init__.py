@@ -10,7 +10,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 import asyncio
 from collections.abc import AsyncIterator
 import contextlib
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from json import JSONDecodeError, loads
 import logging
 import os
@@ -135,7 +135,12 @@ from .helpers import (
 from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
-from .services import AlexaMediaServices, valid_alarm_clock, valid_alarm_id
+from .services import (
+    AlexaMediaServices,
+    alarm_schedule,
+    valid_alarm_clock,
+    valid_alarm_id,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -2323,6 +2328,60 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             }
         return None
 
+    def incomplete_off(key, record, previous, *, confirm=False):
+        """Apply an index-only OFF without consuming a later dismissal version."""
+        if record.get("status") != "OFF" or record.get("type") != previous.get("type"):
+            return previous
+        if previous.get("version") is not None:
+            try:
+                if int(record.get("version")) < int(previous["version"]):
+                    return previous
+            except (TypeError, ValueError, OverflowError):
+                return previous
+        if previous.get("status") in ("ON", "SNOOZED"):
+            account_data.setdefault("alarm_before_disable", {})[key] = previous
+        retained = {**previous, "status": "OFF"}
+        expected = account_data.get("expected_alarm_schedules", {}).get(key)
+        if (
+            not confirm
+            or not expected
+            or expected.alarm_id != previous.get("id")
+            or expected.compensating_enable
+            or not valid_alarm_clock(record.get("originalTime"))
+            or usable_schedule(record) is None
+        ):
+            return retained
+        try:
+            date.fromisoformat(record["originalDate"])
+            if alarm_schedule(record) != expected.requested:
+                return retained
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return retained
+        # Adopt only verified schedule fields. Keep the known ID and sound.
+        for field in ("originalTime", "originalDate", "recurringPattern", "rRuleData"):
+            retained[field] = record.get(field)
+        retained["date_time"] = usable_schedule(record)
+        expected.hold_off(retained)
+        settle_alarm_edit(key, retained)
+        return retained
+
+    def publish_alarm(serial, index, alarms, updated):
+        """Notify listeners of an individual cancellation."""
+        # A new snapshot identity invalidates older periodic reads.
+        snapshot = account_data["notifications"]
+        account_data["notifications"] = {
+            **snapshot,
+            serial: {**snapshot[serial], "Alarm": {**alarms, index: updated}},
+        }
+        async_dispatcher_send(
+            hass,
+            f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
+            {
+                "alarm_changed": (serial, index),
+                "notification_update": {"dopplerId": {"deviceSerialNumber": serial}},
+            },
+        )
+
     def publish_cancellations(records, excluded):
         """Publish cancellations and dismissals for unaffected alarms."""
         if "*" in excluded:
@@ -2346,7 +2405,18 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if (serial, index) in account_data.get("alarm_updates", set()):
                 continue
             alarms = safe_get(account_data, ["notifications", serial, "Alarm"], {})
-            current = prior_alarm((serial, index), alarms.get(index, {}))
+            previous = alarms.get(index, {})
+            if valid_alarm_id(previous.get("id")) and not valid_alarm_id(
+                record.get("id")
+            ):
+                if not deleted_alarm(serial, previous):
+                    updated = incomplete_off(
+                        (serial, index), record, previous, confirm=True
+                    )
+                    if updated != previous:
+                        publish_alarm(serial, index, alarms, updated)
+                continue
+            current = prior_alarm((serial, index), previous)
             if (
                 current
                 and current.get("status") in ("ON", "SNOOZED")
@@ -2400,22 +2470,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 account_data.get("alarm_before_disable", {}).pop((serial, index), None)
                 if complete:
                     settle_alarm_edit((serial, index), updated)
-                # A new snapshot identity invalidates older periodic reads.
-                snapshot = account_data["notifications"]
-                account_data["notifications"] = {
-                    **snapshot,
-                    serial: {**snapshot[serial], "Alarm": {**alarms, index: updated}},
-                }
-                async_dispatcher_send(
-                    hass,
-                    f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
-                    {
-                        "alarm_changed": (serial, index),
-                        "notification_update": {
-                            "dopplerId": {"deviceSerialNumber": serial}
-                        },
-                    },
-                )
+                publish_alarm(serial, index, alarms, updated)
 
     @_catch_login_errors
     async def process_notifications(login_obj, raw_notifications=None) -> bool:
@@ -2529,19 +2584,18 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
                     key = (n_dev_id, n_id)
                     if not valid_alarm_id(notification.get("id")):
-                        # Legacy records without IDs still feed the sensor. Never
-                        # infer replacement or confirm an edit from such a row.
-                        rejected.add(key)
+                        # An incomplete identity is not evidence of replacement.
                         if valid_alarm_id(previous_alarm.get("id")):
+                            rejected.add(key)
                             if not deleted_alarm(n_dev_id, previous_alarm):
-                                # Respect cancellation by index without adopting
-                                # unknown metadata or confirming the edit.
-                                retained = previous_alarm
-                                if notification.get("status") == "OFF":
-                                    retained = {**previous_alarm, "status": "OFF"}
                                 notifications.setdefault(n_dev_id, {}).setdefault(
                                     "Alarm", {}
-                                )[n_id] = retained
+                                )[n_id] = incomplete_off(
+                                    key,
+                                    notification,
+                                    previous_alarm,
+                                    confirm=key not in protected,
+                                )
                             continue
                         notification = {**notification, "id": None}
                     if deleted_alarm(n_dev_id, notification):

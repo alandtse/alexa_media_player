@@ -2838,7 +2838,17 @@ async def test_idless_off_then_confirmed_dismissal(version, partial, first_parti
         with patch.object(AlexaAPI, "get_notifications") as read:
             for index, row in enumerate([incomplete, incomplete, complete, complete]):
                 if (partial and index == 2) or (first_partial and index < 2):
+                    integration.async_dispatcher_send.reset_mock()
                     account["publish_alarm_cancellations"]([row], set())
+                    if index == 0 and version != "41":
+                        signal = integration.async_dispatcher_send.call_args.args[2]
+                        assert signal["alarm_changed"] == (SERIAL, "idx-1")
+                        assert (
+                            signal["notification_update"]["dopplerId"][
+                                "deviceSerialNumber"
+                            ]
+                            == SERIAL
+                        )
                 else:
                     read.return_value = [row]
                     account["schedule_notifications_refresh"](
@@ -2887,6 +2897,78 @@ async def test_idless_schedule_confirmation(initial, partial):
                     await account["notifications_refresh_task"]
                     assert (SERIAL, "idx-1") in account["unsettled_edits"]
                     enable.assert_not_awaited()
+            services.hass.bus.async_fire.reset_mock()
+            for version in ("43", "43", "44", "46"):
+                older = {**alarm, "version": version, "status": "ON"}
+                if partial:
+                    account["publish_alarm_cancellations"](
+                        [{**older, "status": "OFF"}], set()
+                    )
+                read.return_value = [older]
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+                assert current["originalTime"] == "08:30:00.000"
+                assert current["status"] == "OFF"
+            assert services.hass.bus.async_fire.call_count == int(initial == "ON")
+            if initial == "ON":
+                assert_dismissal(services, SERIAL, "43")
             assert await services.enable_alarm(call(alarm_id="idx-1"))
             assert enable.await_args.args[2].endswith("T08:30:00")
             assert enable.await_args.args[3] == "MUSIC-" + alarm["musicAlarmId"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["revert", "enable", "same"])
+async def test_idless_recovery(kind):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        row = {**alarm, "version": "42" if kind == "same" else "46"}
+        row.pop("id")
+        if kind == "same":
+            row["originalTime"] = "08:30:00.000"
+
+        async def enable(*args):
+            await services.disable_alarm(call(alarm_id="idx-1"))
+            return True
+
+        with (
+            patch(
+                "custom_components.alexa_media.services.monotonic", return_value=1000
+            ) as clock,
+            patch.object(AlexaAPI, "get_notifications", return_value=[row]) as read,
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+            patch.object(AlexaAPI, "enable_alarm", side_effect=enable),
+        ):
+            if kind == "enable":
+                with pytest.raises(HomeAssistantError, match="superseded"):
+                    await services.enable_alarm(call(alarm_id="idx-1"))
+            else:
+                await services.update_alarm(
+                    call(alarm_id="idx-1", time=datetime.time(8, 30))
+                )
+            for step in range(3):
+                if step == 1 and kind == "same":
+                    read.return_value = [
+                        {
+                            **alarm,
+                            "status": "ON",
+                            "version": "43",
+                            "originalTime": "08:30:00.000",
+                        }
+                    ]
+                if step == 2:
+                    clock.return_value += 301
+                    read.return_value = [{**row, "version": "46"}]
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                assert bool(account["unsettled_edits"]) == (step < 2)
+                assert (
+                    account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"]
+                    == "OFF"
+                )

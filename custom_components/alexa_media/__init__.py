@@ -2328,16 +2328,58 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             }
         return None
 
+    # An index-only confirmation advances the schedule but does not prove
+    # a dismissal. Keep that version independent of the last identified row.
+    confirmed_schedules = {}
+
+    def already_confirmed(key, record, previous):
+        """Keep older schedule data out of both notification paths."""
+        floor = confirmed_schedules.get(key)
+        if not floor or floor[0] != record.get("id") or floor[0] != previous.get("id"):
+            return False
+        try:
+            if int(record.get("version")) > floor[1]:
+                return False
+        except (TypeError, ValueError, OverflowError):
+            return True
+        baseline = prior_alarm(key, previous)
+        if (
+            baseline is not previous
+            and record.get("type") == baseline.get("type")
+            and alarm_just_dismissed(
+                record, baseline.get("status"), baseline.get("version")
+            )
+        ):
+            updated = alarm_record(record, baseline)
+            if updated:
+                account_data["alarm_before_disable"].pop(key, None)
+                hass.bus.async_fire(
+                    "alexa_media_alarm_dismissal_event",
+                    event_data={"device": {"id": key[0]}, "event": updated},
+                )
+        return True
+
     def incomplete_off(key, record, previous, *, confirm=False):
         """Apply an index-only OFF without consuming a later dismissal version."""
         if record.get("status") != "OFF" or record.get("type") != previous.get("type"):
             return previous
-        if previous.get("version") is not None:
-            try:
-                if int(record.get("version")) < int(previous["version"]):
-                    return previous
-            except (TypeError, ValueError, OverflowError):
+        floor = confirmed_schedules.get(key)
+        try:
+            version = int(record.get("version"))
+        except (TypeError, ValueError, OverflowError):
+            version = None
+        try:
+            prior = (
+                int(previous["version"])
+                if previous.get("version") is not None
+                else None
+            )
+            if floor and floor[0] == previous.get("id"):
+                prior = max(prior, floor[1]) if prior is not None else floor[1]
+            if prior is not None and (version is None or version < prior):
                 return previous
+        except (TypeError, ValueError, OverflowError):
+            return previous
         if previous.get("status") in ("ON", "SNOOZED"):
             account_data.setdefault("alarm_before_disable", {})[key] = previous
         retained = {**previous, "status": "OFF"}
@@ -2346,23 +2388,32 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             not confirm
             or not expected
             or expected.alarm_id != previous.get("id")
-            or expected.compensating_enable
+            or version is None
+            or version == prior
             or not valid_alarm_clock(record.get("originalTime"))
             or usable_schedule(record) is None
         ):
             return retained
         try:
             date.fromisoformat(record["originalDate"])
-            if alarm_schedule(record) != expected.requested:
+            schedule = alarm_schedule(record)
+            if expected.compensating_enable:
+                if schedule != alarm_schedule(previous):
+                    return retained
+            elif schedule not in (expected.requested, expected.original):
                 return retained
         except (KeyError, TypeError, ValueError, AttributeError):
             return retained
+        evidence = {**record, "id": previous["id"]}
+        expected.hold_off(evidence)
+        settle_alarm_edit(key, evidence)
+        if key in account_data.get("unsettled_edits", set()):
+            return retained
+        confirmed_schedules[key] = (previous["id"], version)
         # Adopt only verified schedule fields. Keep the known ID and sound.
         for field in ("originalTime", "originalDate", "recurringPattern", "rRuleData"):
             retained[field] = record.get(field)
         retained["date_time"] = usable_schedule(record)
-        expected.hold_off(retained)
-        settle_alarm_edit(key, retained)
         return retained
 
     def publish_alarm(serial, index, alarms, updated):
@@ -2415,6 +2466,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     )
                     if updated != previous:
                         publish_alarm(serial, index, alarms, updated)
+                continue
+            if already_confirmed((serial, index), record, previous):
                 continue
             current = prior_alarm((serial, index), previous)
             if (
@@ -2612,6 +2665,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             operation["replaced"] = True
                         previous_alarm = {}
                         notifications.get(n_dev_id, {}).get("Alarm", {}).pop(n_id, None)
+                    if already_confirmed(key, notification, previous_alarm):
+                        rejected.add(key)
+                        notifications.setdefault(n_dev_id, {}).setdefault("Alarm", {})[
+                            n_id
+                        ] = previous_alarm
+                        continue
                     updated = alarm_record(notification, previous_alarm)
                     if usable_schedule(notification) is None:
                         rejected.add(key)
@@ -2718,6 +2777,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
             if held != (observed.get("id"), observed.get("version")):
                 held_versions.pop(key, None)
+        for key, (identity, version) in list(confirmed_schedules.items()):
+            observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
+            try:
+                newer = int(observed.get("version")) > version
+            except (TypeError, ValueError, OverflowError):
+                newer = False
+            if observed.get("id") != identity or newer:
+                confirmed_schedules.pop(key)
         baselines = account_dict.get("alarm_before_disable", {})
         for key, prior in list(baselines.items()):
             serial, index = key

@@ -4148,7 +4148,8 @@ async def test_identified_recurring_dismissal_without_clock(partial, with_floor)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retry", [True, False])
-async def test_unverified_successor_during_restore(retry):
+@pytest.mark.parametrize("omitted", [True, False])
+async def test_unverified_successor_during_restore(retry, omitted):
     async with notification_workers() as (services, login, account, alarm, _):
         alarm.update(version="42", status="OFF")
         successor = {
@@ -4167,7 +4168,11 @@ async def test_unverified_successor_during_restore(retry):
             return not retry
 
         with (
-            patch.object(AlexaAPI, "get_notifications", return_value=[successor]),
+            patch.object(
+                AlexaAPI,
+                "get_notifications",
+                return_value=[] if omitted else [successor],
+            ),
             patch.object(
                 AlexaAPI,
                 "update_alarm",
@@ -4190,4 +4195,63 @@ async def test_unverified_successor_during_restore(retry):
             services.hass.bus.async_fire.assert_any_call(
                 "alexa_media_alarm_restore_failed",
                 {"entity_id": ENTITY_ID, "alarm_id": "idx-1"},
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identified", [True, False])
+async def test_dismissed_sensor_off_floor(identified):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="ON")
+        row = {**alarm, "version": "44", "status": "OFF"}
+        row.pop("id")
+        with (
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+            patch.object(AlexaAPI, "get_notifications", return_value=[row]),
+        ):
+            await services.disable_alarm(call(alarm_id="idx-1"))
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+        dismissal = {**row, "version": "45", "status": "ON"}
+        if identified:
+            dismissal["id"] = alarm["id"]
+        services.hass.bus.async_fire.reset_mock()
+        integration.async_dispatcher_send.reset_mock()
+        for _ in range(2):
+            account["publish_alarm_cancellations"]([dismissal], {SERIAL})
+        signals = [
+            item.args[2]["alarm_dismissed"]
+            for item in integration.async_dispatcher_send.call_args_list
+            if "alarm_dismissed" in item.args[2]
+        ]
+        assert signals == [(SERIAL, alarm["id"])]
+        services.hass.bus.async_fire.assert_called_once()
+        assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("excluded", [set(), {SERIAL}])
+async def test_superseded_identified_dismissal_during_edit(excluded):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="ON")
+        services.hass.bus.async_fire.reset_mock()
+
+        async def edit(*args):
+            for _ in range(2):
+                account["publish_alarm_cancellations"](
+                    [{**alarm, "version": "43", "originalTime": "10:30:00.000"}],
+                    excluded,
+                )
+            services.hass.bus.async_fire.assert_called_once()
+            assert_dismissal(services, SERIAL, "43")
+            current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+            assert current["originalTime"] == alarm["originalTime"]
+            assert account["unsettled_edits"]
+            return True
+
+        with patch.object(AlexaAPI, "update_alarm", side_effect=edit):
+            assert await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
             )

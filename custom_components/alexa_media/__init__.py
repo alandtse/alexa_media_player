@@ -2420,7 +2420,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             schedule,
         )
         hold = previous.get("status") == "OFF"
-        if baseline is not previous and not hold:
+        floor = confirmed_schedules.get(key)
+        if (baseline is not previous and not hold) or (
+            floor
+            and floor[0] == previous.get("id")
+            and floor[1] + 1 == int(version)
+            and str(floor[1]) != str(previous.get("version"))
+        ):
             async_dispatcher_send(
                 hass,
                 f"{DOMAIN}_{hide_email(email)}"[:32],
@@ -2683,13 +2689,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 or record.get("status") not in ("OFF", "ON")
             ):
                 continue
-            if (serial, index) in account_data.get("alarm_updates", set()):
-                continue
             alarms = safe_get(account_data, ["notifications", serial, "Alarm"], {})
             previous = alarms.get(index, {})
             key = (serial, index)
             was_unverified = key in unverified_ids
-            if serial in excluded:
+            if serial in excluded or key in account_data.get("alarm_updates", set()):
                 # A sibling write can invalidate the whole Echo's snapshot.
                 # Preserve a single dismissal on an unchanged alarm without
                 # adopting the superseded schedule or clearing edit guards.
@@ -2912,6 +2916,18 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 if periodic:
                     account_dict["last_notif_poll"] = last
                 return False
+            # A protected snapshot preserves the display during a write.
+            # An accepted full list is independent evidence of disappearance.
+            if protected:
+                listed = {
+                    (row.get("deviceSerialNumber"), row["notificationIndex"])
+                    for row in raw_notifications
+                    if row["type"] in ("Alarm", "MusicAlarm")
+                }
+                for missing in protected - listed:
+                    operation = account_dict.get("alarm_writes", {}).get(missing)
+                    if operation is not None:
+                        operation["missing"] = True
             for notification in raw_notifications:
                 n_dev_id = notification.get("deviceSerialNumber")
                 if n_dev_id is None:

@@ -137,6 +137,7 @@ from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
 from .services import (
     AlexaMediaServices,
+    alarm_days,
     alarm_schedule,
     valid_alarm_clock,
     valid_alarm_id,
@@ -2454,8 +2455,24 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     return retained
                 observed = observed_schedule(previous, record, when)
                 confirmed_schedules[key] = (previous["id"], version)
-                # A repeating alarm can stay ON after dismissal. Preserve the
-                # last identified active observation until the ID returns.
+                # An active recurring alarm can stay ON after dismissal.
+                # Publish the provider row without claiming it included an ID.
+                if (
+                    record["status"] == "ON"
+                    and alarm_days(record)
+                    and alarm_just_dismissed(
+                        record, previous.get("status"), previous.get("version")
+                    )
+                ):
+                    account_data.get("alarm_before_disable", {}).pop(key, None)
+                    hass.bus.async_fire(
+                        "alexa_media_alarm_dismissal_event",
+                        event_data={
+                            "device": {"id": key[0]},
+                            "event": {**record, "date_time": when},
+                        },
+                    )
+                    return observed
                 if previous.get("status") in ("ON", "SNOOZED"):
                     account_data.setdefault("alarm_before_disable", {}).setdefault(
                         key, previous

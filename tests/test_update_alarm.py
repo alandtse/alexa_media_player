@@ -3093,7 +3093,8 @@ async def test_idless_external_change(status, music):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("partial", [False, True])
 @pytest.mark.parametrize("initial", ["ON", "OFF"])
-async def test_idless_active_dismissal(initial, partial):
+@pytest.mark.parametrize("next_version", ["43", "45"])
+async def test_idless_active_dismissal(initial, partial, next_version):
     async with notification_workers() as (services, login, account, alarm, _):
         alarm.update(version="42", status=initial)
         identified = {
@@ -3114,7 +3115,13 @@ async def test_idless_active_dismissal(initial, partial):
                 services.hass, login.email, SERIAL, "push"
             )
             await account["notifications_refresh_task"]
-            services.hass.bus.async_fire.assert_not_called()
+            assert services.hass.bus.async_fire.call_count == int(initial == "ON")
+            if initial == "ON":
+                assert_dismissal(services, SERIAL, "43")
+                assert not services.hass.bus.async_fire.call_args.kwargs["event_data"][
+                    "event"
+                ].get("id")
+            identified["version"] = next_version
             for _ in range(2):
                 read.return_value = [identified]
                 if partial:
@@ -3129,7 +3136,8 @@ async def test_idless_active_dismissal(initial, partial):
                     current["originalTime"] == "08:30:00.000"
                     and current["status"] == "ON"
                 )
-                assert current["version"] == "43"
+                if not partial or next_version == "43":
+                    assert current["version"] == next_version
                 assert services.hass.bus.async_fire.call_count == int(initial == "ON")
             if initial == "ON":
                 assert_dismissal(services, SERIAL, "43")
@@ -3310,3 +3318,66 @@ async def test_skip_and_edit_share_alarm_lock(edit_first):
                 assert await services.skip_next_alarm(skip_call)
                 update.assert_not_awaited()
             skip.assert_awaited_once_with(login, "idx-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_flight", [False, True])
+async def test_skip_during_other_alarm_refresh(in_flight):
+    async with notification_workers() as (services, login, account, alarm, _):
+        started = asyncio.Event()
+        resume = asyncio.Event()
+        sibling = {
+            **alarm,
+            "id": "second",
+            "notificationIndex": "idx-2",
+            "status": "OFF",
+        }
+
+        async def read(*args):
+            started.set()
+            await resume.wait()
+            return [alarm, sibling]
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", side_effect=read),
+            patch.object(AlexaAPI, "skip_next_alarm", return_value=True) as skip,
+        ):
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "disable_alarm"
+            )
+            try:
+                if in_flight:
+                    await asyncio.wait_for(started.wait(), timeout=1)
+                assert await services.skip_next_alarm(call(alarm_id=alarm["id"]))
+                skip.assert_awaited_once_with(login, "idx-1")
+            finally:
+                resume.set()
+                await account["notifications_refresh_task"]
+            assert account["notifications"][SERIAL]["Alarm"]["idx-2"]["status"] == "OFF"
+
+
+@pytest.mark.asyncio
+async def test_missing_alarm_during_enable_compensation():
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["status"] = "OFF"
+
+        async def enable(*args):
+            await services.disable_alarm(call(alarm_id="idx-1"))
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            return True
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=[]),
+            patch.object(AlexaAPI, "enable_alarm", side_effect=enable),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+            pytest.raises(HomeAssistantError, match="may be enabled"),
+        ):
+            await services.enable_alarm(call(alarm_id="idx-1"))
+        off.assert_awaited_once()
+        services.hass.bus.async_fire.assert_any_call(
+            "alexa_media_alarm_restore_failed",
+            {"entity_id": ENTITY_ID, "alarm_id": "idx-1"},
+        )

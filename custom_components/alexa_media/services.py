@@ -1295,7 +1295,7 @@ class AlexaMediaServices:
         call: ServiceCall,
         *,
         needs_schedule: bool = True,
-        enabling: bool = False,
+        require_fresh_list: bool = True,
         deleting: bool = False,
     ):
         """Coordinate writes with the account-wide notification snapshot."""
@@ -1341,7 +1341,7 @@ class AlexaMediaServices:
                     "notifications_fetching", set()
                 )
                 if key in account.get("unsettled_edits", set()) or (
-                    not enabling and (serial in pending or "*" in pending)
+                    require_fresh_list and (serial in pending or "*" in pending)
                 ):
                     if not task or task.done():
                         schedule = account.get("schedule_notifications_refresh")
@@ -1700,10 +1700,14 @@ class AlexaMediaServices:
                 if remaining > 0:
                     budget = min(budget, remaining if attempt else remaining / 2)
             current = safe_get(account, ["notifications", serial, "Alarm", index])
-            if operation.get("replaced") or (
-                current and current.get("id") != alarm.get("id")
+            if (
+                operation.get("replaced")
+                or (current and current.get("id") != alarm.get("id"))
+                or (deadline is None and not current)
             ):
-                if not valid_alarm_id(alarm.get("id")):
+                if not valid_alarm_id(alarm.get("id")) or (
+                    not current and not operation.get("replaced")
+                ):
                     self.hass.bus.async_fire(
                         "alexa_media_alarm_restore_failed",
                         {"entity_id": entity_id, "alarm_id": index},
@@ -1773,7 +1777,7 @@ class AlexaMediaServices:
             call.ATTR_ALARM_ID {str} -- Alarm id or notificationIndex.
 
         """
-        async with self._alarm_write(call, enabling=True) as (
+        async with self._alarm_write(call, require_fresh_list=False) as (
             entity_id,
             resolved,
             owner,
@@ -1916,7 +1920,12 @@ class AlexaMediaServices:
 
     async def skip_next_alarm(self, call: ServiceCall) -> bool:
         """Request skipping the next occurrence of an active recurring alarm."""
-        async with self._alarm_write(call) as (entity_id, resolved, _, _):
+        async with self._alarm_write(call, require_fresh_list=False) as (
+            entity_id,
+            resolved,
+            _,
+            _,
+        ):
             login_obj, serial, alarm, _ = resolved
             index = alarm["notificationIndex"]
             if alarm.get("status") != "ON" or not alarm_days(alarm):

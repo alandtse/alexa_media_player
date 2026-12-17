@@ -1372,7 +1372,9 @@ class AlexaMediaServices:
                     "notifications_fetching", set()
                 )
                 if key in account.get("unsettled_edits", set()) or (
-                    require_fresh_list and (serial in pending or "*" in pending)
+                    require_fresh_list
+                    and (serial in pending or "*" in pending)
+                    and key not in account.get("confirmed_partial_alarms", set())
                 ):
                     if not task or task.done():
                         schedule = account.get("schedule_notifications_refresh")
@@ -1427,9 +1429,13 @@ class AlexaMediaServices:
             self.hass, login.email, getattr(login, "url", None)
         )
         if not account or (
-            account["notifications_pending"]
-            | account.get("notifications_fetching", set())
-        ).intersection({serial, "*"}):
+            (
+                account["notifications_pending"]
+                | account.get("notifications_fetching", set())
+            ).intersection({serial, "*"})
+            and (serial, alarm["notificationIndex"])
+            not in account.get("confirmed_partial_alarms", set())
+        ):
             raise HomeAssistantError("Wait for the alarm list to refresh and retry")
         publish = account.get("publish_alarm_cancellations")
         if (

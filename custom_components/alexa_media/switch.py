@@ -1059,7 +1059,9 @@ class AlarmSwitch(SwitchDevice):
                 self._index,
             ):
                 return
-        if "notifications_refreshed" in event or "alarm_changed" in event:
+        if ("notifications_refreshed" in event and not event.get("incomplete")) or (
+            "alarm_changed" in event and not event.get("unconfirmed")
+        ):
             self._pending = None
             if self._alarm:
                 # The time can be changed in the Alexa app, keeping the alarm.

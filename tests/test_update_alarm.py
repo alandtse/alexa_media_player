@@ -4793,3 +4793,161 @@ async def test_independent_alarm_refresh(kind, operation):
                 kind == "MusicAlarm"
             )
             assert account["alarm_list_incomplete"] == (kind == "MusicAlarm")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale", ["1", None, "bad"])
+async def test_successor_version_before_enable(stale):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        successor = {
+            **alarm,
+            "id": "new-owner",
+            "version": "5",
+            "originalTime": "08:30:00.000",
+            "musicAlarmId": "00000000-0000-4000-8000-000000000003",
+        }
+        older = {**alarm, "id": "new-owner", "version": stale}
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
+        ):
+            for rows in ([None, successor], [None, older], [older], [successor]):
+                read.return_value = rows
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                if rows == [successor]:
+                    assert await services.enable_alarm(call(alarm_id="idx-1"))
+                    assert enable.await_args.args[2].endswith("T08:30:00")
+                    assert (
+                        enable.await_args.args[3]
+                        == "MUSIC-" + successor["musicAlarmId"]
+                    )
+                else:
+                    with pytest.raises(HomeAssistantError, match="ID|refresh"):
+                        await services.enable_alarm(call(alarm_id="idx-1"))
+                    enable.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["missing", "invalid", "omitted", "reminder"])
+async def test_unusable_sibling_keeps_last_observation(kind):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF" if kind == "omitted" else "ON")
+        switch = AlarmSwitch(
+            account,
+            MagicMock(
+                unique_id=SERIAL,
+                device_serial_number=SERIAL,
+                available=True,
+                entity_id=ENTITY_ID,
+            ),
+            "idx-1",
+        )
+        switch.hass = services.hass
+        services.hass.services.async_call = AsyncMock()
+        switch.schedule_update_ha_state = MagicMock()
+        switch.async_write_ha_state = MagicMock()
+        if kind == "omitted":
+            await switch.async_turn_on()
+        reminder = {
+            "type": "Reminder",
+            "deviceSerialNumber": SERIAL,
+            "notificationIndex": "rem",
+            "alarmTime": 1822222222000,
+            "status": "ON",
+        }
+        account["notifications"][SERIAL]["Reminder"] = {"rem": reminder}
+        bad = {**alarm, "status": "invalid"}
+        if kind == "missing":
+            bad.pop("status")
+        if kind == "reminder":
+            bad = {**reminder, "rRuleData": "invalid"}
+        rows = [{**alarm, "deviceSerialNumber": None}] + (
+            [bad] if kind != "omitted" else []
+        )
+        integration.async_dispatcher_send.reset_mock()
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=rows) as read,
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+        ):
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            for item in integration.async_dispatcher_send.call_args_list:
+                switch._handle_event(item.args[2])
+            if kind == "reminder":
+                assert account["notifications"][SERIAL]["Reminder"]["rem"] == reminder
+            else:
+                assert switch.is_on
+                assert not switch.available
+                with pytest.raises(HomeAssistantError, match="ID"):
+                    await services.disable_alarm(call(alarm_id=alarm["id"]))
+                off.assert_not_awaited()
+                read.return_value = [alarm.copy()]
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                switch._handle_event(
+                    integration.async_dispatcher_send.call_args.args[2]
+                )
+                assert switch.available
+                assert switch.is_on == (alarm["status"] == "ON")
+
+
+@pytest.mark.asyncio
+async def test_next_edit_after_partial_confirmation():
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42")
+        del services._verify_alarm
+        bad = {**alarm, "deviceSerialNumber": None}
+        with (
+            patch.object(
+                AlexaAPI, "get_notifications", return_value=[alarm.copy()]
+            ) as read,
+            patch.object(AlexaAPI, "update_alarm", return_value=True) as put,
+        ):
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            read.return_value = [
+                bad,
+                {**alarm, "originalTime": "08:30:00.000", "version": "44"},
+            ]
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            assert await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(9, 30))
+            )
+            assert put.await_count == 2
+            assert put.await_args.args[2].endswith("T09:30:00")
+
+
+@pytest.mark.asyncio
+async def test_partial_omission_of_index_only_alarm():
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.pop("id")
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=[None]) as read,
+            patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
+        ):
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            with pytest.raises(HomeAssistantError, match="ID"):
+                await services.enable_alarm(call(alarm_id="idx-1"))
+            enable.assert_not_awaited()
+            read.return_value = [alarm.copy()]
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            assert await services.enable_alarm(call(alarm_id="idx-1"))
+            enable.assert_awaited_once()

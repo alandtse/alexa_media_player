@@ -2699,12 +2699,26 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 or not index
                 or record.get("type") not in ("Alarm", "MusicAlarm")
                 or deleted_alarm(serial, record)
-                or record.get("status") not in ("OFF", "ON")
             ):
                 continue
             alarms = safe_get(account_data, ["notifications", serial, "Alarm"], {})
             previous = alarms.get(index, {})
             key = (serial, index)
+            operation = account_data.get("alarm_writes", {}).get(key)
+            if (
+                previous
+                and valid_alarm_id(record.get("id"))
+                and record["id"] != previous.get("id")
+            ):
+                if operation:
+                    operation["replaced"] = True
+                if allow_reschedule and valid_alarm_id(previous.get("id")):
+                    if key not in unverified_ids:
+                        unverified_ids[key] = (previous["id"], None)
+                        publish_alarm(serial, index, alarms, previous)
+                continue
+            if record.get("status") not in ("OFF", "ON"):
+                continue
             was_unverified = key in unverified_ids
             if key in excluded and not (
                 previous.get("status") == "OFF"
@@ -2792,17 +2806,29 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             current = prior_alarm((serial, index), previous)
             if (
                 current
-                and current.get("status") in ("ON", "SNOOZED")
                 and record.get("type") in ("Alarm", "MusicAlarm")
                 and current.get("id") == record.get("id")
                 and current.get("type") == record.get("type")
             ):
-                operation = account_data.get("alarm_writes", {}).get(
-                    (serial, index), {}
+                active = current.get("status") in ("ON", "SNOOZED")
+                reschedule = (
+                    allow_reschedule
+                    and current is previous
+                    and not operation
+                    and key not in account_data.get("unsettled_edits", set())
+                    and key not in account_data.get("expected_alarm_schedules", {})
+                    and key not in account_data.get("dismissed_while_off", {})
+                    and valid_alarm_id(record.get("id"))
+                    and current.get("version") is not None
+                    and usable_schedule(record) is not None
                 )
-                if operation.get("deleted") and operation.get(
-                    "deleted_id"
-                ) == record.get("id"):
+                if not active and not (current.get("status") == "OFF" and reschedule):
+                    continue
+                if (
+                    operation
+                    and operation.get("deleted")
+                    and operation.get("deleted_id") == record.get("id")
+                ):
                     continue
                 previous_version = current.get("version")
                 if previous_version is not None:
@@ -2818,7 +2844,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 expectation = account_data.get("expected_alarm_schedules", {}).get(
                     (serial, index)
                 )
-                dismissed = alarm_just_dismissed(
+                dismissed = active and alarm_just_dismissed(
                     updated, current.get("status"), previous_version
                 )
                 if (
@@ -2838,23 +2864,59 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         account_data.setdefault("dismissed_while_off", {})[
                             (serial, index)
                         ] = (updated.get("id"), updated.get("version"))
-                elif record.get("status") != "OFF" and not (
-                    allow_reschedule
-                    and complete
-                    and valid_alarm_id(record.get("id"))
-                    and previous_version is not None
-                    and current is previous
-                    and not operation
-                    and not expectation
-                    and key not in account_data.get("unsettled_edits", set())
-                    and key not in account_data.get("dismissed_while_off", {})
-                ):
+                elif record.get("status") != "OFF" and not reschedule:
                     continue
                 account_data.get("alarm_before_disable", {}).pop((serial, index), None)
                 if complete:
                     confirm_identity(key, record)
                     settle_alarm_edit((serial, index), updated)
                 publish_alarm(serial, index, alarms, updated)
+
+    def publish_non_alarm_rows(records, timestamp):
+        """Refresh timers and reminders when only alarm rows are invalid."""
+        # Timer remainingTime is relative to the snapshot timestamp. Replace
+        # the timer group together, including removals, never individual rows.
+        groups = {}
+        for row in records:
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("type"), str)
+                or not row["type"]
+            ):
+                return
+            kind = row["type"]
+            if kind in ("Alarm", "MusicAlarm"):
+                continue
+            serial, index = row.get("deviceSerialNumber"), row.get("notificationIndex")
+            if (
+                not isinstance(serial, str)
+                or not serial
+                or not isinstance(index, str)
+                or not index
+            ):
+                return
+            groups.setdefault(serial, {}).setdefault(kind, {})[index] = row
+        snapshot = account_data.get("notifications") or {}
+        devices = set(groups) | {
+            serial
+            for serial, device in snapshot.items()
+            if isinstance(device, dict) and device.keys() - {"Alarm"}
+        }
+        if not devices:
+            return
+        refreshed = {**snapshot, "process_timestamp": timestamp}
+        for serial in devices:
+            alarms = snapshot.get(serial, {}).get("Alarm")
+            refreshed[serial] = groups.get(serial, {})
+            if alarms is not None:
+                refreshed[serial]["Alarm"] = alarms
+        account_data["notifications"] = refreshed
+        for serial in devices:
+            async_dispatcher_send(
+                hass,
+                f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
+                {"notification_update": {"dopplerId": {"deviceSerialNumber": serial}}},
+            )
 
     @_catch_login_errors
     async def process_notifications(login_obj, raw_notifications=None) -> bool:
@@ -2934,8 +2996,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 ] = prior
 
         if raw_notifications is not None:
-            # Incomplete lists can supply individual alarm changes, but
-            # cannot establish absence or replace the account snapshot.
+            # A malformed alarm row cannot establish alarm absence.
+            # Timers and reminders have an independent snapshot.
             if not isinstance(raw_notifications, list) or any(
                 not isinstance(row, dict)
                 or not isinstance(row.get("notificationIndex"), str)
@@ -2952,6 +3014,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 if isinstance(raw_notifications, list):
                     publish_cancellations(
                         raw_notifications, set(), allow_reschedule=True
+                    )
+                    publish_non_alarm_rows(
+                        raw_notifications, notifications["process_timestamp"]
                     )
                 if periodic:
                     account_dict["last_notif_poll"] = last

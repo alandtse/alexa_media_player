@@ -190,10 +190,11 @@ is a two-request operation and cannot guarantee its disabled state during an
 Amazon outage or a Home Assistant shutdown between requests.
 AlexaPy targets both edits and cancellations by notification index.
 If Amazon reassigns that index after verification, an edit can change the
-replacement alarm and activate it with the original alarm's sound. A cancellation can also reach the replacement if a
-disable overlaps an enable and the integration sends a final OFF after the
-enable finishes. A visible replacement stops restoration. A missing alarm
-or an unconfirmed identity also stops the final OFF, including retries after
+replacement alarm and activate it with the original alarm's sound. Even if
+the edit reaches the right alarm, the separate OFF request for an initially
+disabled alarm can silence a replacement. The same risk applies to the final
+OFF when a disable overlaps an enable. A visible replacement stops restoration.
+A missing alarm or an unconfirmed identity also stops the final OFF, including retries after
 an edit. Home Assistant reports that the alarm may still be enabled. Check
 the alarm in Alexa immediately. If an index-only alarm gains
 an ID during the operation, Home Assistant cannot distinguish it from a

@@ -2882,6 +2882,10 @@ async def test_idless_schedule_confirmation(initial, partial):
                 if clock.startswith("07"):
                     with pytest.raises(HomeAssistantError, match="refresh"):
                         await services.enable_alarm(call(alarm_id="idx-1"))
+                    # A blocked enable queues its own refresh. Finish it with
+                    # the mismatching schedule before publishing confirmation.
+                    await account["notifications_refresh_task"]
+                    assert (SERIAL, "idx-1") in account["unsettled_edits"]
                     enable.assert_not_awaited()
             assert await services.enable_alarm(call(alarm_id="idx-1"))
             assert enable.await_args.args[2].endswith("T08:30:00")

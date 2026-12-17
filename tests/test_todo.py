@@ -1858,9 +1858,7 @@ async def test_the_early_renewal_waits_for_the_alexapy_backoff(
     login.refresh_access_token.assert_not_awaited()
 
 
-async def test_no_early_renewal_after_a_relogin_was_reported(
-    hass, api, entry, account
-):
+async def test_no_early_renewal_after_a_relogin_was_reported(hass, api, entry, account):
     """After a reported relogin, the first read's retries leave the token alone."""
     login = _expired_login(account, True)
     # AlexaPy's backoff holds the first renewal back; the read then fails.

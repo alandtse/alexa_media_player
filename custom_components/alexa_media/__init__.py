@@ -2339,10 +2339,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # A dismissal can arrive before a usable schedule, even without an edit.
     pending_schedules = account_data.setdefault("pending_dismissal_schedules", {})
 
+    replacements = account_data.setdefault("alarm_replacements", {})
+
     def confirm_identity(key, record):
         """Require identified evidence at least as recent as the last ID-less row."""
         marker = unverified_ids.get(key)
-        if not marker or marker[0] != record.get("id"):
+        if not marker or marker[0] != record.get("id") or key in replacements:
             return
         if marker[1] is not None:
             try:
@@ -2710,12 +2712,27 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 and valid_alarm_id(record.get("id"))
                 and record["id"] != previous.get("id")
             ):
+                if key in excluded or serial in excluded:
+                    continue
                 if operation:
                     operation["replaced"] = True
                 if allow_reschedule and valid_alarm_id(previous.get("id")):
-                    if key not in unverified_ids:
-                        unverified_ids[key] = (previous["id"], None)
+                    # An ID-less schedule is no longer evidence for this slot.
+                    confirmed_schedules.pop(key, None)
+                    marker = unverified_ids.get(key)
+                    floor = marker[1] if marker else None
+                    for value in (previous.get("version"), record.get("version")):
+                        try:
+                            version = int(value)
+                        except (TypeError, ValueError, OverflowError):
+                            continue
+                        floor = max(floor, version) if floor is not None else version
+                    replacements[key] = (record["id"], floor)
+                    unverified_ids[key] = (previous["id"], floor)
+                    if not marker:
                         publish_alarm(serial, index, alarms, previous)
+                continue
+            if key in replacements:
                 continue
             if record.get("status") not in ("OFF", "ON"):
                 continue
@@ -2872,11 +2889,28 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     settle_alarm_edit((serial, index), updated)
                 publish_alarm(serial, index, alarms, updated)
 
+    def valid_notification_time(row, timestamp):
+        kind = row["type"]
+        if kind not in ("Timer", "Reminder") or row.get("deviceSerialNumber") is None:
+            return True
+        value = row.get("remainingTime" if kind == "Timer" else "alarmTime")
+        if type(value) not in (int, float):
+            return False
+        try:
+            if kind == "Timer":
+                dt.as_local(timestamp + timedelta(milliseconds=value))
+            else:
+                dt.as_local(datetime.fromtimestamp(value / 1000, tz=dt.UTC))
+        except (OverflowError, OSError, ValueError):
+            return False
+        return True
+
     def publish_non_alarm_rows(records, timestamp):
-        """Refresh timers and reminders when only alarm rows are invalid."""
+        """Publish valid notifications, retaining unusable groups per Echo."""
         # Timer remainingTime is relative to the snapshot timestamp. Replace
         # the timer group together, including removals, never individual rows.
         groups = {}
+        invalid = {}
         for row in records:
             if (
                 not isinstance(row, dict)
@@ -2885,7 +2919,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             ):
                 return
             kind = row["type"]
-            if kind in ("Alarm", "MusicAlarm"):
+            if kind in ("Alarm", "MusicAlarm") or row.get("deviceSerialNumber") is None:
                 continue
             serial, index = row.get("deviceSerialNumber"), row.get("notificationIndex")
             if (
@@ -2895,6 +2929,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 or not index
             ):
                 return
+            if not valid_notification_time(row, timestamp):
+                invalid.setdefault(serial, set()).add(kind)
+                continue
             groups.setdefault(serial, {}).setdefault(kind, {})[index] = row
         snapshot = account_data.get("notifications") or {}
         devices = set(groups) | {
@@ -2906,10 +2943,18 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             return
         refreshed = {**snapshot, "process_timestamp": timestamp}
         for serial in devices:
-            alarms = snapshot.get(serial, {}).get("Alarm")
+            original = snapshot.get(serial, {})
             refreshed[serial] = groups.get(serial, {})
-            if alarms is not None:
-                refreshed[serial]["Alarm"] = alarms
+            retained = invalid.get(serial, set())
+            if "Timer" in retained and original.get("Timer"):
+                refreshed[serial]["timer_timestamp"] = original.get(
+                    "timer_timestamp", snapshot.get("process_timestamp")
+                )
+            for kind in retained | {"Alarm"}:
+                if kind in original:
+                    refreshed[serial][kind] = original[kind]
+                else:
+                    refreshed[serial].pop(kind, None)
         account_data["notifications"] = refreshed
         for serial in devices:
             async_dispatcher_send(
@@ -3009,6 +3054,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     and not row.get("deviceSerialNumber")
                 )
                 or not isinstance(row.get("deviceSerialNumber"), (str, type(None)))
+                or not valid_notification_time(row, notifications["process_timestamp"])
                 for row in raw_notifications
             ):
                 if isinstance(raw_notifications, list):
@@ -3052,6 +3098,34 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 if n_type == "Alarm":
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
                     key = (n_dev_id, n_id)
+                    if key in replacements and previous_alarm:
+                        successor, floor = replacements[key]
+                        identity = notification.get("id")
+                        if identity != successor and (
+                            not valid_alarm_id(identity)
+                            or identity == previous_alarm.get("id")
+                        ):
+                            try:
+                                newer = (
+                                    floor is not None
+                                    and int(notification.get("version")) > floor
+                                )
+                            except (ValueError, TypeError, OverflowError):
+                                newer = False
+                            if (
+                                not valid_alarm_id(identity)
+                                or not newer
+                                or key in protected
+                                or notification.get("status")
+                                not in ("ON", "OFF", "SNOOZED")
+                                or usable_schedule(notification) is None
+                            ):
+                                rejected.add(key)
+                                notifications.setdefault(n_dev_id, {}).setdefault(
+                                    "Alarm", {}
+                                )[n_id] = previous_alarm
+                                continue
+                            replacements.pop(key)
                     if not valid_alarm_id(notification.get("id")):
                         # An incomplete identity is not evidence of replacement.
                         if valid_alarm_id(previous_alarm.get("id")):
@@ -3222,6 +3296,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
             if observed.get("id") != identity:
                 unverified_ids.pop(key)
+                replacements.pop(key, None)
         for key, (identity, version) in list(confirmed_schedules.items()):
             observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
             try:

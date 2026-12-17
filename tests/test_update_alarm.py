@@ -32,6 +32,7 @@ import voluptuous as vol
 
 import custom_components.alexa_media as integration
 from custom_components.alexa_media.helpers import get_account
+from custom_components.alexa_media.sensor import TimerSensor
 from custom_components.alexa_media.services import UPDATE_ALARM_SCHEMA
 from custom_components.alexa_media.switch import AlarmSwitch
 
@@ -417,7 +418,16 @@ async def test_refresh_during_fetch(throttled):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "delay", ["settling", "response", "worker", "no_edit", "failed_worker", "recovered"]
+    "delay",
+    [
+        "settling",
+        "response",
+        "worker",
+        "no_edit",
+        "failed_worker",
+        "recovered",
+        "old_id",
+    ],
 )
 async def test_delayed_periodic_snapshot(delay):
     """A poll started before a weekend edit must not undo the new recurrence."""
@@ -444,6 +454,8 @@ async def test_delayed_periodic_snapshot(delay):
             if not started.is_set():
                 started.set()
                 await release.wait()
+                if delay == "old_id":
+                    return [alarm.copy()]
                 return [{**alarm, "originalTime": "06:45:00.000"}]
             if delay == "worker":
                 await finish_worker.wait()
@@ -504,6 +516,23 @@ async def test_delayed_periodic_snapshot(delay):
             task = account["notifications_init_task"]
             try:
                 await asyncio.wait_for(started.wait(), timeout=2)
+                if delay == "old_id":
+                    weekend["id"] = "new-alarm"
+                    account["schedule_notifications_refresh"](
+                        hass, login.email, SERIAL, "push"
+                    )
+                    await account["notifications_refresh_task"]
+
+                    async def verify(*args):
+                        release.set()
+                        await task
+
+                    services._verify_alarm.side_effect = verify
+                    assert await services.update_alarm(
+                        call(alarm_id="new-alarm", time=datetime.time(9))
+                    )
+                    await account["notifications_refresh_task"]
+                    return
                 if delay not in ("no_edit", "recovered"):
                     await services.update_alarm(
                         call(
@@ -4526,6 +4555,8 @@ async def test_bad_alarm_does_not_block_notifications(kind, field, change):
         }
         integration.async_dispatcher_send.reset_mock()
         rows = [bad] if change == "remove" else [bad, updated]
+        if change == "cancel":
+            rows.append({**updated, "type": "Reminder", "deviceSerialNumber": None})
         with patch.object(AlexaAPI, "get_notifications", return_value=rows):
             account["schedule_notifications_refresh"](
                 services.hass, login.email, SERIAL, "push"
@@ -4583,7 +4614,12 @@ async def test_partial_replacement_blocks_original_id(during):
             patch("asyncio.sleep", new=AsyncMock()),
         ):
             if during == "idle":
+                integration.async_dispatcher_send.reset_mock()
                 await change()
+                assert any(
+                    item.args[2].get("alarm_changed") == (SERIAL, "idx-1")
+                    for item in integration.async_dispatcher_send.call_args_list
+                )
             else:
                 with pytest.raises(HomeAssistantError, match="replaced"):
                     await services.update_alarm(
@@ -4600,3 +4636,105 @@ async def test_partial_replacement_blocks_original_id(during):
             assert (
                 account["notifications"][SERIAL]["Alarm"]["idx-1"]["id"] == "new-owner"
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,field", [("Timer", "remainingTime"), ("Reminder", "alarmTime")]
+)
+@pytest.mark.parametrize("bad_time", [None, "invalid", False, 1e100])
+@pytest.mark.parametrize("partial", [True, False])
+async def test_bad_notification_time(kind, field, bad_time, partial):
+    async with notification_workers() as (services, login, account, alarm, _):
+        current = {
+            "type": kind,
+            "deviceSerialNumber": SERIAL,
+            "notificationIndex": "idx-2",
+            "status": "ON",
+            field: 120000 if kind == "Timer" else 1822222222000,
+        }
+        account["notifications"][SERIAL][kind] = {"idx-2": current}
+        account["notifications"]["process_timestamp"] = NOW
+        bad = {**current, field: bad_time}
+        if bad_time is None:
+            bad.pop(field)
+        other = {**current, "deviceSerialNumber": "other", "status": "OFF"}
+        account["notifications"]["other"] = {kind: {"idx-2": {**other, "status": "ON"}}}
+        rows = [{**alarm, "deviceSerialNumber": None} if partial else alarm, bad, other]
+        with patch.object(AlexaAPI, "get_notifications", return_value=rows) as read:
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            assert account["notifications"][SERIAL][kind]["idx-2"] == current
+            assert account["notifications"]["other"][kind]["idx-2"]["status"] == "OFF"
+            if kind == "Timer":
+                client = MagicMock(
+                    unique_id=SERIAL, device_serial_number=SERIAL, assumed_state=False
+                )
+                client._login = login
+                sensor = TimerSensor(client, {}, login.email)
+                sensor.hass = services.hass
+                with (
+                    patch.object(sensor, "_process_raw_notifications"),
+                    patch.object(sensor, "schedule_update_ha_state"),
+                ):
+                    await sensor.async_update()
+                assert sensor._timestamp == NOW
+                assert sensor._n_dict["idx-2"]["remainingTime"] == 120000
+            read.return_value = [alarm, {**current, "status": "OFF"}]
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            assert account["notifications"][SERIAL][kind]["idx-2"]["status"] == "OFF"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command", ["enable_alarm", "skip_next_alarm", "disable_alarm"]
+)
+@pytest.mark.parametrize("prior", [True, False])
+async def test_partial_successor_then_cached_predecessor(command, prior):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="ON")
+        old = {**alarm, "version": "44"}
+        old.pop("id")
+        successor = {**alarm, "id": "new-owner", "version": "1"}
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, command, return_value=True) as send,
+        ):
+
+            async def refresh(rows):
+                read.return_value = rows
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+
+            if prior:
+                await refresh([old])
+            await refresh([None, successor])
+            for rows in (
+                None,
+                [alarm.copy()],
+                [old],
+                [{**alarm, "version": "44" if prior else "42"}],
+            ):
+                if rows:
+                    await refresh(rows)
+                with pytest.raises(HomeAssistantError, match="ID|refresh"):
+                    await getattr(services, command)(
+                        call(
+                            alarm_id=(
+                                alarm["id"] if command == "disable_alarm" else "idx-1"
+                            )
+                        )
+                    )
+                send.assert_not_awaited()
+            await refresh([successor])
+            assert (
+                account["notifications"][SERIAL]["Alarm"]["idx-1"]["id"] == "new-owner"
+            )
+            assert (SERIAL, "idx-1") not in account["unverified_alarm_ids"]

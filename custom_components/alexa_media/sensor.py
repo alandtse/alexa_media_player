@@ -1264,6 +1264,10 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._timestamp = notifications.get("process_timestamp")
 
         device_notifications = notifications.get(self._client.device_serial_number, {})
+        if self._type == "Timer":
+            self._timestamp = device_notifications.get(
+                "timer_timestamp", self._timestamp
+            )
         self._n_dict = device_notifications.get(self._type, {})
         self._process_raw_notifications()
         try:

@@ -3386,6 +3386,10 @@ async def test_missing_alarm_during_enable_compensation(missing):
                     services.hass, login.email, SERIAL, "push"
                 )
                 await account["notifications_refresh_task"]
+                assert (
+                    account["notifications"][SERIAL]["Alarm"]["idx-1"]["id"]
+                    == alarm["id"]
+                )
             return True
 
         with (
@@ -4302,6 +4306,7 @@ async def test_bad_sibling_preserves_valid_off():
         account["notifications"]["other"] = {
             "Alarm": {"idx-1": {**alarm, "deviceSerialNumber": "other"}}
         }
+        integration.async_dispatcher_send.reset_mock()
         with patch.object(
             AlexaAPI,
             "get_notifications",
@@ -4312,6 +4317,10 @@ async def test_bad_sibling_preserves_valid_off():
             )
             await account["notifications_refresh_task"]
             assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "OFF"
+            assert any(
+                item.args[2].get("alarm_changed") == (SERIAL, "idx-1")
+                for item in integration.async_dispatcher_send.call_args_list
+            )
             assert "other" in account["notifications"]
             assert SERIAL in account["notifications_pending"]
 
@@ -4371,3 +4380,109 @@ async def test_changed_key_preserves_matching_dismissal():
             await services.update_alarm(
                 call(alarm_id="idx-1", time=datetime.time(8, 30))
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["ON", "OFF"])
+@pytest.mark.parametrize("omitted", [True, False, "replaced"])
+async def test_preflight_return_after_refresh(status, omitted):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status=status, date_time="2026-10-21 06:30:00.000")
+        del services._verify_alarm
+
+        async def verify(_login):
+            if read.await_count == 1:
+                for _ in range(2):
+                    account["schedule_notifications_refresh"](
+                        services.hass, login.email, SERIAL, "push"
+                    )
+                    await account["notifications_refresh_task"]
+                assert account["notifications"][SERIAL]["Alarm"]["idx-1"] == alarm
+            elif read.await_count == 2 and omitted:
+                return [{**alarm, "id": "successor"}] if omitted == "replaced" else []
+            return [alarm.copy()]
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", side_effect=verify) as read,
+            patch.object(AlexaAPI, "update_alarm", return_value=True) as put,
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+        ):
+            edit = services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            if omitted:
+                with pytest.raises(HomeAssistantError, match="changed"):
+                    await edit
+                put.assert_not_awaited()
+                off.assert_not_awaited()
+            else:
+                assert await edit
+                put.assert_awaited_once()
+                assert off.await_count == int(status == "OFF")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("full_observation", [True, False])
+async def test_older_off_after_identity_observation(partial, full_observation):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", recurringPattern=None)
+        observation = {**alarm, "version": "44"}
+        observation.pop("id")
+        if full_observation:
+            with patch.object(
+                AlexaAPI, "get_notifications", return_value=[observation]
+            ):
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+        else:
+            account["publish_alarm_cancellations"]([observation], set())
+        assert account["unverified_alarm_ids"][(SERIAL, "idx-1")] == (alarm["id"], 44)
+        services.hass.bus.async_fire.reset_mock()
+        with patch.object(AlexaAPI, "get_notifications") as read:
+            for version in ("43", "45" if full_observation else "44"):
+                read.return_value = ([None] if partial else []) + [
+                    {**alarm, "version": version, "status": "OFF"}
+                ]
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                cached = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+                assert cached["status"] == ("ON" if version == "43" else "OFF")
+                services.hass.bus.async_fire.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("protected", [True, False])
+async def test_external_reschedule_with_bad_sibling(protected):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42")
+        if protected:
+            account["alarm_updates"] = {(SERIAL, "idx-1")}
+        bad = {**alarm, "id": "second", "deviceSerialNumber": None}
+        updated = {**alarm, "originalTime": "08:15:00.000", "version": "44"}
+        with patch.object(AlexaAPI, "get_notifications", return_value=[bad, updated]):
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            cached = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+            assert (
+                cached["originalTime"]
+                == (alarm if protected else updated)["originalTime"]
+            )
+            assert cached["musicAlarmId"] == alarm["musicAlarmId"]
+            assert SERIAL in account["notifications_pending"]
+            if not protected:
+                assert cached["date_time"] == "2026-10-21 08:15:00.000"
+                assert any(
+                    item.args[2]
+                    .get("notification_update", {})
+                    .get("dopplerId", {})
+                    .get("deviceSerialNumber")
+                    == SERIAL
+                    for item in integration.async_dispatcher_send.call_args_list
+                )

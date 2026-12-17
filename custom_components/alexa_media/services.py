@@ -1576,6 +1576,8 @@ class AlexaMediaServices:
             account is not owner
             or account.get("alarm_writes", {}).get(key) is not operation
             or operation["cancel"]
+            or operation.get("missing")
+            or operation.get("replaced")
             or operation.get("deleted")
         ):
             raise HomeAssistantError("The alarm changed. Refresh the list and retry.")

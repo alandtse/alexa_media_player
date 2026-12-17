@@ -2304,7 +2304,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         return True
 
     def usable_schedule(record):
-        """Keep event timestamps independent of recurrence validation."""
         return notification_time(record) if valid_recurrence(record) else None
 
     def deleted_alarm(serial, record):
@@ -2356,6 +2355,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     def confirmed_snapshot(key, record, previous):
         """Keep older schedule data out of both notification paths."""
         floor = confirmed_schedules.get(key)
+        marker = unverified_ids.get(key)
+        if marker and marker[0] == record.get("id") and marker[1] is not None:
+            try:
+                stale = int(record.get("version")) < marker[1]
+            except (TypeError, ValueError, OverflowError):
+                return previous
+            # A confirmed schedule can still have a pending pre-disable
+            # dismissal. Only that path can consume older event evidence.
+            if stale and (floor != marker or previous.get("status") != "OFF"):
+                return previous
         if not floor or floor[0] != record.get("id") or floor[0] != previous.get("id"):
             return None
         try:
@@ -2658,7 +2667,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         return observed
 
     def publish_alarm(serial, index, alarms, updated):
-        """Notify listeners of an individual cancellation."""
+        """Notify listeners of an individual alarm change."""
         # A new snapshot identity invalidates older periodic reads.
         snapshot = account_data["notifications"]
         account_data["notifications"] = {
@@ -2674,7 +2683,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             },
         )
 
-    def publish_cancellations(records, excluded):
+    def publish_cancellations(records, excluded, *, allow_reschedule=False):
         """Publish cancellations and dismissals for unaffected alarms."""
         if "*" in excluded:
             return
@@ -2829,7 +2838,17 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         account_data.setdefault("dismissed_while_off", {})[
                             (serial, index)
                         ] = (updated.get("id"), updated.get("version"))
-                elif record.get("status") != "OFF":
+                elif record.get("status") != "OFF" and not (
+                    allow_reschedule
+                    and complete
+                    and valid_alarm_id(record.get("id"))
+                    and previous_version is not None
+                    and current is previous
+                    and not operation
+                    and not expectation
+                    and key not in account_data.get("unsettled_edits", set())
+                    and key not in account_data.get("dismissed_while_off", {})
+                ):
                     continue
                 account_data.get("alarm_before_disable", {}).pop((serial, index), None)
                 if complete:
@@ -2915,7 +2934,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 ] = prior
 
         if raw_notifications is not None:
-            # Incomplete lists can supply independent cancellations, but
+            # Incomplete lists can supply individual alarm changes, but
             # cannot establish absence or replace the account snapshot.
             if not isinstance(raw_notifications, list) or any(
                 not isinstance(row, dict)
@@ -2931,7 +2950,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 for row in raw_notifications
             ):
                 if isinstance(raw_notifications, list):
-                    publish_cancellations(raw_notifications, set())
+                    publish_cancellations(
+                        raw_notifications, set(), allow_reschedule=True
+                    )
                 if periodic:
                     account_dict["last_notif_poll"] = last
                 return False

@@ -2404,9 +2404,39 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             observed[field] = record.get(field)
         return observed
 
-    def index_observation(
-        key, record, previous, *, confirm=False, full=False, dismissal_only=False
-    ):
+    def consume_dismissal(key, previous, record, when, schedule, baseline):
+        """Keep event evidence separate from accepting the provider schedule."""
+        version = record["version"]
+        expected = account_data.get("expected_alarm_schedules", {}).get(key)
+        if expected and expected.alarm_id == previous.get("id"):
+            expected.dismissal_observation = (int(version), record["status"], schedule)
+        hold = previous.get("status") == "OFF"
+        if baseline is not previous and not hold:
+            async_dispatcher_send(
+                hass,
+                f"{DOMAIN}_{hide_email(email)}"[:32],
+                {"alarm_dismissed": (key[0], previous.get("id"))},
+            )
+        if hold:
+            account_data.setdefault("dismissed_while_off", {})[key] = (
+                previous.get("id"),
+                version,
+            )
+        account_data.get("alarm_before_disable", {}).pop(key, None)
+        hass.bus.async_fire(
+            "alexa_media_alarm_dismissal_event",
+            event_data={
+                "device": {"id": key[0]},
+                "event": {**record, "date_time": when},
+            },
+        )
+        return {
+            **previous,
+            "version": version,
+            "status": "OFF" if hold else record["status"],
+        }
+
+    def index_observation(key, record, previous, *, confirm=False, full=False):
         """Use fresh index observations without guessing a replacement identity."""
         floor = confirmed_schedules.get(key)
         try:
@@ -2466,7 +2496,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             )
             recurring = record.get("recurringPattern") == "P1M" or alarm_days(record)
             # A sparse OFF can precede the complete row at the same version.
-            baseline = prior_alarm(key, previous) if one_off_stopped else previous
+            baseline = (
+                prior_alarm(key, previous) if one_off_stopped or expected else previous
+            )
             dismissed = (
                 one_off_stopped or (record["status"] == "ON" and recurring)
             ) and alarm_just_dismissed(record, baseline.get("status"), prior)
@@ -2487,23 +2519,17 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if (
                 expected
                 and dismissed
-                and expected.restored_at is None
                 and expected.alarm_id == previous["id"]
                 and key not in account_data.get("alarm_writes", {})
             ):
-                # Dismissal consumes a version, not the pending edit. Keep the
-                # schedule guarded until another complete observation.
-                expected.dismissal_observation = (version, record["status"], schedule)
-                account_data.get("alarm_before_disable", {}).pop(key, None)
-                hass.bus.async_fire(
-                    "alexa_media_alarm_dismissal_event",
-                    event_data={
-                        "device": {"id": key[0]},
-                        "event": {**record, "date_time": when},
-                    },
+                return consume_dismissal(
+                    key, previous, record, when, schedule, baseline
                 )
-                return {**retained, "version": record["version"]}
-            if dismissal_only:
+            if (
+                account_data.get("dismissed_while_off", {}).get(key)
+                == (previous.get("id"), record.get("version"))
+                and not off
+            ):
                 return retained
             if expected and not off:
                 if (
@@ -2630,18 +2656,27 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 # adopting the superseded schedule or clearing edit guards.
                 baseline = prior_alarm(key, previous)
                 when = usable_schedule(record)
+                marker = unverified_ids.get(key)
+                floor = confirmed_schedules.get(key)
+                try:
+                    version = int(record.get("version"))
+                    prior = int(baseline.get("version"))
+                    schedule = alarm_schedule(record)
+                    if floor and floor[0] == previous.get("id"):
+                        prior = max(prior, floor[1])
+                except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+                    continue
                 if (
                     not previous
                     or when is None
                     or record.get("type") != previous.get("type")
                     or deleted_alarm(serial, previous)
+                    or (marker and marker[1] is not None and version < marker[1])
                     or (
                         valid_alarm_id(record.get("id"))
                         and record["id"] != previous.get("id")
                     )
-                    or not alarm_just_dismissed(
-                        record, baseline.get("status"), baseline.get("version")
-                    )
+                    or not alarm_just_dismissed(record, baseline.get("status"), prior)
                     or (
                         record["status"] == "OFF"
                         and (previous.get("recurringPattern") or alarm_days(previous))
@@ -2653,42 +2688,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             or record.get("recurringPattern") == "P1M"
                         )
                     )
-                    or key in confirmed_schedules
                 ):
                     continue
                 if not valid_alarm_id(record.get("id")) and valid_alarm_id(
                     previous.get("id")
                 ):
-                    if key in account_data.get("expected_alarm_schedules", {}):
-                        updated = index_observation(
-                            key, record, previous, confirm=True, dismissal_only=True
-                        )
-                        if updated != previous or was_unverified != (
-                            key in unverified_ids
-                        ):
-                            publish_alarm(serial, index, alarms, updated)
-                        continue
-                    index_observation(key, record, previous)
-                account_data.get("alarm_before_disable", {}).pop(key, None)
-                hass.bus.async_fire(
-                    "alexa_media_alarm_dismissal_event",
-                    event_data={
-                        "device": {"id": serial},
-                        "event": {**record, "date_time": when},
-                    },
+                    unverified_ids[key] = (previous["id"], version)
+                updated = consume_dismissal(
+                    key, previous, record, when, schedule, baseline
                 )
-                publish_alarm(
-                    serial,
-                    index,
-                    alarms,
-                    {
-                        **previous,
-                        "version": record["version"],
-                        "status": (
-                            "OFF" if baseline is not previous else record["status"]
-                        ),
-                    },
-                )
+                publish_alarm(serial, index, alarms, updated)
                 continue
             if valid_alarm_id(previous.get("id")) and not valid_alarm_id(
                 record.get("id")

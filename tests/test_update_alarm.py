@@ -3813,7 +3813,7 @@ async def test_index_dismissal_across_disable(during):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recurring", [False, True])
 @pytest.mark.parametrize("requested", [True, False])
-@pytest.mark.parametrize("partial", [True, False, "same_echo"])
+@pytest.mark.parametrize("partial", [True, False, "same_echo", "identified"])
 async def test_dismissal_during_reversion_guard(recurring, requested, partial):
     async with notification_workers() as (services, login, account, alarm, _):
         alarm.update(version="42", status="OFF")
@@ -3847,7 +3847,14 @@ async def test_dismissal_during_reversion_guard(recurring, requested, partial):
                 read.return_value = [row]
                 if partial and elapsed == 70:
                     account["publish_alarm_cancellations"](
-                        [row], {SERIAL} if partial == "same_echo" else set()
+                        [
+                            (
+                                {**row, "id": alarm["id"]}
+                                if partial == "identified"
+                                else row
+                            )
+                        ],
+                        {SERIAL} if partial in ("same_echo", "identified") else set(),
                     )
                 else:
                     account["schedule_notifications_refresh"](
@@ -3885,6 +3892,8 @@ async def test_same_echo_superseded_dismissal(identified, next_version):
                 await services.disable_alarm(call(alarm_id="second"))
                 schedule(services.hass, login.email, SERIAL, "push")
                 return [row, other.copy()]
+            current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+            assert (current["status"], current["version"]) == ("OFF", "43")
             return [
                 {**alarm, "status": "OFF", "version": next_version},
                 {**other, "status": "OFF", "version": "44"},
@@ -3899,3 +3908,93 @@ async def test_same_echo_superseded_dismissal(identified, next_version):
             services.hass.bus.async_fire.assert_called_once()
             assert_dismissal(services, SERIAL, "43")
             assert account["notifications"][SERIAL]["Alarm"]["idx-2"]["status"] == "OFF"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior", ["newer", "confirmed", "off"])
+@pytest.mark.parametrize("identified", [True, False])
+async def test_sibling_dismissal_evidence(prior, identified):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="ON")
+        row = {**alarm, "version": "44"}
+        row.pop("id")
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+        ):
+            if prior == "newer":
+                alarm["recurringPattern"] = row["recurringPattern"] = None
+                account["publish_alarm_cancellations"]([row], set())
+            elif prior == "confirmed":
+                read.return_value = [row]
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+            else:
+                await services.disable_alarm(call(alarm_id="idx-1"))
+            services.hass.bus.async_fire.reset_mock()
+            version = "45" if prior == "confirmed" else "43"
+            dismissal = {
+                **row,
+                "version": version,
+                "status": "OFF" if prior == "newer" else "ON",
+            }
+            if identified:
+                dismissal["id"] = alarm["id"]
+            account["publish_alarm_cancellations"]([dismissal], {SERIAL})
+            if prior == "newer":
+                services.hass.bus.async_fire.assert_not_called()
+                assert (
+                    account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == "ON"
+                )
+                return
+            services.hass.bus.async_fire.assert_called_once()
+            assert_dismissal(services, SERIAL, version)
+            read.return_value = [{**dismissal, "id": alarm["id"]}]
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"] == (
+                "OFF" if prior == "off" else "ON"
+            )
+            services.hass.bus.async_fire.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recurring", [True, False])
+@pytest.mark.parametrize("partial", [True, False])
+async def test_dismissal_in_restore_window(recurring, partial):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="ON")
+        if not recurring:
+            alarm["recurringPattern"] = None
+
+        async def edit(*args):
+            await services.disable_alarm(call(alarm_id="idx-1"))
+            return True
+
+        row = {**alarm, "version": "43", "status": "ON" if recurring else "OFF"}
+        row.pop("id")
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=[row]),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+            patch.object(AlexaAPI, "update_alarm", side_effect=edit),
+        ):
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            services.hass.bus.async_fire.reset_mock()
+            if partial:
+                account["publish_alarm_cancellations"]([row], {SERIAL})
+            else:
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+            services.hass.bus.async_fire.assert_called_once()
+            assert_dismissal(services, SERIAL, "43")
+            current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+            assert (current["status"], current["version"]) == ("OFF", "43")
+            assert account["unsettled_edits"]

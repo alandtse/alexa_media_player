@@ -3217,3 +3217,48 @@ async def test_active_after_index_only_restore():
                 clock.return_value += 61
             assert current["originalTime"] == row["originalTime"]
             assert not account["unsettled_edits"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [True, False])
+@pytest.mark.parametrize("lost", [False, True])
+async def test_manual_correction_after_edit(partial, lost):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        corrected = {**alarm, "version": "47", "originalTime": "09:15:00.000"}
+        corrected.pop("id")
+        with (
+            patch(
+                "custom_components.alexa_media.services.monotonic", return_value=1000
+            ) as clock,
+            patch.object(
+                AlexaAPI,
+                "update_alarm",
+                side_effect=TimeoutError if lost else None,
+                return_value=True,
+            ),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+            patch.object(AlexaAPI, "get_notifications", return_value=[corrected]),
+            patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
+        ):
+            request = call(alarm_id="idx-1", time=datetime.time(8, 30))
+            if lost:
+                with pytest.raises(HomeAssistantError):
+                    await services.update_alarm(request)
+            else:
+                await services.update_alarm(request)
+            for step in range(1 if lost else 2):
+                if partial:
+                    account["publish_alarm_cancellations"]([corrected], set())
+                else:
+                    account["schedule_notifications_refresh"](
+                        services.hass, login.email, SERIAL, "push"
+                    )
+                    await account["notifications_refresh_task"]
+                if not lost and step == 0:
+                    assert account["unsettled_edits"]
+                    clock.return_value += 301
+            assert not account["unsettled_edits"]
+            assert await services.enable_alarm(call(alarm_id="idx-1"))
+            assert enable.await_args.args[2].endswith("T09:15:00")
+            assert enable.await_args.args[3] == "MUSIC-" + alarm["musicAlarmId"]

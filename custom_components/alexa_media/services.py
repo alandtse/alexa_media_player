@@ -362,6 +362,21 @@ class AlarmExpectation:
     observed_on: bool = False
     activation_version: str | None = None
     compensating_enable: bool = False
+    edit_acknowledged: bool = False
+    observed_correction: tuple | None = None
+
+    def accepts_index_schedule(self, schedule):
+        """Require repeated evidence for an unexpected change after success."""
+        if not self.edit_acknowledged or schedule in (self.requested, self.original):
+            self.observed_correction = None
+            return True
+        repeated = self.observed_correction == schedule
+        self.observed_correction = schedule
+        return (
+            repeated
+            and self.retry_after is not None
+            and monotonic() >= self.retry_after
+        )
 
     def hold_off(self, alarm):
         """Suppress the intermediate ON until OFF or repeated later ON reads."""
@@ -1553,6 +1568,7 @@ class AlexaMediaServices:
                     entity_id,
                     "update_alarm",
                 )
+                expected.edit_acknowledged = True
                 expected.retry_after = monotonic() + _REVERTED_EDIT_GRACE
                 return result
         except (AlarmRefused, asyncio.CancelledError):

@@ -2468,7 +2468,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if expected.compensating_enable:
                 if schedule != alarm_schedule(previous):
                     return retained
-            elif schedule not in (expected.requested, expected.original):
+            # After a lost response the user may have corrected the alarm
+            # in Alexa. Let the usual settlement rule accept that schedule.
+            elif not expected.accepts_index_schedule(schedule):
                 return retained
         except (KeyError, TypeError, ValueError, AttributeError):
             return retained

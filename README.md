@@ -120,7 +120,9 @@ service accepts a read showing the requested schedule or another changed
 schedule. If only the original schedule returns, the service requires two
 reads, the last at least a minute after the failure, before allowing another
 edit or enable. After an acknowledged edit,
-two reads of the original schedule can also indicate a reversion. The last
+two reads of the original schedule can also indicate a reversion.
+The same waiting period applies to repeated observations of a different
+corrected OFF schedule without an ID. The last
 must be at least five minutes after the acknowledgement. This is a recovery
 heuristic because Amazon does not distinguish cached results from reversions. A dismissal alone does not
 confirm the schedule. Avoid reloading the integration during a write. Reloading clears local

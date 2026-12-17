@@ -3036,3 +3036,51 @@ async def test_idless_confirmation_after_relogin(partial):
                 call(alarm_id="idx-1", time=datetime.time(9, 30))
             )
             assert update.await_args.args[2].endswith("T09:30:00")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["ON", "OFF"])
+@pytest.mark.parametrize("music", [True, False])
+async def test_idless_external_change(status, music):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        if not music:
+            alarm.update(type="Alarm", musicAlarmId=None, musicEntity=None)
+        row = {
+            **alarm,
+            "version": "46",
+            "originalTime": "08:30:00.000",
+            "status": status,
+        }
+        row.pop("id")
+        row.pop("recurringPattern", None)
+        row.pop("rRuleData", None)
+        if music:
+            row.update(
+                musicAlarmId="00000000-0000-4000-8000-000000000002",
+                musicEntity="Radio Test",
+            )
+            sound = "MUSIC-" + row["musicAlarmId"]
+        else:
+            row["sound"] = {"id": "system_alerts_melodic_03"}
+            sound = row["sound"]["id"]
+        with (
+            patch.object(AlexaAPI, "get_notifications", return_value=[row]) as read,
+            patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
+        ):
+            for observation in (row, {**alarm, "version": "44"}, row):
+                read.return_value = [observation]
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+                assert current["status"] == status
+                assert not current.get("recurringPattern")
+                assert not current.get("rRuleData")
+                assert current["originalTime"] == "08:30:00.000"
+                assert current["id"] == alarm["id"]
+            if status == "OFF":
+                assert await services.enable_alarm(call(alarm_id="idx-1"))
+                assert enable.await_args.args[2].endswith("T08:30:00")
+                assert enable.await_args.args[3] == sound

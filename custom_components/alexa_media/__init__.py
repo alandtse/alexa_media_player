@@ -2380,9 +2380,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 pass
         return previous
 
-    def incomplete_off(key, record, previous, *, confirm=False):
-        """Apply an index-only OFF without consuming a later dismissal version."""
-        if record.get("status") != "OFF" or record.get("type") != previous.get("type"):
+    def index_observation(key, record, previous, *, confirm=False, full=False):
+        """Use fresh index observations without guessing a replacement identity."""
+        if record.get("status") not in ("OFF", "ON", "SNOOZED") or record.get(
+            "type"
+        ) != previous.get("type"):
             return previous
         floor = confirmed_schedules.get(key)
         try:
@@ -2401,23 +2403,46 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 return previous
         except (TypeError, ValueError, OverflowError):
             return previous
-        if previous.get("status") in ("ON", "SNOOZED"):
+        off = record["status"] == "OFF"
+        if off and previous.get("status") in ("ON", "SNOOZED"):
             account_data.setdefault("alarm_before_disable", {})[key] = previous
-        retained = {**previous, "status": "OFF"}
+        retained = {**previous, "status": "OFF"} if off else previous
         expected = account_data.get("expected_alarm_schedules", {}).get(key)
+        when = usable_schedule(record)
         if (
             not confirm
-            or not expected
-            or expected.alarm_id != previous.get("id")
             or version is None
             or version == prior
             or not valid_alarm_clock(record.get("originalTime"))
-            or usable_schedule(record) is None
+            or when is None
         ):
             return retained
         try:
             date.fromisoformat(record["originalDate"])
             schedule = alarm_schedule(record)
+            if not expected:
+                if (
+                    (not off and not full)
+                    or key in account_data.get("alarm_writes", {})
+                    or key in account_data.get("unsettled_edits", set())
+                ):
+                    return retained
+                observed = {
+                    **previous,
+                    **record,
+                    "id": previous["id"],
+                    "date_time": when,
+                }
+                # A one-off may omit both recurrence fields entirely.
+                for field in ("recurringPattern", "rRuleData"):
+                    observed[field] = record.get(field)
+                if off:
+                    # Preserve the last identified version for dismissal detection.
+                    confirmed_schedules[key] = (previous["id"], version)
+                    observed["version"] = previous.get("version")
+                return observed
+            if not off or expected.alarm_id != previous.get("id"):
+                return retained
             if expected.compensating_enable:
                 if schedule != alarm_schedule(previous):
                     return retained
@@ -2434,7 +2459,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         # Adopt only verified schedule fields. Keep the known ID and sound.
         for field in ("originalTime", "originalDate", "recurringPattern", "rRuleData"):
             retained[field] = record.get(field)
-        retained["date_time"] = usable_schedule(record)
+        retained["date_time"] = when
         return retained
 
     def publish_alarm(serial, index, alarms, updated):
@@ -2482,7 +2507,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 record.get("id")
             ):
                 if not deleted_alarm(serial, previous):
-                    updated = incomplete_off(
+                    updated = index_observation(
                         (serial, index), record, previous, confirm=True
                     )
                     if updated != previous:
@@ -2667,11 +2692,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             if not deleted_alarm(n_dev_id, previous_alarm):
                                 notifications.setdefault(n_dev_id, {}).setdefault(
                                     "Alarm", {}
-                                )[n_id] = incomplete_off(
+                                )[n_id] = index_observation(
                                     key,
                                     notification,
                                     previous_alarm,
                                     confirm=key not in protected,
+                                    full=True,
                                 )
                             continue
                         notification = {**notification, "id": None}

@@ -3991,7 +3991,8 @@ async def test_sibling_dismissal_evidence(prior, identified):
         (False, "during"),
     ],
 )
-async def test_dismissal_in_restore_window(recurring, partial, followup):
+@pytest.mark.parametrize("clock", ["local", "epoch", "missing"])
+async def test_dismissal_in_restore_window(recurring, partial, followup, clock):
     async with notification_workers() as (services, login, account, alarm, _):
         alarm.update(version="42", status="ON")
         if not recurring:
@@ -4009,6 +4010,12 @@ async def test_dismissal_in_restore_window(recurring, partial, followup):
         row = {**alarm, "version": "43", "status": "ON" if recurring else "OFF"}
         row.pop("id")
         row["originalTime"] = "08:30:00.000"
+        complete = row.copy()
+        if clock != "local":
+            for field in ("originalTime", "originalDate", "date_time"):
+                row.pop(field, None)
+            if clock == "epoch":
+                row["alarmTime"] = 1792571400000
         with (
             patch.object(AlexaAPI, "get_notifications", return_value=[row]),
             patch.object(AlexaAPI, "disable_alarm", return_value=True),
@@ -4031,6 +4038,7 @@ async def test_dismissal_in_restore_window(recurring, partial, followup):
             assert (current["status"], current["version"]) == ("OFF", "43")
             assert account["unsettled_edits"]
 
+            row.update(complete)
             if followup == "identified":
                 row["id"] = alarm["id"]
             if not recurring:
@@ -4044,3 +4052,38 @@ async def test_dismissal_in_restore_window(recurring, partial, followup):
                     == row["originalTime"]
                 )
                 services.hass.bus.async_fire.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clock", ["local", "epoch", "missing"])
+async def test_other_echo_recurring_dismissal(clock):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="ON")
+        row = {**alarm, "version": "43", "originalTime": "09:15:00.000"}
+        row.pop("id")
+        complete = row.copy()
+        if clock != "local":
+            for field in ("originalTime", "originalDate", "date_time"):
+                row.pop(field, None)
+            if clock == "epoch":
+                row["alarmTime"] = 1792571400000
+        services.hass.bus.async_fire.reset_mock()
+        for _ in range(2):
+            account["publish_alarm_cancellations"]([row], {"other"})
+            current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+            assert current["originalTime"] == alarm["originalTime"]
+            assert current["version"] == "43"
+            services.hass.bus.async_fire.assert_called_once()
+            assert_dismissal(services, SERIAL, "43")
+
+        with patch.object(AlexaAPI, "get_notifications") as read:
+            for record in (complete, complete, {**complete, "id": alarm["id"]}):
+                read.return_value = [record]
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+                assert current["originalTime"] == complete["originalTime"]
+                services.hass.bus.async_fire.assert_called_once()
+            assert (SERIAL, "idx-1") not in account["unverified_alarm_ids"]

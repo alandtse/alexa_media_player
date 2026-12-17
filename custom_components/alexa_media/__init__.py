@@ -2333,6 +2333,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # a dismissal. Keep that version independent of the last identified row.
     confirmed_schedules = account_data.setdefault("confirmed_alarm_schedules", {})
     unverified_ids = account_data.setdefault("unverified_alarm_ids", {})
+    # A dismissal can arrive before a usable schedule, even without an edit.
+    pending_schedules = account_data.setdefault("pending_dismissal_schedules", {})
 
     def confirm_identity(key, record):
         """Require identified evidence at least as recent as the last ID-less row."""
@@ -2411,13 +2413,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     def consume_dismissal(key, previous, record, when, schedule, baseline):
         """Keep event evidence separate from accepting the provider schedule."""
         version = record["version"]
-        expected = account_data.get("expected_alarm_schedules", {}).get(key)
-        if (
-            schedule is not None
-            and expected
-            and expected.alarm_id == previous.get("id")
-        ):
-            expected.dismissal_observation = (int(version), record["status"], schedule)
+        pending_schedules[key] = (
+            previous.get("id"),
+            int(version),
+            record["status"],
+            schedule,
+        )
         hold = previous.get("status") == "OFF"
         if baseline is not previous and not hold:
             async_dispatcher_send(
@@ -2483,15 +2484,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         retained = {**previous, "status": "OFF"} if off else previous
         expected = account_data.get("expected_alarm_schedules", {}).get(key)
         when = usable_schedule(record)
-        if (
-            version is None
-            or not valid_alarm_clock(record.get("originalTime"))
-            or when is None
-        ):
+        if version is None:
             return retained
+        schedule = None
+        if when is not None and valid_alarm_clock(record.get("originalTime")):
+            try:
+                date.fromisoformat(record["originalDate"])
+                schedule = alarm_schedule(record)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                pass
         try:
-            date.fromisoformat(record["originalDate"])
-            schedule = alarm_schedule(record)
             # A dismissed one-off turns OFF. A recurring alarm can stay ON.
             # Publish the provider row without claiming it included an ID.
             one_off_stopped = (
@@ -2510,29 +2512,31 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 one_off_stopped or (record["status"] == "ON" and recurring)
             ) and alarm_just_dismissed(record, baseline.get("status"), prior)
             if version == prior and not (
-                expected
-                and full
+                full
                 and (
-                    expected.dismissal_observation
-                    == (version, record["status"], schedule)
+                    pending_schedules.get(key)
+                    in (
+                        (previous["id"], version, record["status"], schedule),
+                        (previous["id"], version, record["status"], None),
+                    )
                     or (
-                        record["status"] == "ON"
+                        expected
+                        and record["status"] == "ON"
                         and schedule == alarm_schedule(previous)
                         and (expected.observed_on or previous.get("status") == "ON")
                     )
                 )
             ):
                 return retained
-            if (
-                expected
-                and dismissed
-                and expected.alarm_id == previous["id"]
-                and (full or key not in account_data.get("alarm_writes", {}))
+            if dismissed and (
+                schedule is None
+                or (not full and not off)
+                or (expected and expected.alarm_id == previous["id"])
             ):
                 return consume_dismissal(
                     key, previous, record, when, schedule, baseline
                 )
-            if not confirm:
+            if not confirm or schedule is None:
                 return retained
             if (
                 account_data.get("dismissed_while_off", {}).get(key)
@@ -2570,6 +2574,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     or key in account_data.get("unsettled_edits", set())
                 ):
                     return retained
+                pending_schedules.pop(key, None)
                 observed = observed_schedule(previous, record, when)
                 confirmed_schedules[key] = (previous["id"], version)
                 if dismissed:
@@ -2611,6 +2616,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         settle_alarm_edit(key, evidence)
         if key in account_data.get("unsettled_edits", set()):
             return retained
+        pending_schedules.pop(key, None)
         confirmed_schedules[key] = (previous["id"], version)
         observed = observed_schedule(previous, record, when)
         observed["version"] = previous.get("version")
@@ -2676,7 +2682,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     continue
                 if (
                     not previous
-                    or when is None
                     or record.get("type") != previous.get("type")
                     or deleted_alarm(serial, previous)
                     or (marker and marker[1] is not None and version < marker[1])
@@ -3045,6 +3050,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
             if held != (observed.get("id"), observed.get("version")):
                 held_versions.pop(key, None)
+        for key, (identity, version, _, _) in list(pending_schedules.items()):
+            observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
+            if (
+                observed.get("id") != identity
+                or str(observed.get("version")) != str(version)
+                or (key not in rejected and key not in protected)
+            ):
+                pending_schedules.pop(key, None)
         for key, (identity, _) in list(unverified_ids.items()):
             observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
             if observed.get("id") != identity:

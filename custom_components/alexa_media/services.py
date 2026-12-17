@@ -364,7 +364,6 @@ class AlarmExpectation:
     compensating_enable: bool = False
     edit_acknowledged: bool = False
     observed_correction: tuple | None = None
-    dismissal_observation: tuple | None = None
 
     def accepts_index_schedule(self, schedule):
         """Require repeated evidence for an unexpected change after success."""

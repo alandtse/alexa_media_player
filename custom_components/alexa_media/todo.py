@@ -296,10 +296,13 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         for a retry. Renewing first spares both. A failed renewal is left to
         the read, which reports it as before; later reads keep the cached lists
         and renew a refused token when it is refused. It is tried once per setup,
-        and not while AlexaPy's backoff after a failed refresh runs.
+        not while AlexaPy's backoff after a failed refresh runs, and not after a
+        relogin was reported.
         """
         if (
             self._early_renewal_tried
+            # Once a relogin is reported, the account's handler recovers it.
+            or self._relogin_reported
             or _access_token_usable(login)
             or not getattr(login, "refresh_token", None)
         ):

@@ -1856,3 +1856,25 @@ async def test_the_early_renewal_waits_for_the_alexapy_backoff(
     await _load(hass, entry)
 
     login.refresh_access_token.assert_not_awaited()
+
+
+async def test_no_early_renewal_after_a_relogin_was_reported(
+    hass, api, entry, account
+):
+    """After a reported relogin, the first read's retries leave the token alone."""
+    login = _expired_login(account, True)
+    # AlexaPy's backoff holds the first renewal back; the read then fails.
+    login._oauth_retry_at = time.monotonic() + 5
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        await _load(hass, entry)
+        assert report.called
+        login._oauth_retry_at = 0.0
+        for delay in LISTS_DISCOVERY_RETRY_DELAYS:
+            await _advance(hass, delay + 1)
+
+    login.refresh_access_token.assert_not_awaited()

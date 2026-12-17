@@ -2356,6 +2356,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             version = int(record.get("version"))
             if version > floor[1]:
                 return None
+            if previous.get("version") is not None and version < int(
+                previous["version"]
+            ):
+                return previous
         except (TypeError, ValueError, OverflowError):
             return previous
         baseline = prior_alarm(key, previous)
@@ -2408,7 +2412,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         """Keep event evidence separate from accepting the provider schedule."""
         version = record["version"]
         expected = account_data.get("expected_alarm_schedules", {}).get(key)
-        if expected and expected.alarm_id == previous.get("id"):
+        if (
+            schedule is not None
+            and expected
+            and expected.alarm_id == previous.get("id")
+        ):
             expected.dismissal_observation = (int(version), record["status"], schedule)
         hold = previous.get("status") == "OFF"
         if baseline is not previous and not hold:
@@ -2476,8 +2484,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         expected = account_data.get("expected_alarm_schedules", {}).get(key)
         when = usable_schedule(record)
         if (
-            not confirm
-            or version is None
+            version is None
             or not valid_alarm_clock(record.get("originalTime"))
             or when is None
         ):
@@ -2520,11 +2527,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 expected
                 and dismissed
                 and expected.alarm_id == previous["id"]
-                and key not in account_data.get("alarm_writes", {})
+                and (full or key not in account_data.get("alarm_writes", {}))
             ):
                 return consume_dismissal(
                     key, previous, record, when, schedule, baseline
                 )
+            if not confirm:
+                return retained
             if (
                 account_data.get("dismissed_while_off", {}).get(key)
                 == (previous.get("id"), record.get("version"))
@@ -2661,7 +2670,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 try:
                     version = int(record.get("version"))
                     prior = int(baseline.get("version"))
-                    schedule = alarm_schedule(record)
                     if floor and floor[0] == previous.get("id"):
                         prior = max(prior, floor[1])
                 except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
@@ -2694,6 +2702,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     previous.get("id")
                 ):
                     unverified_ids[key] = (previous["id"], version)
+                try:
+                    schedule = alarm_schedule(record)
+                except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+                    schedule = None
                 updated = consume_dismissal(
                     key, previous, record, when, schedule, baseline
                 )
@@ -2934,8 +2946,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         notification.get("id"),
                         notification.get("version"),
                     ):
-                        notification = {**notification, "status": "OFF"}
-                        rejected.add(key)
+                        if key not in protected and key not in rejected:
+                            confirm_identity(key, notification)
+                        if notification.get("status") != "OFF":
+                            notification = {**notification, "status": "OFF"}
+                            rejected.add(key)
+                        else:
+                            # A real OFF can confirm the schedule at this version.
+                            held = None
                     baseline = prior_alarm(key, previous_alarm)
                     if (
                         baseline

@@ -3876,12 +3876,18 @@ async def test_dismissal_during_reversion_guard(recurring, requested, partial):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("identified", [True, False])
 @pytest.mark.parametrize("next_version", ["43", "45"])
-async def test_same_echo_superseded_dismissal(identified, next_version):
+@pytest.mark.parametrize("epoch", [False, True])
+async def test_same_echo_superseded_dismissal(identified, next_version, epoch):
     async with notification_workers() as (services, login, account, alarm, _):
         alarm.update(version="42", status="ON", recurringPattern=None)
         other = {**alarm, "id": "second", "notificationIndex": "idx-2"}
         account["notifications"][SERIAL]["Alarm"]["idx-2"] = other
         row = {**alarm, "version": "43", "status": "OFF"}
+        if epoch:
+            row.pop("originalTime")
+            row.pop("originalDate")
+            row.pop("date_time")
+            row["alarmTime"] = 1792564200000
         if not identified:
             row.pop("id")
         services.hass.bus.async_fire.reset_mock()
@@ -3951,6 +3957,16 @@ async def test_sibling_dismissal_evidence(prior, identified):
                 return
             services.hass.bus.async_fire.assert_called_once()
             assert_dismissal(services, SERIAL, version)
+            if prior == "confirmed":
+                read.return_value = [{**row, "id": alarm["id"]}]
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                assert (
+                    account["notifications"][SERIAL]["Alarm"]["idx-1"]["version"]
+                    == "45"
+                )
             read.return_value = [{**dismissal, "id": alarm["id"]}]
             account["schedule_notifications_refresh"](
                 services.hass, login.email, SERIAL, "push"
@@ -3960,12 +3976,22 @@ async def test_sibling_dismissal_evidence(prior, identified):
                 "OFF" if prior == "off" else "ON"
             )
             services.hass.bus.async_fire.assert_called_once()
+            assert (SERIAL, "idx-1") not in account["unverified_alarm_ids"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recurring", [True, False])
-@pytest.mark.parametrize("partial", [True, False])
-async def test_dismissal_in_restore_window(recurring, partial):
+@pytest.mark.parametrize(
+    "partial,followup",
+    [
+        (True, "identified"),
+        (False, "identified"),
+        (True, "index"),
+        (False, "index"),
+        (False, "during"),
+    ],
+)
+async def test_dismissal_in_restore_window(recurring, partial, followup):
     async with notification_workers() as (services, login, account, alarm, _):
         alarm.update(version="42", status="ON")
         if not recurring:
@@ -3973,22 +3999,28 @@ async def test_dismissal_in_restore_window(recurring, partial):
 
         async def edit(*args):
             await services.disable_alarm(call(alarm_id="idx-1"))
+            if followup == "during":
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
             return True
 
         row = {**alarm, "version": "43", "status": "ON" if recurring else "OFF"}
         row.pop("id")
+        row["originalTime"] = "08:30:00.000"
         with (
             patch.object(AlexaAPI, "get_notifications", return_value=[row]),
             patch.object(AlexaAPI, "disable_alarm", return_value=True),
             patch.object(AlexaAPI, "update_alarm", side_effect=edit),
         ):
+            services.hass.bus.async_fire.reset_mock()
             await services.update_alarm(
                 call(alarm_id="idx-1", time=datetime.time(8, 30))
             )
-            services.hass.bus.async_fire.reset_mock()
             if partial:
                 account["publish_alarm_cancellations"]([row], {SERIAL})
-            else:
+            elif followup != "during":
                 account["schedule_notifications_refresh"](
                     services.hass, login.email, SERIAL, "push"
                 )
@@ -3998,3 +4030,17 @@ async def test_dismissal_in_restore_window(recurring, partial):
             current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
             assert (current["status"], current["version"]) == ("OFF", "43")
             assert account["unsettled_edits"]
+
+            if followup == "identified":
+                row["id"] = alarm["id"]
+            if not recurring:
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                assert not account["unsettled_edits"]
+                assert (
+                    account["notifications"][SERIAL]["Alarm"]["idx-1"]["originalTime"]
+                    == row["originalTime"]
+                )
+                services.hass.bus.async_fire.assert_called_once()

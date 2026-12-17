@@ -24,7 +24,7 @@ SERIAL = "SERIAL"
         ("list_alarms", {}, POLICY_READ, None),
         (
             "update_alarm",
-            {"alarm_id": "idx", "time": "08:30"},
+            {"alarm_id": f"ECHO-{SERIAL}-idx", "time": "08:30"},
             POLICY_CONTROL,
             "update_alarm",
         ),
@@ -47,6 +47,7 @@ async def test_service_entity_permissions(
     """Exercise registered handlers with both permitted and forbidden contexts."""
     login = MagicMock(email=EMAIL, url="amazon.com")
     alarm = {
+        "id": f"ECHO-{SERIAL}-idx",
         "notificationIndex": "idx",
         "deviceSerialNumber": SERIAL,
         "type": "Alarm",

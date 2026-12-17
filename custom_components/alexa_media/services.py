@@ -1687,6 +1687,15 @@ class AlexaMediaServices:
             if operation.get("replaced") or (
                 current and current.get("id") != alarm.get("id")
             ):
+                if not valid_alarm_id(alarm.get("id")):
+                    self.hass.bus.async_fire(
+                        "alexa_media_alarm_restore_failed",
+                        {"entity_id": entity_id, "alarm_id": index},
+                    )
+                    raise HomeAssistantError(
+                        "Could not confirm the original alarm ID. The alarm may be enabled. "
+                        "Check this alarm in the Alexa app."
+                    )
                 raise HomeAssistantError("Alarm replaced during cancellation")
             if current:
                 alarm = current

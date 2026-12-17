@@ -3156,3 +3156,64 @@ async def test_edit_requires_stable_identity(identity):
         await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(8, 30)))
     update.assert_not_awaited()
     off.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unverified_owner_during_enable():
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.pop("id")
+        alarm["status"] = "OFF"
+
+        async def enable(*args):
+            await services.disable_alarm(call(alarm_id="idx-1"))
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            return True
+
+        with (
+            patch.object(
+                AlexaAPI,
+                "get_notifications",
+                return_value=[{**alarm, "id": "first", "status": "ON"}],
+            ),
+            patch.object(AlexaAPI, "enable_alarm", side_effect=enable),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+            pytest.raises(HomeAssistantError, match="may be enabled"),
+        ):
+            await services.enable_alarm(call(alarm_id="idx-1"))
+        off.assert_awaited_once()
+        services.hass.bus.async_fire.assert_any_call(
+            "alexa_media_alarm_restore_failed",
+            {"entity_id": ENTITY_ID, "alarm_id": "idx-1"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_active_after_index_only_restore():
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        row = {**alarm, "version": "46", "originalTime": "08:30:00.000", "status": "ON"}
+        row.pop("id")
+        with (
+            patch(
+                "custom_components.alexa_media.services.monotonic", return_value=1000
+            ) as clock,
+            patch.object(AlexaAPI, "get_notifications", return_value=[row]),
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+        ):
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            for status in ("OFF", "ON"):
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+                current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+                assert current["status"] == status
+                clock.return_value += 61
+            assert current["originalTime"] == row["originalTime"]
+            assert not account["unsettled_edits"]

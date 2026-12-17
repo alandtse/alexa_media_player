@@ -2430,6 +2430,21 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         try:
             date.fromisoformat(record["originalDate"])
             schedule = alarm_schedule(record)
+            if expected and not off:
+                if (
+                    not full
+                    or record["status"] != "ON"
+                    or expected.alarm_id != previous.get("id")
+                    or key in account_data.get("alarm_writes", {})
+                ):
+                    return retained
+                active = {**record, "id": previous["id"]}
+                if expected.hold_off(active):
+                    return retained
+                settle_alarm_edit(key, active)
+                if key in account_data.get("unsettled_edits", set()):
+                    return retained
+                expected = None
             if not expected:
                 if (
                     (not off and not full)

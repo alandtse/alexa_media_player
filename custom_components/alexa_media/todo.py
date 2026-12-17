@@ -201,6 +201,8 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         # Set while an authentication failure of the list API is reported.
         self._relogin_reported = False
         self._renewed_token: str | None = None
+        # The renewal before the first read is tried once per setup.
+        self._early_renewal_tried = False
         # A requested read that has not started yet, and the task that runs it.
         self._read_requested = False
         self._request_task: asyncio.Task | None = None
@@ -243,6 +245,8 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 )
                 self.unsupported = True
                 return {}
+            if self.data is None:
+                await self._async_renew_expired_token(login)
             try:
                 records = await AlexaAPI.get_lists(login)
             except AlexapyLoginError as err:
@@ -282,6 +286,57 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 )
         self._set_interval()
         return lists
+
+    async def _async_renew_expired_token(self, login) -> None:
+        """Renew an access token that has run out before the first read.
+
+        After a restart the access token saved with the entry has often run
+        out, and AlexaPy refuses the list API without sending anything. With no
+        lists read yet, that failure is logged as an error and the lists wait
+        for a retry. Renewing first spares both. A failed renewal is left to
+        the read, which reports it as before; later reads keep the cached lists
+        and renew a refused token when it is refused. It is tried once per setup,
+        not while AlexaPy's backoff after a failed refresh runs, and not after a
+        relogin was reported.
+        """
+        if (
+            self._early_renewal_tried
+            # Once a relogin is reported, the account's handler recovers it.
+            or self._relogin_reported
+            or _access_token_usable(login)
+            or not getattr(login, "refresh_token", None)
+        ):
+            return
+        # AlexaPy waits after a failed refresh before it tries again; so does
+        # this renewal, which the first read's retries would otherwise repeat.
+        retry_at = getattr(login, "_oauth_retry_at", 0)
+        if isinstance(retry_at, (int, float)) and time.monotonic() < retry_at:
+            return
+        self._early_renewal_tried = True
+        try:
+            renewed = await _async_renew_access_token(
+                login, getattr(login, "access_token", None)
+            )
+        except (
+            AlexapyError,
+            ClientError,
+            TimeoutError,
+            ValueError,
+            TypeError,
+            AttributeError,
+        ) as err:
+            renewed = False
+            _LOGGER.debug(
+                "%s: Unable to renew the expired access token: %s",
+                hide_email(self.email),
+                err,
+            )
+        if renewed:
+            self._renewed_token = getattr(login, "access_token", None)
+            _LOGGER.debug(
+                "%s: Renewed the expired access token before reading the lists",
+                hide_email(self.email),
+            )
 
     def _keep_or_fail(self, message: str) -> dict[str, AlexaList]:
         """Keep the cached lists on a transient failure, else fail."""

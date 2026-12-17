@@ -2478,13 +2478,18 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     return retained
                 observed = observed_schedule(previous, record, when)
                 confirmed_schedules[key] = (previous["id"], version)
-                # An active recurring alarm can stay ON after dismissal.
+                # A dismissed one-off turns OFF. A recurring alarm can stay ON.
                 # Publish the provider row without claiming it included an ID.
+                one_off_stopped = (
+                    off
+                    and not previous.get("recurringPattern")
+                    and not record.get("recurringPattern")
+                    and not alarm_days(previous)
+                    and not alarm_days(record)
+                )
                 if (
-                    record["status"] == "ON"
-                    and alarm_days(record)
-                    and alarm_just_dismissed(record, previous.get("status"), prior)
-                ):
+                    one_off_stopped or (record["status"] == "ON" and alarm_days(record))
+                ) and alarm_just_dismissed(record, previous.get("status"), prior):
                     account_data.get("alarm_before_disable", {}).pop(key, None)
                     if prior != identified_version:
                         async_dispatcher_send(

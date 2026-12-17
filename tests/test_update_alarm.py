@@ -3569,3 +3569,37 @@ async def test_partial_identity_index_commands(action, method):
                 with pytest.raises(HomeAssistantError, match="ID|refresh"):
                     await getattr(services, action)(call(alarm_id="idx-1"))
                 command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("status", ["ON", "SNOOZED"])
+@pytest.mark.parametrize("version", ["43", "44"])
+async def test_one_off_dismissal_without_id(partial, status, version):
+    """Report a dismissal once, even if the same version later includes an ID."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status=status, recurringPattern=None)
+        row = {**alarm, "version": version, "status": "OFF"}
+        row.pop("id")
+        row.pop("recurringPattern")
+        services.hass.bus.async_fire.reset_mock()
+        with patch.object(AlexaAPI, "get_notifications") as read:
+            for index, record in enumerate([row, row, {**row, "id": alarm["id"]}]):
+                if partial and index == 0:
+                    account["publish_alarm_cancellations"]([record], set())
+                else:
+                    read.return_value = [record]
+                    account["schedule_notifications_refresh"](
+                        services.hass, login.email, SERIAL, "push"
+                    )
+                    await account["notifications_refresh_task"]
+                current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+                assert current["status"] == "OFF"
+                assert services.hass.bus.async_fire.call_count == int(version == "43")
+                if version == "43":
+                    assert_dismissal(services, SERIAL, version)
+                    event = services.hass.bus.async_fire.call_args.kwargs["event_data"][
+                        "event"
+                    ]
+                    assert "id" not in event
+                    assert event["musicAlarmId"] == alarm["musicAlarmId"]

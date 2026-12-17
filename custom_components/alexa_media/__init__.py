@@ -2685,7 +2685,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             },
         )
 
-    def publish_cancellations(records, excluded, *, allow_reschedule=False):
+    def publish_cancellations(records, excluded):
         """Publish cancellations and dismissals for unaffected alarms."""
         if "*" in excluded:
             return
@@ -2716,21 +2716,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     continue
                 if operation:
                     operation["replaced"] = True
-                if allow_reschedule and valid_alarm_id(previous.get("id")):
-                    # An ID-less schedule is no longer evidence for this slot.
-                    confirmed_schedules.pop(key, None)
-                    marker = unverified_ids.get(key)
-                    floor = marker[1] if marker else None
-                    for value in (previous.get("version"), record.get("version")):
-                        try:
-                            version = int(value)
-                        except (TypeError, ValueError, OverflowError):
-                            continue
-                        floor = max(floor, version) if floor is not None else version
-                    replacements[key] = (record["id"], floor)
-                    unverified_ids[key] = (previous["id"], floor)
-                    if not marker:
-                        publish_alarm(serial, index, alarms, previous)
                 continue
             if key in replacements:
                 continue
@@ -2828,18 +2813,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 and current.get("type") == record.get("type")
             ):
                 active = current.get("status") in ("ON", "SNOOZED")
-                reschedule = (
-                    allow_reschedule
-                    and current is previous
-                    and not operation
-                    and key not in account_data.get("unsettled_edits", set())
-                    and key not in account_data.get("expected_alarm_schedules", {})
-                    and key not in account_data.get("dismissed_while_off", {})
-                    and valid_alarm_id(record.get("id"))
-                    and current.get("version") is not None
-                    and usable_schedule(record) is not None
-                )
-                if not active and not (current.get("status") == "OFF" and reschedule):
+                if not active:
                     continue
                 if (
                     operation
@@ -2881,7 +2855,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         account_data.setdefault("dismissed_while_off", {})[
                             (serial, index)
                         ] = (updated.get("id"), updated.get("version"))
-                elif record.get("status") != "OFF" and not reschedule:
+                elif record.get("status") != "OFF":
                     continue
                 account_data.get("alarm_before_disable", {}).pop((serial, index), None)
                 if complete:
@@ -2905,63 +2879,19 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             return False
         return True
 
-    def publish_non_alarm_rows(records, timestamp):
-        """Publish valid notifications, retaining unusable groups per Echo."""
-        # Timer remainingTime is relative to the snapshot timestamp. Replace
-        # the timer group together, including removals, never individual rows.
-        groups = {}
-        invalid = {}
-        for row in records:
-            if (
-                not isinstance(row, dict)
-                or not isinstance(row.get("type"), str)
-                or not row["type"]
-            ):
-                return
-            kind = row["type"]
-            if kind in ("Alarm", "MusicAlarm") or row.get("deviceSerialNumber") is None:
+    def record_replacement(key, previous, record):
+        """Revoke both identity and index eligibility until a full read."""
+        confirmed_schedules.pop(key, None)
+        marker = unverified_ids.get(key)
+        floor = marker[1] if marker else None
+        for value in (previous.get("version"), record.get("version")):
+            try:
+                version = int(value)
+            except (TypeError, ValueError, OverflowError):
                 continue
-            serial, index = row.get("deviceSerialNumber"), row.get("notificationIndex")
-            if (
-                not isinstance(serial, str)
-                or not serial
-                or not isinstance(index, str)
-                or not index
-            ):
-                return
-            if not valid_notification_time(row, timestamp):
-                invalid.setdefault(serial, set()).add(kind)
-                continue
-            groups.setdefault(serial, {}).setdefault(kind, {})[index] = row
-        snapshot = account_data.get("notifications") or {}
-        devices = set(groups) | {
-            serial
-            for serial, device in snapshot.items()
-            if isinstance(device, dict) and device.keys() - {"Alarm"}
-        }
-        if not devices:
-            return
-        refreshed = {**snapshot, "process_timestamp": timestamp}
-        for serial in devices:
-            original = snapshot.get(serial, {})
-            refreshed[serial] = groups.get(serial, {})
-            retained = invalid.get(serial, set())
-            if "Timer" in retained and original.get("Timer"):
-                refreshed[serial]["timer_timestamp"] = original.get(
-                    "timer_timestamp", snapshot.get("process_timestamp")
-                )
-            for kind in retained | {"Alarm"}:
-                if kind in original:
-                    refreshed[serial][kind] = original[kind]
-                else:
-                    refreshed[serial].pop(kind, None)
-        account_data["notifications"] = refreshed
-        for serial in devices:
-            async_dispatcher_send(
-                hass,
-                f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
-                {"notification_update": {"dopplerId": {"deviceSerialNumber": serial}}},
-            )
+            floor = max(floor, version) if floor is not None else version
+        replacements[key] = (record["id"], floor)
+        unverified_ids[key] = (previous["id"], floor)
 
     @_catch_login_errors
     async def process_notifications(login_obj, raw_notifications=None) -> bool:
@@ -3040,64 +2970,103 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     index
                 ] = prior
 
+        partial = False
+        invalid = {}
+        reported = set()
         if raw_notifications is not None:
-            # A malformed alarm row cannot establish alarm absence.
-            # Timers and reminders have an independent snapshot.
-            if not isinstance(raw_notifications, list) or any(
-                not isinstance(row, dict)
-                or not isinstance(row.get("notificationIndex"), str)
-                or row.get("notificationIndex") == ""
-                or not isinstance(row.get("type"), str)
-                or not row["type"]
-                or (
-                    row["type"] in ("Alarm", "MusicAlarm")
-                    and not row.get("deviceSerialNumber")
-                )
-                or not isinstance(row.get("deviceSerialNumber"), (str, type(None)))
-                or not valid_notification_time(row, notifications["process_timestamp"])
-                for row in raw_notifications
-            ):
-                if isinstance(raw_notifications, list):
-                    publish_cancellations(
-                        raw_notifications, set(), allow_reschedule=True
-                    )
-                    publish_non_alarm_rows(
-                        raw_notifications, notifications["process_timestamp"]
-                    )
+            if not isinstance(raw_notifications, list):
                 if periodic:
                     account_dict["last_notif_poll"] = last
                 return False
+            # Reconcile every usable row through the same path. A damaged
+            # alarm list cannot prove that an omitted alarm was deleted.
+            rows = []
+            unknown = False
+            for row in raw_notifications:
+                if (
+                    not isinstance(row, dict)
+                    or not isinstance(row.get("type"), str)
+                    or not row["type"]
+                ):
+                    unknown = partial = True
+                    continue
+                kind = row["type"]
+                serial, index = row.get("deviceSerialNumber"), row.get(
+                    "notificationIndex"
+                )
+                if not isinstance(serial, str) or not serial:
+                    if kind in ("Alarm", "MusicAlarm"):
+                        partial = True
+                    elif serial is not None:
+                        unknown = True
+                    continue
+                if (
+                    not isinstance(index, str)
+                    or not index
+                    or not valid_notification_time(
+                        row, notifications["process_timestamp"]
+                    )
+                ):
+                    if kind in ("Alarm", "MusicAlarm"):
+                        partial = True
+                    else:
+                        invalid.setdefault(serial, set()).add(kind)
+                    continue
+                rows.append(row)
+                if kind in ("Alarm", "MusicAlarm"):
+                    reported.add((serial, index))
+            if partial:
+                for serial, device in previous.items():
+                    if not isinstance(device, dict):
+                        continue
+                    alarms = device.get("Alarm", {})
+                    if alarms:
+                        retained = notifications.setdefault(serial, {}).setdefault(
+                            "Alarm", {}
+                        )
+                        for index, alarm in alarms.items():
+                            if (serial, index) not in reported and not deleted_alarm(
+                                serial, alarm
+                            ):
+                                retained[index] = alarm
+                                rejected.add((serial, index))
             # A protected snapshot preserves the display during a write.
             # An accepted full list is independent evidence of disappearance.
             writes = account_dict.get("alarm_writes", {})
-            if writes:
-                listed = {
-                    (row.get("deviceSerialNumber"), row["notificationIndex"])
-                    for row in raw_notifications
-                    if row["type"] in ("Alarm", "MusicAlarm")
-                }
-                for missing in writes.keys() - listed:
+            if writes and not partial:
+                for missing in writes.keys() - reported:
                     writes[missing]["missing"] = True
                     if missing in protected:
                         serial, index = missing
                         cached = safe_get(previous, [serial, "Alarm", index], {})
                         if valid_alarm_id(cached.get("id")):
                             unverified_ids.setdefault(missing, (cached["id"], None))
-            for notification in raw_notifications:
-                n_dev_id = notification.get("deviceSerialNumber")
-                if n_dev_id is None:
-                    # skip notifications untied to a device for now
-                    # https://github.com/alandtse/alexa_media_player/issues/633#issuecomment-610705651
-                    continue
-                n_type = notification.get("type")
-                if n_type is None:
-                    continue
+            for notification in rows:
+                n_dev_id = notification["deviceSerialNumber"]
+                n_type = notification["type"]
                 if n_type == "MusicAlarm":
                     n_type = "Alarm"
                 n_id = notification["notificationIndex"]
                 if n_type == "Alarm":
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
                     key = (n_dev_id, n_id)
+                    if (
+                        partial
+                        and previous_alarm
+                        and valid_alarm_id(notification.get("id"))
+                        and notification["id"] != previous_alarm.get("id")
+                    ):
+                        operation = account_dict.get("alarm_writes", {}).get(key)
+                        if operation:
+                            operation["replaced"] = True
+                        if valid_alarm_id(previous_alarm.get("id")):
+                            record_replacement(key, previous_alarm, notification)
+                        if not deleted_alarm(n_dev_id, previous_alarm):
+                            notifications.setdefault(n_dev_id, {}).setdefault(
+                                "Alarm", {}
+                            )[n_id] = previous_alarm
+                        rejected.add(key)
+                        continue
                     if key in replacements and previous_alarm:
                         successor, floor = replacements[key]
                         identity = notification.get("id")
@@ -3276,6 +3245,25 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     notifications[n_dev_id][n_type] = {}
                 notifications[n_dev_id][n_type][n_id] = notification
 
+            # Retained timer durations must keep their original time base.
+            for serial, device in previous.items():
+                if not isinstance(device, dict):
+                    continue
+                keep = invalid.get(serial, set())
+                if unknown:
+                    keep = keep | (device.keys() - {"Alarm", "timer_timestamp"})
+                for kind in keep:
+                    if kind in device:
+                        notifications.setdefault(serial, {})[kind] = device[kind]
+                        if kind == "Timer":
+                            notifications[serial]["timer_timestamp"] = device.get(
+                                "timer_timestamp", previous.get("process_timestamp")
+                            )
+            if partial:
+                rejected.update(account_dict.get("unsettled_edits", set()) - reported)
+                if periodic:
+                    account_dict["last_notif_poll"] = last
+
         for key in account_dict.get("unsettled_edits", set()) - protected - rejected:
             serial, index = key
             settle_alarm_edit(key, safe_get(notifications, [serial, "Alarm", index]))
@@ -3316,8 +3304,36 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             ):
                 baselines.pop(key, None)
         account_dict["notifications"] = notifications
-        if periodic:
+        account_dict["alarm_list_incomplete"] = partial
+        if periodic and not partial:
             account_dict["notifications_pending"].clear()
+        if partial:
+            for serial, index in reported:
+                async_dispatcher_send(
+                    hass,
+                    f"{DOMAIN}_{hide_email(email)}"[:32],
+                    {
+                        "alarm_changed": (serial, index),
+                        "notification_update": {
+                            "dopplerId": {"deviceSerialNumber": serial}
+                        },
+                    },
+                )
+            for serial in {
+                serial
+                for snapshot in (previous, notifications)
+                for serial, device in snapshot.items()
+                if isinstance(device, dict) and device.keys() - {"Alarm"}
+            } - {serial for serial, _ in reported}:
+                async_dispatcher_send(
+                    hass,
+                    f"{DOMAIN}_{hide_email(email)}"[:32],
+                    {
+                        "notification_update": {
+                            "dopplerId": {"deviceSerialNumber": serial}
+                        }
+                    },
+                )
         _LOGGER.debug(
             "%s: Updated %s notifications for %s devices at %s",
             hide_email(email),
@@ -3331,7 +3347,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             f"{DOMAIN}_{hide_email(email)}"[0:32],
             {"notifications_refreshed": True},
         )
-        return True
+        return not partial
 
     # ---------------------------------------------------------------------
     # Near-real-time last_called probing (customer history), single worker

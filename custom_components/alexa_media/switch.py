@@ -419,6 +419,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
                 and registry.async_get(entry.entity_id) is not None
                 and entry.unique_id not in deferred
                 and entry.unique_id not in alarms
+                and not account_dict.get("alarm_list_incomplete")
             ):
                 registry.async_remove(entry.entity_id)
                 added.pop(entry.unique_id, None)

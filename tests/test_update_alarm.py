@@ -4738,3 +4738,58 @@ async def test_partial_successor_then_cached_predecessor(command, prior):
                 account["notifications"][SERIAL]["Alarm"]["idx-1"]["id"] == "new-owner"
             )
             assert (SERIAL, "idx-1") not in account["unverified_alarm_ids"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["Timer", "Reminder", "MusicAlarm", "valid"])
+@pytest.mark.parametrize("operation", ["new", "skip", "enable"])
+async def test_independent_alarm_refresh(kind, operation):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42")
+        bad = {
+            "type": kind,
+            "deviceSerialNumber": "other" if kind != "MusicAlarm" else None,
+            "notificationIndex": "other-idx",
+            "status": "ON",
+        }
+        target = {**alarm, "originalTime": "08:30:00.000", "version": "44"}
+        if operation == "new":
+            target.update(id="new-alarm", notificationIndex="new-idx")
+        with (
+            patch.object(
+                AlexaAPI,
+                "get_notifications",
+                return_value=([bad] if kind != "valid" else []) + [target],
+            ),
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+            patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
+            patch.object(AlexaAPI, "skip_next_alarm", return_value=True) as skip,
+        ):
+            if operation != "new":
+                assert await services.update_alarm(
+                    call(alarm_id="idx-1", time=datetime.time(8, 30))
+                )
+            integration.async_dispatcher_send.reset_mock()
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+            await account["notifications_refresh_task"]
+            cached = account["notifications"][SERIAL]["Alarm"]
+            if operation == "new":
+                assert cached["new-idx"]["id"] == "new-alarm"
+                assert any(
+                    item.args[2].get("notifications_refreshed")
+                    for item in integration.async_dispatcher_send.call_args_list
+                )
+                assert ("idx-1" in cached) == (kind == "MusicAlarm")
+            elif operation == "skip":
+                assert await services.skip_next_alarm(call(alarm_id="idx-1"))
+                skip.assert_awaited_once_with(login, "idx-1")
+            else:
+                assert await services.enable_alarm(call(alarm_id="idx-1"))
+                assert enable.await_args.args[2].endswith("T08:30:00")
+                assert enable.await_args.args[3] == "MUSIC-" + alarm["musicAlarmId"]
+            assert (SERIAL in account["notifications_pending"]) == (
+                kind == "MusicAlarm"
+            )
+            assert account["alarm_list_incomplete"] == (kind == "MusicAlarm")

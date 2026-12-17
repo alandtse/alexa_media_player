@@ -196,6 +196,24 @@ async def test_stale_alarm_switches_removed_on_setup(hass, entry, account_dict):
     assert alarm_entity(hass, "idx-1")
 
 
+async def test_partial_alarm_discovery_keeps_saved_switch(hass, entry, account_dict):
+    """Discover valid alarms without pruning missing switches before a full list."""
+    registry = er.async_get(hass)
+    saved = registry.async_get_or_create(
+        "switch", DOMAIN, f"{SERIAL}_alarm_idx-3", config_entry=entry
+    )
+    account_dict["alarm_list_incomplete"] = True
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    await setup_switches(hass, entry)
+    assert alarm_entity(hass, "idx-3") == saved.entity_id
+    assert alarm_entity(hass, "idx-1")
+    account_dict["alarm_list_incomplete"] = False
+    async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+    await hass.async_block_till_done()
+    assert alarm_entity(hass, "idx-3") is None
+    assert alarm_entity(hass, "idx-1")
+
+
 async def test_switches_kept_until_notifications_load(hass, entry, account_dict):
     """Nothing is removed before the first notifications fetch."""
     registry = er.async_get(hass)

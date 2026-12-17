@@ -2334,6 +2334,19 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     confirmed_schedules = account_data.setdefault("confirmed_alarm_schedules", {})
     unverified_ids = account_data.setdefault("unverified_alarm_ids", {})
 
+    def confirm_identity(key, record):
+        """Require identified evidence at least as recent as the last ID-less row."""
+        marker = unverified_ids.get(key)
+        if not marker or marker[0] != record.get("id"):
+            return
+        if marker[1] is not None:
+            try:
+                if int(record.get("version")) < marker[1]:
+                    return
+            except (TypeError, ValueError, OverflowError):
+                return
+        unverified_ids.pop(key)
+
     def confirmed_snapshot(key, record, previous):
         """Keep older schedule data out of both notification paths."""
         floor = confirmed_schedules.get(key)
@@ -2377,7 +2390,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 date.fromisoformat(record["originalDate"])
                 if alarm_schedule(record) == alarm_schedule(previous):
                     # An identified read can now satisfy the next edit preflight.
-                    unverified_ids.pop(key, None)
+                    confirm_identity(key, record)
                     return {**previous, **record, "date_time": usable_schedule(record)}
             except (KeyError, TypeError, ValueError, AttributeError):
                 pass
@@ -2415,7 +2428,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 return previous
         except (TypeError, ValueError, OverflowError):
             return previous
-        unverified_ids[key] = previous["id"]
+        # A partial ON row is evidence about identity even when it cannot
+        # advance the schedule. Keep the two version checks independent.
+        marker = unverified_ids.get(key)
+        if marker and marker[0] == previous["id"] and marker[1] is not None:
+            if version is None or version < marker[1]:
+                return previous
+        unverified_ids[key] = (previous["id"], version)
         off = record["status"] == "OFF"
         if off and previous.get("status") in ("ON", "SNOOZED"):
             account_data.setdefault("alarm_before_disable", {}).setdefault(
@@ -2550,6 +2569,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 continue
             alarms = safe_get(account_data, ["notifications", serial, "Alarm"], {})
             previous = alarms.get(index, {})
+            key = (serial, index)
+            was_unverified = key in unverified_ids
             if valid_alarm_id(previous.get("id")) and not valid_alarm_id(
                 record.get("id")
             ):
@@ -2557,12 +2578,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     updated = index_observation(
                         (serial, index), record, previous, confirm=True
                     )
-                    if updated != previous:
+                    if updated != previous or was_unverified != (key in unverified_ids):
                         publish_alarm(serial, index, alarms, updated)
                 continue
             retained = confirmed_snapshot((serial, index), record, previous)
             if retained is not None:
-                if retained != previous:
+                if retained != previous or was_unverified != (key in unverified_ids):
                     publish_alarm(serial, index, alarms, retained)
                 continue
             current = prior_alarm((serial, index), previous)
@@ -2618,7 +2639,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     continue
                 account_data.get("alarm_before_disable", {}).pop((serial, index), None)
                 if complete:
-                    unverified_ids.pop((serial, index), None)
+                    confirm_identity(key, record)
                     settle_alarm_edit((serial, index), updated)
                 publish_alarm(serial, index, alarms, updated)
 
@@ -2812,7 +2833,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         key
                     )
                     if key not in protected and key not in rejected:
-                        unverified_ids.pop(key, None)
+                        confirm_identity(key, notification)
                     if (
                         key not in protected
                         and key not in rejected
@@ -2878,7 +2899,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
             if held != (observed.get("id"), observed.get("version")):
                 held_versions.pop(key, None)
-        for key, identity in list(unverified_ids.items()):
+        for key, (identity, _) in list(unverified_ids.items()):
             observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
             if observed.get("id") != identity:
                 unverified_ids.pop(key)

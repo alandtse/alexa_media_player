@@ -1007,13 +1007,19 @@ class AlarmSwitch(SwitchDevice):
         return clock[:5] if isinstance(clock, str) else ""
 
     @property
-    def available(self):
-        """Return whether the alarm still exists."""
+    def _matches_alarm(self) -> bool:
+        """A remembered ID is for display only until Alexa confirms it."""
+        key = (self._client.device_serial_number, self._index)
         return (
-            self._client.available
-            and bool(self._alarm)
+            bool(self._alarm)
             and self._alarm.get("id") == self.alarm_identity
+            and key not in self._account_dict.get("unverified_alarm_ids", {})
         )
+
+    @property
+    def available(self):
+        """Return whether the Echo can control this alarm."""
+        return self._client.available and self._matches_alarm
 
     @property
     def is_on(self):
@@ -1061,7 +1067,7 @@ class AlarmSwitch(SwitchDevice):
         self.schedule_update_ha_state()
 
     async def _set_alarm(self, service: str, state: bool) -> None:
-        if not self._alarm or self._alarm.get("id") != self.alarm_identity:
+        if not self._matches_alarm:
             raise HomeAssistantError("The alarm has changed. Refresh the list.")
         await self.hass.services.async_call(
             ALEXA_DOMAIN,

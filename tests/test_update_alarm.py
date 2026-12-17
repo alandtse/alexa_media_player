@@ -33,6 +33,7 @@ import voluptuous as vol
 import custom_components.alexa_media as integration
 from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.services import UPDATE_ALARM_SCHEMA
+from custom_components.alexa_media.switch import AlarmSwitch
 
 
 @pytest.fixture(autouse=True)
@@ -3447,3 +3448,57 @@ async def test_consecutive_index_only_dismissal():
                 await account["notifications_refresh_task"]
                 assert services.hass.bus.async_fire.call_count == count
             assert_dismissal(services, SERIAL, "45")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["full", "partial_off", "confirmed", "switch"])
+async def test_partial_identity_requires_current_confirmation(path):
+    """An old row must not reauthorize a command against a reused index."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="ON")
+        client = MagicMock(
+            unique_id=SERIAL, device_serial_number=SERIAL, available=True
+        )
+        switch = AlarmSwitch(account, client, "idx-1")
+        assert switch.available
+        row = {**alarm, "version": "44"}
+        row.pop("id")
+        publish = account["publish_alarm_cancellations"]
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+        ):
+
+            async def refresh(record):
+                read.return_value = [record]
+                account["schedule_notifications_refresh"](
+                    services.hass, login.email, SERIAL, "push"
+                )
+                await account["notifications_refresh_task"]
+
+            if path == "confirmed":
+                await refresh({**row, "version": "43"})
+            integration.async_dispatcher_send.reset_mock()
+            publish([row], set())
+            if path == "switch":
+                assert not switch.available
+                assert integration.async_dispatcher_send.call_args.args[2][
+                    "alarm_changed"
+                ] == (SERIAL, "idx-1")
+                for toggle in (switch.async_turn_on, switch.async_turn_off):
+                    with pytest.raises(HomeAssistantError, match="changed"):
+                        await toggle()
+            elif path == "partial_off":
+                publish([{**alarm, "version": "43", "status": "OFF"}], set())
+            elif path == "confirmed":
+                await refresh({**alarm, "version": "43"})
+            else:
+                await refresh(alarm.copy())
+            with pytest.raises(HomeAssistantError, match="ID"):
+                await services.disable_alarm(call(alarm_id=alarm["id"]))
+            off.assert_not_awaited()
+            assert not switch.available
+            await refresh({**alarm, "version": "44"})
+            assert switch.available
+            assert await services.disable_alarm(call(alarm_id=alarm["id"]))
+            off.assert_awaited_once_with(login, "idx-1")

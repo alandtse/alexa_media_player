@@ -3227,16 +3227,17 @@ async def test_manual_correction_after_edit(partial, lost):
         alarm.update(version="42", status="OFF")
         corrected = {**alarm, "version": "47", "originalTime": "09:15:00.000"}
         corrected.pop("id")
+
+        async def edit(*_args):
+            if lost:
+                await asyncio.wait_for(asyncio.Event().wait(), timeout=0.01)
+            return True
+
         with (
             patch(
                 "custom_components.alexa_media.services.monotonic", return_value=1000
             ) as clock,
-            patch.object(
-                AlexaAPI,
-                "update_alarm",
-                side_effect=TimeoutError if lost else None,
-                return_value=True,
-            ),
+            patch.object(AlexaAPI, "update_alarm", side_effect=edit),
             patch.object(AlexaAPI, "disable_alarm", return_value=True),
             patch.object(AlexaAPI, "get_notifications", return_value=[corrected]),
             patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,

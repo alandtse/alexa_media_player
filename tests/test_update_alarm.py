@@ -2871,6 +2871,10 @@ async def test_idless_schedule_confirmation(initial, partial):
         alarm.update(version="42", status=initial)
         incomplete = {**alarm, "status": "OFF", "version": "46"}
         incomplete.pop("id")
+        incomplete.update(
+            musicAlarmId="00000000-0000-4000-8000-000000000003",
+            musicEntity="Radio Test",
+        )
         with (
             patch.object(AlexaAPI, "get_notifications") as read,
             patch.object(AlexaAPI, "update_alarm", return_value=True),
@@ -2935,7 +2939,7 @@ async def test_idless_schedule_confirmation(initial, partial):
                 assert signals == [(SERIAL, alarm["id"])]
             assert await services.enable_alarm(call(alarm_id="idx-1"))
             assert enable.await_args.args[2].endswith("T08:30:00")
-            assert enable.await_args.args[3] == "MUSIC-" + alarm["musicAlarmId"]
+            assert enable.await_args.args[3] == "MUSIC-" + incomplete["musicAlarmId"]
 
 
 @pytest.mark.asyncio
@@ -3135,3 +3139,20 @@ async def test_idless_active_dismissal(initial, partial):
                     call(alarm_id="idx-1", time=datetime.time(9, 30))
                 )
             update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [None, "", " ", False, []])
+async def test_edit_requires_stable_identity(identity):
+    alarm = {**RECURRING_ALARM, "id": identity, "status": "OFF"}
+    services, _, _ = services_with_timezone(alarm)
+    del services._verify_alarm
+    with (
+        patch.object(AlexaAPI, "get_notifications", return_value=[alarm.copy()]),
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+        pytest.raises(HomeAssistantError, match="ID"),
+    ):
+        await services.update_alarm(call(alarm_id="idx-1", time=datetime.time(8, 30)))
+    update.assert_not_awaited()
+    off.assert_not_awaited()

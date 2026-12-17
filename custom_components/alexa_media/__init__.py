@@ -2380,6 +2380,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 pass
         return previous
 
+    def observed_schedule(previous, record, when):
+        """Apply the reported schedule and media without changing identity."""
+        observed = {**previous, **record, "id": previous["id"], "date_time": when}
+        # A one-off may omit both recurrence fields entirely.
+        for field in ("recurringPattern", "rRuleData"):
+            observed[field] = record.get(field)
+        return observed
+
     def index_observation(key, record, previous, *, confirm=False, full=False):
         """Use fresh index observations without guessing a replacement identity."""
         if record.get("status") not in ("OFF", "ON", "SNOOZED") or record.get(
@@ -2429,15 +2437,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     or key in account_data.get("unsettled_edits", set())
                 ):
                     return retained
-                observed = {
-                    **previous,
-                    **record,
-                    "id": previous["id"],
-                    "date_time": when,
-                }
-                # A one-off may omit both recurrence fields entirely.
-                for field in ("recurringPattern", "rRuleData"):
-                    observed[field] = record.get(field)
+                observed = observed_schedule(previous, record, when)
                 confirmed_schedules[key] = (previous["id"], version)
                 # A repeating alarm can stay ON after dismissal. Preserve the
                 # last identified active observation until the ID returns.
@@ -2463,11 +2463,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if key in account_data.get("unsettled_edits", set()):
             return retained
         confirmed_schedules[key] = (previous["id"], version)
-        # Adopt only verified schedule fields. Keep the known ID and sound.
-        for field in ("originalTime", "originalDate", "recurringPattern", "rRuleData"):
-            retained[field] = record.get(field)
-        retained["date_time"] = when
-        return retained
+        observed = observed_schedule(previous, record, when)
+        observed["version"] = previous.get("version")
+        return observed
 
     def publish_alarm(serial, index, alarms, updated):
         """Notify listeners of an individual cancellation."""

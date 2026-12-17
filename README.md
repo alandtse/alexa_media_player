@@ -111,9 +111,9 @@ Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 `everyday` presets work as for `create_alarm`. Use each preset alone.
 
 After an edit, wait for the alarm list to refresh before editing again.
-If Alexa omits a previously known alarm ID, Home Assistant can still show
-a newer schedule by index. Editing requires Alexa to confirm the same ID
-and current alarm details again. Check the alarm in Alexa if the ID stays missing.
+If Alexa omits the alarm ID, Home Assistant can still show
+a newer schedule by index. Editing requires a stable ID in both the cached
+alarm and the fresh Alexa response, even when selecting by index. Check the alarm in Alexa if the ID stays missing.
 If the request times out, verify the schedule in Alexa and Home Assistant.
 After a timeout, lost response or refusal without an HTTP status, the
 service accepts a read showing the requested schedule or another changed

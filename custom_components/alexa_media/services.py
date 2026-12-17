@@ -1413,9 +1413,7 @@ class AlexaMediaServices:
                 and record.get("notificationIndex") == alarm["notificationIndex"]
                 and record.get("type") == alarm.get("type")
             ):
-                if valid_alarm_id(alarm.get("id")) and not valid_alarm_id(
-                    record.get("id")
-                ):
+                if not valid_alarm_id(record.get("id")):
                     missing_id = True
                 elif all(record.get(key) == alarm.get(key) for key in fields):
                     return
@@ -1449,6 +1447,10 @@ class AlexaMediaServices:
         """Edit the resolved alarm while holding the alarm write lock."""
         login_obj, serial, alarm, time_zone = resolved
         index = alarm["notificationIndex"]
+        if not valid_alarm_id(alarm.get("id")):
+            raise ServiceValidationError(
+                "Editing requires a stable alarm ID from Alexa."
+            )
         if alarm.get("status") not in ("ON", "OFF"):
             raise ServiceValidationError("Alarm is neither active nor disabled")
         if alarm.get("recurringPattern") == "P1M":

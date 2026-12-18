@@ -362,12 +362,28 @@ async def test_select_sound_retries_are_bounded(select):
         await select.async_update()
         assert mock_later.call_count == 1
 
-        for _ in range(SOUNDS_MAX_RETRIES - 1):
+        for _ in range(SOUNDS_MAX_RETRIES):
             await _run_retry(select, mock_later)
 
     assert mock_later.call_count == SOUNDS_MAX_RETRIES
     assert mock_default.await_count == 2
     assert not select.available
+
+
+@pytest.mark.asyncio
+async def test_select_successful_update_cancels_pending_retry(select):
+    """An update that loads the sound list cancels a retry scheduled earlier."""
+    sounds_patch, default_patch, later_patch = _sound_patches([None, SOUNDS])
+    with sounds_patch, default_patch, later_patch as mock_later:
+        await select.async_update()
+        mock_later.assert_called_once()
+        unsub = mock_later.return_value
+
+        await select.async_update()
+
+    unsub.assert_called_once()
+    assert select._sounds_retry_unsub is None
+    assert select.available
 
 
 @pytest.mark.asyncio

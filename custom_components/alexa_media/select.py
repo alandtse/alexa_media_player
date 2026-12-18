@@ -297,6 +297,7 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
         """Retry an empty sound list soon instead of at the next poll."""
         if self._sounds:
             self._sounds_retries = 0
+            self._cancel_sounds_retry()
             return
         if (
             self.hass is None

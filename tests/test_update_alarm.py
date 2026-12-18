@@ -5649,3 +5649,90 @@ async def test_replaced_active_put(partial):
                 call(alarm_id="idx-1", time=datetime.time(8, 30))
             )
         off.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,field", [("Timer", "remainingTime"), ("Reminder", "alarmTime")]
+)
+@pytest.mark.parametrize(
+    "bad", [None, {}, {"type": None}, {"type": "Alarm"}, {"type": "MusicAlarm"}]
+)
+async def test_superseded_notification_groups(kind, field, bad):
+    async with notification_workers() as (services, login, account, alarm, _):
+        first = {
+            "type": kind,
+            "notificationIndex": "t1",
+            "deviceSerialNumber": "other",
+            "status": "ON",
+            field: 30000 if kind == "Timer" else 1822222222000,
+        }
+        second = {**first, "notificationIndex": "t2", field: first[field] - 10000}
+        prior = {"t1": first, "t2": second}
+        account["notifications"]["other"] = {kind: prior, "timer_timestamp": NOW}
+        observed = []
+        schedule = account["schedule_notifications_refresh"]
+
+        async def fetch(*args):
+            if read.await_count == 1:
+                schedule(services.hass, login.email, SERIAL, "push")
+                return [first.copy(), bad]
+            observed.append(account["notifications"]["other"].copy())
+            return [alarm.copy(), first, second]
+
+        with patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as read:
+            schedule(services.hass, login.email, SERIAL, "push")
+            await account["notifications_refresh_task"]
+        assert read.await_count == 2
+        if bad and bad.get("type") in ("Alarm", "MusicAlarm"):
+            assert observed[0][kind] == {"t1": first}
+        else:
+            assert observed[0][kind] == prior
+            assert observed[0]["timer_timestamp"] == NOW
+        assert account["notifications"]["other"][kind] == prior
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["replace", "partial", "unchanged", "missing"])
+@pytest.mark.parametrize("retry", [True, False])
+async def test_final_off_replacement(change, retry):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+
+        async def cancel(*args):
+            if retry and off.await_count == 1:
+                return False
+            successor = {**alarm, "id": "new-owner", "version": "1", "status": "ON"}
+            rows = {
+                "replace": [successor],
+                "partial": [None, successor],
+                "unchanged": [alarm.copy()],
+                "missing": [],
+            }
+            await refresh_alarm_rows(services, login, account, read, rows[change])
+            return True
+
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+            patch.object(AlexaAPI, "disable_alarm", side_effect=cancel) as off,
+            patch("custom_components.alexa_media.services._CANCEL_RETRY_SECONDS", 0),
+            patch.object(
+                services, "_publish_alarm_off", wraps=services._publish_alarm_off
+            ) as publish,
+        ):
+            action = services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            if change == "unchanged":
+                assert await action
+                publish.assert_called_once()
+            else:
+                with pytest.raises(HomeAssistantError, match="Alexa app"):
+                    await action
+                publish.assert_not_called()
+                services.hass.bus.async_fire.assert_any_call(
+                    "alexa_media_alarm_restore_failed",
+                    {"entity_id": ENTITY_ID, "alarm_id": "idx-1"},
+                )
+            assert off.await_count == 1 + int(retry)

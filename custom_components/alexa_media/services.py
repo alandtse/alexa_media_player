@@ -1940,6 +1940,16 @@ class AlexaMediaServices:
         if operation.get("deleted"):
             raise HomeAssistantError("Alarm deleted during cancellation")
         check_owner()
+        # A successful index-based OFF cannot confirm the original alarm
+        # after a concurrent read has reported replacement or disappearance.
+        if operation.get("replaced") or operation.get("missing"):
+            self.hass.bus.async_fire(
+                "alexa_media_alarm_restore_failed",
+                {"entity_id": entity_id, "alarm_id": index},
+            )
+            raise HomeAssistantError(
+                "Alarm replaced or missing during cancellation. Check the Alexa app."
+            )
         expected = account.get("expected_alarm_schedules", {}).get(key)
         if deadline is None and not expected:
             # No schedule changed. Only wait for confirmation of the final OFF.

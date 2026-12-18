@@ -2919,13 +2919,19 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         groups = {}
         invalid = set()
         for row in records:
-            if not isinstance(row, dict) or row.get("type") not in (
-                "Timer",
-                "Reminder",
+            # An unclassifiable row could be a missing member of any group.
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("type"), str)
+                or not row["type"]
             ):
-                continue
+                return
             serial, kind = row.get("deviceSerialNumber"), row["type"]
-            if not isinstance(serial, str) or not serial or serial in excluded:
+            if kind not in ("Timer", "Reminder"):
+                continue
+            if not isinstance(serial, str) or not serial:
+                return
+            if serial in excluded:
                 continue
             key = serial, kind
             index = row.get("notificationIndex")

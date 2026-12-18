@@ -425,6 +425,8 @@ async def test_refresh_during_fetch(throttled):
         "response",
         "worker",
         "same",
+        "timer_push",
+        "reminder_push",
         "removed",
         "push",
         "no_edit",
@@ -482,8 +484,17 @@ async def test_delayed_periodic_snapshot(delay):
                 await release.wait()
                 if delay in ("old_id", "removed"):
                     return [alarm.copy()]
+                if delay in ("timer_push", "reminder_push"):
+                    return [{**alarm, "version": "44", "status": "OFF"}]
                 return [{**alarm, "originalTime": "06:45:00.000"}, timer, reminder]
-            if delay in ("worker", "same", "removed", "push"):
+            if delay in (
+                "worker",
+                "same",
+                "removed",
+                "push",
+                "timer_push",
+                "reminder_push",
+            ):
                 await finish_worker.wait()
             if delay == "failed_worker":
                 return None
@@ -557,6 +568,26 @@ async def test_delayed_periodic_snapshot(delay):
                     assert await services.update_alarm(
                         call(alarm_id="new-alarm", time=datetime.time(9))
                     )
+                    await account["notifications_refresh_task"]
+                    return
+                if delay in ("timer_push", "reminder_push"):
+                    alarm["version"] = "42"
+                    account["schedule_notifications_refresh"](
+                        hass,
+                        login.email,
+                        SERIAL,
+                        "PUSH_NOTIFICATION_CHANGE",
+                        notification_type=(
+                            "Timer" if delay == "timer_push" else "Reminder"
+                        ),
+                    )
+                    release.set()
+                    await asyncio.wait_for(asyncio.shield(task), timeout=2)
+                    assert (
+                        account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"]
+                        == "OFF"
+                    )
+                    finish_worker.set()
                     await account["notifications_refresh_task"]
                     return
                 if delay not in ("no_edit", "recovered"):
@@ -5852,6 +5883,7 @@ async def test_push_during_notification_read(relogin, kind, removed):
             "notificationIndex": "r1",
             "alarmTime": 1822222222000,
         }
+        alarm["version"] = "42"
         device = account["notifications"][SERIAL]
         if removed:
             device.update(
@@ -5885,16 +5917,20 @@ async def test_push_during_notification_read(relogin, kind, removed):
                     await handler(
                         {"directive": {"payload": {"renderingUpdates": [update]}}}
                     )
-                return [alarm.copy()] if removed else [alarm.copy(), timer, reminder]
+                off = {**alarm, "status": "OFF", "version": "44"}
+                return [off] if removed else [off, timer, reminder]
             observed.append(account["notifications"][SERIAL].copy())
             return [alarm.copy()]
 
         with patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as read:
             account["schedule_notifications_refresh"](
-                services.hass, login.email, SERIAL, "update_alarm"
+                services.hass, login.email, "other", "update_alarm"
             )
             await account["notifications_refresh_task"]
         assert read.await_count == 2
+        assert observed[0]["Alarm"]["idx-1"]["status"] == (
+            "OFF" if kind in ("Timer", "Reminder") else "ON"
+        )
         for group in ("Timer", "Reminder"):
             independent = (
                 kind in ("Alarm", "MusicAlarm", "Timer", "Reminder") and kind != group
@@ -5941,3 +5977,65 @@ async def test_omitted_index_cancellation(identified, returned):
             else:
                 assert await services.disable_alarm(call(alarm_id="idx-1"))
                 off.assert_awaited_once_with(login, "idx-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind", ["current", "identified", "stale", "conflict", "other", "bad"]
+)
+async def test_preflight_index_return(kind):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        second = {
+            **alarm,
+            "id": "second",
+            "deviceSerialNumber": "other",
+            "notificationIndex": "idx-2",
+        }
+        account["notifications"]["other"] = {"Alarm": {"idx-2": second}}
+        account["devices"]["media_player"]["other"] = account["devices"][
+            "media_player"
+        ][SERIAL].copy()
+        services._resolve_device.side_effect = lambda entity: (
+            login,
+            SERIAL if entity == ENTITY_ID else "other",
+            DEVICE_TYPE,
+        )
+        del services._verify_alarm
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+        ):
+            await refresh_alarm_rows(
+                services,
+                login,
+                account,
+                read,
+                [{**alarm, "deviceSerialNumber": None}, second.copy()],
+            )
+            assert (SERIAL, "idx-1") not in account["reported_alarm_keys"]
+            row = {**alarm, "version": "41" if kind == "stale" else "44"}
+            if kind != "identified":
+                row.pop("id")
+            if kind == "bad":
+                row["version"] = "bad"
+            if kind == "other":
+                row["notificationIndex"] = "idx-3"
+            read.return_value = [second.copy(), row]
+            if kind == "conflict":
+                read.return_value.append({**alarm, "id": "B"})
+            assert await services.update_alarm(
+                call(
+                    entity_id="media_player.other",
+                    alarm_id="idx-2",
+                    time=datetime.time(9, 30),
+                )
+            )
+            if kind in ("current", "identified"):
+                assert await services.disable_alarm(call(alarm_id="idx-1"))
+                off.assert_awaited_once_with(login, "idx-1")
+            else:
+                with pytest.raises(HomeAssistantError, match="refresh"):
+                    await services.disable_alarm(call(alarm_id="idx-1"))
+                off.assert_not_awaited()

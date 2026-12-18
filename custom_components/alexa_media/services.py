@@ -1576,6 +1576,7 @@ class AlexaMediaServices:
                     if len(targets) > 1
                     else set()
                 ),
+                preflight=True,
             )
         fields = (
             "id",

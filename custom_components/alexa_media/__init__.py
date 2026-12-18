@@ -2709,7 +2709,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 conflicts.add(key)
         return conflicts
 
-    def publish_cancellations(records, excluded):
+    def publish_cancellations(records, excluded, *, preflight=False):
         """Publish cancellations and dismissals for unaffected alarms."""
         if "*" in excluded or not isinstance(records, list):
             return
@@ -2746,6 +2746,26 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 continue
             if record.get("status") not in ("OFF", "ON"):
                 continue
+            if (
+                preflight
+                and key in omitted
+                and key not in excluded
+                and not operation
+                and previous
+                and not deleted_alarm(serial, previous)
+                and record.get("type") == previous.get("type")
+                and usable_schedule(record) is not None
+            ):
+                # A fresh preflight confirms the position only. Keep the
+                # stricter identity and schedule guards for other commands.
+                try:
+                    version = int(record.get("version"))
+                    prior = int(previous["version"])
+                    floor = unverified_ids.get(key, (None, None))[1]
+                    if version > prior and (floor is None or version >= floor):
+                        account_data["reported_alarm_keys"].add(key)
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    pass
             was_unverified = key in unverified_ids
             if key in excluded and not (
                 previous.get("status") == "OFF"
@@ -2908,13 +2928,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
     async def read_notifications(login):
         """Track pushes that can invalidate timers and reminders during this read."""
-        excluded = set()
-        notification_reads.append(excluded)
+        deadlines, alarms = set(), set()
+        read = (deadlines, alarms)
+        notification_reads.append(read)
         try:
-            return await AlexaAPI.get_notifications(login), excluded
+            return await AlexaAPI.get_notifications(login), deadlines, alarms
         finally:
             notification_reads[:] = [
-                item for item in notification_reads if item is not excluded
+                item for item in notification_reads if item is not read
             ]
 
     def publish_unaffected_notifications(records, snapshot, excluded):
@@ -3064,18 +3085,17 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     account_dict["last_notif_poll"] = last
                 return False
             deadlines = dict(snapshot or {})
-            raw_notifications, changed_devices = await read_notifications(login_obj)
+            raw_notifications, changed_devices, alarm_changes = (
+                await read_notifications(login_obj)
+            )
             if raw_notifications is None:
                 return False
             if superseded():
-                excluded = account_dict["notifications_pending"] | account_dict.get(
-                    "notifications_fetching", set()
-                )
                 publish_unaffected_notifications(
                     raw_notifications, deadlines, changed_devices
                 )
                 publish_cancellations(
-                    raw_notifications, changed_alarms(snapshot) | excluded
+                    raw_notifications, changed_alarms(snapshot) | alarm_changes
                 )
                 return False
 
@@ -4280,7 +4300,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         # Only known alarm services leave timer and reminder data independent.
         # A later alarm request must not mask a push during the same read.
-        if reason not in (
+        alarm_only = reason in (
             "create_alarm",
             "update_alarm",
             "enable_alarm",
@@ -4290,12 +4310,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             "update_alarm_restore_disabled",
             "alarm_changed",
             "update_alarm_retry",
-        ):
-            for excluded in notification_reads:
-                if notification_type in ("Timer", "Reminder"):
-                    excluded.add((device_serial or "*", notification_type))
-                elif notification_type not in ("Alarm", "MusicAlarm"):
-                    excluded.add(device_serial or "*")
+        )
+        for deadlines, alarms in notification_reads:
+            if notification_type in ("Timer", "Reminder"):
+                deadlines.add((device_serial or "*", notification_type))
+            else:
+                alarms.add(device_serial or "*")
+                if not alarm_only and notification_type not in ("Alarm", "MusicAlarm"):
+                    deadlines.add(device_serial or "*")
         account.pop("confirmed_partial_alarms", None)
         account["notifications_generation"] = (
             account.get("notifications_generation", 0) + 1
@@ -4355,7 +4377,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 try:
                     try:
                         deadlines = dict(snapshot or {})
-                        data, changed_devices = await read_notifications(login)
+                        data, changed_devices, alarm_changes = await read_notifications(
+                            login
+                        )
                     except Exception as ex:
                         _LOGGER.warning(
                             "%s: get_notifications failed: %s", hide_email(email), ex
@@ -4371,9 +4395,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             )
                             publish_cancellations(
                                 data,
-                                account["notifications_pending"]
-                                | batch
-                                | changed_alarms(snapshot),
+                                batch | alarm_changes | changed_alarms(snapshot),
                             )
                     elif data is not None:
                         processed = await process_notifications(

@@ -1342,6 +1342,20 @@ class AlexaMediaServices:
         if not isinstance(index, str) or not index:
             raise ServiceValidationError("Alarm has no notification index")
         key = (serial, index)
+        if (
+            not needs_schedule
+            and not deleting
+            and (
+                (
+                    "reported_alarm_keys" in account
+                    and key not in account["reported_alarm_keys"]
+                )
+                or key in account.get("alarm_replacements", {})
+            )
+        ):
+            raise ServiceValidationError(
+                "Alexa has not confirmed this alarm index. Wait for a refresh and retry."
+            )
         if deleting:
             # AlexaPy deletes by ID even when the caller supplied an index.
             if not valid_alarm_id(alarm.get("id")):

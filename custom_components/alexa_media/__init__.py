@@ -3477,6 +3477,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             ):
                 baselines.pop(key, None)
         account_dict["notifications"] = notifications
+        # A retained row can preserve history without confirming that the
+        # corresponding index is still present in the provider response.
+        account_dict["reported_alarm_keys"] = reported
         account_dict["alarm_list_incomplete"] = partial
         account_dict["confirmed_partial_alarms"] = (
             (reported - rejected - protected - unverified_ids.keys())

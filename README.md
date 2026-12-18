@@ -149,8 +149,15 @@ targeting that ID wait for Alexa to confirm it again after an index-only
 observation. A switch bound to that ID becomes unavailable in the meantime.
 Automations using it cannot silence the alarm. Use Alexa or verify the
 current index before disabling directly. Editing and deleting require a confirmed ID even when selecting
-by index. An explicit index still allows immediate cancellation. Enabling or
-skipping by index requires a current schedule at that position.
+by index. An explicit index allows immediate cancellation when the latest
+list contains that position without conflicting identities. If the alarm
+is visible only in cached history, wait for a refresh or use the Alexa app.
+Enabling or skipping by index requires a current schedule at that position.
+
+An alarm-only refresh can still publish timer and reminder changes on the
+same Echo. If a notification push lacks a recognized type, Home Assistant
+waits for the next read before applying either group on that Echo. During
+that delay, an automation can miss a short timer or fire for a cancelled one.
 Before downgrading, restore the repeat days of converted alarms and back up
 the entity registry. Older versions remove switches for one-off alarms.
 Editing, enabling and skipping share a lock per alarm. After editing, wait

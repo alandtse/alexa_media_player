@@ -5903,3 +5903,41 @@ async def test_push_during_notification_read(relogin, kind, removed):
                 not removed if independent else removed
             )
         assert not account.get("notification_reads")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identified", [True, False])
+@pytest.mark.parametrize("returned", ["same", "index_only", "other"])
+async def test_omitted_index_cancellation(identified, returned):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        if not identified:
+            alarm.pop("id")
+        sibling = {
+            **alarm,
+            "deviceSerialNumber": None,
+            "notificationIndex": "idx-2",
+            "id": "other",
+        }
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+        ):
+            await refresh_alarm_rows(services, login, account, read, [sibling])
+            assert account["notifications"][SERIAL]["Alarm"]["idx-1"] == alarm
+            with pytest.raises(HomeAssistantError, match="refresh"):
+                await services.disable_alarm(call(alarm_id="idx-1"))
+            off.assert_not_awaited()
+            fresh = {**alarm, "version": "44"}
+            if returned == "index_only":
+                fresh.pop("id", None)
+            if returned == "other":
+                fresh["notificationIndex"] = "idx-2"
+            await refresh_alarm_rows(services, login, account, read, [sibling, fresh])
+            if returned == "other":
+                with pytest.raises(HomeAssistantError, match="refresh"):
+                    await services.disable_alarm(call(alarm_id="idx-1"))
+                off.assert_not_awaited()
+            else:
+                assert await services.disable_alarm(call(alarm_id="idx-1"))
+                off.assert_awaited_once_with(login, "idx-1")

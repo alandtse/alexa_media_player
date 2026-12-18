@@ -5307,3 +5307,84 @@ async def test_recheck_latest_observation(identity, version, change, allowed):
                 with pytest.raises(HomeAssistantError, match="may be enabled"):
                     await action
                 off.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other", [SERIAL, "other"])
+async def test_conflicting_preflight(reverse, other):
+    """A second edit sees a slot collision before the first read returns."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        second = {
+            **alarm,
+            "deviceSerialNumber": other,
+            "notificationIndex": "idx-2",
+            "id": "second",
+        }
+        account["notifications"].setdefault(other, {"Alarm": {}})["Alarm"][
+            "idx-2"
+        ] = second
+        devices = account["devices"]["media_player"]
+        devices[other] = devices[SERIAL].copy()
+        services._resolve_device.side_effect = lambda entity: (
+            login,
+            SERIAL if entity == ENTITY_ID else other,
+            DEVICE_TYPE,
+        )
+        del services._verify_alarm
+
+        async def read(*args):
+            if fetch.await_count == 1:
+                assert await services.update_alarm(
+                    call(
+                        entity_id="media_player.other",
+                        alarm_id="idx-2",
+                        time=datetime.time(9, 30),
+                    )
+                )
+                return [alarm.copy()]
+            rows = [alarm.copy(), {**alarm, "id": "B"}]
+            return [second, *(rows[::-1] if reverse else rows)]
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", side_effect=read) as fetch,
+            patch.object(AlexaAPI, "update_alarm", return_value=True) as put,
+        ):
+            with pytest.raises(HomeAssistantError, match="changed"):
+                await services.update_alarm(
+                    call(alarm_id="idx-1", time=datetime.time(8, 30))
+                )
+        put.assert_awaited_once()
+        assert put.await_args.args[1] == "idx-2"
+        assert account["notifications"][SERIAL]["Alarm"]["idx-1"] == alarm
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("observed,stale", [("44", "43"), ("42", "42")])
+async def test_conflicting_cached_version(reverse, observed, stale):
+    """Require both the highest observed version and progress past the cache."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        fresh = {**alarm, "version": "44", "originalTime": "08:30:00.000"}
+        rows = [
+            fresh if observed == "44" else alarm.copy(),
+            {**alarm, "id": "B", "version": "5"},
+        ]
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
+        ):
+            await refresh_alarm_rows(
+                services, login, account, read, rows[::-1] if reverse else rows
+            )
+            await refresh_alarm_rows(
+                services, login, account, read, [{**alarm, "version": stale}]
+            )
+            with pytest.raises(HomeAssistantError):
+                await services.enable_alarm(call(alarm_id="idx-1"))
+            enable.assert_not_awaited()
+            await refresh_alarm_rows(services, login, account, read, [fresh])
+            assert await services.enable_alarm(call(alarm_id=alarm["id"]))
+            assert enable.await_args.args[2].endswith("T08:30:00")

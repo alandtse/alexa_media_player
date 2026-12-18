@@ -2730,9 +2730,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             previous = alarms.get(index, {})
             key = (serial, index)
             operation = account_data.get("alarm_writes", {}).get(key)
-            if key in conflicts:
-                continue
-            if (
+            if key in conflicts or (
                 previous
                 and valid_alarm_id(record.get("id"))
                 and record["id"] != previous.get("id")
@@ -3045,7 +3043,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     if operation:
                         operation["replaced"] = True
                     cached = safe_get(previous, [serial, "Alarm", index], {})
-                    if valid_alarm_id(row.get("id")) and row["id"] != cached.get("id"):
+                    if valid_alarm_id(row.get("id")):
                         record_replacement(key, cached, row)
                     continue
                 if (
@@ -3135,13 +3133,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             version = int(notification.get("version"))
                         except (TypeError, ValueError, OverflowError):
                             version = None
-                        if valid_alarm_id(identity) and identity in versions:
-                            observed = versions[identity]
-                            stale = observed is not None and (
-                                version is None or version < observed
-                            )
-                        else:
-                            stale = not valid_alarm_id(identity) or (
+                        stale = not valid_alarm_id(identity)
+                        if not stale:
+                            observed = versions.get(identity)
+                            # Match the newest sighting and advance past the
+                            # cached predecessor, even if both IDs were seen.
+                            stale = (
+                                observed is not None
+                                and (version is None or version < observed)
+                            ) or (
                                 identity == previous_alarm.get("id")
                                 and (
                                     floor is None

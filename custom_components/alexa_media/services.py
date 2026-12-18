@@ -1364,7 +1364,11 @@ class AlexaMediaServices:
             raise HomeAssistantError(
                 "Another alarm change is in progress. Retry shortly."
             )
-        operation = writes[key] = {"cancel": False, "active": 1}
+        operation = writes[key] = {
+            "cancel": False,
+            "active": 1,
+            "alarm_id": alarm.get("id"),
+        }
         protected = account.setdefault("alarm_updates", set())
         try:
             if needs_schedule:
@@ -1410,14 +1414,35 @@ class AlexaMediaServices:
             and row.get("type") in ("Alarm", "MusicAlarm")
         ]
 
+    async def _read_alarm_list(self, login, account, target):
+        """Guard concurrent writes independently of publishing a snapshot."""
+        writes = account.get("alarm_writes", {})
+        pending = list(writes.items())
+        records = await AlexaAPI.get_notifications(login)
+        if isinstance(records, list):
+            for key, operation in pending:
+                if key == target or writes.get(key) is not operation:
+                    continue
+                # A pending push may prevent publishing this read. It does
+                # not make an index safe to use after seeing a different ID.
+                for row in self._alarm_rows(records, *key):
+                    if (
+                        not valid_alarm_id(row.get("id"))
+                        or not valid_alarm_id(operation.get("alarm_id"))
+                        or row["id"] != operation["alarm_id"]
+                    ):
+                        operation["replaced"] = True
+                        break
+        return records
+
     async def _confirm_restore_target(self, login, key, alarm, budget, account):
         """Only a fresh, unambiguous activation can justify a deferred OFF."""
         try:
             async with asyncio.timeout(budget):
-                records = await AlexaAPI.get_notifications(login)
+                records = await self._read_alarm_list(login, account, key)
                 if records is None:
                     await asyncio.sleep(_NOTIFICATION_COOLDOWN_SECONDS)
-                    records = await AlexaAPI.get_notifications(login)
+                    records = await self._read_alarm_list(login, account, key)
         except (
             AlexapyConnectionError,
             AlexapyLoginError,
@@ -1461,11 +1486,15 @@ class AlexaMediaServices:
         generation = account.get("notifications_generation", 0)
         snapshot = account.get("notifications")
         try:
-            records = await AlexaAPI.get_notifications(login)
+            records = await self._read_alarm_list(
+                login, account, (serial, alarm["notificationIndex"])
+            )
             if records is None:
                 # AlexaPy suppresses reads for ten seconds after any attempt.
                 await asyncio.sleep(_NOTIFICATION_COOLDOWN_SECONDS)
-                records = await AlexaAPI.get_notifications(login)
+                records = await self._read_alarm_list(
+                    login, account, (serial, alarm["notificationIndex"])
+                )
         except AlexapyLoginError as err:
             if not await login.test_loggedin():
                 report_relogin_required(self.hass, login, login.email)
@@ -1839,18 +1868,14 @@ class AlexaMediaServices:
                 or (current and current.get("id") != alarm.get("id"))
                 or uncertain
             ):
-                if not valid_alarm_id(alarm.get("id")) or (
-                    uncertain and not operation.get("replaced")
-                ):
-                    self.hass.bus.async_fire(
-                        "alexa_media_alarm_restore_failed",
-                        {"entity_id": entity_id, "alarm_id": index},
-                    )
-                    raise HomeAssistantError(
-                        "Could not confirm the original alarm ID. The alarm may be enabled. "
-                        "Check this alarm in the Alexa app."
-                    )
-                raise HomeAssistantError("Alarm replaced during cancellation")
+                self.hass.bus.async_fire(
+                    "alexa_media_alarm_restore_failed",
+                    {"entity_id": entity_id, "alarm_id": index},
+                )
+                raise HomeAssistantError(
+                    "Alarm replaced or original ID unconfirmed during cancellation. "
+                    "The alarm may be enabled. Check this alarm in the Alexa app."
+                )
             if current:
                 alarm = current
             try:

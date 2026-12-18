@@ -32,7 +32,7 @@ import voluptuous as vol
 
 import custom_components.alexa_media as integration
 from custom_components.alexa_media.helpers import get_account
-from custom_components.alexa_media.sensor import TimerSensor
+from custom_components.alexa_media.sensor import AlarmSensor, TimerSensor
 from custom_components.alexa_media.services import UPDATE_ALARM_SCHEMA
 from custom_components.alexa_media.switch import AlarmSwitch
 
@@ -5388,3 +5388,152 @@ async def test_conflicting_cached_version(reverse, observed, stale):
             await refresh_alarm_rows(services, login, account, read, [fresh])
             assert await services.enable_alarm(call(alarm_id=alarm["id"]))
             assert enable.await_args.args[2].endswith("T08:30:00")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("push", ["pending", "during", "fetching"])
+@pytest.mark.parametrize("conflict", ["both", "new", "none"])
+async def test_pending_preflight_restore(push, conflict):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        second = {
+            **alarm,
+            "deviceSerialNumber": "other",
+            "notificationIndex": "idx-2",
+            "id": "second",
+            "status": "ON",
+        }
+        account["notifications"]["other"] = {"Alarm": {"idx-2": second}}
+        devices = account["devices"]["media_player"]
+        devices["other"] = devices[SERIAL].copy()
+        services._resolve_device.side_effect = lambda entity: (
+            login,
+            SERIAL if entity == ENTITY_ID else "other",
+            DEVICE_TYPE,
+        )
+        del services._verify_alarm
+
+        def schedule():
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "push"
+            )
+
+        async def read(*args):
+            if fetch.await_count == 1:
+                return [alarm.copy(), second]
+            if push == "during":
+                schedule()
+            rows = [second]
+            if conflict != "new":
+                rows.append({**alarm, "status": "ON", "version": "43"})
+            if conflict != "none":
+                rows.append({**alarm, "id": "B"})
+            return rows
+
+        async def edit(login_obj, index, *args):
+            if index == "idx-1":
+                if push == "pending":
+                    schedule()
+                elif push == "fetching":
+                    account["notifications_fetching"] = {SERIAL}
+                assert await services.update_alarm(
+                    call(
+                        entity_id="media_player.other",
+                        alarm_id="idx-2",
+                        time=datetime.time(9, 30),
+                    )
+                )
+            return True
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", side_effect=read) as fetch,
+            patch.object(AlexaAPI, "update_alarm", side_effect=edit),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+        ):
+            account["notifications_refresh_task"] = asyncio.current_task()
+            action = services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            if conflict == "none":
+                assert await action
+                off.assert_awaited_once_with(login, "idx-1")
+            else:
+                with pytest.raises(HomeAssistantError, match="may be enabled"):
+                    await action
+                off.assert_not_awaited()
+                services.hass.bus.async_fire.assert_any_call(
+                    "alexa_media_alarm_restore_failed",
+                    {"entity_id": ENTITY_ID, "alarm_id": "idx-1"},
+                )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returns", [True, False])
+@pytest.mark.parametrize("delayed", [True, False])
+async def test_omitted_alarm_tracker(returns, delayed):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(
+            version="42", date_time=alarm["date_time"].replace(tzinfo=datetime.UTC)
+        )
+        client = MagicMock(
+            unique_id=SERIAL,
+            device_serial_number=SERIAL,
+            assumed_state=False,
+            _login=login,
+            _timezone="UTC",
+        )
+        sensor = AlarmSensor(client, {}, login.email)
+        sensor.hass = services.hass
+        sensor.entity_id = "sensor.echo_next_alarm"
+        sensor._attr_name = "Echo next alarm"
+        second = {
+            **alarm,
+            "id": "second",
+            "notificationIndex": "idx-2",
+            "originalTime": "09:30:00.000",
+            "date_time": alarm["date_time"] + datetime.timedelta(hours=3),
+        }
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(sensor, "schedule_update_ha_state"),
+            patch(
+                "custom_components.alexa_media.sensor.async_track_point_in_utc_time"
+            ) as track,
+        ):
+            await sensor.async_update()
+            _, trigger, when = track.call_args.args
+            await refresh_alarm_rows(
+                services, login, account, read, [None, second.copy()]
+            )
+            assert (SERIAL, "idx-1") in account["omitted_alarm_keys"]
+            trigger(when)
+            services.hass.bus.fire.assert_not_called()
+            if not delayed:
+                await sensor.async_update()
+                assert sensor._next["id"] == "second"
+                track.return_value.assert_called_once()
+                trigger(when)
+                services.hass.bus.fire.assert_not_called()
+            await refresh_alarm_rows(
+                services,
+                login,
+                account,
+                read,
+                [alarm.copy(), second.copy()] if returns else [second.copy()],
+            )
+            if not returns:
+                trigger(when)
+                services.hass.bus.fire.assert_not_called()
+            await sensor.async_update()
+            assert sensor._next["id"] == (alarm["id"] if returns else "second")
+            if not delayed or not returns:
+                trigger(when)
+                services.hass.bus.fire.assert_not_called()
+            _, actual, deadline = track.call_args.args
+            actual(deadline)
+            actual(deadline)
+            services.hass.bus.fire.assert_called_once()
+            assert (
+                services.hass.bus.fire.call_args.kwargs["event_data"]["event"][1]["id"]
+                == sensor._next["id"]
+            )

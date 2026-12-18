@@ -3344,22 +3344,30 @@ async def test_unverified_owner_during_enable():
 
 
 @pytest.mark.asyncio
-async def test_active_after_index_only_restore():
+@pytest.mark.parametrize("duplicate", [None, "identified", "index"])
+async def test_active_after_index_only_restore(duplicate):
     async with notification_workers() as (services, login, account, alarm, _):
         alarm.update(version="42", status="OFF")
         row = {**alarm, "version": "46", "originalTime": "08:30:00.000", "status": "ON"}
-        row.pop("id")
+        if duplicate != "identified":
+            row.pop("id")
         with (
             patch(
                 "custom_components.alexa_media.services.monotonic", return_value=1000
             ) as clock,
-            patch.object(AlexaAPI, "get_notifications", return_value=[row]),
+            patch.object(
+                AlexaAPI,
+                "get_notifications",
+                return_value=[row.copy() for _ in range(2 if duplicate else 1)],
+            ),
             patch.object(AlexaAPI, "update_alarm", return_value=True),
             patch.object(AlexaAPI, "disable_alarm", return_value=True),
         ):
             await services.update_alarm(
                 call(alarm_id="idx-1", time=datetime.time(8, 30))
             )
+            if duplicate:
+                clock.return_value += 61
             for status in ("OFF", "ON"):
                 account["schedule_notifications_refresh"](
                     services.hass, login.email, SERIAL, "push"
@@ -6165,7 +6173,18 @@ async def test_queued_typed_push(initial, next_kind):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "timing", ["before", "during", "after", "retry", "push", "timer"]
+    "timing",
+    [
+        "before",
+        "during",
+        "after",
+        "retry",
+        "push",
+        "timer",
+        "create",
+        "create_push",
+        "create_before",
+    ],
 )
 async def test_sibling_cancellation_during_write(timing):
     """Keep the other alarm's OFF before a retry and isolate the local write."""
@@ -6180,13 +6199,25 @@ async def test_sibling_cancellation_during_write(timing):
         observed = []
 
         async def change():
+            if timing.startswith("create"):
+                assert await services.create_alarm(
+                    call(time=datetime.time(9, 30), days=["mon"])
+                )
+                return
             assert await services.skip_next_alarm(call(alarm_id="idx-1"))
 
         async def fetch(*args):
             if read.await_count == 1:
-                if timing in ("during", "push", "timer", "retry"):
+                if timing in (
+                    "during",
+                    "push",
+                    "timer",
+                    "retry",
+                    "create",
+                    "create_push",
+                ):
                     await change()
-                if timing in ("push", "timer"):
+                if timing in ("push", "timer", "create_push"):
                     schedule(
                         services.hass,
                         login.email,
@@ -6199,7 +6230,7 @@ async def test_sibling_cancellation_during_write(timing):
             if (read.await_count == 1 and timing != "retry") or (
                 read.await_count == 2 and timing == "retry"
             ):
-                if timing in ("before", "retry"):
+                if timing in ("before", "retry", "create_before"):
                     schedule(services.hass, login.email, "other", "push")
                 return [
                     {**other, "status": "OFF", "version": "43"},
@@ -6215,9 +6246,10 @@ async def test_sibling_cancellation_during_write(timing):
 
         with (
             patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as read,
+            patch.object(AlexaAPI, "create_alarm", return_value=True) as create,
             patch.object(AlexaAPI, "skip_next_alarm", return_value=True) as skip,
         ):
-            if timing == "before":
+            if timing in ("before", "create_before"):
                 await change()
             else:
                 schedule(services.hass, login.email, "other", "push")
@@ -6234,6 +6266,11 @@ async def test_sibling_cancellation_during_write(timing):
                     account["notifications"][SERIAL]["Alarm"]["idx-2"]["status"]
                     == "OFF"
                 )
+                return
+            if timing.startswith("create"):
+                create.assert_awaited_once()
+                status = "ON" if timing == "create_push" else "OFF"
+                assert observed and set(observed) == {(status, status)}
                 return
             skip.assert_awaited_once_with(login, "idx-1")
             assert observed and set(observed) == {
@@ -6374,7 +6411,13 @@ async def test_corrected_index_after_compensation(duplicate):
             )
             assert account["unsettled_edits"]
             clock.return_value += 301
-            await refresh_alarm_rows(services, login, account, read, [corrected.copy()])
+            await refresh_alarm_rows(
+                services,
+                login,
+                account,
+                read,
+                [corrected.copy() for _ in range(2 if duplicate else 1)],
+            )
             assert not account["unsettled_edits"]
             enable.side_effect = None
             enable.return_value = True
@@ -6385,7 +6428,18 @@ async def test_corrected_index_after_compensation(duplicate):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "first", ["refresh", "conflict", "local", "same", "omitted", "last", "repeat"]
+    "first",
+    [
+        "refresh",
+        "conflict",
+        "local",
+        "same",
+        "omitted",
+        "last",
+        "repeat",
+        "dismissed",
+        "older_refresh",
+    ],
 )
 async def test_ordered_alarm_evidence(first):
     """Only newer provider evidence for this index may supersede an earlier read."""
@@ -6407,10 +6461,25 @@ async def test_ordered_alarm_evidence(first):
             DEVICE_TYPE,
         )
         updated = {**alarm, "version": "42" if first == "same" else "44"}
-        newer = first in ("refresh", "same", "omitted")
+        newer = first in ("refresh", "same", "omitted", "dismissed")
+        started = asyncio.Event()
+        release = asyncio.Event()
+        if first == "dismissed":
+            updated = {**alarm, "version": "43", "status": "OFF"}
+            for field in ("originalTime", "originalDate", "date_time"):
+                updated.pop(field, None)
+            services.hass.bus.async_fire.reset_mock()
         schedule = account["schedule_notifications_refresh"]
 
         async def fetch(*args):
+            if first == "older_refresh":
+                if read.await_count == 1:
+                    started.set()
+                    await release.wait()
+                    return [updated, second]
+                release.set()
+                await account["notifications_refresh_task"]
+                return [second, {**alarm, "id": "B", "version": "1"}]
             if read.await_count == 1 and first in ("conflict", "last", "repeat"):
                 await edit()
                 return [updated, second]
@@ -6474,6 +6543,11 @@ async def test_ordered_alarm_evidence(first):
                     assert account.get("notifications_refresh_task") is None
                     assert not account["notifications_pending"]
                     return
+            elif first == "older_refresh":
+                schedule(services.hass, login.email, SERIAL, "push")
+                await asyncio.wait_for(started.wait(), timeout=2)
+                with pytest.raises(HomeAssistantError, match="changed"):
+                    await edit()
             elif newer:
                 with pytest.raises(HomeAssistantError, match="changed"):
                     await edit()
@@ -6481,6 +6555,12 @@ async def test_ordered_alarm_evidence(first):
                 await edit()
             key = (SERIAL, "idx-1")
             if newer:
+                if first == "dismissed":
+                    services.hass.bus.async_fire.assert_called_once()
+                    assert (
+                        account["notifications"][SERIAL]["Alarm"]["idx-1"]["version"]
+                        == "43"
+                    )
                 if first == "omitted":
                     assert key in account["unverified_alarm_ids"]
                     schedule(services.hass, login.email, SERIAL, "push")

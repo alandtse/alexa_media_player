@@ -314,6 +314,13 @@ class AlarmRefused(HomeAssistantError):
     """AlexaPy returned False without an HTTP status."""
 
 
+def next_alarm_read(account):
+    """Order provider observations by request start across all account readers."""
+    sequence = account.get("alarm_read_sequence", 0) + 1
+    account["alarm_read_sequence"] = sequence
+    return sequence
+
+
 def valid_alarm_id(value):
     """Only compare persistent identities when Alexa supplied a usable ID."""
     return (isinstance(value, str) and bool(value.strip())) or (
@@ -359,7 +366,7 @@ class AlarmExpectation:
     retry_after: float | None = None
     observed_original: bool = False
     restored_at: float | None = None
-    observed_on: bool = False
+    observed_on: int = 0
     activation_version: str | None = None
     compensating_enable: bool = False
     edit_acknowledged: bool = False
@@ -378,7 +385,7 @@ class AlarmExpectation:
             and monotonic() >= self.retry_after
         )
 
-    def hold_off(self, alarm):
+    def hold_off(self, alarm, read_id):
         """Suppress the intermediate ON until OFF or repeated later ON reads."""
         if self.restored_at is None or alarm.get("id") != self.alarm_id:
             return False
@@ -402,13 +409,16 @@ class AlarmExpectation:
                 )
             except (ValueError, TypeError, OverflowError):
                 pass
+        # Multiple rows in one response are a single observation.
+        if read_id <= self.observed_on:
+            return True
         if self.observed_on and monotonic() >= self.restored_at + _UNCERTAIN_EDIT_GRACE:
             self.restored_at = None
             return False
         # A held ON is still an observation of the original schedule.
         # Count it now so both recovery checks can finish on the second read.
         self.settled(alarm)
-        self.observed_on = True
+        self.observed_on = read_id
         return True
 
     def settled(self, alarm):
@@ -1434,7 +1444,7 @@ class AlexaMediaServices:
         writes = account.get("alarm_writes", {})
         pending = list(writes.items())
         snapshot = account.get("notifications")
-        confirmations = account.get("alarm_confirmations", {}).copy()
+        read_id = next_alarm_read(account)
         records = await AlexaAPI.get_notifications(login)
         if isinstance(records, list):
             deleted = account.get("deleted_alarms", {})
@@ -1452,7 +1462,7 @@ class AlexaMediaServices:
                 ]
             guard = account.get("guard_alarm_replacements")
             if callable(guard):
-                guard(records, snapshot, confirmations)
+                guard(records, snapshot, read_id)
             for key, operation in pending:
                 if key == target or writes.get(key) is not operation:
                     continue
@@ -1474,16 +1484,16 @@ class AlexaMediaServices:
                     ):
                         operation["replaced"] = True
                         break
-        return records
+        return records, read_id
 
     async def _confirm_restore_target(self, login, key, alarm, budget, account):
         """Only a fresh, unambiguous activation can justify a deferred OFF."""
         try:
             async with asyncio.timeout(budget):
-                records = await self._read_alarm_list(login, account, key)
+                records, _ = await self._read_alarm_list(login, account, key)
                 if records is None:
                     await asyncio.sleep(_NOTIFICATION_COOLDOWN_SECONDS)
-                    records = await self._read_alarm_list(login, account, key)
+                    records, _ = await self._read_alarm_list(login, account, key)
         except (
             AlexapyConnectionError,
             AlexapyLoginError,
@@ -1530,13 +1540,13 @@ class AlexaMediaServices:
         generation = account.get("notifications_generation", 0)
         snapshot = account.get("notifications")
         try:
-            records = await self._read_alarm_list(
+            records, read_id = await self._read_alarm_list(
                 login, account, (serial, alarm["notificationIndex"])
             )
             if records is None:
                 # AlexaPy suppresses reads for ten seconds after any attempt.
                 await asyncio.sleep(_NOTIFICATION_COOLDOWN_SECONDS)
-                records = await self._read_alarm_list(
+                records, read_id = await self._read_alarm_list(
                     login, account, (serial, alarm["notificationIndex"])
                 )
         except AlexapyLoginError as err:
@@ -1583,6 +1593,7 @@ class AlexaMediaServices:
                     else set()
                 ),
                 preflight=True,
+                read_id=read_id,
             )
         fields = (
             "id",
@@ -2131,7 +2142,7 @@ class AlexaMediaServices:
             expected = account.get("expected_alarm_schedules", {}).get((serial, index))
             if expected and expected.alarm_id == alarm.get("id"):
                 expected.restored_at = monotonic()
-                expected.observed_on = False
+                expected.observed_on = 0
         if (
             account is original_account
             and current

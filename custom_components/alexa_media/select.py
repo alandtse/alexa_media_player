@@ -9,10 +9,12 @@ For more details about this platform, please refer to the documentation at
 https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers-needed/58639
 """
 
+import asyncio
+import contextlib
 from datetime import timedelta
 import logging
 
-from alexapy import AlexaAPI
+from alexapy import AlexaAPI, AlexapyLoginError
 from homeassistant.components.select import SelectEntity
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
@@ -211,6 +213,7 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
         self._sound_id: str | None = None
         self._sounds_retries = 0
         self._sounds_retry_unsub = None
+        self._sounds_retry_task = None
         # Home Assistant keeps self.hass after removal, so track it here.
         self._removed = False
         self._attr_unique_id = f"{client.unique_id}_alarm_sound"
@@ -244,9 +247,15 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
         self.async_schedule_update_ha_state(True)
 
     async def async_will_remove_from_hass(self):
-        """Cancel a pending sound-list retry."""
+        """Cancel a pending sound-list retry and any retry already running."""
         self._removed = True
         self._cancel_sounds_retry()
+        task = self._sounds_retry_task
+        self._sounds_retry_task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
     def _cancel_sounds_retry(self) -> None:
         if self._sounds_retry_unsub:
@@ -256,7 +265,7 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
     @callback
     def _async_retry_sounds(self, _now) -> None:
         self._sounds_retry_unsub = None
-        self.hass.async_create_task(
+        self._sounds_retry_task = self.hass.async_create_task(
             self._async_retry_sound_list(), f"{self.entity_id} alarm sound list"
         )
 
@@ -267,6 +276,10 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
             return
         try:
             await self._async_read_sound_list()
+        except AlexapyLoginError:
+            # Re-raised so _catch_login_errors can attempt the relogin;
+            # the broad handler below would swallow it as a read failure.
+            raise
         except Exception as ex:  # pylint: disable=broad-except
             # Logged rather than raised: nothing awaits this task, and the
             # next retry or the normal poll reads the list again.
@@ -276,6 +289,7 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
                 ex,
             )
         finally:
+            self._sounds_retry_task = None
             self._schedule_sounds_retry()
         if self._sounds and not self._removed:
             self.async_write_ha_state()

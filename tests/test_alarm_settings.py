@@ -427,3 +427,74 @@ async def test_select_readded_after_removal_retries_again(select):
         await select.async_update()
 
     mock_later.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_select_removal_cancels_inflight_retry_task(select):
+    """Removing the select while a retry awaits the API cancels that task."""
+    import asyncio
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    reads = 0
+
+    async def _slow_second_read(*_args):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return None
+        started.set()
+        await release.wait()
+        return SOUNDS
+
+    with (
+        patch(
+            "custom_components.alexa_media.select.AlexaAPI.get_notification_sounds",
+            new_callable=AsyncMock,
+            side_effect=_slow_second_read,
+        ),
+        patch(
+            "custom_components.alexa_media.select.AlexaAPI.get_default_notification_sound",
+            new_callable=AsyncMock,
+            return_value=SOUNDS[0],
+        ),
+        patch("custom_components.alexa_media.select.async_call_later") as mock_later,
+    ):
+        await select.async_update()
+        mock_later.assert_called_once()
+
+        select.hass.async_create_task = (
+            lambda coro, *args, **kwargs: asyncio.ensure_future(coro)
+        )
+        mock_later.call_args.args[2](None)
+        await asyncio.wait_for(started.wait(), timeout=1)
+        task = select._sounds_retry_task
+        assert task is not None
+
+        await select.async_will_remove_from_hass()
+
+    assert task.cancelled()
+    assert select._sounds_retry_task is None
+    # The cancelled retry schedules nothing further.
+    mock_later.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_select_retry_login_error_reaches_login_handler(select):
+    """A login error in a quick retry is handed to _catch_login_errors."""
+    from alexapy import AlexapyLoginError
+
+    select._login.test_loggedin = AsyncMock(return_value=False)
+    sounds_patch, default_patch, later_patch = _sound_patches(
+        [None, AlexapyLoginError("login failed")]
+    )
+    with sounds_patch, default_patch, later_patch as mock_later:
+        await select.async_update()
+        mock_later.assert_called_once()
+
+        await _run_retry(select, mock_later)
+
+    # The decorator saw the login error and checked the login; before the
+    # fix the broad except in the retry swallowed it as a read failure.
+    select._login.test_loggedin.assert_awaited_once()
+    assert not select.available

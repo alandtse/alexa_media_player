@@ -6338,7 +6338,8 @@ async def test_replacement_during_index_command(method):
 
 
 @pytest.mark.asyncio
-async def test_corrected_index_after_compensation():
+@pytest.mark.parametrize("duplicate", [True, False])
+async def test_corrected_index_after_compensation(duplicate):
     async with notification_workers() as (services, login, account, alarm, _):
         alarm.update(version="42", status="OFF")
 
@@ -6362,7 +6363,15 @@ async def test_corrected_index_after_compensation():
         ):
             with pytest.raises(HomeAssistantError, match="superseded"):
                 await services.enable_alarm(call(alarm_id="idx-1"))
-            await refresh_alarm_rows(services, login, account, read, [corrected.copy()])
+            if duplicate:
+                clock.return_value += 301
+            await refresh_alarm_rows(
+                services,
+                login,
+                account,
+                read,
+                [corrected.copy()] * (2 if duplicate else 1),
+            )
             assert account["unsettled_edits"]
             clock.return_value += 301
             await refresh_alarm_rows(services, login, account, read, [corrected.copy()])
@@ -6375,7 +6384,9 @@ async def test_corrected_index_after_compensation():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("first", ["refresh", "conflict", "local"])
+@pytest.mark.parametrize(
+    "first", ["refresh", "conflict", "local", "same", "omitted", "last", "repeat"]
+)
 async def test_ordered_alarm_evidence(first):
     """Only newer provider evidence for this index may supersede an earlier read."""
     async with notification_workers() as (services, login, account, alarm, _):
@@ -6395,25 +6406,46 @@ async def test_ordered_alarm_evidence(first):
             SERIAL if entity == ENTITY_ID else "other",
             DEVICE_TYPE,
         )
-        updated = {**alarm, "version": "44"}
+        updated = {**alarm, "version": "42" if first == "same" else "44"}
+        newer = first in ("refresh", "same", "omitted")
         schedule = account["schedule_notifications_refresh"]
 
         async def fetch(*args):
-            if read.await_count == 1 and first == "conflict":
+            if read.await_count == 1 and first in ("conflict", "last", "repeat"):
                 await edit()
                 return [updated, second]
-            if read.await_count == 1 and first == "refresh":
+            if first == "repeat" and read.await_count == 3:
+                await edit()
+                return [updated, second]
+            if read.await_count == 1 and newer:
                 schedule(services.hass, login.email, SERIAL, "push")
                 await account["notifications_refresh_task"]
+                if first == "omitted":
+                    schedule(services.hass, login.email, SERIAL, "push")
+                    await account["notifications_refresh_task"]
             elif read.await_count == 1 and first == "local":
                 await services.disable_alarm(call(alarm_id="idx-1"))
-            elif read.await_count > 1 and first != "conflict":
+            elif read.await_count > 1 and first not in ("conflict", "last", "repeat"):
+                if first == "omitted" and read.await_count == 3:
+                    return [None, second]
                 return [updated, second]
-            elif read.await_count > 2:
+            elif first == "last" and read.await_count > 2:
+                return [updated, second]
+            elif read.await_count > 2 and first != "repeat":
                 return None
             return [second, {**alarm, "id": "B", "version": "1"}]
 
         async def edit():
+            if first in ("last", "repeat"):
+                with pytest.raises(HomeAssistantError, match="five minutes"):
+                    await services.update_alarm(
+                        call(
+                            entity_id="media_player.other",
+                            alarm_id="idx-2",
+                            time=(NOW + datetime.timedelta(minutes=1)).time(),
+                        )
+                    )
+                return
             assert await services.update_alarm(
                 call(
                     entity_id="media_player.other",
@@ -6423,20 +6455,36 @@ async def test_ordered_alarm_evidence(first):
             )
 
         with (
+            patch.object(
+                integration,
+                "NOTIFY_REFRESH_MAX_RETRIES",
+                0 if first in ("last", "omitted", "repeat") else 3,
+            ),
             patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as read,
             patch.object(AlexaAPI, "update_alarm", return_value=True),
             patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
         ):
-            if first == "conflict":
+            if first in ("conflict", "last", "repeat"):
                 schedule(services.hass, login.email, SERIAL, "push")
                 await account["notifications_refresh_task"]
-            elif first == "refresh":
+                if first in ("last", "repeat"):
+                    if worker := account.get("notifications_refresh_task"):
+                        await worker
+                    assert read.await_count == (4 if first == "repeat" else 3)
+                    assert account.get("notifications_refresh_task") is None
+                    assert not account["notifications_pending"]
+                    return
+            elif newer:
                 with pytest.raises(HomeAssistantError, match="changed"):
                     await edit()
             else:
                 await edit()
             key = (SERIAL, "idx-1")
-            if first == "refresh":
+            if newer:
+                if first == "omitted":
+                    assert key in account["unverified_alarm_ids"]
+                    schedule(services.hass, login.email, SERIAL, "push")
+                    await account["notifications_refresh_task"]
                 assert key not in account["unverified_alarm_ids"]
                 assert await services.disable_alarm(call(alarm_id="idx-1"))
             else:
@@ -6444,3 +6492,24 @@ async def test_ordered_alarm_evidence(first):
                 with pytest.raises(HomeAssistantError, match="refresh"):
                     await services.disable_alarm(call(alarm_id="idx-1"))
                 off.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["skip_next_alarm", "disable_alarm"])
+async def test_delete_during_index_command(method):
+    async with notification_workers() as (services, login, account, alarm, _):
+
+        async def change(*args):
+            assert await services.delete_alarm(call(alarm_id="idx-1"))
+            return True
+
+        with (
+            patch.object(AlexaAPI, "delete_notification", return_value=True),
+            patch.object(AlexaAPI, method, side_effect=change),
+            patch.object(
+                services, "_publish_alarm_off", wraps=services._publish_alarm_off
+            ) as publish,
+        ):
+            with pytest.raises(HomeAssistantError, match="deleted"):
+                await getattr(services, method)(call(alarm_id="idx-1"))
+            publish.assert_not_called()

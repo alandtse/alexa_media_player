@@ -1434,6 +1434,7 @@ class AlexaMediaServices:
         writes = account.get("alarm_writes", {})
         pending = list(writes.items())
         snapshot = account.get("notifications")
+        confirmations = account.get("alarm_confirmations", {}).copy()
         records = await AlexaAPI.get_notifications(login)
         if isinstance(records, list):
             deleted = account.get("deleted_alarms", {})
@@ -1451,7 +1452,7 @@ class AlexaMediaServices:
                 ]
             guard = account.get("guard_alarm_replacements")
             if callable(guard):
-                guard(records, snapshot)
+                guard(records, snapshot, confirmations)
             for key, operation in pending:
                 if key == target or writes.get(key) is not operation:
                     continue
@@ -2081,6 +2082,10 @@ class AlexaMediaServices:
     @staticmethod
     def _check_alarm_result(operation):
         """An index-addressed acknowledgement cannot confirm a replaced alarm."""
+        if operation.get("deleted"):
+            raise HomeAssistantError(
+                "Alarm deleted during the request. Check the Alexa app."
+            )
         if operation.get("replaced") or operation.get("missing"):
             raise HomeAssistantError(
                 "Alarm replaced or missing during the request. Check the alarm in the Alexa app."

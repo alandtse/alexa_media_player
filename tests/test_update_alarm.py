@@ -5209,3 +5209,101 @@ async def test_restore_recheck_race(event):
                     off.assert_awaited_once_with(login, "idx-1")
                 else:
                     off.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("prior", [True, False])
+async def test_conflicting_refresh_rows(reverse, prior):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        b = {**alarm, "id": "B", "version": "5", "originalTime": "08:30:00.000"}
+        other = {**alarm, "id": "other", "notificationIndex": "idx-2"}
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
+        ):
+            if prior:
+                await refresh_alarm_rows(services, login, account, read, [None, b])
+            rows = [alarm.copy(), b, other]
+            await refresh_alarm_rows(
+                services, login, account, read, rows[::-1] if reverse else rows
+            )
+            assert account["notifications"][SERIAL]["Alarm"]["idx-2"]["id"] == "other"
+            with pytest.raises(HomeAssistantError):
+                await services.enable_alarm(call(alarm_id="idx-1"))
+            enable.assert_not_awaited()
+            await refresh_alarm_rows(services, login, account, read, [b])
+            assert await services.enable_alarm(call(alarm_id="B"))
+            assert enable.await_args.args[2].endswith("T08:30:00")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "identity,version,change,allowed",
+    [
+        (True, "46", False, False),
+        (1.0, "46", False, False),
+        (1, "44", False, False),
+        (1, "46", False, True),
+        (1, "47", True, True),
+        (1, "46", "newer", False),
+    ],
+)
+async def test_recheck_latest_observation(identity, version, change, allowed):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(id=1, status="OFF", version="42")
+        other = {**alarm, "id": "other", "notificationIndex": "idx-2", "status": "ON"}
+        observed = {**alarm, "status": "ON", "version": "46"}
+        observed.pop("id")
+
+        async def verify(*args):
+            if change == "newer":
+                read.side_effect = None
+                await refresh_alarm_rows(
+                    services,
+                    login,
+                    account,
+                    read,
+                    [{**observed, "version": "48"}, other],
+                )
+            elif change:
+                account["publish_alarm_cancellations"](
+                    [{**other, "status": "OFF", "version": "44"}], set()
+                )
+                assert (
+                    account["notifications"][SERIAL]["Alarm"]["idx-2"]["status"]
+                    == "OFF"
+                )
+            return [
+                {
+                    **alarm,
+                    "id": identity,
+                    "version": version,
+                    "status": "ON",
+                    "originalTime": "08:30:00.000",
+                }
+            ]
+
+        async def edit(*args):
+            await refresh_alarm_rows(services, login, account, read, [observed, other])
+            await refresh_alarm_rows(services, login, account, read, [None, other])
+            assert account["unverified_alarm_ids"][(SERIAL, "idx-1")] == (1, 46)
+            read.side_effect = verify
+            return True
+
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "update_alarm", side_effect=edit),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+        ):
+            action = services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            if allowed:
+                assert await action
+                off.assert_awaited_once_with(login, "idx-1")
+            else:
+                with pytest.raises(HomeAssistantError, match="may be enabled"):
+                    await action
+                off.assert_not_awaited()

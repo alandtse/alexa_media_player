@@ -1410,7 +1410,7 @@ class AlexaMediaServices:
             and row.get("type") in ("Alarm", "MusicAlarm")
         ]
 
-    async def _confirm_restore_target(self, login, key, alarm, budget):
+    async def _confirm_restore_target(self, login, key, alarm, budget, account):
         """Only a fresh, unambiguous activation can justify a deferred OFF."""
         try:
             async with asyncio.timeout(budget):
@@ -1431,12 +1431,20 @@ class AlexaMediaServices:
             return False
         row = targets[0]
         if (
-            row.get("id") != alarm.get("id")
+            not valid_alarm_id(row.get("id"))
+            or row.get("id") != alarm.get("id")
             or row.get("type") != alarm.get("type")
             or row.get("status") not in ("ON", "SNOOZED")
         ):
             return False
         try:
+            for source in ("unverified_alarm_ids", "confirmed_alarm_schedules"):
+                marker = account.get(source, {}).get(key)
+                if marker and (
+                    marker[0] != row["id"]
+                    or (marker[1] is not None and int(row.get("version")) < marker[1])
+                ):
+                    return False
             return alarm.get("version") is None or int(row.get("version")) > int(
                 alarm["version"]
             )
@@ -1804,11 +1812,10 @@ class AlexaMediaServices:
                 and deadline is not None
                 and deadline > loop.time()
             ):
-                snapshot = account.get("notifications")
-                generation = account.get("notifications_generation")
+                before = current
                 started = loop.time()
                 confirmed = await self._confirm_restore_target(
-                    login, key, alarm, budget / 2
+                    login, key, alarm, budget / 2, account
                 )
                 budget -= loop.time() - started
                 check_owner()
@@ -1818,8 +1825,8 @@ class AlexaMediaServices:
                 confirmed = (
                     confirmed
                     and budget > 0
-                    and snapshot is account.get("notifications")
-                    and generation == account.get("notifications_generation")
+                    and current is before
+                    and key not in account.get("alarm_replacements", {})
                     and key in account.get("omitted_alarm_keys", set())
                 )
             uncertain = (

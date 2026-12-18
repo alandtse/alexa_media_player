@@ -2687,10 +2687,31 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             },
         )
 
+    def conflicting_slots(records):
+        """Detect ambiguous slots before any row changes their identity."""
+        seen = {}
+        conflicts = set()
+        for row in records:
+            if not isinstance(row, dict) or row.get("type") not in (
+                "Alarm",
+                "MusicAlarm",
+            ):
+                continue
+            key = row.get("deviceSerialNumber"), row.get("notificationIndex")
+            if not all(isinstance(part, str) and part for part in key):
+                continue
+            identity = row.get("id")
+            if not valid_alarm_id(identity):
+                identity = None
+            if seen.setdefault(key, identity) != identity:
+                conflicts.add(key)
+        return conflicts
+
     def publish_cancellations(records, excluded):
         """Publish cancellations and dismissals for unaffected alarms."""
-        if "*" in excluded:
+        if "*" in excluded or not isinstance(records, list):
             return
+        conflicts = conflicting_slots(records)
         for record in records:
             if not isinstance(record, dict) or record.get("notificationIndex") is None:
                 continue
@@ -2709,6 +2730,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             previous = alarms.get(index, {})
             key = (serial, index)
             operation = account_data.get("alarm_writes", {}).get(key)
+            if key in conflicts:
+                continue
             if (
                 previous
                 and valid_alarm_id(record.get("id"))
@@ -2991,6 +3014,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             # Reconcile every usable row through the same path. A damaged
             # alarm list cannot prove that an omitted alarm was deleted.
             rows = []
+            conflicts = conflicting_slots(raw_notifications)
             unknown = False
             for row in raw_notifications:
                 if (
@@ -3009,6 +3033,20 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         partial = True
                     elif serial is not None:
                         unknown = True
+                    continue
+                if (
+                    kind in ("Alarm", "MusicAlarm")
+                    and isinstance(index, str)
+                    and (serial, index) in conflicts
+                ):
+                    partial = True
+                    key = (serial, index)
+                    operation = account_dict.get("alarm_writes", {}).get(key)
+                    if operation:
+                        operation["replaced"] = True
+                    cached = safe_get(previous, [serial, "Alarm", index], {})
+                    if valid_alarm_id(row.get("id")) and row["id"] != cached.get("id"):
+                        record_replacement(key, cached, row)
                     continue
                 if (
                     not isinstance(index, str)

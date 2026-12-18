@@ -424,6 +424,9 @@ async def test_refresh_during_fetch(throttled):
         "settling",
         "response",
         "worker",
+        "same",
+        "removed",
+        "push",
         "no_edit",
         "failed_worker",
         "recovered",
@@ -446,12 +449,13 @@ async def test_delayed_periodic_snapshot(delay):
             "originalTime": "08:30:00.000",
         }
 
+        serial = SERIAL if delay in ("same", "removed", "push") else "other"
         timer = {
             "type": "Timer",
             "remainingTime": 30000,
             "id": "tea",
             "notificationIndex": "t1",
-            "deviceSerialNumber": "other",
+            "deviceSerialNumber": serial,
             "status": "ON",
         }
         reminder = {
@@ -462,6 +466,11 @@ async def test_delayed_periodic_snapshot(delay):
             "alarmTime": 1822222222000,
         }
 
+        if delay == "removed":
+            account["notifications"][SERIAL].update(
+                Timer={"t1": timer}, Reminder={"r1": reminder}, timer_timestamp=NOW
+            )
+
         async def settle(seconds):
             if delay == "settling":
                 started.set()
@@ -471,10 +480,10 @@ async def test_delayed_periodic_snapshot(delay):
             if not started.is_set():
                 started.set()
                 await release.wait()
-                if delay == "old_id":
+                if delay in ("old_id", "removed"):
                     return [alarm.copy()]
                 return [{**alarm, "originalTime": "06:45:00.000"}, timer, reminder]
-            if delay == "worker":
+            if delay in ("worker", "same", "removed", "push"):
                 await finish_worker.wait()
             if delay == "failed_worker":
                 return None
@@ -558,45 +567,57 @@ async def test_delayed_periodic_snapshot(delay):
                             days=["sat", "sun"],
                         )
                     )
-                    if delay == "worker":
+                    if delay in ("worker", "same", "removed", "push"):
+                        if delay == "push":
+                            schedule(
+                                hass,
+                                login.email,
+                                SERIAL,
+                                "PUSH_NOTIFICATION_CHANGE",
+                                login.url,
+                            )
                         release.set()
                         await asyncio.wait_for(asyncio.shield(task), timeout=2)
                         assert (
                             account["notifications"][SERIAL]["Alarm"]["idx-1"] == alarm
                         )
-                        device = account["notifications"].get("other", {})
-                        assert device.get("Timer", {}).get("t1") == timer
-                        assert device.get("Reminder", {}).get("r1") == reminder
-                        assert device["timer_timestamp"]
-                        client = MagicMock(
-                            unique_id="other",
-                            device_serial_number="other",
-                            assumed_state=False,
-                            _login=login,
-                        )
-                        sensor = TimerSensor(client, {}, login.email)
-                        sensor.hass = hass
-                        sensor.entity_id = "sensor.other_timer"
-                        sensor._attr_name = "Other timer"
-                        with (
-                            patch.object(sensor, "schedule_update_ha_state"),
-                            patch(
-                                "custom_components.alexa_media.sensor.async_track_point_in_utc_time"
-                            ) as track,
-                        ):
-                            await sensor.async_update()
-                        _, trigger, when = track.call_args.args
-                        assert is_callback(trigger.func)
-                        assert when == device["timer_timestamp"].replace(
-                            microsecond=0
-                        ) + datetime.timedelta(seconds=30)
-                        trigger(when)
-                        assert (
-                            hass.bus.async_fire.call_args.kwargs["event_data"]["event"][
-                                0
-                            ]
-                            == "t1"
-                        )
+                        device = account["notifications"].get(serial, {})
+                        if delay in ("removed", "push"):
+                            assert not device.get("Timer")
+                            assert not device.get("Reminder")
+                        else:
+                            assert device.get("Timer", {}).get("t1") == timer
+                            assert device.get("Reminder", {}).get("r1") == reminder
+                            assert device["timer_timestamp"]
+                            client = MagicMock(
+                                unique_id=serial,
+                                device_serial_number=serial,
+                                assumed_state=False,
+                                _login=login,
+                            )
+                            sensor = TimerSensor(client, {}, login.email)
+                            sensor.hass = hass
+                            sensor.entity_id = "sensor.other_timer"
+                            sensor._attr_name = "Other timer"
+                            with (
+                                patch.object(sensor, "schedule_update_ha_state"),
+                                patch(
+                                    "custom_components.alexa_media.sensor.async_track_point_in_utc_time"
+                                ) as track,
+                            ):
+                                await sensor.async_update()
+                            _, trigger, when = track.call_args.args
+                            assert is_callback(trigger.func)
+                            assert when == device["timer_timestamp"].replace(
+                                microsecond=0
+                            ) + datetime.timedelta(seconds=30)
+                            trigger(when)
+                            assert (
+                                hass.bus.async_fire.call_args.kwargs["event_data"][
+                                    "event"
+                                ][0]
+                                == "t1"
+                            )
                     finish_worker.set()
                     await account["notifications_refresh_task"]
             finally:
@@ -5757,7 +5778,7 @@ async def test_final_off_replacement(change, retry):
     "kind,field", [("Timer", "remainingTime"), ("Reminder", "alarmTime")]
 )
 @pytest.mark.parametrize(
-    "mode", ["removed", "off", "excluded", "unknown", "bad_serial"]
+    "mode", ["removed", "off", "excluded", "unknown", "bad_serial", "alarm_refresh"]
 )
 async def test_superseded_last_timer(kind, field, mode):
     async with notification_workers() as (services, login, account, alarm, _):
@@ -5781,8 +5802,8 @@ async def test_superseded_last_timer(kind, field, mode):
                 schedule(
                     services.hass,
                     login.email,
-                    "other" if mode == "excluded" else SERIAL,
-                    "push",
+                    "other" if mode in ("excluded", "alarm_refresh") else SERIAL,
+                    "update_alarm" if mode == "alarm_refresh" else "push",
                 )
                 if mode == "unknown":
                     return [None]
@@ -5801,7 +5822,7 @@ async def test_superseded_last_timer(kind, field, mode):
             schedule(services.hass, login.email, SERIAL, "push")
             await account["notifications_refresh_task"]
         assert read.await_count == 2
-        if mode == "removed":
+        if mode in ("removed", "alarm_refresh"):
             assert not observed[0]
         else:
             assert observed[0]["t1"]["status"] == ("OFF" if mode == "off" else "ON")

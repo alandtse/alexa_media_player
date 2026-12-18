@@ -2737,6 +2737,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 and valid_alarm_id(record.get("id"))
                 and record["id"] != previous.get("id")
             ):
+                if preflight and previous:
+                    # Revoke any earlier positional confirmation, even when
+                    # this Echo is pending or no write is currently active.
+                    if valid_alarm_id(record.get("id")):
+                        record_replacement(key, previous, record)
+                    account_data.get("reported_alarm_keys", set()).discard(key)
                 if key in excluded or serial in excluded:
                     continue
                 if operation:
@@ -2925,10 +2931,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         return True
 
     notification_reads = account_data.setdefault("notification_reads", [])
+    deadline_only = account_data.setdefault("deadline_only_refreshes", set())
 
     async def read_notifications(login):
         """Track pushes that can invalidate timers and reminders during this read."""
-        deadlines, alarms = set(), set()
+        deadlines = set()
+        alarms = account_data["notifications_pending"] - deadline_only
         read = (deadlines, alarms)
         notification_reads.append(read)
         try:
@@ -3508,6 +3516,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         )
         if periodic and not partial:
             account_dict["notifications_pending"].clear()
+            deadline_only.clear()
         if partial:
             for serial, index in reported:
                 async_dispatcher_send(
@@ -4311,6 +4320,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             "alarm_changed",
             "update_alarm_retry",
         )
+        scope = device_serial or "*"
+        if notification_type not in ("Timer", "Reminder"):
+            deadline_only.discard(scope)
+        elif scope not in account["notifications_pending"]:
+            deadline_only.add(scope)
         for deadlines, alarms in notification_reads:
             if notification_type in ("Timer", "Reminder"):
                 deadlines.add((device_serial or "*", notification_type))
@@ -4371,6 +4385,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 generation = account.get("notifications_generation", 0)
                 snapshot = account.get("notifications")
                 batch = account["notifications_pending"]
+                alarm_batch = batch - deadline_only
+                deadline_only.clear()
                 account["notifications_fetching"] = batch
                 account["notifications_pending"] = set()
                 processed = False
@@ -4395,7 +4411,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             )
                             publish_cancellations(
                                 data,
-                                batch | alarm_changes | changed_alarms(snapshot),
+                                alarm_batch | alarm_changes | changed_alarms(snapshot),
                             )
                     elif data is not None:
                         processed = await process_notifications(
@@ -4404,7 +4420,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 finally:
                     account["notifications_fetching"] = set()
                     if not processed:
-                        account["notifications_pending"].update(batch)
+                        # A single alarm or untyped request wins when batches merge.
+                        pending = account["notifications_pending"]
+                        deadline_only.update(batch - alarm_batch - pending)
+                        deadline_only.difference_update(alarm_batch)
+                        pending.update(batch)
                 if processed:
                     retries = account["notifications_retry_count"] = 0
                     continue

@@ -6005,6 +6005,9 @@ async def test_omitted_index_cancellation(identified, returned):
         "bad",
         "later",
         "later_conflict",
+        "later_push",
+        "later_snapshot",
+        "later_pending",
     ],
 )
 async def test_preflight_index_return(kind):
@@ -6056,20 +6059,43 @@ async def test_preflight_index_return(kind):
                     time=datetime.time(9, 30),
                 )
             )
-            if kind in ("later", "later_conflict"):
+            if kind.startswith("later"):
                 assert (SERIAL, "idx-1") in account["reported_alarm_keys"]
                 third = {**second, "id": "third", "notificationIndex": "idx-3"}
                 account["notifications"]["other"]["Alarm"]["idx-3"] = third
                 read.return_value = [third.copy(), {**alarm, "id": "B", "version": "1"}]
                 if kind == "later_conflict":
                     read.return_value.append(row)
-                assert await services.update_alarm(
+
+                async def supersede(*args):
+                    if kind == "later_snapshot":
+                        assert await services.disable_alarm(
+                            call(entity_id="media_player.other", alarm_id="idx-2")
+                        )
+                        off.reset_mock()
+                    elif kind in ("later_pending", "later_push"):
+                        account["notifications_refresh_task"] = asyncio.current_task()
+                        account["schedule_notifications_refresh"](
+                            services.hass,
+                            login.email,
+                            "other" if kind == "later_pending" else SERIAL,
+                            "push",
+                        )
+                    return read.return_value
+
+                read.side_effect = supersede
+                action = services.update_alarm(
                     call(
                         entity_id="media_player.other",
                         alarm_id="idx-3",
                         time=datetime.time(9, 45),
                     )
                 )
+                if kind == "later_pending":
+                    with pytest.raises(HomeAssistantError, match="refresh"):
+                        await action
+                else:
+                    assert await action
             if kind in ("current", "identified"):
                 assert await services.disable_alarm(call(alarm_id="idx-1"))
                 off.assert_awaited_once_with(login, "idx-1")
@@ -6196,3 +6222,71 @@ async def test_sibling_cancellation_during_write(timing):
             assert observed and set(observed) == {
                 ("ON", "ON" if timing == "push" else "OFF")
             }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["local", "device", "global", "unchanged"])
+async def test_superseded_worker_before_restore(scope):
+    """The worker observes a reused index before the shielded OFF starts."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        del services._verify_alarm
+        schedule = account["schedule_notifications_refresh"]
+        services._functions["schedule_notifications_refresh"] = (
+            lambda hass, email, url, **kwargs: schedule(hass, email, **kwargs)
+        )
+        waiting = asyncio.Event()
+        release = asyncio.Event()
+
+        async def fetch(*args):
+            if read.await_count == 1:
+                return [alarm.copy()]
+            if read.await_count == 2:
+                waiting.set()
+                await release.wait()
+                return [
+                    {
+                        **alarm,
+                        "id": alarm["id"] if scope == "unchanged" else "new",
+                        "version": "43",
+                        "status": "ON",
+                    }
+                ]
+            return None
+
+        async def edit(*args):
+            schedule(services.hass, login.email, "other", "push")
+            await asyncio.wait_for(waiting.wait(), timeout=2)
+            if scope in ("device", "global"):
+                schedule(
+                    services.hass,
+                    login.email,
+                    SERIAL if scope == "device" else None,
+                    "push",
+                )
+            release.set()
+            return True
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as read,
+            patch.object(AlexaAPI, "update_alarm", side_effect=edit),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+        ):
+            try:
+                action = services.update_alarm(
+                    call(alarm_id="idx-1", time=datetime.time(8, 30))
+                )
+                if scope == "unchanged":
+                    assert await action
+                    off.assert_awaited_once_with(login, "idx-1")
+                else:
+                    with pytest.raises(HomeAssistantError, match="may be enabled"):
+                        await action
+                    off.assert_not_awaited()
+                    with pytest.raises(HomeAssistantError, match="refresh"):
+                        await services.disable_alarm(call(alarm_id="idx-1"))
+                    off.assert_not_awaited()
+            finally:
+                release.set()
+                if account.get("notifications_refresh_task"):
+                    await account["notifications_refresh_task"]

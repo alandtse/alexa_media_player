@@ -2715,6 +2715,47 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 conflicts.add(key)
         return conflicts
 
+    def guard_alarm_replacements(records, snapshot):
+        """A conflicting ID invalidates a write even on a superseded read."""
+        conflicts = conflicting_slots(records)
+        for record in records:
+            if not isinstance(record, dict) or record.get("notificationIndex") is None:
+                continue
+            serial = record.get("deviceSerialNumber")
+            index = record.get("notificationIndex")
+            if (
+                not isinstance(serial, str)
+                or not serial
+                or not isinstance(index, str)
+                or not index
+                or record.get("type") not in ("Alarm", "MusicAlarm")
+                or deleted_alarm(serial, record)
+            ):
+                continue
+            alarms = safe_get(account_data, ["notifications", serial, "Alarm"], {})
+            previous = alarms.get(index, {})
+            key = (serial, index)
+            original = safe_get(snapshot or {}, [serial, "Alarm", index], {})
+            if not previous or original.get("id") != previous.get("id"):
+                # The read predates a new occupant confirmed by a newer snapshot.
+                continue
+            if key in conflicts or (
+                valid_alarm_id(record.get("id")) and record["id"] != previous.get("id")
+            ):
+                operation = account_data.get("alarm_writes", {}).get(key)
+                if operation:
+                    operation["replaced"] = True
+                account_data.get("reported_alarm_keys", set()).discard(key)
+                if valid_alarm_id(record.get("id")):
+                    was_verified = key not in unverified_ids
+                    record_replacement(key, previous, record)
+                    if was_verified:
+                        async_dispatcher_send(
+                            hass,
+                            f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
+                            {"alarm_changed": key, "unconfirmed": True},
+                        )
+
     def publish_cancellations(records, excluded, *, preflight=False):
         """Publish cancellations and dismissals for unaffected alarms."""
         if "*" in excluded or not isinstance(records, list):
@@ -2743,23 +2784,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 and valid_alarm_id(record.get("id"))
                 and record["id"] != previous.get("id")
             ):
-                if preflight and previous:
-                    # Revoke any earlier positional confirmation, even when
-                    # this Echo is pending or no write is currently active.
-                    if valid_alarm_id(record.get("id")):
-                        was_verified = key not in unverified_ids
-                        record_replacement(key, previous, record)
-                        if was_verified:
-                            async_dispatcher_send(
-                                hass,
-                                f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
-                                {"alarm_changed": key, "unconfirmed": True},
-                            )
-                    account_data.get("reported_alarm_keys", set()).discard(key)
-                if key in excluded or serial in excluded:
-                    continue
-                if operation:
-                    operation["replaced"] = True
                 continue
             if key in replacements:
                 continue
@@ -3121,6 +3145,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if raw_notifications is None:
                 return False
             if superseded():
+                if isinstance(raw_notifications, list):
+                    guard_alarm_replacements(raw_notifications, snapshot)
                 publish_unaffected_notifications(
                     raw_notifications, deadlines, changed_devices
                 )
@@ -4436,6 +4462,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     ) or generation != account.get("notifications_generation", 0):
                         # Do not delay a cancellation on an unaffected Echo until retry.
                         if data is not None:
+                            if isinstance(data, list):
+                                guard_alarm_replacements(data, snapshot)
                             publish_unaffected_notifications(
                                 data, deadlines, changed_devices
                             )
@@ -5167,6 +5195,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
     # Services are registered once in async_setup; attach the setup-local callback.
     account_data["schedule_notifications_refresh"] = _schedule_notifications_refresh
+    account_data["guard_alarm_replacements"] = guard_alarm_replacements
     account_data["publish_alarm_cancellations"] = publish_cancellations
     account_data["refresh_dnd_for_last_called"] = _refresh_dnd_for_last_called
 

@@ -1433,6 +1433,7 @@ class AlexaMediaServices:
         """Guard concurrent writes independently of publishing a snapshot."""
         writes = account.get("alarm_writes", {})
         pending = list(writes.items())
+        snapshot = account.get("notifications")
         records = await AlexaAPI.get_notifications(login)
         if isinstance(records, list):
             deleted = account.get("deleted_alarms", {})
@@ -1448,6 +1449,9 @@ class AlexaMediaServices:
                         and (row["deviceSerialNumber"], row["id"]) in deleted
                     )
                 ]
+            guard = account.get("guard_alarm_replacements")
+            if callable(guard):
+                guard(records, snapshot)
             for key, operation in pending:
                 if key == target or writes.get(key) is not operation:
                     continue

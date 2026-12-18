@@ -5827,3 +5827,79 @@ async def test_superseded_last_timer(kind, field, mode):
         else:
             assert observed[0]["t1"]["status"] == ("OFF" if mode == "off" else "ON")
         assert account["notifications"]["other"][kind]["t1"]["status"] == "ON"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("relogin", [True, False])
+@pytest.mark.parametrize(
+    "kind", ["Alarm", "MusicAlarm", "Timer", "Reminder", None, "unknown"]
+)
+@pytest.mark.parametrize("removed", [True, False])
+async def test_push_during_notification_read(relogin, kind, removed):
+    async with notification_workers() as (services, login, account, alarm, _):
+        timer = {
+            "id": "tea",
+            "type": "Timer",
+            "remainingTime": 30000,
+            "deviceSerialNumber": SERIAL,
+            "notificationIndex": "t1",
+            "status": "ON",
+        }
+        reminder = {
+            **timer,
+            "id": "rem",
+            "type": "Reminder",
+            "notificationIndex": "r1",
+            "alarmTime": 1822222222000,
+        }
+        device = account["notifications"][SERIAL]
+        if removed:
+            device.update(
+                Timer={"t1": timer}, Reminder={"r1": reminder}, timer_timestamp=NOW
+            )
+        observed = []
+
+        async def fetch(*args):
+            if read.await_count == 1:
+                if relogin:
+                    entry = MagicMock(
+                        data={"email": login.email, "url": login.url}, options={}
+                    )
+                    with patch.object(integration, "AlexaMediaCoordinator", MagicMock):
+                        await integration.setup_alexa(services.hass, entry, login)
+                handler = integration.HTTP2EchoClient.call_args.kwargs["msg_callback"]
+                payload = {"dopplerId": {"deviceSerialNumber": SERIAL}}
+                if kind is not None:
+                    payload["notificationType"] = kind
+                update = {
+                    "resourceMetadata": json.dumps(
+                        {
+                            "command": "PUSH_NOTIFICATION_CHANGE",
+                            "payload": json.dumps(payload),
+                        }
+                    )
+                }
+                with patch.object(
+                    integration, "_existing_serials", return_value=[SERIAL]
+                ):
+                    await handler(
+                        {"directive": {"payload": {"renderingUpdates": [update]}}}
+                    )
+                return [alarm.copy()] if removed else [alarm.copy(), timer, reminder]
+            observed.append(account["notifications"][SERIAL].copy())
+            return [alarm.copy()]
+
+        with patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as read:
+            account["schedule_notifications_refresh"](
+                services.hass, login.email, SERIAL, "update_alarm"
+            )
+            await account["notifications_refresh_task"]
+        assert read.await_count == 2
+        for group in ("Timer", "Reminder"):
+            independent = (
+                kind in ("Alarm", "MusicAlarm", "Timer", "Reminder") and kind != group
+            )
+            assert bool(observed[0].get(group)) == (
+                not removed if independent else removed
+            )
+        assert not account.get("notification_reads")

@@ -2904,7 +2904,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             return False
         return True
 
-    notification_reads = []
+    notification_reads = account_data.setdefault("notification_reads", [])
 
     async def read_notifications(login):
         """Track pushes that can invalidate timers and reminders during this read."""
@@ -2969,7 +2969,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         for (serial, kind), rows in groups.items():
             previous = (snapshot or {}).get(serial, {})
             device = current.get(serial, {})
-            if (serial, kind) in invalid or previous.get(kind) is not device.get(kind):
+            if (
+                (serial, kind) in invalid
+                or (serial, kind) in excluded
+                or ("*", kind) in excluded
+                or previous.get(kind) is not device.get(kind)
+            ):
                 continue
             updated = changed.setdefault(serial, dict(device))
             updated[kind] = rows
@@ -4258,11 +4263,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         email: str,
         device_serial: str | None = None,
         reason: str = "",
+        notification_type: str | None = None,
     ) -> None:
         """Mark notifications as needing refresh and ensure worker task is running.
 
-        device_serial is just for debug; we track a set of pending devices but
-        we always refresh the full notifications payload once.
+        Refresh the full list, but only invalidate in-flight deadlines
+        for notification types the push could have changed.
         """
 
         account = _owned_account()
@@ -4283,7 +4289,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             "update_alarm_retry",
         ):
             for excluded in notification_reads:
-                excluded.add(device_serial or "*")
+                if notification_type in ("Timer", "Reminder"):
+                    excluded.add((device_serial or "*", notification_type))
+                elif notification_type not in ("Alarm", "MusicAlarm"):
+                    excluded.add(device_serial or "*")
         account.pop("confirmed_partial_alarms", None)
         account["notifications_generation"] = (
             account.get("notifications_generation", 0) + 1
@@ -4803,6 +4812,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         email,
                         device_serial=serial,
                         reason="PUSH_NOTIFICATION_CHANGE",
+                        notification_type=(
+                            json_payload.get("notificationType")
+                            if isinstance(json_payload, dict)
+                            else None
+                        ),
                     )
 
                     if serial and serial in existing_serials:

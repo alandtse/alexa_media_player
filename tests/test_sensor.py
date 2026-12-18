@@ -391,7 +391,7 @@ def test_alarm_event_carries_the_alarm_it_was_scheduled_for() -> None:
     trigger(when)
 
     assert when == now + datetime.timedelta(hours=2)
-    event = sensor.hass.bus.fire.call_args.kwargs["event_data"]["event"]
+    event = sensor.hass.bus.async_fire.call_args.kwargs["event_data"]["event"]
     assert event == ("upcoming", sensor._n_dict["upcoming"])
 
 

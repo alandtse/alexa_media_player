@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from aiohttp import ClientPayloadError, ClientResponseError
 from alexapy import AlexaAPI, AlexapyLoginError
 from alexapy.errors import AlexapyConnectionError, AlexapyTooManyRequestsError
+from homeassistant.core import is_callback
 from homeassistant.exceptions import (
     HomeAssistantError,
     ServiceValidationError,
@@ -445,6 +446,22 @@ async def test_delayed_periodic_snapshot(delay):
             "originalTime": "08:30:00.000",
         }
 
+        timer = {
+            "type": "Timer",
+            "remainingTime": 30000,
+            "id": "tea",
+            "notificationIndex": "t1",
+            "deviceSerialNumber": "other",
+            "status": "ON",
+        }
+        reminder = {
+            **timer,
+            "type": "Reminder",
+            "notificationIndex": "r1",
+            "id": "rem",
+            "alarmTime": 1822222222000,
+        }
+
         async def settle(seconds):
             if delay == "settling":
                 started.set()
@@ -456,7 +473,7 @@ async def test_delayed_periodic_snapshot(delay):
                 await release.wait()
                 if delay == "old_id":
                     return [alarm.copy()]
-                return [{**alarm, "originalTime": "06:45:00.000"}]
+                return [{**alarm, "originalTime": "06:45:00.000"}, timer, reminder]
             if delay == "worker":
                 await finish_worker.wait()
             if delay == "failed_worker":
@@ -547,12 +564,47 @@ async def test_delayed_periodic_snapshot(delay):
                         assert (
                             account["notifications"][SERIAL]["Alarm"]["idx-1"] == alarm
                         )
+                        device = account["notifications"].get("other", {})
+                        assert device.get("Timer", {}).get("t1") == timer
+                        assert device.get("Reminder", {}).get("r1") == reminder
+                        assert device["timer_timestamp"]
+                        client = MagicMock(
+                            unique_id="other",
+                            device_serial_number="other",
+                            assumed_state=False,
+                            _login=login,
+                        )
+                        sensor = TimerSensor(client, {}, login.email)
+                        sensor.hass = hass
+                        sensor.entity_id = "sensor.other_timer"
+                        sensor._attr_name = "Other timer"
+                        with (
+                            patch.object(sensor, "schedule_update_ha_state"),
+                            patch(
+                                "custom_components.alexa_media.sensor.async_track_point_in_utc_time"
+                            ) as track,
+                        ):
+                            await sensor.async_update()
+                        _, trigger, when = track.call_args.args
+                        assert is_callback(trigger.func)
+                        assert when == device["timer_timestamp"].replace(
+                            microsecond=0
+                        ) + datetime.timedelta(seconds=30)
+                        trigger(when)
+                        assert (
+                            hass.bus.async_fire.call_args.kwargs["event_data"]["event"][
+                                0
+                            ]
+                            == "t1"
+                        )
                     finish_worker.set()
                     await account["notifications_refresh_task"]
             finally:
                 release.set()
                 finish_worker.set()
                 await task
+            if delay == "response":
+                assert "other" not in account["notifications"]
             if delay == "settling":
                 assert not account.get("last_notif_poll")
             if delay == "failed_worker":
@@ -5392,7 +5444,9 @@ async def test_conflicting_cached_version(reverse, observed, stale):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("push", ["pending", "during", "fetching"])
-@pytest.mark.parametrize("conflict", ["both", "new", "none"])
+@pytest.mark.parametrize(
+    "conflict", ["both", "new", "none", "deleted", "idless", "old", "unresolved"]
+)
 async def test_pending_preflight_restore(push, conflict):
     async with notification_workers() as (services, login, account, alarm, _):
         alarm.update(version="42", status="OFF")
@@ -5421,8 +5475,25 @@ async def test_pending_preflight_restore(push, conflict):
         async def read(*args):
             if fetch.await_count == 1:
                 return [alarm.copy(), second]
+            if fetch.await_count > 2:
+                return (
+                    []
+                    if conflict == "unresolved"
+                    else [
+                        {
+                            **alarm,
+                            "status": "ON",
+                            "version": "44" if conflict == "old" else "45",
+                            "originalTime": "08:30:00.000",
+                        }
+                    ]
+                )
             if push == "during":
                 schedule()
+            if conflict in ("idless", "old", "unresolved"):
+                return [second, {**alarm, "id": None, "version": "45", "status": "ON"}]
+            if conflict == "deleted":
+                account.setdefault("deleted_alarms", {})[(SERIAL, "B")] = None
             rows = [second]
             if conflict != "new":
                 rows.append({**alarm, "status": "ON", "version": "43"})
@@ -5454,8 +5525,9 @@ async def test_pending_preflight_restore(push, conflict):
             action = services.update_alarm(
                 call(alarm_id="idx-1", time=datetime.time(8, 30))
             )
-            if conflict == "none":
+            if conflict in ("none", "deleted", "idless"):
                 assert await action
+                assert fetch.await_count == 2 + int(conflict == "idless")
                 off.assert_awaited_once_with(login, "idx-1")
             else:
                 with pytest.raises(HomeAssistantError, match="may be enabled"):
@@ -5470,7 +5542,8 @@ async def test_pending_preflight_restore(push, conflict):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("returns", [True, False])
 @pytest.mark.parametrize("delayed", [True, False])
-async def test_omitted_alarm_tracker(returns, delayed):
+@pytest.mark.parametrize("expired", [True, False])
+async def test_omitted_alarm_tracker(returns, delayed, expired):
     async with notification_workers() as (services, login, account, alarm, _):
         alarm.update(
             version="42", date_time=alarm["date_time"].replace(tzinfo=datetime.UTC)
@@ -5506,34 +5579,73 @@ async def test_omitted_alarm_tracker(returns, delayed):
                 services, login, account, read, [None, second.copy()]
             )
             assert (SERIAL, "idx-1") in account["omitted_alarm_keys"]
-            trigger(when)
-            services.hass.bus.fire.assert_not_called()
+            services.hass.bus.async_fire.reset_mock()
+            if expired:
+                trigger(when)
+                services.hass.bus.async_fire.assert_not_called()
             if not delayed:
                 await sensor.async_update()
                 assert sensor._next["id"] == "second"
                 track.return_value.assert_called_once()
-                trigger(when)
-                services.hass.bus.fire.assert_not_called()
+            returned = alarm.copy()
+            if expired:
+                returned.update(
+                    originalDate="2026-10-22",
+                    date_time=alarm["date_time"] + datetime.timedelta(days=1),
+                    version="43",
+                )
             await refresh_alarm_rows(
                 services,
                 login,
                 account,
                 read,
-                [alarm.copy(), second.copy()] if returns else [second.copy()],
+                [returned, second.copy()] if returns else [second.copy()],
             )
-            if not returns:
+            # A separate dismissal event may accompany a recurrence advance.
+            services.hass.bus.async_fire.reset_mock()
+            if not expired and not returns:
                 trigger(when)
-                services.hass.bus.fire.assert_not_called()
+                services.hass.bus.async_fire.assert_not_called()
             await sensor.async_update()
-            assert sensor._next["id"] == (alarm["id"] if returns else "second")
-            if not delayed or not returns:
-                trigger(when)
-                services.hass.bus.fire.assert_not_called()
+            assert sensor._next["id"] == (
+                alarm["id"] if returns and not expired else "second"
+            )
             _, actual, deadline = track.call_args.args
+            if expired or not returns or not delayed:
+                assert actual is not trigger
+                if not expired and returns:
+                    trigger(when)
+                    services.hass.bus.async_fire.assert_not_called()
             actual(deadline)
-            actual(deadline)
-            services.hass.bus.fire.assert_called_once()
+            services.hass.bus.async_fire.assert_called_once()
             assert (
-                services.hass.bus.fire.call_args.kwargs["event_data"]["event"][1]["id"]
+                services.hass.bus.async_fire.call_args.kwargs["event_data"]["event"][1][
+                    "id"
+                ]
                 == sensor._next["id"]
             )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [False, True])
+async def test_replaced_active_put(partial):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+
+        async def edit(*args):
+            rows = [{**alarm, "id": "replacement", "version": "1"}]
+            await refresh_alarm_rows(
+                services, login, account, read, [None, *rows] if partial else rows
+            )
+            return True
+
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "update_alarm", side_effect=edit),
+            patch.object(AlexaAPI, "disable_alarm") as off,
+            pytest.raises(HomeAssistantError, match="Alexa app"),
+        ):
+            await services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+        off.assert_not_awaited()

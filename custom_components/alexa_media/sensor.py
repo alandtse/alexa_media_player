@@ -1026,6 +1026,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
                     dt.as_utc(self._attr_native_value),
                 )
 
+    @callback
     def _trigger_event(self, time_date, event=None) -> None:
         if event is None:
             event = self._active[0] if self._active else None
@@ -1063,7 +1064,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             "alexa_media_notification_event",
             dt.as_local(time_date),
         )
-        self.hass.bus.fire(
+        self.hass.bus.async_fire(
             "alexa_media_notification_event",
             event_data={
                 "email": hide_email(self._account),

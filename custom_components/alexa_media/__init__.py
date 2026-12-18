@@ -2700,6 +2700,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             key = row.get("deviceSerialNumber"), row.get("notificationIndex")
             if not all(isinstance(part, str) and part for part in key):
                 continue
+            if deleted_alarm(key[0], row):
+                continue
             identity = row.get("id")
             if not valid_alarm_id(identity):
                 identity = None
@@ -2902,6 +2904,64 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             return False
         return True
 
+    def publish_unaffected_notifications(records, snapshot, excluded):
+        """Keep deadlines on other Echos while an alarm refresh is pending."""
+        current = account_data.get("notifications")
+        if (
+            current is None
+            or not isinstance(records, list)
+            or "*" in excluded
+            or current.get("process_timestamp")
+            is not (snapshot or {}).get("process_timestamp")
+        ):
+            return
+        timestamp = dt.utcnow()
+        groups = {}
+        invalid = set()
+        for row in records:
+            if not isinstance(row, dict) or row.get("type") not in (
+                "Timer",
+                "Reminder",
+            ):
+                continue
+            serial, kind = row.get("deviceSerialNumber"), row["type"]
+            if not isinstance(serial, str) or not serial or serial in excluded:
+                continue
+            key = serial, kind
+            index = row.get("notificationIndex")
+            if (
+                not isinstance(index, str)
+                or not index
+                or not valid_notification_time(row, timestamp)
+                or not valid_recurrence(row)
+            ):
+                invalid.add(key)
+                continue
+            groups.setdefault(key, {})[index] = row
+        changed = {}
+        for (serial, kind), rows in groups.items():
+            previous = (snapshot or {}).get(serial, {})
+            device = current.get(serial, {})
+            if (serial, kind) in invalid or previous.get(kind) is not device.get(kind):
+                continue
+            updated = changed.setdefault(serial, dict(device))
+            updated[kind] = rows
+            if kind == "Timer":
+                updated["timer_timestamp"] = timestamp
+        if changed:
+            # Do not invalidate the newer alarm read that superseded this one.
+            current.update(changed)
+            for serial in changed:
+                async_dispatcher_send(
+                    hass,
+                    f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
+                    {
+                        "notification_update": {
+                            "dopplerId": {"deviceSerialNumber": serial}
+                        }
+                    },
+                )
+
     def record_replacement(key, previous, record):
         """Revoke both identity and index eligibility until a full read."""
         confirmed_schedules.pop(key, None)
@@ -2975,11 +3035,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if raw_notifications is None:
                 return False
             if superseded():
+                excluded = account_dict["notifications_pending"] | account_dict.get(
+                    "notifications_fetching", set()
+                )
+                publish_unaffected_notifications(raw_notifications, snapshot, excluded)
                 publish_cancellations(
-                    raw_notifications,
-                    changed_alarms(snapshot)
-                    | account_dict["notifications_pending"]
-                    | account_dict.get("notifications_fetching", set()),
+                    raw_notifications, changed_alarms(snapshot) | excluded
                 )
                 return False
 
@@ -3031,6 +3092,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         partial = True
                     elif serial is not None:
                         unknown = True
+                    continue
+                if kind in ("Alarm", "MusicAlarm") and deleted_alarm(serial, row):
                     continue
                 if (
                     kind in ("Alarm", "MusicAlarm")
@@ -3176,8 +3239,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 )
                             continue
                         notification = {**notification, "id": None}
-                    if deleted_alarm(n_dev_id, notification):
-                        continue
                     operation = account_dict.get("alarm_writes", {}).get(key, {})
                     if operation.get("deleted") and operation.get(
                         "deleted_id"
@@ -4247,6 +4308,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     ) or generation != account.get("notifications_generation", 0):
                         # Do not delay a cancellation on an unaffected Echo until retry.
                         if data is not None:
+                            publish_unaffected_notifications(
+                                data, snapshot, account["notifications_pending"]
+                            )
                             publish_cancellations(
                                 data,
                                 account["notifications_pending"]

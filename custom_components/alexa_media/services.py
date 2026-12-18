@@ -1420,15 +1420,36 @@ class AlexaMediaServices:
         pending = list(writes.items())
         records = await AlexaAPI.get_notifications(login)
         if isinstance(records, list):
+            deleted = account.get("deleted_alarms", {})
+            if deleted:
+                records = [
+                    row
+                    for row in records
+                    if not (
+                        isinstance(row, dict)
+                        and row.get("type") in ("Alarm", "MusicAlarm")
+                        and isinstance(row.get("deviceSerialNumber"), str)
+                        and valid_alarm_id(row.get("id"))
+                        and (row["deviceSerialNumber"], row["id"]) in deleted
+                    )
+                ]
             for key, operation in pending:
                 if key == target or writes.get(key) is not operation:
                     continue
                 # A pending push may prevent publishing this read. It does
                 # not make an index safe to use after seeing a different ID.
                 for row in self._alarm_rows(records, *key):
-                    if (
-                        not valid_alarm_id(row.get("id"))
-                        or not valid_alarm_id(operation.get("alarm_id"))
+                    if not valid_alarm_id(row.get("id")):
+                        operation["recheck"] = True
+                        try:
+                            version = int(row.get("version"))
+                        except (TypeError, ValueError, OverflowError):
+                            continue
+                        operation["floor"] = max(
+                            version, operation.get("floor", version)
+                        )
+                    elif (
+                        not valid_alarm_id(operation.get("alarm_id"))
                         or row["id"] != operation["alarm_id"]
                     ):
                         operation["replaced"] = True
@@ -1463,6 +1484,9 @@ class AlexaMediaServices:
         ):
             return False
         try:
+            floor = account["alarm_writes"].get(key, {}).get("floor")
+            if floor is not None and int(row.get("version")) < floor:
+                return False
             for source in ("unverified_alarm_ids", "confirmed_alarm_schedules"):
                 marker = account.get(source, {}).get(key)
                 if marker and (
@@ -1674,6 +1698,7 @@ class AlexaMediaServices:
             or operation["cancel"]
             or operation.get("missing")
             or operation.get("replaced")
+            or operation.get("recheck")
             or operation.get("deleted")
         ):
             raise HomeAssistantError("The alarm changed. Refresh the list and retry.")
@@ -1700,6 +1725,10 @@ class AlexaMediaServices:
                     entity_id,
                     "update_alarm",
                 )
+                if operation.get("replaced"):
+                    raise HomeAssistantError(
+                        "Alarm replaced during update. Check the alarm in the Alexa app."
+                    )
                 expected.edit_acknowledged = True
                 expected.retry_after = monotonic() + _REVERTED_EDIT_GRACE
                 return result
@@ -1833,8 +1862,9 @@ class AlexaMediaServices:
                     budget = min(budget, remaining if attempt else remaining / 2)
             current = safe_get(account, ["notifications", serial, "Alarm", index])
             confirmed = False
+            recheck = operation.get("recheck", False)
             if (
-                key in account.get("omitted_alarm_keys", set())
+                (recheck or key in account.get("omitted_alarm_keys", set()))
                 and valid_alarm_id(alarm.get("id"))
                 and not operation.get("missing")
                 and not operation.get("replaced")
@@ -1856,12 +1886,15 @@ class AlexaMediaServices:
                     and budget > 0
                     and current is before
                     and key not in account.get("alarm_replacements", {})
-                    and key in account.get("omitted_alarm_keys", set())
+                    and (recheck or key in account.get("omitted_alarm_keys", set()))
                 )
             uncertain = (
                 operation.get("missing")
                 or not current
-                or (key in account.get("unverified_alarm_ids", {}) and not confirmed)
+                or (
+                    (recheck or key in account.get("unverified_alarm_ids", {}))
+                    and not confirmed
+                )
             )
             if (
                 operation.get("replaced")

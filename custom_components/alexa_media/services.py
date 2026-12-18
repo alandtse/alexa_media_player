@@ -1307,6 +1307,7 @@ class AlexaMediaServices:
         # at that index, but never one older than the latest ID-less row.
         if (
             schedule_only
+            and key not in account.get("omitted_alarm_keys", set())
             and account.get("confirmed_alarm_schedules", {}).get(key) == marker
             and marker[0] == alarm.get("id")
         ):
@@ -1395,6 +1396,53 @@ class AlexaMediaServices:
                 writes.pop(key)
             protected.discard(key)
 
+    @staticmethod
+    def _alarm_rows(records, serial, index):
+        """Check the entire slot, including changes between alarm types."""
+        if not isinstance(records, list):
+            return []
+        return [
+            row
+            for row in records
+            if isinstance(row, dict)
+            and row.get("deviceSerialNumber") == serial
+            and row.get("notificationIndex") == index
+            and row.get("type") in ("Alarm", "MusicAlarm")
+        ]
+
+    async def _confirm_restore_target(self, login, key, alarm, budget):
+        """Only a fresh, unambiguous activation can justify a deferred OFF."""
+        try:
+            async with asyncio.timeout(budget):
+                records = await AlexaAPI.get_notifications(login)
+                if records is None:
+                    await asyncio.sleep(_NOTIFICATION_COOLDOWN_SECONDS)
+                    records = await AlexaAPI.get_notifications(login)
+        except (
+            AlexapyConnectionError,
+            AlexapyLoginError,
+            AlexapyTooManyRequestsError,
+            TimeoutError,
+            ClientError,
+        ):
+            return False
+        targets = self._alarm_rows(records, *key)
+        if len(targets) != 1:
+            return False
+        row = targets[0]
+        if (
+            row.get("id") != alarm.get("id")
+            or row.get("type") != alarm.get("type")
+            or row.get("status") not in ("ON", "SNOOZED")
+        ):
+            return False
+        try:
+            return alarm.get("version") is None or int(row.get("version")) > int(
+                alarm["version"]
+            )
+        except (ValueError, TypeError, OverflowError):
+            return False
+
     async def _verify_alarm(self, login, serial, alarm):
         """Refuse to overwrite changes already visible to AlexaPy."""
         account = get_account_or_none(
@@ -1423,7 +1471,7 @@ class AlexaMediaServices:
             ClientError,
         ) as err:
             raise HomeAssistantError("Could not verify the alarm with Amazon") from err
-        if records is None:
+        if not isinstance(records, list):
             raise HomeAssistantError("Could not verify the alarm. Retry shortly.")
         account = get_account_or_none(
             self.hass, login.email, getattr(login, "url", None)
@@ -1437,6 +1485,7 @@ class AlexaMediaServices:
             not in account.get("confirmed_partial_alarms", set())
         ):
             raise HomeAssistantError("Wait for the alarm list to refresh and retry")
+        targets = self._alarm_rows(records, serial, alarm["notificationIndex"])
         publish = account.get("publish_alarm_cancellations")
         if (
             callable(publish)
@@ -1446,7 +1495,12 @@ class AlexaMediaServices:
             publish(
                 records,
                 account["notifications_pending"]
-                | account.get("notifications_fetching", set()),
+                | account.get("notifications_fetching", set())
+                | (
+                    {(serial, alarm["notificationIndex"])}
+                    if len(targets) > 1
+                    else set()
+                ),
             )
         fields = (
             "id",
@@ -1460,18 +1514,17 @@ class AlexaMediaServices:
             "musicEntity",
             "sound",
         )
-        missing_id = False
-        for record in records:
-            if (
-                isinstance(record, dict)
-                and record.get("deviceSerialNumber") == serial
-                and record.get("notificationIndex") == alarm["notificationIndex"]
-                and record.get("type") == alarm.get("type")
-            ):
-                if not valid_alarm_id(record.get("id")):
-                    missing_id = True
-                elif all(record.get(key) == alarm.get(key) for key in fields):
-                    return
+        missing_id = any(not valid_alarm_id(row.get("id")) for row in targets)
+        if (
+            targets
+            and not missing_id
+            and all(
+                row.get("type") == alarm.get("type")
+                and all(row.get(field) == alarm.get(field) for field in fields)
+                for row in targets
+            )
+        ):
+            return
         schedule = self._functions.get("schedule_notifications_refresh")
         if callable(schedule):
             schedule(
@@ -1742,10 +1795,37 @@ class AlexaMediaServices:
                 if remaining > 0:
                     budget = min(budget, remaining if attempt else remaining / 2)
             current = safe_get(account, ["notifications", serial, "Alarm", index])
+            confirmed = False
+            if (
+                key in account.get("omitted_alarm_keys", set())
+                and valid_alarm_id(alarm.get("id"))
+                and not operation.get("missing")
+                and not operation.get("replaced")
+                and deadline is not None
+                and deadline > loop.time()
+            ):
+                snapshot = account.get("notifications")
+                generation = account.get("notifications_generation")
+                started = loop.time()
+                confirmed = await self._confirm_restore_target(
+                    login, key, alarm, budget / 2
+                )
+                budget -= loop.time() - started
+                check_owner()
+                if operation.get("deleted"):
+                    raise HomeAssistantError("Alarm deleted during cancellation")
+                current = safe_get(account, ["notifications", serial, "Alarm", index])
+                confirmed = (
+                    confirmed
+                    and budget > 0
+                    and snapshot is account.get("notifications")
+                    and generation == account.get("notifications_generation")
+                    and key in account.get("omitted_alarm_keys", set())
+                )
             uncertain = (
                 operation.get("missing")
                 or not current
-                or key in account.get("unverified_alarm_ids", {})
+                or (key in account.get("unverified_alarm_ids", {}) and not confirmed)
             )
             if (
                 operation.get("replaced")

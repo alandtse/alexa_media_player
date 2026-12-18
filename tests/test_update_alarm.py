@@ -4951,3 +4951,261 @@ async def test_partial_omission_of_index_only_alarm():
             await account["notifications_refresh_task"]
             assert await services.enable_alarm(call(alarm_id="idx-1"))
             enable.assert_awaited_once()
+
+
+async def refresh_alarm_rows(services, login, account, read, rows):
+    read.return_value = rows
+    account["schedule_notifications_refresh"](
+        services.hass, login.email, SERIAL, "push"
+    )
+    await account["notifications_refresh_task"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("repeat", [True, False])
+async def test_intervening_successor(repeat):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        b = {**alarm, "id": "B", "version": "5", "originalTime": "08:30:00.000"}
+        c = {**alarm, "id": "C", "version": "2"}
+        stale = {**alarm, "id": "B", "version": "1"}
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
+        ):
+            for row in ([b, c, stale] if repeat else [b, c]):
+                await refresh_alarm_rows(services, login, account, read, [None, row])
+            await refresh_alarm_rows(services, login, account, read, [stale])
+            with pytest.raises(HomeAssistantError):
+                await services.enable_alarm(call(alarm_id="idx-1"))
+            enable.assert_not_awaited()
+            await refresh_alarm_rows(services, login, account, read, [b])
+            assert await services.enable_alarm(call(alarm_id="B"))
+            assert enable.await_args.args[2].endswith("T08:30:00")
+
+
+@pytest.mark.asyncio
+async def test_deleted_predecessor_not_revived():
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42")
+        b = {**alarm, "id": "B", "version": "5", "originalTime": "08:30:00.000"}
+
+        async def delete(*args):
+            await refresh_alarm_rows(services, login, account, read, [None, b])
+            return True
+
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "delete_notification", side_effect=delete),
+        ):
+            assert await services.delete_alarm(call(alarm_id=alarm["id"]))
+            for _ in range(2):
+                await refresh_alarm_rows(
+                    services,
+                    login,
+                    account,
+                    read,
+                    [{**b, "version": "1", "originalTime": "06:30:00.000"}],
+                )
+                assert (await services.list_alarms(call()))["count"] == 0
+            await refresh_alarm_rows(services, login, account, read, [b])
+            assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["id"] == "B"
+
+
+@pytest.mark.asyncio
+async def test_confirmed_schedule_after_partial_omission():
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        new = {**alarm, "version": "46", "originalTime": "08:30:00.000"}
+        row = new.copy()
+        row.pop("id")
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
+        ):
+            for rows in ([row], [None], [{**alarm, "version": "46"}]):
+                await refresh_alarm_rows(services, login, account, read, rows)
+                assert (
+                    account["notifications"][SERIAL]["Alarm"]["idx-1"]["originalTime"]
+                    == new["originalTime"]
+                )
+                if rows != [row]:
+                    with pytest.raises(HomeAssistantError):
+                        await services.enable_alarm(call(alarm_id="idx-1"))
+            enable.assert_not_awaited()
+            await refresh_alarm_rows(services, login, account, read, [new])
+            assert await services.enable_alarm(call(alarm_id=alarm["id"]))
+            assert enable.await_args.args[2].endswith("T08:30:00")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other", ["other-id", None])
+@pytest.mark.parametrize("kind", ["Alarm", "MusicAlarm"])
+async def test_preflight_conflict(reverse, other, kind):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        del services._verify_alarm
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "update_alarm", return_value=True) as put,
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+        ):
+            await refresh_alarm_rows(
+                services, login, account, read, [None, alarm.copy()]
+            )
+            read.return_value = [alarm.copy(), {**alarm, "id": other, "type": kind}]
+            if reverse:
+                read.return_value.reverse()
+            with pytest.raises(HomeAssistantError, match="changed|ID"):
+                await services.update_alarm(
+                    call(alarm_id="idx-1", time=datetime.time(8, 30))
+                )
+            put.assert_not_awaited()
+            off.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "result",
+    ["confirmed", "throttled", "conflict", "missing", "replaced", "offline", "old"],
+)
+async def test_restore_recheck(result):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        fresh = {
+            **alarm,
+            "status": "ON",
+            "version": "44",
+            "originalTime": "08:30:00.000",
+        }
+
+        async def update(*args):
+            await refresh_alarm_rows(services, login, account, read, [None])
+            values = {
+                "confirmed": [[fresh]],
+                "throttled": [None, [fresh]],
+                "conflict": [[fresh, {**fresh, "id": "other"}]],
+                "missing": [[]],
+                "replaced": [[{**fresh, "id": "other"}]],
+                "offline": [AlexapyConnectionError("offline")],
+                "old": [[alarm.copy()]],
+            }
+            read.side_effect = values[result]
+            return True
+
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "update_alarm", side_effect=update),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+            patch(
+                "custom_components.alexa_media.services._NOTIFICATION_COOLDOWN_SECONDS",
+                0,
+            ),
+        ):
+            action = services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            if result in ("confirmed", "throttled"):
+                assert await action
+                off.assert_awaited_once_with(login, "idx-1")
+            else:
+                with pytest.raises(HomeAssistantError, match="may be enabled"):
+                    await action
+                off.assert_not_awaited()
+                services.hass.bus.async_fire.assert_any_call(
+                    "alexa_media_alarm_restore_failed",
+                    {"entity_id": ENTITY_ID, "alarm_id": "idx-1"},
+                )
+
+
+@pytest.mark.asyncio
+async def test_verified_successor_with_unroutable_sibling():
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        b = {**alarm, "id": "B", "version": "5", "originalTime": "08:30:00.000"}
+        bad = {
+            **alarm,
+            "id": "unrelated",
+            "notificationIndex": "idx-2",
+            "deviceSerialNumber": None,
+        }
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable,
+        ):
+            await refresh_alarm_rows(services, login, account, read, [bad, b])
+            with pytest.raises(HomeAssistantError):
+                await services.enable_alarm(call(alarm_id=alarm["id"]))
+            enable.assert_not_awaited()
+            assert await services.enable_alarm(call(alarm_id="B"))
+            assert enable.await_args.args[2].endswith("T08:30:00")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["replace", "timeout", "delete", "retry", "lost"])
+async def test_restore_recheck_race(event):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+        fresh = {
+            **alarm,
+            "status": "ON",
+            "version": "44",
+            "originalTime": "08:30:00.000",
+        }
+
+        async def verify(*args):
+            if event == "timeout":
+                await asyncio.Event().wait()
+            if event == "delete":
+                read.side_effect = None
+                await refresh_alarm_rows(services, login, account, read, [])
+                assert account["alarm_writes"][(SERIAL, "idx-1")]["missing"]
+            elif event == "replace":
+                read.side_effect = None
+                await refresh_alarm_rows(
+                    services, login, account, read, [{**fresh, "id": "B"}]
+                )
+            return [fresh]
+
+        async def update(*args):
+            await refresh_alarm_rows(services, login, account, read, [None])
+            read.side_effect = verify
+            if event == "lost":
+                raise AlexapyConnectionError("offline")
+            return True
+
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "update_alarm", side_effect=update),
+            patch.object(
+                AlexaAPI,
+                "disable_alarm",
+                side_effect=[False, True] if event == "retry" else [True],
+            ) as off,
+            patch(
+                "custom_components.alexa_media.services._CANCEL_ATTEMPT_SECONDS",
+                0.1 if event == "timeout" else 60,
+            ),
+            patch("custom_components.alexa_media.services._CANCEL_RETRY_SECONDS", 0),
+        ):
+            action = services.update_alarm(
+                call(alarm_id="idx-1", time=datetime.time(8, 30))
+            )
+            if event == "retry":
+                assert await action
+                assert off.await_count == 2
+            else:
+                with pytest.raises(
+                    HomeAssistantError,
+                    match={
+                        "delete": "may be enabled",
+                        "replace": "replaced",
+                        "timeout": "may be enabled",
+                    }.get(event),
+                ):
+                    await action
+                if event == "lost":
+                    off.assert_awaited_once_with(login, "idx-1")
+                else:
+                    off.assert_not_awaited()

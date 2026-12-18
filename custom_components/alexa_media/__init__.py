@@ -2657,8 +2657,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if not off or expected.alarm_id != previous.get("id"):
                 return retained
             if expected.compensating_enable:
+                # A user can correct the schedule in Alexa after a cancelled
+                # enable. Require repeated OFF evidence past the recovery window.
                 if schedule != alarm_schedule(previous):
-                    return retained
+                    repeated = expected.observed_correction == schedule
+                    expected.observed_correction = schedule
+                    if not repeated or expected.restored_at is None:
+                        return retained
+                else:
+                    expected.observed_correction = None
             # After a lost response the user may have corrected the alarm
             # in Alexa. Let the usual settlement rule accept that schedule.
             elif not expected.accepts_index_schedule(schedule):
@@ -2739,6 +2746,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if not previous or original.get("id") != previous.get("id"):
                 # The read predates a new occupant confirmed by a newer snapshot.
                 continue
+            if original is not previous and key not in unverified_ids:
+                # A newer confirmed revision wins. A local OFF alone retains
+                # the provider version and cannot establish the slot owner.
+                try:
+                    if int(previous.get("version")) > int(original.get("version")):
+                        continue
+                except (TypeError, ValueError, OverflowError):
+                    pass
             if key in conflicts or (
                 valid_alarm_id(record.get("id")) and record["id"] != previous.get("id")
             ):
@@ -3071,6 +3086,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
     def record_replacement(key, previous, record):
         """Revoke both identity and index eligibility until a full read."""
+        # A read already in flight cannot disprove a replacement seen now.
+        # Mark its snapshot superseded so the worker must fetch again.
+        if notification_reads and account_data.get("notifications"):
+            account_data["notifications"] = dict(account_data["notifications"])
         confirmed_schedules.pop(key, None)
         marker = unverified_ids.get(key)
         floor = marker[1] if marker else None
@@ -3206,17 +3225,29 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     continue
                 if kind in ("Alarm", "MusicAlarm") and deleted_alarm(serial, row):
                     continue
-                if (
-                    kind in ("Alarm", "MusicAlarm")
-                    and isinstance(index, str)
-                    and (serial, index) in conflicts
+                # A missing status invalidates the schedule, not the ID.
+                alarm_slot = (
+                    kind in ("Alarm", "MusicAlarm") and isinstance(index, str) and index
+                )
+                cached = (
+                    safe_get(previous, [serial, "Alarm", index], {})
+                    if alarm_slot
+                    else {}
+                )
+                if alarm_slot and (
+                    (serial, index) in conflicts
+                    or (
+                        cached
+                        and row.get("status") not in ("ON", "OFF", "SNOOZED")
+                        and valid_alarm_id(row.get("id"))
+                        and cached.get("id") != row["id"]
+                    )
                 ):
                     partial = True
                     key = (serial, index)
                     operation = account_dict.get("alarm_writes", {}).get(key)
                     if operation:
                         operation["replaced"] = True
-                    cached = safe_get(previous, [serial, "Alarm", index], {})
                     if valid_alarm_id(row.get("id")):
                         record_replacement(key, cached, row)
                     continue

@@ -5176,7 +5176,16 @@ async def test_preflight_conflict(reverse, other, kind):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "result",
-    ["confirmed", "throttled", "conflict", "missing", "replaced", "offline", "old"],
+    [
+        "confirmed",
+        "throttled",
+        "conflict",
+        "missing",
+        "replaced",
+        "offline",
+        "old",
+        "bad_status",
+    ],
 )
 async def test_restore_recheck(result):
     async with notification_workers() as (services, login, account, alarm, _):
@@ -5189,8 +5198,16 @@ async def test_restore_recheck(result):
         }
 
         async def update(*args):
-            await refresh_alarm_rows(services, login, account, read, [None])
+            broken = {**alarm, "id": "successor", "version": "1", "status": None}
+            await refresh_alarm_rows(
+                services,
+                login,
+                account,
+                read,
+                [broken if result == "bad_status" else None],
+            )
             values = {
+                "bad_status": [[fresh]],
                 "confirmed": [[fresh]],
                 "throttled": [None, [fresh]],
                 "conflict": [[fresh, {**fresh, "id": "other"}]],
@@ -6290,3 +6307,140 @@ async def test_superseded_worker_before_restore(scope):
                 release.set()
                 if account.get("notifications_refresh_task"):
                     await account["notifications_refresh_task"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["disable_alarm", "enable_alarm", "skip_next_alarm"])
+async def test_replacement_during_index_command(method):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF" if method == "enable_alarm" else "ON")
+
+        async def change(*args):
+            await refresh_alarm_rows(
+                services,
+                login,
+                account,
+                read,
+                [None, {**alarm, "id": "successor", "version": "1"}],
+            )
+            return True
+
+        with (
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, method, side_effect=change),
+            patch.object(
+                services, "_publish_alarm_off", wraps=services._publish_alarm_off
+            ) as publish,
+        ):
+            with pytest.raises(HomeAssistantError, match="Alexa app"):
+                await getattr(services, method)(call(alarm_id="idx-1"))
+            publish.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_corrected_index_after_compensation():
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm.update(version="42", status="OFF")
+
+        async def overlap(*args):
+            assert await services.disable_alarm(call(alarm_id="idx-1"))
+            return True
+
+        corrected = {
+            **alarm,
+            "id": None,
+            "version": "48",
+            "originalTime": "09:15:00.000",
+        }
+        with (
+            patch(
+                "custom_components.alexa_media.services.monotonic", return_value=1000
+            ) as clock,
+            patch.object(AlexaAPI, "get_notifications") as read,
+            patch.object(AlexaAPI, "enable_alarm", side_effect=overlap) as enable,
+            patch.object(AlexaAPI, "disable_alarm", return_value=True),
+        ):
+            with pytest.raises(HomeAssistantError, match="superseded"):
+                await services.enable_alarm(call(alarm_id="idx-1"))
+            await refresh_alarm_rows(services, login, account, read, [corrected.copy()])
+            assert account["unsettled_edits"]
+            clock.return_value += 301
+            await refresh_alarm_rows(services, login, account, read, [corrected.copy()])
+            assert not account["unsettled_edits"]
+            enable.side_effect = None
+            enable.return_value = True
+            assert await services.enable_alarm(call(alarm_id="idx-1"))
+            assert enable.await_args.args[2].endswith("T09:15:00")
+            assert enable.await_args.args[3] == "MUSIC-" + alarm["musicAlarmId"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["refresh", "conflict", "local"])
+async def test_ordered_alarm_evidence(first):
+    """Only newer provider evidence for this index may supersede an earlier read."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        del services._verify_alarm
+        alarm["version"] = "42"
+        second = {
+            **alarm,
+            "deviceSerialNumber": "other",
+            "notificationIndex": "idx-2",
+            "id": "second",
+        }
+        account["notifications"]["other"] = {"Alarm": {"idx-2": second}}
+        devices = account["devices"]["media_player"]
+        devices["other"] = devices[SERIAL].copy()
+        services._resolve_device.side_effect = lambda entity: (
+            login,
+            SERIAL if entity == ENTITY_ID else "other",
+            DEVICE_TYPE,
+        )
+        updated = {**alarm, "version": "44"}
+        schedule = account["schedule_notifications_refresh"]
+
+        async def fetch(*args):
+            if read.await_count == 1 and first == "conflict":
+                await edit()
+                return [updated, second]
+            if read.await_count == 1 and first == "refresh":
+                schedule(services.hass, login.email, SERIAL, "push")
+                await account["notifications_refresh_task"]
+            elif read.await_count == 1 and first == "local":
+                await services.disable_alarm(call(alarm_id="idx-1"))
+            elif read.await_count > 1 and first != "conflict":
+                return [updated, second]
+            elif read.await_count > 2:
+                return None
+            return [second, {**alarm, "id": "B", "version": "1"}]
+
+        async def edit():
+            assert await services.update_alarm(
+                call(
+                    entity_id="media_player.other",
+                    alarm_id="idx-2",
+                    time=datetime.time(9, 30),
+                )
+            )
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as read,
+            patch.object(AlexaAPI, "update_alarm", return_value=True),
+            patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
+        ):
+            if first == "conflict":
+                schedule(services.hass, login.email, SERIAL, "push")
+                await account["notifications_refresh_task"]
+            elif first == "refresh":
+                with pytest.raises(HomeAssistantError, match="changed"):
+                    await edit()
+            else:
+                await edit()
+            key = (SERIAL, "idx-1")
+            if first == "refresh":
+                assert key not in account["unverified_alarm_ids"]
+                assert await services.disable_alarm(call(alarm_id="idx-1"))
+            else:
+                off.reset_mock()
+                with pytest.raises(HomeAssistantError, match="refresh"):
+                    await services.disable_alarm(call(alarm_id="idx-1"))
+                off.assert_not_awaited()

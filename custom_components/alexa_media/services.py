@@ -1467,7 +1467,7 @@ class AlexaMediaServices:
                         operation["floor"] = max(
                             version, operation.get("floor", version)
                         )
-                    elif (
+                    elif not callable(guard) and (
                         not valid_alarm_id(operation.get("alarm_id"))
                         or row["id"] != operation["alarm_id"]
                     ):
@@ -1747,10 +1747,7 @@ class AlexaMediaServices:
                     "update_alarm",
                     alarm_index=alarm["notificationIndex"],
                 )
-                if operation.get("replaced") or operation.get("missing"):
-                    raise HomeAssistantError(
-                        "Alarm replaced or missing during update. Check the alarm in the Alexa app."
-                    )
+                self._check_alarm_result(operation)
                 expected.edit_acknowledged = True
                 expected.retry_after = monotonic() + _REVERTED_EDIT_GRACE
                 return result
@@ -2047,6 +2044,7 @@ class AlexaMediaServices:
 
             if operation["cancel"]:
                 raise HomeAssistantError("Enable was superseded by a cancellation.")
+            self._check_alarm_result(operation)
             return result
 
     async def _enable_alarm(self, entity_id: str, resolved) -> bool:
@@ -2080,6 +2078,14 @@ class AlexaMediaServices:
             alarm_index=alarm["notificationIndex"],
         )
 
+    @staticmethod
+    def _check_alarm_result(operation):
+        """An index-addressed acknowledgement cannot confirm a replaced alarm."""
+        if operation.get("replaced") or operation.get("missing"):
+            raise HomeAssistantError(
+                "Alarm replaced or missing during the request. Check the alarm in the Alexa app."
+            )
+
     async def disable_alarm(self, call: ServiceCall) -> bool:
         """Turn an alarm off without deleting it.
 
@@ -2092,7 +2098,7 @@ class AlexaMediaServices:
             entity_id,
             resolved,
             original_account,
-            _,
+            operation,
         ):
             login_obj, serial, alarm, _ = resolved
             await self._change_alarm(
@@ -2103,6 +2109,7 @@ class AlexaMediaServices:
                 SERVICE_DISABLE_ALARM,
                 alarm_index=alarm["notificationIndex"],
             )
+            self._check_alarm_result(operation)
             self._publish_alarm_off(login_obj, serial, alarm, original_account)
             return True
 
@@ -2163,7 +2170,7 @@ class AlexaMediaServices:
             entity_id,
             resolved,
             _,
-            _,
+            operation,
         ):
             login_obj, serial, alarm, _ = resolved
             index = alarm["notificationIndex"]
@@ -2171,14 +2178,16 @@ class AlexaMediaServices:
                 raise ServiceValidationError(
                     f"Only active recurring alarms can be skipped on {entity_id}"
                 )
-            return await self._change_alarm(
+            result = await self._change_alarm(
                 AlexaAPI.skip_next_alarm(login_obj, index),
                 login_obj,
                 serial,
                 entity_id,
                 SERVICE_SKIP_NEXT_ALARM,
-                alarm_index=alarm["notificationIndex"],
+                alarm_index=index,
             )
+            self._check_alarm_result(operation)
+            return result
 
     async def delete_alarm(self, call: ServiceCall) -> bool:
         """Delete an alarm.

@@ -2153,9 +2153,10 @@ async def test_missing_during_put():
             patch.object(AlexaAPI, "get_notifications", return_value=[]),
             patch.object(AlexaAPI, "update_alarm", side_effect=edit),
         ):
-            await services.update_alarm(
-                call(alarm_id="idx-1", time=datetime.time(8, 30))
-            )
+            with pytest.raises(HomeAssistantError, match="missing.*Alexa app"):
+                await services.update_alarm(
+                    call(alarm_id="idx-1", time=datetime.time(8, 30))
+                )
             schedule(services.hass, login.email, SERIAL, "push")
             await account["notifications_refresh_task"]
             assert SERIAL not in account["notifications"]
@@ -4434,9 +4435,10 @@ async def test_omitted_alarm_no_stable_disable():
             patch.object(AlexaAPI, "update_alarm", side_effect=edit),
             patch.object(AlexaAPI, "disable_alarm", return_value=True) as off,
         ):
-            assert await services.update_alarm(
-                call(alarm_id="idx-1", time=datetime.time(8, 30))
-            )
+            with pytest.raises(HomeAssistantError, match="missing.*Alexa app"):
+                await services.update_alarm(
+                    call(alarm_id="idx-1", time=datetime.time(8, 30))
+                )
             off.assert_not_awaited()
 
 
@@ -5627,15 +5629,23 @@ async def test_omitted_alarm_tracker(returns, delayed, expired):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("partial", [False, True])
-async def test_replaced_active_put(partial):
+@pytest.mark.parametrize("change", ["full", "partial", "missing"])
+async def test_replaced_active_put(change):
     async with notification_workers() as (services, login, account, alarm, _):
         alarm["version"] = "42"
 
         async def edit(*args):
-            rows = [{**alarm, "id": "replacement", "version": "1"}]
+            rows = (
+                []
+                if change == "missing"
+                else [{**alarm, "id": "replacement", "version": "1"}]
+            )
             await refresh_alarm_rows(
-                services, login, account, read, [None, *rows] if partial else rows
+                services,
+                login,
+                account,
+                read,
+                [None, *rows] if change == "partial" else rows,
             )
             return True
 
@@ -5693,7 +5703,9 @@ async def test_superseded_notification_groups(kind, field, bad):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["replace", "partial", "unchanged", "missing"])
+@pytest.mark.parametrize(
+    "change", ["replace", "partial", "unchanged", "missing", "idless", "omitted"]
+)
 @pytest.mark.parametrize("retry", [True, False])
 async def test_final_off_replacement(change, retry):
     async with notification_workers() as (services, login, account, alarm, _):
@@ -5707,6 +5719,8 @@ async def test_final_off_replacement(change, retry):
                 "replace": [successor],
                 "partial": [None, successor],
                 "unchanged": [alarm.copy()],
+                "idless": [{**alarm, "id": None, "version": "45", "status": "ON"}],
+                "omitted": [None],
                 "missing": [],
             }
             await refresh_alarm_rows(services, login, account, read, rows[change])
@@ -5736,3 +5750,59 @@ async def test_final_off_replacement(change, retry):
                     {"entity_id": ENTITY_ID, "alarm_id": "idx-1"},
                 )
             assert off.await_count == 1 + int(retry)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,field", [("Timer", "remainingTime"), ("Reminder", "alarmTime")]
+)
+@pytest.mark.parametrize(
+    "mode", ["removed", "off", "excluded", "unknown", "bad_serial"]
+)
+async def test_superseded_last_timer(kind, field, mode):
+    async with notification_workers() as (services, login, account, alarm, _):
+        timer = {
+            "type": kind,
+            "id": "tea",
+            "notificationIndex": "t1",
+            "deviceSerialNumber": "other",
+            "status": "ON",
+            field: 30000 if kind == "Timer" else 1822222222000,
+        }
+        account["notifications"]["other"] = {
+            kind: {"t1": timer},
+            "timer_timestamp": NOW,
+        }
+        schedule = account["schedule_notifications_refresh"]
+        observed = []
+
+        async def fetch(*args):
+            if read.await_count == 1:
+                schedule(
+                    services.hass,
+                    login.email,
+                    "other" if mode == "excluded" else SERIAL,
+                    "push",
+                )
+                if mode == "unknown":
+                    return [None]
+                if mode == "bad_serial":
+                    return [{**timer, "deviceSerialNumber": 123}]
+                if mode == "off":
+                    return [
+                        {**timer, "status": "OFF"},
+                        {"type": "Reminder", "deviceSerialNumber": None},
+                    ]
+                return [alarm.copy()]
+            observed.append(account["notifications"].get("other", {}).get(kind, {}))
+            return [alarm.copy(), timer]
+
+        with patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as read:
+            schedule(services.hass, login.email, SERIAL, "push")
+            await account["notifications_refresh_task"]
+        assert read.await_count == 2
+        if mode == "removed":
+            assert not observed[0]
+        else:
+            assert observed[0]["t1"]["status"] == ("OFF" if mode == "off" else "ON")
+        assert account["notifications"]["other"][kind]["t1"]["status"] == "ON"

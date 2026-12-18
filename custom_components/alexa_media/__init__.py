@@ -2916,7 +2916,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         ):
             return
         timestamp = dt.utcnow()
-        groups = {}
+        # A complete response with no remaining rows also cancels the last
+        # timer or reminder. Only replace groups that this read can confirm.
+        groups = {
+            (serial, kind): {}
+            for serial, device in (snapshot or {}).items()
+            if isinstance(device, dict) and serial not in excluded
+            for kind in ("Timer", "Reminder")
+            if device.get(kind)
+        }
         invalid = set()
         for row in records:
             # An unclassifiable row could be a missing member of any group.
@@ -2927,7 +2935,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             ):
                 return
             serial, kind = row.get("deviceSerialNumber"), row["type"]
-            if kind not in ("Timer", "Reminder"):
+            if kind not in ("Timer", "Reminder") or serial is None:
                 continue
             if not isinstance(serial, str) or not serial:
                 return

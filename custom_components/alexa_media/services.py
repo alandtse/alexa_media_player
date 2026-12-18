@@ -1440,7 +1440,7 @@ class AlexaMediaServices:
                 # not make an index safe to use after seeing a different ID.
                 for row in self._alarm_rows(records, *key):
                     if not valid_alarm_id(row.get("id")):
-                        operation["recheck"] = True
+                        operation["recheck"] = operation.get("recheck", 0) + 1
                         try:
                             version = int(row.get("version"))
                         except (TypeError, ValueError, OverflowError):
@@ -1725,9 +1725,9 @@ class AlexaMediaServices:
                     entity_id,
                     "update_alarm",
                 )
-                if operation.get("replaced"):
+                if operation.get("replaced") or operation.get("missing"):
                     raise HomeAssistantError(
-                        "Alarm replaced during update. Check the alarm in the Alexa app."
+                        "Alarm replaced or missing during update. Check the alarm in the Alexa app."
                     )
                 expected.edit_acknowledged = True
                 expected.retry_after = monotonic() + _REVERTED_EDIT_GRACE
@@ -1911,6 +1911,9 @@ class AlexaMediaServices:
                 )
             if current:
                 alarm = current
+            # A bounded recheck covers only uncertainty seen before dispatch.
+            marker = account.get("unverified_alarm_ids", {}).get(key)
+            was_omitted = key in account.get("omitted_alarm_keys", set())
             try:
                 async with asyncio.timeout(budget):
                     await self._change_alarm(
@@ -1942,13 +1945,22 @@ class AlexaMediaServices:
         check_owner()
         # A successful index-based OFF cannot confirm the original alarm
         # after a concurrent read has reported replacement or disappearance.
-        if operation.get("replaced") or operation.get("missing"):
+        if (
+            operation.get("replaced")
+            or operation.get("missing")
+            or operation.get("recheck", False) != recheck
+            or (key in account.get("omitted_alarm_keys", set()) and not was_omitted)
+            or (
+                key in account.get("unverified_alarm_ids", {})
+                and account["unverified_alarm_ids"][key] is not marker
+            )
+        ):
             self.hass.bus.async_fire(
                 "alexa_media_alarm_restore_failed",
                 {"entity_id": entity_id, "alarm_id": index},
             )
             raise HomeAssistantError(
-                "Alarm replaced or missing during cancellation. Check the Alexa app."
+                "Alarm replaced or unconfirmed during cancellation. The alarm may be enabled. Check the Alexa app."
             )
         expected = account.get("expected_alarm_schedules", {}).get(key)
         if deadline is None and not expected:

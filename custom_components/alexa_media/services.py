@@ -1124,7 +1124,7 @@ class AlexaMediaServices:
         raise ServiceValidationError(f"Alarm {alarm_id} not found on {entity_id}")
 
     async def _change_alarm(
-        self, request, login_obj, serial, entity_id, service
+        self, request, login_obj, serial, entity_id, service, *, alarm_index=None
     ) -> bool:
         """Send an alarm change and refresh the alarm list, or raise if it failed."""
         success = None
@@ -1165,6 +1165,7 @@ class AlexaMediaServices:
                     login_obj.email,
                     device_serial=serial,
                     reason=service,
+                    alarm_index=alarm_index,
                     url=getattr(login_obj, "url", None),
                 )
         if not success:
@@ -1608,6 +1609,7 @@ class AlexaMediaServices:
                 login.email,
                 device_serial=serial,
                 reason="alarm_changed",
+                alarm_index=alarm["notificationIndex"],
                 url=getattr(login, "url", None),
             )
         if missing_id:
@@ -1739,6 +1741,7 @@ class AlexaMediaServices:
                     serial,
                     entity_id,
                     "update_alarm",
+                    alarm_index=alarm["notificationIndex"],
                 )
                 if operation.get("replaced") or operation.get("missing"):
                     raise HomeAssistantError(
@@ -1828,6 +1831,7 @@ class AlexaMediaServices:
                     login_obj.email,
                     device_serial=serial,
                     reason="update_alarm_restore_disabled",
+                    alarm_index=index,
                     url=getattr(login_obj, "url", None),
                 )
 
@@ -2069,6 +2073,7 @@ class AlexaMediaServices:
             serial,
             entity_id,
             SERVICE_ENABLE_ALARM,
+            alarm_index=alarm["notificationIndex"],
         )
 
     async def disable_alarm(self, call: ServiceCall) -> bool:
@@ -2092,6 +2097,7 @@ class AlexaMediaServices:
                 serial,
                 entity_id,
                 SERVICE_DISABLE_ALARM,
+                alarm_index=alarm["notificationIndex"],
             )
             self._publish_alarm_off(login_obj, serial, alarm, original_account)
             return True
@@ -2167,6 +2173,7 @@ class AlexaMediaServices:
                 serial,
                 entity_id,
                 SERVICE_SKIP_NEXT_ALARM,
+                alarm_index=alarm["notificationIndex"],
             )
 
     async def delete_alarm(self, call: ServiceCall) -> bool:
@@ -2196,6 +2203,7 @@ class AlexaMediaServices:
                 serial,
                 entity_id,
                 SERVICE_DELETE_ALARM,
+                alarm_index=alarm["notificationIndex"],
             )
             operation["deleted"] = True
             operation["deleted_id"] = alarm.get("id")

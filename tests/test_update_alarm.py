@@ -507,9 +507,9 @@ async def test_delayed_periodic_snapshot(delay):
                 return asyncio.create_task(coro)
             coro.close()
 
-        def schedule(hass, email, device_serial, reason, url):
+        def schedule(hass, email, device_serial, reason, url, **kwargs):
             account["schedule_notifications_refresh"](
-                hass, email, device_serial, reason
+                hass, email, device_serial, reason, **kwargs
             )
 
         services._functions["schedule_notifications_refresh"] = schedule
@@ -842,8 +842,8 @@ async def test_restoration_refresh_barrier(lost):
         account["devices"]["media_player"][SERIAL] = {"timeZoneId": "UTC"}
         schedule = account["schedule_notifications_refresh"]
 
-        def enqueue(hass, email, device_serial, reason, url):
-            schedule(hass, email, device_serial, reason)
+        def enqueue(hass, email, device_serial, reason, url, **kwargs):
+            schedule(hass, email, device_serial, reason, **kwargs)
 
         services._functions["schedule_notifications_refresh"] = enqueue
         seen = []
@@ -957,7 +957,7 @@ async def test_uncertain_active_edit_requires_refresh(failure):
         request.data = schema(request.data)
         return handler(request)
 
-    def schedule(hass, email, device_serial, reason, url):
+    def schedule(hass, email, device_serial, reason, url, **kwargs):
         account["notifications_pending"].add(device_serial)
 
     refresh.side_effect = schedule
@@ -988,6 +988,7 @@ async def test_uncertain_active_edit_requires_refresh(failure):
             login.email,
             device_serial=SERIAL,
             reason="update_alarm",
+            alarm_index="idx-1",
             url=login.url,
         )
         account["notifications"][SERIAL]["Alarm"]["idx-1"] = remote.copy()
@@ -1067,8 +1068,8 @@ async def test_publish_unrelated_disable(other):
         )
         schedule = account["schedule_notifications_refresh"]
         services._functions["schedule_notifications_refresh"] = (
-            lambda hass, email, device_serial, reason, url: schedule(
-                hass, email, device_serial, reason
+            lambda hass, email, device_serial, reason, url, **kwargs: schedule(
+                hass, email, device_serial, reason, **kwargs
             )
         )
 
@@ -1511,8 +1512,8 @@ async def test_cached_schedule_does_not_rearm(failure):
     async with notification_workers() as (services, login, account, alarm, _):
         schedule = account["schedule_notifications_refresh"]
         services._functions["schedule_notifications_refresh"] = (
-            lambda hass, email, device_serial, reason, url: schedule(
-                hass, email, device_serial, reason
+            lambda hass, email, device_serial, reason, url, **kwargs: schedule(
+                hass, email, device_serial, reason, **kwargs
             )
         )
         alarm["version"] = "42"
@@ -1630,8 +1631,8 @@ async def test_rejected_alarm_retry():
     async with notification_workers() as (services, login, account, alarm, _):
         schedule = account["schedule_notifications_refresh"]
         services._functions["schedule_notifications_refresh"] = (
-            lambda hass, email, device_serial, reason, url: schedule(
-                hass, email, device_serial, reason
+            lambda hass, email, device_serial, reason, url, **kwargs: schedule(
+                hass, email, device_serial, reason, **kwargs
             )
         )
         req = call(alarm_id="idx-1", time=datetime.time(8, 30))
@@ -1772,8 +1773,8 @@ async def test_refused_edit_recovery(failure, late):
     async with notification_workers() as (services, login, account, alarm, _):
         schedule = account["schedule_notifications_refresh"]
         services._functions["schedule_notifications_refresh"] = (
-            lambda hass, email, device_serial, reason, url: schedule(
-                hass, email, device_serial, reason
+            lambda hass, email, device_serial, reason, url, **kwargs: schedule(
+                hass, email, device_serial, reason, **kwargs
             )
         )
         req = call(alarm_id="idx-1", time=datetime.time(8, 30))
@@ -1957,8 +1958,8 @@ async def test_schedule_reverted_after_ack():
     async with notification_workers() as (services, login, account, alarm, _):
         schedule = account["schedule_notifications_refresh"]
         services._functions["schedule_notifications_refresh"] = (
-            lambda hass, email, device_serial, reason, url: schedule(
-                hass, email, device_serial, reason
+            lambda hass, email, device_serial, reason, url, **kwargs: schedule(
+                hass, email, device_serial, reason, **kwargs
             )
         )
         with (
@@ -2016,8 +2017,8 @@ async def test_cached_intermediate_on(later, old_first):
         alarm["status"] = "OFF"
         schedule = account["schedule_notifications_refresh"]
         services._functions["schedule_notifications_refresh"] = (
-            lambda hass, email, device_serial, reason, url: schedule(
-                hass, email, device_serial, reason
+            lambda hass, email, device_serial, reason, url, **kwargs: schedule(
+                hass, email, device_serial, reason, **kwargs
             )
         )
         active = {
@@ -5439,6 +5440,15 @@ async def test_conflicting_preflight(reverse, other):
             SERIAL if entity == ENTITY_ID else other,
             DEVICE_TYPE,
         )
+        switch = AlarmSwitch(
+            account, MagicMock(device_serial_number=SERIAL, available=True), "idx-1"
+        )
+        switch._pending = False
+        switch.schedule_update_ha_state = MagicMock()
+        integration.async_dispatcher_send.side_effect = (
+            lambda _, signal, event: switch._handle_event(event)
+        )
+        assert switch.available
         del services._verify_alarm
 
         async def read(*args):
@@ -5450,6 +5460,9 @@ async def test_conflicting_preflight(reverse, other):
                         time=datetime.time(9, 30),
                     )
                 )
+                assert not switch.available
+                switch.schedule_update_ha_state.assert_called_once()
+                assert switch._pending is False
                 return [alarm.copy()]
             rows = [alarm.copy(), {**alarm, "id": "B"}]
             return [second, *(rows[::-1] if reverse else rows)]
@@ -6105,3 +6118,81 @@ async def test_queued_typed_push(initial, next_kind):
         )
         assert observed == ["OFF" if independent else "ON"]
         assert not account["notifications_pending"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "timing", ["before", "during", "after", "retry", "push", "timer"]
+)
+async def test_sibling_cancellation_during_write(timing):
+    """Keep the other alarm's OFF before a retry and isolate the local write."""
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        other = {**alarm, "notificationIndex": "idx-2", "id": "second"}
+        account["notifications"][SERIAL]["Alarm"]["idx-2"] = other
+        schedule = account["schedule_notifications_refresh"]
+        services._functions["schedule_notifications_refresh"] = (
+            lambda hass, email, url, **kwargs: schedule(hass, email, **kwargs)
+        )
+        observed = []
+
+        async def change():
+            assert await services.skip_next_alarm(call(alarm_id="idx-1"))
+
+        async def fetch(*args):
+            if read.await_count == 1:
+                if timing in ("during", "push", "timer", "retry"):
+                    await change()
+                if timing in ("push", "timer"):
+                    schedule(
+                        services.hass,
+                        login.email,
+                        SERIAL,
+                        "push",
+                        notification_type="Timer" if timing == "timer" else None,
+                    )
+                if timing == "retry":
+                    return None
+            if (read.await_count == 1 and timing != "retry") or (
+                read.await_count == 2 and timing == "retry"
+            ):
+                if timing in ("before", "retry"):
+                    schedule(services.hass, login.email, "other", "push")
+                return [
+                    {**other, "status": "OFF", "version": "43"},
+                    (
+                        alarm.copy()
+                        if timing == "after"
+                        else {**alarm, "status": "OFF", "version": "43"}
+                    ),
+                ]
+            rows = account["notifications"][SERIAL]["Alarm"]
+            observed.append((rows["idx-1"]["status"], rows["idx-2"]["status"]))
+            return None
+
+        with (
+            patch.object(AlexaAPI, "get_notifications", side_effect=fetch) as read,
+            patch.object(AlexaAPI, "skip_next_alarm", return_value=True) as skip,
+        ):
+            if timing == "before":
+                await change()
+            else:
+                schedule(services.hass, login.email, "other", "push")
+            await account["notifications_refresh_task"]
+            if timing == "after":
+                assert (
+                    account["notifications"][SERIAL]["Alarm"]["idx-2"]["status"]
+                    == "OFF"
+                )
+                await change()
+                await account["notifications_refresh_task"]
+                skip.assert_awaited_once_with(login, "idx-1")
+                assert (
+                    account["notifications"][SERIAL]["Alarm"]["idx-2"]["status"]
+                    == "OFF"
+                )
+                return
+            skip.assert_awaited_once_with(login, "idx-1")
+            assert observed and set(observed) == {
+                ("ON", "ON" if timing == "push" else "OFF")
+            }

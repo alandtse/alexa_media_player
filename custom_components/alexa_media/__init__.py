@@ -786,7 +786,7 @@ async def async_setup(hass, config):
             )
 
         def _service_schedule_notifications_refresh(
-            hass, email, device_serial=None, reason="", url=None
+            hass, email, device_serial=None, reason="", url=None, alarm_index=None
         ):
             """Route refreshes to the requested account's setup-local worker."""
             account = get_account_or_none(hass, email, url)
@@ -794,7 +794,13 @@ async def async_setup(hass, config):
                 return
             schedule = account.get("schedule_notifications_refresh")
             if callable(schedule):
-                schedule(hass, email, device_serial=device_serial, reason=reason)
+                schedule(
+                    hass,
+                    email,
+                    device_serial=device_serial,
+                    reason=reason,
+                    **({"alarm_index": alarm_index} if alarm_index is not None else {}),
+                )
 
         hass.data[DATA_ALEXAMEDIA]["services"] = alexa_services = AlexaMediaServices(
             hass,
@@ -2741,7 +2747,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     # Revoke any earlier positional confirmation, even when
                     # this Echo is pending or no write is currently active.
                     if valid_alarm_id(record.get("id")):
+                        was_verified = key not in unverified_ids
                         record_replacement(key, previous, record)
+                        if was_verified:
+                            async_dispatcher_send(
+                                hass,
+                                f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
+                                {"alarm_changed": key, "unconfirmed": True},
+                            )
                     account_data.get("reported_alarm_keys", set()).discard(key)
                 if key in excluded or serial in excluded:
                     continue
@@ -2931,12 +2944,21 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         return True
 
     notification_reads = account_data.setdefault("notification_reads", [])
-    deadline_only = account_data.setdefault("deadline_only_refreshes", set())
+    # Each pending Echo can have no affected alarms (timer/reminder),
+    # individual local writes, or an unscoped push affecting all its alarms.
+    alarm_scopes = account_data.setdefault("pending_alarm_scopes", {})
+
+    def pending_alarms():
+        return {
+            key
+            for serial in account_data["notifications_pending"]
+            for key in alarm_scopes.get(serial, {serial})
+        }
 
     async def read_notifications(login):
         """Track pushes that can invalidate timers and reminders during this read."""
         deadlines = set()
-        alarms = account_data["notifications_pending"] - deadline_only
+        alarms = pending_alarms()
         read = (deadlines, alarms)
         notification_reads.append(read)
         try:
@@ -3516,7 +3538,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         )
         if periodic and not partial:
             account_dict["notifications_pending"].clear()
-            deadline_only.clear()
+            alarm_scopes.clear()
         if partial:
             for serial, index in reported:
                 async_dispatcher_send(
@@ -4296,6 +4318,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         device_serial: str | None = None,
         reason: str = "",
         notification_type: str | None = None,
+        alarm_index: str | None = None,
     ) -> None:
         """Mark notifications as needing refresh and ensure worker task is running.
 
@@ -4321,17 +4344,23 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             "update_alarm_retry",
         )
         scope = device_serial or "*"
+        affected = alarm_scopes.setdefault(
+            scope, {scope} if scope in account["notifications_pending"] else set()
+        )
+        key = (
+            (scope, alarm_index)
+            if alarm_only and device_serial and alarm_index
+            else scope
+        )
         if notification_type not in ("Timer", "Reminder"):
-            deadline_only.discard(scope)
-        elif scope not in account["notifications_pending"]:
-            deadline_only.add(scope)
+            affected.add(key)
         for deadlines, alarms in notification_reads:
             if notification_type in ("Timer", "Reminder"):
-                deadlines.add((device_serial or "*", notification_type))
+                deadlines.add((scope, notification_type))
             else:
-                alarms.add(device_serial or "*")
+                alarms.add(key)
                 if not alarm_only and notification_type not in ("Alarm", "MusicAlarm"):
-                    deadlines.add(device_serial or "*")
+                    deadlines.add(scope)
         account.pop("confirmed_partial_alarms", None)
         account["notifications_generation"] = (
             account.get("notifications_generation", 0) + 1
@@ -4385,8 +4414,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 generation = account.get("notifications_generation", 0)
                 snapshot = account.get("notifications")
                 batch = account["notifications_pending"]
-                alarm_batch = batch - deadline_only
-                deadline_only.clear()
+                alarm_batch = pending_alarms()
+                batch_scopes = alarm_scopes.copy()
+                alarm_scopes.clear()
                 account["notifications_fetching"] = batch
                 account["notifications_pending"] = set()
                 processed = False
@@ -4420,11 +4450,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 finally:
                     account["notifications_fetching"] = set()
                     if not processed:
-                        # A single alarm or untyped request wins when batches merge.
-                        pending = account["notifications_pending"]
-                        deadline_only.update(batch - alarm_batch - pending)
-                        deadline_only.difference_update(alarm_batch)
-                        pending.update(batch)
+                        # Preserve both the detached batch and any later push.
+                        for serial in batch:
+                            alarm_scopes.setdefault(serial, set()).update(
+                                batch_scopes.get(serial, {serial})
+                            )
+                        account["notifications_pending"].update(batch)
                 if processed:
                     retries = account["notifications_retry_count"] = 0
                     continue

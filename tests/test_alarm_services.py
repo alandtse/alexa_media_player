@@ -116,6 +116,7 @@ async def test_skip_next_alarm_registered(alarm_id):
         EMAIL,
         device_serial=SERIAL,
         reason="skip_next_alarm",
+        alarm_index="idx-1",
         url=login.url,
     )
 
@@ -210,6 +211,7 @@ async def test_create_alarm(days, when, recurrence):
         EMAIL,
         device_serial=SERIAL,
         reason="create_alarm",
+        alarm_index=None,
         url=login.url,
     )
 
@@ -269,6 +271,7 @@ async def test_enable_alarm(changes, when, sound_id):
         EMAIL,
         device_serial=SERIAL,
         reason="enable_alarm",
+        alarm_index="idx-1",
         url=login.url,
     )
 
@@ -331,6 +334,7 @@ async def test_delete_alarm_drops_date_time(date_time):
         EMAIL,
         device_serial=SERIAL,
         reason="delete_alarm",
+        alarm_index="idx-1",
         url=login.url,
     )
 

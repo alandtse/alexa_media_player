@@ -85,6 +85,11 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.set_smart_home_device_enabled` | Enable or disable a smart-home device.                  |
 | `alexa_media.forget_smart_home_device`      | Remove a smart-home device from the Alexa account.      |
 | `alexa_media.discover_smart_home_devices`   | Start an Alexa smart-home device search.                |
+| `alexa_media.get_lists`                     | Return an account's Alexa lists, archived ones too.     |
+| `alexa_media.create_list`                   | Create a custom Alexa list.                             |
+| `alexa_media.rename_list`                   | Rename a custom Alexa list.                             |
+| `alexa_media.archive_list`                  | Archive a custom Alexa list, or restore it.             |
+| `alexa_media.delete_list`                   | Delete a custom Alexa list.                             |
 
 `alexa_media.update_last_called` waits for a direct history refresh attempt for
 each selected account. An active rate-limit cooldown skips the attempt. Amazon
@@ -126,6 +131,30 @@ Alexa does not accept device names with an underscore.
 `discover_smart_home_devices` works like the device search in the Alexa app:
 Echo devices with a Zigbee hub search as well, so it can add new devices to the
 account.
+
+## Lists
+
+The list services change the Alexa account too, with the same rules: a call
+made by a user needs an administrator, and `email` chooses the account when
+more than one is set up. `rename_list`, `archive_list` and `delete_list` take
+either the `entity_id` of a list's to-do entity or a `list_id` from
+`get_lists`; a list that was archived before Home Assistant read it has no
+entity, so restore it by `list_id`. Alexa does not let the shopping list and
+the to-do list be renamed, archived or deleted. Each change reads the list
+first and sends its current version, so a list changed in the Alexa app in the
+meantime is not overwritten.
+
+`archive_list` archives by default; set `archived: false` to restore a list.
+The entity of an archived list is unavailable until the list is restored.
+`delete_list` deletes the list and its items and removes its entity; it cannot
+be undone.
+
+```yaml
+action: alexa_media.create_list
+data:
+  name: Hardware store
+response_variable: new_list
+```
 
 # Events
 

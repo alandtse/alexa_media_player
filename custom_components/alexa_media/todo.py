@@ -4,7 +4,8 @@ Alexa shopping and to-do lists for Alexa Media Player.
 SPDX-License-Identifier: Apache-2.0
 
 Each list of the Alexa account (the shopping list, the to-do list and custom
-lists) becomes a to-do list entity on the virtual Alexa Account device. One
+lists) becomes a to-do list entity on the virtual Alexa Account device, with a
+diagnostic "last read" sensor that is disabled by default. One
 coordinator per account reads the lists and their items through the Alexa list
 API of AlexaPy. Alexa announces list changes through the HTTP2 push
 connection, which requests a refresh; polling only reconciles missed events.
@@ -16,7 +17,7 @@ import asyncio
 from collections.abc import Callable
 import contextlib
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import logging
 import time
 from typing import Any
@@ -25,13 +26,14 @@ from aiohttp import ClientError
 from alexapy import AlexaAPI, hide_email
 from alexapy.const import LIST_MARKETPLACE_IDS
 from alexapy.errors import AlexapyError, AlexapyLoginError
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.components.todo import (
     TodoItem,
     TodoItemStatus,
     TodoListEntity,
     TodoListEntityFeature,
 )
-from homeassistant.const import CONF_EMAIL, CONF_URL
+from homeassistant.const import CONF_EMAIL, CONF_URL, EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -41,6 +43,7 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
+from homeassistant.util import dt as dt_util
 
 from . import account_device_identifier
 from .const import DOMAIN
@@ -78,6 +81,11 @@ LIST_DESCRIPTIONS = {
 }
 
 ITEM_COMPLETE = "COMPLETE"
+# State attributes of a list's "last read" sensor, whose state is when its items
+# were last read completely: how many items that read returned, and whether it
+# left older completed items unread.
+ATTR_LAST_READ_ITEMS = "last_read_items"
+ATTR_OLDER_COMPLETED_UNREAD = "older_completed_unread"
 # The largest page the list API returns.
 ITEMS_PAGE_SIZE = 100
 # The account setup does not wait for the first read of the lists. A failed
@@ -93,6 +101,8 @@ class AlexaList:
     ``older_completed`` is True when the last read stopped before older
     completed items, which the entity does not show. ``confirmed`` is False
     while ``items`` are cached ones that the last read could not confirm.
+    ``read_at`` is when the items were last read completely, which a failed
+    read leaves as it is.
     """
 
     list_id: str
@@ -101,6 +111,7 @@ class AlexaList:
     items: dict[str, dict[str, Any]] | None
     older_completed: bool = False
     confirmed: bool = True
+    read_at: datetime | None = None
 
 
 def _unique_id(config_entry, list_id: str) -> str:
@@ -268,10 +279,13 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     if old
                     else (None, False, True)
                 )
+                read_at = old.read_at if old else None
                 if self._wanted(list_id):
                     items, older_completed, confirmed = await self._read_items(
                         list_id, old
                     )
+                    if confirmed:
+                        read_at = dt_util.utcnow()
                 lists[list_id] = AlexaList(
                     list_id=list_id,
                     list_type=str(record.get("listType") or ""),
@@ -279,6 +293,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     items=items,
                     older_completed=older_completed,
                     confirmed=confirmed,
+                    read_at=read_at,
                 )
         self._set_interval()
         return lists
@@ -475,6 +490,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 items=items,
                 older_completed=older_completed,
                 confirmed=confirmed,
+                read_at=dt_util.utcnow() if confirmed else current.read_at,
             )
             # Publish without async_set_updated_data, which would restart the
             # polling timer.
@@ -554,6 +570,15 @@ async def async_setup_entry(hass, config_entry, async_add_entities) -> bool:
         async_add_entities(
             AlexaTodoList(coordinator, config_entry, alexa_list) for alexa_list in new
         )
+        # The sensor platform keeps its add callback on the account, as the
+        # media players use it; without it the lists get no read sensors.
+        if (add_sensors := account.get("sensor_add_devices")) is not None:
+            add_sensors(
+                [
+                    AlexaListReadSensor(coordinator, config_entry, alexa_list)
+                    for alexa_list in new
+                ]
+            )
 
     config_entry.async_on_unload(coordinator.async_add_listener(_async_add_new_lists))
 
@@ -781,3 +806,76 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
                 self.entity_id,
                 len(completed),
             )
+
+
+class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity):
+    """When the items of one Alexa list were last read completely.
+
+    A failed read keeps the cached items of the list, so its to-do entity
+    cannot tell old items from fresh ones; this sensor can. It changes with
+    every poll, so it is a separate, diagnostic sensor that is disabled by
+    default, and the to-do entity stays unchanged while its items do.
+    """
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(
+        self, coordinator: AlexaListsCoordinator, config_entry, alexa_list: AlexaList
+    ) -> None:
+        """Bind the sensor to one list on the virtual Alexa Account device."""
+        super().__init__(coordinator)
+        self._list_id = alexa_list.list_id
+        self._attr_unique_id = (
+            f"{_unique_id(config_entry, alexa_list.list_id)}_last_read"
+        )
+        self._attr_device_info = dr.DeviceInfo(
+            identifiers={account_device_identifier(config_entry)},
+        )
+        description = LIST_DESCRIPTIONS.get(alexa_list.list_type)
+        self._custom = description is None
+        list_name = description.name if description else alexa_list.name
+        self._attr_name = f"{list_name or 'List'} last read"
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Follow a new name of a custom list from Alexa."""
+        alexa_list = self._list
+        if self._custom and alexa_list is not None and alexa_list.name:
+            self._attr_name = f"{alexa_list.name} last read"
+        super()._handle_coordinator_update()
+
+    @property
+    def _list(self) -> AlexaList | None:
+        return (self.coordinator.data or {}).get(self._list_id)
+
+    @property
+    def available(self) -> bool:
+        """Return whether the list exists."""
+        return super().available and self._list is not None
+
+    @property
+    def native_value(self) -> datetime | None:
+        """Return when the items were last read completely.
+
+        A failed read of the list, or of all lists, leaves it as it is. The
+        readback after a write counts as a read.
+        """
+        alexa_list = self._list
+        return alexa_list.read_at if alexa_list is not None else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return what the last complete read found.
+
+        Older completed items that the read left out are not counted.
+        """
+        alexa_list = self._list
+        if alexa_list is None or alexa_list.read_at is None:
+            return None
+        return {
+            ATTR_LAST_READ_ITEMS: len(alexa_list.items or {}),
+            ATTR_OLDER_COMPLETED_UNREAD: alexa_list.older_completed,
+        }

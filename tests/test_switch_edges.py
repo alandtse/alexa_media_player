@@ -389,6 +389,22 @@ def test_media_switch_handle_event_guards_and_queue_update():
     switch.schedule_update_ha_state.assert_called_once()
 
 
+def test_media_switch_queue_event_matches_serial_on_second_account():
+    """A second account's unique_id is not the serial; events still match."""
+    client = _client()
+    client.unique_id = f"{SERIAL}_second_account"
+    switch = ShuffleSwitch(client)
+    switch.schedule_update_ha_state = MagicMock()
+
+    with patch.object(
+        ShuffleSwitch, "enabled", new_callable=PropertyMock, return_value=True
+    ):
+        switch._handle_event(
+            {"queue_state": {"dopplerId": {"deviceSerialNumber": SERIAL}}}
+        )
+    switch.schedule_update_ha_state.assert_called_once()
+
+
 async def test_media_switch_set_guard_and_acknowledged_state():
     """A disabled switch ignores commands; a missing enabled attribute runs."""
     client = _client()

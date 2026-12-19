@@ -465,7 +465,10 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
             pass
         if "queue_state" in event:
             queue_state = event["queue_state"]
-            if queue_state["dopplerId"]["deviceSerialNumber"] == self._client.unique_id:
+            if (
+                queue_state["dopplerId"]["deviceSerialNumber"]
+                == self._client.device_serial_number
+            ):
                 self.schedule_update_ha_state()
 
     @_catch_login_errors

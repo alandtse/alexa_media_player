@@ -60,6 +60,7 @@ from . import (
 )
 from .alexa_media import AlexaMedia
 from .const import (
+    ATTR_SPEAKER_GROUP_MEMBERS,
     DEPENDENT_ALEXA_COMPONENTS,
     MIN_TIME_BETWEEN_FORCED_SCANS,
     MIN_TIME_BETWEEN_SCANS,
@@ -1376,6 +1377,37 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 pending.extend((child, player) for child in player.cluster_members)
         return [group.entity_id, *members] if members else None
 
+    @property
+    def speaker_group_members(self) -> list[str] | None:
+        """Return every speaker in this speaker group or pair, playing or not.
+
+        Unlike group_members, which only lists a group while it plays or is
+        paused, this lists a group's speakers at all times, so automations can
+        act on each speaker of an idle group, for example to change their
+        volumes one by one. A stereo/subwoofer pair inside a group is listed
+        as its speakers, not as the pair. Speakers without an enabled entity
+        are left out.
+        """
+        if not self.hass or not self._cluster_members:
+            return None
+        account_data = get_account(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        )
+        players = safe_get(account_data, ["entities", "media_player"], {})
+        members: list[str] = []
+        visited = {self.device_serial_number}
+        pending = list(self._cluster_members)
+        # Nested pairs append their speakers while the list is being walked.
+        for serial in pending:
+            if serial in visited or not (player := players.get(serial)):
+                continue
+            visited.add(serial)
+            if player.cluster_members:
+                pending.extend(player.cluster_members)
+            elif player._is_listable():
+                members.append(player.entity_id)
+        return members or None
+
     def _is_listable(self) -> bool:
         """Return whether this player can appear in group_members."""
         # A disabled entity keeps its entity_id, so check hass and enabled too.
@@ -2346,6 +2378,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         # join/unjoin, which Alexa groups cannot do, so report it here.
         if group_members := self.group_members:
             attr[ATTR_GROUP_MEMBERS] = group_members
+        if speaker_group_members := self.speaker_group_members:
+            attr[ATTR_SPEAKER_GROUP_MEMBERS] = speaker_group_members
         return attr
 
     @property

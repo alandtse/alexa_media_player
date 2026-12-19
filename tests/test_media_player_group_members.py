@@ -11,7 +11,10 @@ from homeassistant.components.media_player import ATTR_GROUP_MEMBERS
 import pytest
 from runtime_test_helpers import install_account
 
-from custom_components.alexa_media.const import DATA_ALEXAMEDIA
+from custom_components.alexa_media.const import (
+    ATTR_SPEAKER_GROUP_MEMBERS,
+    DATA_ALEXAMEDIA,
+)
 from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.media_player import AlexaClient
 
@@ -333,3 +336,94 @@ def test_group_without_hass_has_no_group(pair):
     pair.hass = None
 
     assert pair.group_members is None
+
+
+# speaker_group_members lists a group's speakers whether or not it is playing.
+
+
+@pytest.mark.usefixtures("speaker", "sub")
+@pytest.mark.parametrize("state", ["IDLE", "PLAYING", "PAUSED"])
+def test_speaker_group_members_lists_pair_speakers_in_any_state(pair, state):
+    """A pair lists its speakers while idle, playing or paused."""
+    pair._media_player_state = state
+
+    assert pair.speaker_group_members == ["media_player.echo", "media_player.echo_sub"]
+
+
+@pytest.mark.usefixtures("speaker", "sub")
+def test_idle_group_reports_speaker_group_members_attribute(pair):
+    """An idle group reports its speakers but no group_members."""
+    pair._media_player_state = "IDLE"
+
+    attributes = pair.extra_state_attributes
+    assert ATTR_GROUP_MEMBERS not in attributes
+    assert attributes[ATTR_SPEAKER_GROUP_MEMBERS] == [
+        "media_player.echo",
+        "media_player.echo_sub",
+    ]
+
+
+@pytest.mark.usefixtures("pair", "sub")
+def test_speaker_has_no_speaker_group_members_attribute(speaker):
+    """A single speaker is not a group and reports no speakers."""
+    assert speaker.speaker_group_members is None
+    assert ATTR_SPEAKER_GROUP_MEMBERS not in speaker.extra_state_attributes
+
+
+@pytest.mark.usefixtures("speaker", "sub")
+def test_multiroom_group_expands_nested_pair_to_its_speakers(hass, pair):
+    """A pair inside a group is listed as its speakers, not as the pair."""
+    everywhere = _make_multiroom(hass, pair)
+    everywhere._media_player_state = "IDLE"
+
+    assert everywhere.speaker_group_members == [
+        "media_player.office",
+        "media_player.echo",
+        "media_player.echo_sub",
+    ]
+
+
+@pytest.mark.usefixtures("speaker")
+def test_speaker_group_members_skips_disabled_speaker(pair, sub):
+    """A disabled speaker is left out of the group's speakers."""
+    sub.registry_entry = MagicMock(disabled=True)
+
+    assert pair.speaker_group_members == ["media_player.echo"]
+
+
+@pytest.mark.usefixtures("speaker")
+def test_speaker_group_members_skips_unregistered_speaker(pair):
+    """A speaker with no entity yet is left out instead of failing."""
+    assert pair.speaker_group_members == ["media_player.echo"]
+
+
+def test_speaker_group_members_none_when_no_speaker_is_known(pair):
+    """A group none of whose speakers have entities reports nothing."""
+    assert pair.speaker_group_members is None
+    assert ATTR_SPEAKER_GROUP_MEMBERS not in pair.extra_state_attributes
+
+
+@pytest.mark.usefixtures("speaker", "sub")
+def test_speaker_group_members_without_hass(pair):
+    """An entity that is not attached to hass reports nothing."""
+    pair.hass = None
+
+    assert pair.speaker_group_members is None
+
+
+@pytest.mark.usefixtures("speaker", "sub")
+def test_speaker_group_members_survives_a_membership_loop(hass, pair):
+    """A group that lists itself or repeats a member does not loop forever."""
+    pair._cluster_members = [PAIR, SPEAKER, SPEAKER, SUB]
+
+    assert pair.speaker_group_members == ["media_player.echo", "media_player.echo_sub"]
+
+
+def test_speaker_group_members_follows_refreshed_membership(hass, pair, speaker):
+    """A speaker added to the group in the Alexa app shows up after refresh."""
+    assert pair.speaker_group_members == ["media_player.echo"]
+
+    _make_client(hass, SUB, "media_player.echo_sub", parent_clusters=[PAIR])
+    pair._cluster_members = [SPEAKER, SUB]
+
+    assert pair.speaker_group_members == ["media_player.echo", "media_player.echo_sub"]

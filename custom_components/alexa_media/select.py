@@ -9,13 +9,17 @@ For more details about this platform, please refer to the documentation at
 https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers-needed/58639
 """
 
+import asyncio
+import contextlib
 from datetime import timedelta
 import logging
 
-from alexapy import AlexaAPI
+from alexapy import AlexaAPI, AlexapyLoginError
 from homeassistant.components.select import SelectEntity
+from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
+from homeassistant.helpers.event import async_call_later
 
 from . import CONF_EMAIL, DATA_ALEXAMEDIA, DOMAIN as ALEXA_DOMAIN, hide_email
 from .alexa_media import AlexaMedia
@@ -34,6 +38,9 @@ _LOGGER = logging.getLogger(__name__)
 # Only the alarm sound select polls, one request per Echo
 SCAN_INTERVAL = timedelta(minutes=30)
 PARALLEL_UPDATES = 1
+# A failed sound-list read is retried sooner than SCAN_INTERVAL, a few times
+SOUNDS_RETRY_DELAY = timedelta(minutes=1)
+SOUNDS_MAX_RETRIES = 5
 
 
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
@@ -207,6 +214,11 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
         self._client = client
         self._sounds: dict[str, str] = {}
         self._sound_id: str | None = None
+        self._sounds_retries = 0
+        self._sounds_retry_unsub = None
+        self._sounds_retry_task = None
+        # Home Assistant keeps self.hass after removal, so track it here.
+        self._removed = False
         self._attr_unique_id = f"{client.unique_id}_alarm_sound"
         self._attr_device_info = {"identifiers": {(ALEXA_DOMAIN, client.unique_id)}}
         super().__init__(client, client._login)
@@ -234,28 +246,102 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
 
     async def async_added_to_hass(self):
         """Read the sounds once the entity is added."""
+        self._removed = False
         self.async_schedule_update_ha_state(True)
+
+    async def async_will_remove_from_hass(self):
+        """Cancel a pending sound-list retry and any retry already running."""
+        self._removed = True
+        self._cancel_sounds_retry()
+        task = self._sounds_retry_task
+        self._sounds_retry_task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    def _cancel_sounds_retry(self) -> None:
+        if self._sounds_retry_unsub:
+            self._sounds_retry_unsub()
+            self._sounds_retry_unsub = None
+
+    @callback
+    def _async_retry_sounds(self, _now) -> None:
+        self._sounds_retry_unsub = None
+        self._sounds_retry_task = self.hass.async_create_task(
+            self._async_retry_sound_list(), f"{self.entity_id} alarm sound list"
+        )
+
+    @_catch_login_errors
+    async def _async_retry_sound_list(self) -> None:
+        """Read only the sound list; the default sound keeps the normal poll."""
+        if self._removed:
+            return
+        try:
+            await self._async_read_sound_list()
+        except AlexapyLoginError:
+            # Re-raised so _catch_login_errors can attempt the relogin;
+            # the broad handler below would swallow it as a read failure.
+            raise
+        except Exception as ex:  # pylint: disable=broad-except
+            # Logged rather than raised: nothing awaits this task, and the
+            # next retry or the normal poll reads the list again.
+            _LOGGER.debug(
+                "%s: alarm sound list read failed: %s",
+                hide_email(self.email),
+                ex,
+            )
+        finally:
+            self._sounds_retry_task = None
+            self._schedule_sounds_retry()
+        if self._sounds and not self._removed:
+            self.async_write_ha_state()
+
+    async def _async_read_sound_list(self) -> None:
+        device = self._device
+        sounds = await AlexaAPI.get_notification_sounds(
+            self._login,
+            self._client.device_serial_number,
+            device["deviceType"],
+            device.get("softwareVersion", ""),
+        )
+        for sound in sounds or []:
+            name = sound.get("displayName")
+            if sound.get("id") and name:
+                self._sounds[sound["id"]] = name
+
+    def _schedule_sounds_retry(self) -> None:
+        """Retry an empty sound list soon instead of at the next poll."""
+        if self._sounds:
+            self._sounds_retries = 0
+            self._cancel_sounds_retry()
+            return
+        if (
+            self.hass is None
+            or self._removed
+            or self._sounds_retry_unsub
+            or self._sounds_retries >= SOUNDS_MAX_RETRIES
+        ):
+            return
+        self._sounds_retries += 1
+        self._sounds_retry_unsub = async_call_later(
+            self.hass, SOUNDS_RETRY_DELAY, self._async_retry_sounds
+        )
 
     @_catch_login_errors
     async def async_update(self) -> None:
-        """Read the default alarm sound, and the sound list the first time."""
+        """Read the default alarm sound, and the sound list until it is read."""
         device = self._device
-        if not self._sounds:
-            sounds = await AlexaAPI.get_notification_sounds(
-                self._login,
-                self._client.device_serial_number,
-                device["deviceType"],
-                device.get("softwareVersion", ""),
+        try:
+            if not self._sounds:
+                await self._async_read_sound_list()
+            sound = await AlexaAPI.get_default_notification_sound(
+                self._login, self._client.device_serial_number, device["deviceType"]
             )
-            for sound in sounds or []:
-                name = sound.get("displayName")
-                if sound.get("id") and name:
-                    self._sounds[sound["id"]] = name
-        sound = await AlexaAPI.get_default_notification_sound(
-            self._login, self._client.device_serial_number, device["deviceType"]
-        )
-        if sound:
-            self._sound_id = sound.get("id")
+            if sound:
+                self._sound_id = sound.get("id")
+        finally:
+            self._schedule_sounds_retry()
 
     @_catch_login_errors
     async def async_select_option(self, option: str) -> None:

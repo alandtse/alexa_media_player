@@ -880,7 +880,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
 
     def _timer_ran_out(self, timer) -> bool:
         """Return whether the given timer is still ON with no time left."""
-        if self._type != "Timer" or not timer:
+        # Without an id the record cannot be matched to the same timer.
+        if self._type != "Timer" or not timer or timer.get("id") is None:
             return False
         return any(
             item[1].get("id") == timer.get("id")
@@ -916,6 +917,20 @@ class AlexaMediaNotificationSensor(SensorEntity):
         for timer_id in list(self._expired_trackers):
             if not self._timer_ran_out({"id": timer_id}):
                 self._expired_trackers.pop(timer_id)()
+
+    def _fire_timers_that_ran_out_unselected(self, previous_active) -> None:
+        """Fire the event of a timer that reached zero while it was not next."""
+        # Only the next timer has an event scheduled, so another timer that was
+        # still running at the last refresh and is now at zero never got one.
+        was_running = {
+            item[1].get("id")
+            for item in previous_active
+            if item[1] is not self._prior_value
+            and (item[1].get(self._sensor_property) or 0) > 0
+        }
+        for item in self._active:
+            if item[1].get("id") in was_running and self._timer_ran_out(item[1]):
+                self._trigger_event(dt.utcnow(), event=item)
 
     def _process_raw_notifications(self):
         # Build full list for this device/type
@@ -965,6 +980,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
 
         now = dt.now()
 
+        previous_active = self._active
         # Filter ACTIVE (ON / SNOOZED, excluding expired snoozes)
         self._active = list(
             filter(lambda item: self._is_active_notification(item, now), self._all)
@@ -975,6 +991,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if self._type == "Alarm":
             self._next = self._select_next_alarm(now)
         elif self._type == "Timer":
+            self._fire_timers_that_ran_out_unselected(previous_active)
             self._next = self._select_next_timer()
         else:
             self._next = self._active[0][1] if self._active else None

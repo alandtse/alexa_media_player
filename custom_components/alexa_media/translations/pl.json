@@ -235,28 +235,6 @@
       },
       "name": "Włącz Amazon Kids"
     },
-    "update_alarm": {
-      "name": "Edytuj budzik",
-      "description": "Zmienia godzinę lub powtarzanie, zachowując dźwięk, muzykę lub stację radiową. Amazon na krótko włącza wyłączone budziki. Jeśli ponowne wyłączenie się nie uda, sprawdź stan w aplikacji Alexa.",
-      "fields": {
-        "entity_id": {
-          "name": "Urządzenie",
-          "description": "Echo z tym budzikiem."
-        },
-        "alarm_id": {
-          "name": "ID budzika",
-          "description": "ID lub notificationIndex z atrybutu sorted_all czujnika następnego budzika."
-        },
-        "time": {
-          "name": "Godzina",
-          "description": "Nowa godzina w strefie czasowej Echo. Strefa musi być znana."
-        },
-        "days": {
-          "name": "Dni",
-          "description": "Pominięcie zachowuje powtarzanie i przyszłą datę. Pusta lista wybiera najbliższy pojedynczy termin, być może dzisiaj. Używaj ustawień wstępnych osobno. Budziki miesięczne nie są obsługiwane. Każda zmiana wymaga ponad pięciu minut zapasu."
-        }
-      }
-    },
     "create_alarm": {
       "description": "Tworzy alarm w urządzeniu Echo.",
       "fields": {

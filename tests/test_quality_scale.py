@@ -169,12 +169,8 @@ async def test_async_setup_registers_services_once():
     # The persistent service must look up the current account after reload.
     replacement = MagicMock()
     install_account(hass, EMAIL, {"schedule_notifications_refresh": replacement})
-    callbacks["schedule_notifications_refresh"](
-        hass, EMAIL, device_serial="serial", reason="update_alarm", alarm_index="idx-1"
-    )
-    replacement.assert_called_once_with(
-        hass, EMAIL, device_serial="serial", reason="update_alarm", alarm_index="idx-1"
-    )
+    callbacks["schedule_notifications_refresh"](hass, EMAIL)
+    replacement.assert_called_once_with(hass, EMAIL, device_serial=None, reason="")
     assert schedule.call_count == 1
     remove_account(hass, EMAIL)
     callbacks["schedule_notifications_refresh"](hass, EMAIL)

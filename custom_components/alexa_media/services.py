@@ -9,11 +9,10 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 
 import asyncio
 from collections.abc import Sequence
-from contextlib import asynccontextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 import datetime
 import logging
-from time import monotonic
 from typing import Any, Callable
 
 from aiohttp import ClientError
@@ -33,7 +32,6 @@ from homeassistant.exceptions import (
     UnknownUser,
 )
 from homeassistant.helpers import config_validation as cv, entity_registry as er
-from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util, slugify
 import voluptuous as vol
 
@@ -85,12 +83,6 @@ from .helpers import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-_ALARM_MIN_LEAD_SECONDS = 5 * 60
-_CANCEL_ATTEMPT_SECONDS = 60
-_CANCEL_RETRY_SECONDS = 1
-_CANCEL_RESERVE_SECONDS = 2 * _CANCEL_ATTEMPT_SECONDS + _CANCEL_RETRY_SECONDS
-_NOTIFICATION_COOLDOWN_SECONDS = 10
 
 # AlexaPy raises these when an entry of a response is not what it expects, such
 # as null instead of a smart-home group.
@@ -150,24 +142,24 @@ def local_alarm_time(value):
     return clock.replace(microsecond=0)
 
 
-CREATE_ALARM_SCHEMA = vol.Schema(
-    {
-        vol.Required(ATTR_ENTITY_ID): cv.entity_id,
-        vol.Required(ATTR_TIME): local_alarm_time,
-        vol.Optional(ATTR_DAYS, default=[]): vol.All(
-            cv.ensure_list, [vol.In(ALARM_DAY_OPTIONS)]
-        ),
-        vol.Optional("alarm_type", default="default"): vol.In(MUSIC_ALARM_TYPES),
-        vol.Optional("music_provider"): cv.string,
-        vol.Optional("music_entity"): cv.string,
-    }
-)
 UPDATE_ALARM_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
         vol.Required(ATTR_ALARM_ID): cv.string,
         vol.Required(ATTR_TIME): local_alarm_time,
         vol.Optional(ATTR_DAYS): vol.All(cv.ensure_list, [vol.In(ALARM_DAY_OPTIONS)]),
+    }
+)
+CREATE_ALARM_SCHEMA = vol.Schema(
+    {
+        vol.Required(ATTR_ENTITY_ID): cv.entity_id,
+        vol.Required(ATTR_TIME): cv.time,
+        vol.Optional(ATTR_DAYS, default=[]): vol.All(
+            cv.ensure_list, [vol.In(ALARM_DAY_OPTIONS)]
+        ),
+        vol.Optional("alarm_type", default="default"): vol.In(MUSIC_ALARM_TYPES),
+        vol.Optional("music_provider"): cv.string,
+        vol.Optional("music_entity"): cv.string,
     }
 )
 ALARM_SCHEMA = vol.Schema(
@@ -261,7 +253,6 @@ def resolve_alarm_schedule(
     time_zone: datetime.tzinfo | None,
 ) -> tuple[str, dict[str, Any] | None]:
     """Resolve days/presets to an Alexa-local alarm time and repeat rule."""
-    alarm_time = alarm_time.replace(microsecond=0)
     presets = set(ALARM_DAY_PRESETS) | set(ALARM_DATE_PRESETS)
     selected = set(requested_days)
     if selected & presets:
@@ -310,140 +301,6 @@ def alarm_recurrence(days: list[str]) -> dict[str, Any] | None:
     return None
 
 
-_UNCERTAIN_EDIT_GRACE = 60
-_REVERTED_EDIT_GRACE = 5 * 60
-
-
-class AlarmRefused(HomeAssistantError):
-    """AlexaPy returned False without an HTTP status."""
-
-
-def next_alarm_read(account):
-    """Order provider observations by request start across all account readers."""
-    sequence = account.get("alarm_read_sequence", 0) + 1
-    account["alarm_read_sequence"] = sequence
-    return sequence
-
-
-def valid_alarm_id(value):
-    """Only compare persistent identities when Alexa supplied a usable ID."""
-    return (isinstance(value, str) and bool(value.strip())) or (
-        isinstance(value, int) and not isinstance(value, bool)
-    )
-
-
-def valid_alarm_clock(value):
-    """Only accept local clock readings from the notification service."""
-    try:
-        return (
-            isinstance(value, str)
-            and ":" in value
-            and datetime.time.fromisoformat(value).tzinfo is None
-        )
-    except ValueError:
-        return False
-
-
-def alarm_schedule(alarm):
-    """Compare local clock, normalized days and one-off date, excluding versions."""
-    rule = alarm_recurrence(alarm_days(alarm))
-    return (
-        datetime.time.fromisoformat(alarm["originalTime"]).isoformat(
-            timespec="seconds"
-        ),
-        rule,
-        (
-            datetime.date.fromisoformat(alarm.get("originalDate")).isoformat()
-            if not rule
-            else None
-        ),
-    )
-
-
-@dataclass
-class AlarmExpectation:
-    """An old schedule can reappear with a newer dismissal version."""
-
-    alarm_id: str | None
-    original: tuple
-    requested: tuple
-    retry_after: float | None = None
-    observed_original: bool = False
-    restored_at: float | None = None
-    observed_on: int = 0
-    activation_version: str | None = None
-    compensating_enable: bool = False
-    edit_acknowledged: bool = False
-    observed_correction: tuple | None = None
-
-    def accepts_index_schedule(self, schedule):
-        """Require repeated evidence for an unexpected change after success."""
-        if not self.edit_acknowledged or schedule in (self.requested, self.original):
-            self.observed_correction = None
-            return True
-        repeated = self.observed_correction == schedule
-        self.observed_correction = schedule
-        return (
-            repeated
-            and self.retry_after is not None
-            and monotonic() >= self.retry_after
-        )
-
-    def hold_off(self, alarm, read_id):
-        """Suppress the intermediate ON until OFF or repeated later ON reads."""
-        if self.restored_at is None or alarm.get("id") != self.alarm_id:
-            return False
-        if alarm.get("status") == "OFF":
-            if self.compensating_enable:
-                try:
-                    stale = int(alarm.get("version")) <= int(self.activation_version)
-                except (TypeError, ValueError, OverflowError):
-                    stale = True
-                if stale and monotonic() < self.restored_at + _UNCERTAIN_EDIT_GRACE:
-                    return False
-            if self.settled(alarm):
-                self.restored_at = None
-            return False
-        if alarm.get("status") != "ON":
-            return False
-        if self.compensating_enable:
-            try:
-                self.activation_version = max(
-                    int(alarm.get("version")), int(self.activation_version or 0)
-                )
-            except (ValueError, TypeError, OverflowError):
-                pass
-        # Multiple rows in one response are a single observation.
-        if read_id <= self.observed_on:
-            return True
-        if self.observed_on and monotonic() >= self.restored_at + _UNCERTAIN_EDIT_GRACE:
-            self.restored_at = None
-            return False
-        # A held ON is still an observation of the original schedule.
-        # Count it now so both recovery checks can finish on the second read.
-        self.settled(alarm)
-        self.observed_on = read_id
-        return True
-
-    def settled(self, alarm):
-        """Require a schedule change, or repeated reads after a negative response."""
-        if alarm.get("id") != self.alarm_id:
-            return True
-        if not valid_alarm_clock(alarm.get("originalTime")):
-            return False
-        try:
-            current = alarm_schedule(alarm)
-        except (TypeError, ValueError, AttributeError):
-            return False
-        if current == self.requested or current != self.original:
-            return True
-        if self.retry_after is None:
-            return False
-        confirmed = self.observed_original and monotonic() >= self.retry_after
-        self.observed_original = True
-        return confirmed
-
-
 def alarm_sound(alarm: dict[str, Any]) -> str | None:
     """Return the tone id to send back when changing an alarm."""
     if alarm.get("musicAlarmId"):
@@ -462,9 +319,7 @@ def next_alarm_time(
     Amazon reads the time in the Echo's own time zone, so pass that if known.
     """
     now = dt_util.now(time_zone).replace(tzinfo=None)
-    when = datetime.datetime.combine(
-        max(start or now.date(), now.date()), alarm_time.replace(microsecond=0)
-    )
+    when = datetime.datetime.combine(max(start or now.date(), now.date()), alarm_time)
     while True:
         if when <= now or (days and ALARM_DAYS[when.weekday()] not in days):
             when += datetime.timedelta(days=1)
@@ -666,6 +521,7 @@ class AlexaMediaServices:
     ):
         self.hass = hass
         self._functions = functions if functions is not None else {}
+        self._alarm_edits: set[tuple[str, str]] = set()
         # AlexaPy reads a group and writes the whole document back, so two
         # changes to one group must not overlap or the later one undoes the other.
         self._smart_home_group_locks: dict[str, asyncio.Lock] = {}
@@ -1089,24 +945,12 @@ class AlexaMediaServices:
         account = get_account_or_none(
             self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
-        return login_obj, serial, device_type, self._echo_timezone(account, serial)
-
-    @staticmethod
-    def _echo_timezone(account, serial):
-        """Read the preference for the already authorized Echo."""
         time_zone_id = safe_get(
             account,
             ["devices", "media_player", serial, "timeZoneId"],
         )
-        time_zone = None
-        if time_zone_id:
-            try:
-                if not isinstance(time_zone_id, str):
-                    raise ValueError
-                time_zone = dt_util.get_time_zone(time_zone_id)
-            except ValueError as err:
-                raise ServiceValidationError("Invalid Echo timezone") from err
-        return time_zone
+        time_zone = dt_util.get_time_zone(time_zone_id) if time_zone_id else None
+        return login_obj, serial, device_type, time_zone
 
     def _resolve_alarm(self, entity_id, alarm_id):
         """Resolve a media_player entity_id and alarm id to (login_obj, serial, alarm, time_zone)."""
@@ -1115,38 +959,19 @@ class AlexaMediaServices:
             self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
         alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
-        matches = []
         for index, alarm in alarms.items():
-            if isinstance(alarm.get("id"), (str, int)) and (
-                serial,
-                alarm.get("id"),
-            ) in account.get("deleted_alarms", {}):
-                continue
-            by_id = alarm_id == alarm.get("id") or (
-                type(alarm.get("id")) is int and str(alarm["id"]) == alarm_id
-            )
-            if by_id and (serial, index) in account.get("unverified_alarm_ids", {}):
-                raise ServiceValidationError(
-                    "Alexa has not confirmed this alarm ID. Refresh the list and retry."
-                )
-            if by_id or alarm_id == index:
-                matches.append(alarm)
-        if len(matches) == 1:
-            return login_obj, serial, matches[0], time_zone
-        if matches:
-            raise ServiceValidationError("Ambiguous alarm identifier")
+            if alarm_id in (index, alarm.get("id")):
+                return login_obj, serial, alarm, time_zone
         raise ServiceValidationError(f"Alarm {alarm_id} not found on {entity_id}")
 
     async def _change_alarm(
-        self, request, login_obj, serial, entity_id, service, *, alarm_index=None
+        self, request, login_obj, serial, entity_id, service
     ) -> bool:
         """Send an alarm change and refresh the alarm list, or raise if it failed."""
-        success = None
-        login_failed = False
+        success = False
         try:
             success = await request
         except AlexapyLoginError as err:
-            login_failed = True
             if not await login_obj.test_loggedin():
                 report_relogin_required(self.hass, login_obj, login_obj.email)
             raise HomeAssistantError(
@@ -1162,28 +987,18 @@ class AlexaMediaServices:
                 f"Couldn't reach Amazon for {service} on {entity_id}"
             ) from err
         finally:
-            # Amazon may apply an edit even if its response never arrives.
-            # Queue the refresh before releasing the alarm's write lock.
+            # Amazon can apply an edit even when the response is lost.
             schedule_refresh = self._functions.get("schedule_notifications_refresh")
-            uncertain = service == "update_alarm" or (
-                service in (SERVICE_ENABLE_ALARM, SERVICE_DISABLE_ALARM)
-                and not login_failed
-            )
-            if (
-                service != "update_alarm_restore_disabled"
-                and (success or uncertain)
-                and callable(schedule_refresh)
-            ):
+            if (success or service == "update_alarm") and callable(schedule_refresh):
                 schedule_refresh(
                     self.hass,
                     login_obj.email,
                     device_serial=serial,
                     reason=service,
-                    alarm_index=alarm_index,
                     url=getattr(login_obj, "url", None),
                 )
         if not success:
-            raise AlarmRefused(f"Amazon refused {service} for {entity_id}")
+            raise HomeAssistantError(f"Amazon refused {service} for {entity_id}")
         return True
 
     @staticmethod
@@ -1285,6 +1100,158 @@ class AlexaMediaServices:
             SERVICE_CREATE_ALARM,
         )
 
+    async def update_alarm(self, call: ServiceCall) -> bool:
+        """Edit an active alarm without replacing its sound or music asset."""
+        entity_id = call.data[ATTR_ENTITY_ID]
+        await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
+        login, serial, alarm, zone = self._resolve_alarm(
+            entity_id, call.data[ATTR_ALARM_ID]
+        )
+        if alarm.get("status") != "ON":
+            # The schedule endpoint always turns the alarm on.
+            raise ServiceValidationError("Only active alarms can be edited")
+        if zone is None:
+            raise ServiceValidationError("The Echo's timezone is unavailable")
+        index = alarm.get("notificationIndex")
+        if (
+            not isinstance(index, str)
+            or not index.strip()
+            or not isinstance(alarm.get("id"), str)
+            or not alarm["id"].strip()
+            or alarm.get("deviceSerialNumber") != serial
+            or alarm.get("type") not in ("Alarm", "MusicAlarm")
+        ):
+            raise ServiceValidationError("Missing or invalid alarm identity")
+        music = alarm.get("musicAlarmId")
+        if (
+            music is not None
+            or alarm["type"] == "MusicAlarm"
+            or alarm.get("musicEntity")
+        ) and (not isinstance(music, str) or not music.strip()):
+            raise ServiceValidationError("Missing music asset ID")
+        sound = alarm_sound(alarm)
+        if not isinstance(sound, str) or not sound.strip():
+            raise ServiceValidationError("Cannot preserve the alarm's sound")
+        if alarm.get("recurringPattern") == "P1M":
+            raise ServiceValidationError("Monthly alarms cannot be edited")
+
+        key = (serial, index)
+        if key in self._alarm_edits:
+            raise HomeAssistantError("An edit is already in progress for this alarm")
+        self._alarm_edits.add(key)
+        try:
+            await self._verify_active_alarm(login, serial, alarm, zone)
+            clock = call.data[ATTR_TIME]
+            if ATTR_DAYS in call.data:
+                when, recurrence = resolve_alarm_schedule(
+                    clock, call.data[ATTR_DAYS], zone
+                )
+            else:
+                when, recurrence = self._preserve_schedule(alarm, clock, zone)
+            return await self._change_alarm(
+                AlexaAPI.update_alarm(login, index, when, recurrence, sound),
+                login,
+                serial,
+                entity_id,
+                "update_alarm",
+            )
+        finally:
+            self._alarm_edits.remove(key)
+
+    @staticmethod
+    def _preserve_schedule(alarm, clock, zone):
+        """Keep the repeat rule or the date of a future one-off alarm."""
+        rule = alarm.get("rRuleData")
+        if rule is None:
+            rule = {}
+        weekdays = rule.get("byWeekDays") if isinstance(rule, dict) else None
+        allowed = tuple(day[:2].upper() for day in ALARM_DAYS)
+        if not isinstance(rule, dict) or (
+            weekdays is not None
+            and (
+                not isinstance(weekdays, list)
+                or any(day not in allowed for day in weekdays)
+            )
+        ):
+            raise ServiceValidationError("Invalid alarm recurrence")
+        try:
+            days = alarm_days(alarm)
+            if days:
+                return next_alarm_time(clock, days, time_zone=zone), alarm_recurrence(
+                    days
+                )
+            if alarm.get("recurringPattern") or rule:
+                raise ServiceValidationError("Cannot preserve unknown alarm recurrence")
+            start = datetime.date.fromisoformat(alarm.get("originalDate"))
+        except (TypeError, ValueError) as err:
+            raise ServiceValidationError("Invalid alarm schedule") from err
+        return next_alarm_time(clock, [], start, zone), None
+
+    async def _verify_active_alarm(self, login, serial, alarm, zone):
+        """Refuse a stale selection, especially an alarm turned off in the app."""
+        url = getattr(login, "url", None)
+        account = get_account_or_none(self.hass, login.email, url)
+        index = alarm["notificationIndex"]
+        fields = (
+            "id",
+            "deviceSerialNumber",
+            "status",
+            "version",
+            "type",
+            "originalDate",
+            "originalTime",
+            "recurringPattern",
+            "rRuleData",
+            "musicAlarmId",
+            "musicEntity",
+            "sound",
+        )
+        expected = deepcopy({field: alarm.get(field) for field in fields})
+        try:
+            rows = await AlexaAPI.get_notifications(login)
+            if rows is None:
+                # AlexaPy suppresses reads for ten seconds after a previous read.
+                await asyncio.sleep(10)
+                rows = await AlexaAPI.get_notifications(login)
+        except AlexapyLoginError as err:
+            if not await login.test_loggedin():
+                report_relogin_required(self.hass, login, login.email)
+            raise HomeAssistantError(
+                "Alexa login failed while checking the alarm"
+            ) from err
+        except (AlexapyError, TimeoutError, ClientError) as err:
+            raise HomeAssistantError("Could not verify the alarm with Alexa") from err
+        if not isinstance(rows, list):
+            raise HomeAssistantError("Could not verify the alarm. Retry shortly.")
+        matches = [
+            row
+            for row in rows
+            if isinstance(row, dict)
+            and row.get("deviceSerialNumber") == serial
+            and row.get("notificationIndex") == index
+        ]
+        current = get_account_or_none(self.hass, login.email, url)
+        device_zone = safe_get(
+            current, ["devices", "media_player", serial, "timeZoneId"]
+        )
+        if (
+            current is not account
+            or current is None
+            or {serial, "*"}.intersection(current.get("notifications_pending", set()))
+            or safe_get(current, ["notifications", serial, "Alarm", index]) is not alarm
+            or device_zone != str(zone)
+            or alarm.get("notificationIndex") != index
+            or len(matches) != 1
+            or any(
+                row.get(k) != v
+                for row in (matches[0], alarm)
+                for k, v in expected.items()
+            )
+        ):
+            raise HomeAssistantError(
+                "The alarm or device changed. Refresh the list and retry."
+            )
+
     async def list_alarms(self, call: ServiceCall) -> dict[str, Any]:
         """Return cached Alexa alarm metadata without exposing serials or IDs."""
         entity_id = call.data[ATTR_ENTITY_ID]
@@ -1312,735 +1279,6 @@ class AlexaMediaServices:
         result.sort(key=lambda a: (a["date"] or "", a["time"] or ""))
         return {"entity_id": entity_id, "alarms": result, "count": len(result)}
 
-    @staticmethod
-    def _require_alarm_identity(account, key, alarm, *, schedule_only=False):
-        """Check the evidence needed by the endpoint, regardless of selector."""
-        marker = account.get("unverified_alarm_ids", {}).get(key)
-        if marker is None:
-            return
-        # Enable and skip address an index. They can use a schedule confirmed
-        # at that index, but never one older than the latest ID-less row.
-        if (
-            schedule_only
-            and key not in account.get("omitted_alarm_keys", set())
-            and account.get("confirmed_alarm_schedules", {}).get(key) == marker
-            and marker[0] == alarm.get("id")
-        ):
-            return
-        raise ServiceValidationError(
-            "Alexa has not confirmed this alarm ID. Wait for the list to refresh."
-        )
-
-    @asynccontextmanager
-    async def _alarm_write(
-        self,
-        call: ServiceCall,
-        *,
-        needs_schedule: bool = True,
-        require_fresh_list: bool = True,
-        deleting: bool = False,
-    ):
-        """Coordinate writes with the account-wide notification snapshot."""
-        entity_id = call.data[ATTR_ENTITY_ID]
-        await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
-        resolved = self._resolve_alarm(entity_id, call.data[ATTR_ALARM_ID])
-        login, serial, alarm, _ = resolved
-        account = get_account_or_none(
-            self.hass, login.email, getattr(login, "url", None)
-        )
-        if not account:
-            raise ServiceValidationError("Alexa account is unavailable")
-        if needs_schedule and account.get("display_reload_scheduled"):
-            raise HomeAssistantError("Display reload pending. Retry shortly.")
-        writes = account.setdefault("alarm_writes", {})
-        index = alarm.get("notificationIndex")
-        if not isinstance(index, str) or not index:
-            raise ServiceValidationError("Alarm has no notification index")
-        key = (serial, index)
-        if (
-            not needs_schedule
-            and not deleting
-            and (
-                (
-                    "reported_alarm_keys" in account
-                    and key not in account["reported_alarm_keys"]
-                )
-                or key in account.get("alarm_replacements", {})
-            )
-        ):
-            raise ServiceValidationError(
-                "Alexa has not confirmed this alarm index. Wait for a refresh and retry."
-            )
-        if deleting:
-            # AlexaPy deletes by ID even when the caller supplied an index.
-            if not valid_alarm_id(alarm.get("id")):
-                raise ServiceValidationError("Deleting requires a stable alarm ID.")
-            self._require_alarm_identity(account, key, alarm)
-        if key in writes:
-            if not needs_schedule:
-                # A cancellation must be sent immediately, even during preflight.
-                operation = writes[key]
-                if not deleting:
-                    operation["cancel"] = True
-                operation["active"] += 1
-                try:
-                    yield entity_id, resolved, account, operation
-                finally:
-                    operation["active"] -= 1
-                    if not operation["active"]:
-                        writes.pop(key)
-                return
-            raise HomeAssistantError(
-                "Another alarm change is in progress. Retry shortly."
-            )
-        operation = writes[key] = {
-            "cancel": False,
-            "active": 1,
-            "alarm_id": alarm.get("id"),
-        }
-        protected = account.setdefault("alarm_updates", set())
-        try:
-            if needs_schedule:
-                task = account.get("notifications_refresh_task")
-                pending = account["notifications_pending"] | account.get(
-                    "notifications_fetching", set()
-                )
-                if key in account.get("unsettled_edits", set()) or (
-                    require_fresh_list
-                    and (serial in pending or "*" in pending)
-                    and key not in account.get("confirmed_partial_alarms", set())
-                ):
-                    if not task or task.done():
-                        schedule = account.get("schedule_notifications_refresh")
-                        if callable(schedule):
-                            schedule(
-                                self.hass, login.email, serial, "update_alarm_retry"
-                            )
-                    raise HomeAssistantError(
-                        "Check the schedule in Alexa. Wait for the alarm list to refresh and retry."
-                    )
-                self._require_alarm_identity(
-                    account, key, alarm, schedule_only=not require_fresh_list
-                )
-            yield entity_id, resolved, account, operation
-        finally:
-            operation["active"] -= 1
-            if not operation["active"]:
-                writes.pop(key)
-            protected.discard(key)
-
-    @staticmethod
-    def _alarm_rows(records, serial, index):
-        """Check the entire slot, including changes between alarm types."""
-        if not isinstance(records, list):
-            return []
-        return [
-            row
-            for row in records
-            if isinstance(row, dict)
-            and row.get("deviceSerialNumber") == serial
-            and row.get("notificationIndex") == index
-            and row.get("type") in ("Alarm", "MusicAlarm")
-        ]
-
-    async def _read_alarm_list(self, login, account, target):
-        """Guard concurrent writes independently of publishing a snapshot."""
-        writes = account.get("alarm_writes", {})
-        pending = list(writes.items())
-        snapshot = account.get("notifications")
-        read_id = next_alarm_read(account)
-        records = await AlexaAPI.get_notifications(login)
-        if isinstance(records, list):
-            deleted = account.get("deleted_alarms", {})
-            if deleted:
-                records = [
-                    row
-                    for row in records
-                    if not (
-                        isinstance(row, dict)
-                        and row.get("type") in ("Alarm", "MusicAlarm")
-                        and isinstance(row.get("deviceSerialNumber"), str)
-                        and valid_alarm_id(row.get("id"))
-                        and (row["deviceSerialNumber"], row["id"]) in deleted
-                    )
-                ]
-            guard = account.get("guard_alarm_replacements")
-            if callable(guard):
-                guard(records, snapshot, read_id)
-            for key, operation in pending:
-                if key == target or writes.get(key) is not operation:
-                    continue
-                # A pending push may prevent publishing this read. It does
-                # not make an index safe to use after seeing a different ID.
-                for row in self._alarm_rows(records, *key):
-                    if not valid_alarm_id(row.get("id")):
-                        operation["recheck"] = operation.get("recheck", 0) + 1
-                        operation["recheck_read"] = max(
-                            read_id, operation.get("recheck_read", 0)
-                        )
-                        try:
-                            version = int(row.get("version"))
-                        except (TypeError, ValueError, OverflowError):
-                            continue
-                        operation["floor"] = max(
-                            version, operation.get("floor", version)
-                        )
-                    elif not callable(guard) and (
-                        not valid_alarm_id(operation.get("alarm_id"))
-                        or row["id"] != operation["alarm_id"]
-                    ):
-                        operation["replaced"] = True
-                        break
-        return records, read_id
-
-    async def _confirm_restore_target(self, login, key, alarm, budget, account):
-        """Only a fresh, unambiguous activation can justify a deferred OFF."""
-        try:
-            async with asyncio.timeout(budget):
-                for attempt in range(2):
-                    records, read_id = await self._read_alarm_list(login, account, key)
-                    if records is None:
-                        await asyncio.sleep(_NOTIFICATION_COOLDOWN_SECONDS)
-                        records, read_id = await self._read_alarm_list(
-                            login, account, key
-                        )
-                    operation = account["alarm_writes"].get(key, {})
-                    if (
-                        operation.get("replaced")
-                        or operation.get("deleted")
-                        or operation.get("missing")
-                    ):
-                        return False
-                    if read_id >= max(
-                        account.get("alarm_uncertainty_reads", {}).get(key, 0),
-                        operation.get("recheck_read", 0),
-                    ):
-                        break
-                    # A later read lost the identity. Retry once inside the
-                    # same deadline, never relying on the earlier response.
-                    if attempt:
-                        return False
-        except (
-            AlexapyConnectionError,
-            AlexapyLoginError,
-            AlexapyTooManyRequestsError,
-            TimeoutError,
-            ClientError,
-        ):
-            return False
-        targets = self._alarm_rows(records, *key)
-        if len(targets) != 1:
-            return False
-        row = targets[0]
-        if (
-            not valid_alarm_id(row.get("id"))
-            or row.get("id") != alarm.get("id")
-            or row.get("type") != alarm.get("type")
-            or row.get("status") not in ("ON", "SNOOZED")
-        ):
-            return False
-        try:
-            floor = account["alarm_writes"].get(key, {}).get("floor")
-            if floor is not None and int(row.get("version")) < floor:
-                return False
-            for source in ("unverified_alarm_ids", "confirmed_alarm_schedules"):
-                marker = account.get(source, {}).get(key)
-                if marker and (
-                    marker[0] != row["id"]
-                    or (marker[1] is not None and int(row.get("version")) < marker[1])
-                ):
-                    return False
-            return alarm.get("version") is None or int(row.get("version")) > int(
-                alarm["version"]
-            )
-        except (ValueError, TypeError, OverflowError):
-            return False
-
-    async def _verify_alarm(self, login, serial, alarm):
-        """Refuse to overwrite changes already visible to AlexaPy."""
-        account = get_account_or_none(
-            self.hass, login.email, getattr(login, "url", None)
-        )
-        if not account:
-            raise HomeAssistantError("Alexa account is unavailable")
-        generation = account.get("notifications_generation", 0)
-        snapshot = account.get("notifications")
-        try:
-            records, read_id = await self._read_alarm_list(
-                login, account, (serial, alarm["notificationIndex"])
-            )
-            if records is None:
-                # AlexaPy suppresses reads for ten seconds after any attempt.
-                await asyncio.sleep(_NOTIFICATION_COOLDOWN_SECONDS)
-                records, read_id = await self._read_alarm_list(
-                    login, account, (serial, alarm["notificationIndex"])
-                )
-        except AlexapyLoginError as err:
-            if not await login.test_loggedin():
-                report_relogin_required(self.hass, login, login.email)
-            raise HomeAssistantError(
-                "Alexa login failed while checking the alarm"
-            ) from err
-        except (
-            AlexapyConnectionError,
-            AlexapyTooManyRequestsError,
-            TimeoutError,
-            ClientError,
-        ) as err:
-            raise HomeAssistantError("Could not verify the alarm with Amazon") from err
-        if not isinstance(records, list):
-            raise HomeAssistantError("Could not verify the alarm. Retry shortly.")
-        account = get_account_or_none(
-            self.hass, login.email, getattr(login, "url", None)
-        )
-        if not account or (
-            (
-                account["notifications_pending"]
-                | account.get("notifications_fetching", set())
-            ).intersection({serial, "*"})
-            and (serial, alarm["notificationIndex"])
-            not in account.get("confirmed_partial_alarms", set())
-        ):
-            raise HomeAssistantError("Wait for the alarm list to refresh and retry")
-        targets = self._alarm_rows(records, serial, alarm["notificationIndex"])
-        publish = account.get("publish_alarm_cancellations")
-        if (
-            callable(publish)
-            and snapshot is account.get("notifications")
-            and generation == account.get("notifications_generation", 0)
-        ):
-            publish(
-                records,
-                account["notifications_pending"]
-                | account.get("notifications_fetching", set())
-                | (
-                    {(serial, alarm["notificationIndex"])}
-                    if len(targets) > 1
-                    else set()
-                ),
-                preflight=True,
-                read_id=read_id,
-            )
-        fields = (
-            "id",
-            "status",
-            "version",
-            "originalDate",
-            "originalTime",
-            "recurringPattern",
-            "rRuleData",
-            "musicAlarmId",
-            "musicEntity",
-            "sound",
-        )
-        missing_id = any(not valid_alarm_id(row.get("id")) for row in targets)
-        if (
-            targets
-            and not missing_id
-            and all(
-                row.get("type") == alarm.get("type")
-                and all(row.get(field) == alarm.get(field) for field in fields)
-                for row in targets
-            )
-        ):
-            return
-        schedule = self._functions.get("schedule_notifications_refresh")
-        if callable(schedule):
-            schedule(
-                self.hass,
-                login.email,
-                device_serial=serial,
-                reason="alarm_changed",
-                alarm_index=alarm["notificationIndex"],
-                url=getattr(login, "url", None),
-            )
-        if missing_id:
-            raise HomeAssistantError(
-                "Alexa did not confirm the alarm ID. Wait for the ID to return before editing."
-            )
-        raise HomeAssistantError(
-            "The alarm changed or was deleted. Refresh the list and retry."
-        )
-
-    async def update_alarm(self, call: ServiceCall) -> bool:
-        """Change an alarm's schedule and restore its original activation state."""
-        async with self._alarm_write(call) as (entity_id, resolved, owner, operation):
-            return await self._update_alarm_schedule(
-                call, entity_id, resolved, owner, operation
-            )
-
-    async def _update_alarm_schedule(
-        self, call: ServiceCall, entity_id: str, resolved, owner, operation
-    ) -> bool:
-        """Edit the resolved alarm while holding the alarm write lock."""
-        login_obj, serial, alarm, time_zone = resolved
-        index = alarm["notificationIndex"]
-        if not valid_alarm_id(alarm.get("id")):
-            raise ServiceValidationError(
-                "Editing requires a stable alarm ID from Alexa."
-            )
-        if alarm.get("status") not in ("ON", "OFF"):
-            raise ServiceValidationError("Alarm is neither active nor disabled")
-        if alarm.get("recurringPattern") == "P1M":
-            raise ServiceValidationError("Monthly alarms cannot be edited.")
-        disabled = alarm["status"] == "OFF"
-        if time_zone is None:
-            raise ServiceValidationError(
-                "The Echo's timezone is unavailable. Check the Echo's timezone "
-                "settings before editing an alarm."
-            )
-        if not valid_alarm_clock(alarm.get("originalTime")):
-            raise ServiceValidationError("Invalid original alarm time")
-        try:
-            original = alarm_schedule(alarm)
-        except (TypeError, ValueError, AttributeError) as err:
-            raise ServiceValidationError(
-                "Invalid original date or alarm schedule"
-            ) from err
-        days = call.data.get(ATTR_DAYS)
-        if days is None:
-            days = alarm_days(alarm)
-            if alarm.get("recurringPattern") and not days:
-                raise ServiceValidationError("Cannot preserve unknown alarm recurrence")
-        sound = alarm_sound(alarm)
-        if not isinstance(sound, str) or not sound:
-            raise ServiceValidationError("Cannot preserve the alarm's sound")
-        if (
-            alarm.get("type") == "MusicAlarm" or alarm.get("musicEntity")
-        ) and not alarm.get("musicAlarmId"):
-            raise ServiceValidationError("Music alarm has no music asset ID")
-        start = None
-        if ATTR_DAYS not in call.data and not days:
-            start = datetime.date.fromisoformat(original[2])
-        # Compute the target after any cooldown, including a midnight rollover.
-        await self._verify_alarm(login_obj, serial, alarm)
-        account = get_account_or_none(
-            self.hass, login_obj.email, getattr(login_obj, "url", None)
-        )
-        if not account or self._echo_timezone(account, serial) != time_zone:
-            raise ServiceValidationError(
-                "Echo timezone changed. Refresh the list and retry."
-            )
-        if start is not None:
-            when = next_alarm_time(call.data[ATTR_TIME], [], start, time_zone)
-            recurrence = None
-        else:
-            when, recurrence = resolve_alarm_schedule(
-                call.data[ATTR_TIME], days, time_zone
-            )
-        # AlexaPy's update endpoint activates alarms. Leave time to cancel them.
-        loop = asyncio.get_running_loop()
-        now = dt_util.now(time_zone)
-        target = (
-            datetime.datetime.fromisoformat(when)
-            .replace(tzinfo=now.tzinfo)
-            .astimezone(datetime.UTC)
-        )
-        remaining = (target - now.astimezone(datetime.UTC)).total_seconds()
-        if remaining <= _ALARM_MIN_LEAD_SECONDS:
-            raise ServiceValidationError(
-                "An edited alarm must be scheduled more than five minutes ahead"
-            )
-        deadline = loop.time() + remaining
-        account = get_account_or_none(
-            self.hass, login_obj.email, getattr(login_obj, "url", None)
-        )
-        if (
-            not account
-            or safe_get(account, ["notifications", serial, "Alarm", index]) != alarm
-        ):
-            raise HomeAssistantError("The alarm changed. Refresh the list and retry.")
-        key = (serial, index)
-        if (
-            account is not owner
-            or account.get("alarm_writes", {}).get(key) is not operation
-            or operation["cancel"]
-            or operation.get("missing")
-            or operation.get("replaced")
-            or operation.get("recheck")
-            or operation.get("deleted")
-        ):
-            raise HomeAssistantError("The alarm changed. Refresh the list and retry.")
-        # A concurrent ID-less observation can leave the snapshot unchanged.
-        self._require_alarm_identity(account, key, alarm)
-        account["alarm_updates"].add(key)
-        account.setdefault("unsettled_edits", set()).add(key)
-        # A successful cloud read can still contain the pre-edit schedule.
-        expected = account.setdefault("expected_alarm_schedules", {})[key] = (
-            AlarmExpectation(
-                alarm.get("id"),
-                original,
-                (when[11:19], recurrence, when[:10] if not recurrence else None),
-            )
-        )
-        rejected = False
-        try:
-            # Leave at least two minutes for cancellation and the retry.
-            async with asyncio.timeout_at(deadline - _CANCEL_RESERVE_SECONDS):
-                result = await self._change_alarm(
-                    AlexaAPI.update_alarm(login_obj, index, when, recurrence, sound),
-                    login_obj,
-                    serial,
-                    entity_id,
-                    "update_alarm",
-                    alarm_index=alarm["notificationIndex"],
-                )
-                self._check_alarm_result(operation)
-                expected.edit_acknowledged = True
-                expected.retry_after = monotonic() + _REVERTED_EDIT_GRACE
-                return result
-        except (AlarmRefused, asyncio.CancelledError):
-            expected.retry_after = monotonic() + _UNCERTAIN_EDIT_GRACE
-            raise
-        except HomeAssistantError as err:
-            # A rate-limit response confirms that the PUT was rejected. Transport
-            # failures and task cancellation leave the outcome unknown.
-            if isinstance(err.__cause__, AlexapyTooManyRequestsError):
-                rejected = True
-                account["unsettled_edits"].discard(key)
-                account["expected_alarm_schedules"].pop(key, None)
-            else:
-                expected.retry_after = monotonic() + _UNCERTAIN_EDIT_GRACE
-            raise
-        except TimeoutError as err:
-            expected.retry_after = monotonic() + _UNCERTAIN_EDIT_GRACE
-            raise HomeAssistantError(
-                "Alarm update timed out. Check the Alexa app."
-            ) from err
-        finally:
-            # Even a timed-out PUT can activate the alarm after a concurrent cancel.
-            if operation.get("deleted"):
-                raise HomeAssistantError("Alarm deleted during update")
-            if not rejected and (disabled or operation["cancel"]):
-                await self._finish_alarm_off(
-                    login_obj,
-                    index,
-                    serial,
-                    entity_id,
-                    deadline,
-                    target,
-                    account,
-                    alarm,
-                    operation,
-                )
-
-    async def _finish_alarm_off(
-        self,
-        login_obj,
-        index,
-        serial,
-        entity_id,
-        deadline,
-        target,
-        account,
-        alarm,
-        operation,
-    ):
-        """Hold the alarm lock through cleanup, including repeated stops."""
-        # The caller can stop while OFF or its retry is in flight.
-        restore = asyncio.create_task(
-            self._restore_alarm_off(
-                login_obj,
-                index,
-                serial,
-                entity_id,
-                deadline,
-                target,
-                account,
-                alarm,
-                operation,
-            )
-        )
-        try:
-            interrupted = False
-            while not restore.done():
-                try:
-                    await asyncio.shield(restore)
-                except asyncio.CancelledError:
-                    interrupted = True
-            restore.result()
-            if interrupted:
-                raise asyncio.CancelledError
-        finally:
-            # Schedule on the parent task so the worker runs after unlock.
-            refresh = self._functions.get("schedule_notifications_refresh")
-            if callable(refresh):
-                refresh(
-                    self.hass,
-                    login_obj.email,
-                    device_serial=serial,
-                    reason="update_alarm_restore_disabled",
-                    alarm_index=index,
-                    url=getattr(login_obj, "url", None),
-                )
-
-    async def _restore_alarm_off(
-        self,
-        login,
-        index,
-        serial,
-        entity_id,
-        deadline,
-        target,
-        account,
-        alarm,
-        operation,
-    ):
-        """Share the ring deadline across both attempts, even after a late PUT."""
-        loop = asyncio.get_running_loop()
-        key = (serial, index)
-
-        def check_owner():
-            # Shielded cleanup can outlive the account or its write lock.
-            current_account = get_account_or_none(
-                self.hass, login.email, getattr(login, "url", None)
-            )
-            if (
-                current_account is not account
-                or account.get("alarm_writes", {}).get(key) is not operation
-            ):
-                self.hass.bus.async_fire(
-                    "alexa_media_alarm_restore_failed",
-                    {"entity_id": entity_id, "alarm_id": index},
-                )
-                raise HomeAssistantError(
-                    "Account reloaded during cancellation. The alarm may be enabled. "
-                    "Check this alarm in the Alexa app."
-                )
-
-        for attempt in range(2):
-            check_owner()
-            if operation.get("deleted"):
-                raise HomeAssistantError("Alarm deleted during cancellation")
-            # If the deadline already passed, still make a bounded recovery attempt.
-            budget = _CANCEL_ATTEMPT_SECONDS
-            if deadline is not None:
-                remaining = deadline - loop.time()
-                if remaining > 0:
-                    budget = min(budget, remaining if attempt else remaining / 2)
-            current = safe_get(account, ["notifications", serial, "Alarm", index])
-            confirmed = False
-            recheck = operation.get("recheck", False)
-            if (
-                (recheck or key in account.get("omitted_alarm_keys", set()))
-                and valid_alarm_id(alarm.get("id"))
-                and not operation.get("missing")
-                and not operation.get("replaced")
-                and deadline is not None
-                and deadline > loop.time()
-            ):
-                before = current
-                started = loop.time()
-                confirmed = await self._confirm_restore_target(
-                    login, key, alarm, budget / 2, account
-                )
-                budget -= loop.time() - started
-                check_owner()
-                if operation.get("deleted"):
-                    raise HomeAssistantError("Alarm deleted during cancellation")
-                current = safe_get(account, ["notifications", serial, "Alarm", index])
-                confirmed = (
-                    confirmed
-                    and budget > 0
-                    and current is before
-                    and key not in account.get("alarm_replacements", {})
-                    and (recheck or key in account.get("omitted_alarm_keys", set()))
-                )
-            uncertain = (
-                operation.get("missing")
-                or not current
-                or (
-                    (recheck or key in account.get("unverified_alarm_ids", {}))
-                    and not confirmed
-                )
-            )
-            if (
-                operation.get("replaced")
-                or (current and current.get("id") != alarm.get("id"))
-                or uncertain
-            ):
-                self.hass.bus.async_fire(
-                    "alexa_media_alarm_restore_failed",
-                    {"entity_id": entity_id, "alarm_id": index},
-                )
-                raise HomeAssistantError(
-                    "Alarm replaced or original ID unconfirmed during cancellation. "
-                    "The alarm may be enabled. Check this alarm in the Alexa app."
-                )
-            if current:
-                alarm = current
-            # A bounded recheck covers only uncertainty seen before dispatch.
-            marker = account.get("unverified_alarm_ids", {}).get(key)
-            was_omitted = key in account.get("omitted_alarm_keys", set())
-            try:
-                async with asyncio.timeout(budget):
-                    await self._change_alarm(
-                        AlexaAPI.disable_alarm(login, index),
-                        login,
-                        serial,
-                        entity_id,
-                        "update_alarm_restore_disabled",
-                    )
-                break
-            except (HomeAssistantError, TimeoutError) as err:
-                check_owner()
-                if attempt:
-                    self.hass.bus.async_fire(
-                        "alexa_media_alarm_restore_failed",
-                        {"entity_id": entity_id, "alarm_id": index},
-                    )
-                    raise HomeAssistantError(
-                        "The alarm may be enabled because restoring its disabled "
-                        "state failed. Check this alarm in the Alexa app."
-                    ) from err
-                if (
-                    deadline is None
-                    or deadline - loop.time() > 2 * _CANCEL_RETRY_SECONDS
-                ):
-                    await asyncio.sleep(_CANCEL_RETRY_SECONDS)
-        if operation.get("deleted"):
-            raise HomeAssistantError("Alarm deleted during cancellation")
-        check_owner()
-        # A successful index-based OFF cannot confirm the original alarm
-        # after a concurrent read has reported replacement or disappearance.
-        if (
-            operation.get("replaced")
-            or operation.get("missing")
-            or operation.get("recheck", False) != recheck
-            or (key in account.get("omitted_alarm_keys", set()) and not was_omitted)
-            or (
-                key in account.get("unverified_alarm_ids", {})
-                and account["unverified_alarm_ids"][key] is not marker
-            )
-        ):
-            self.hass.bus.async_fire(
-                "alexa_media_alarm_restore_failed",
-                {"entity_id": entity_id, "alarm_id": index},
-            )
-            raise HomeAssistantError(
-                "Alarm replaced or unconfirmed during cancellation. The alarm may be enabled. Check the Alexa app."
-            )
-        expected = account.get("expected_alarm_schedules", {}).get(key)
-        if deadline is None and not expected:
-            # No schedule changed. Only wait for confirmation of the final OFF.
-            expected = AlarmExpectation(
-                alarm.get("id"),
-                (),
-                (),
-                activation_version=None,
-                compensating_enable=True,
-            )
-            account.setdefault("expected_alarm_schedules", {})[key] = expected
-            account.setdefault("unsettled_edits", set()).add(key)
-        self._publish_alarm_off(login, serial, alarm, account)
-        if deadline is not None and (
-            loop.time() >= deadline
-            or dt_util.now(datetime.UTC).astimezone(datetime.UTC) >= target
-        ):
-            raise HomeAssistantError(
-                "Cancellation was confirmed late. The alarm may have rung. Check the Alexa app."
-            )
-
     async def enable_alarm(self, call: ServiceCall) -> bool:
         """Turn an alarm on.
 
@@ -2049,51 +1287,13 @@ class AlexaMediaServices:
             call.ATTR_ALARM_ID {str} -- Alarm id or notificationIndex.
 
         """
-        async with self._alarm_write(call, require_fresh_list=False) as (
-            entity_id,
-            resolved,
-            owner,
-            operation,
-        ):
-            login, serial, alarm, _ = resolved
-            account = get_account_or_none(
-                self.hass, login.email, getattr(login, "url", None)
-            )
-            index = alarm["notificationIndex"]
-            if account is not owner:
-                raise HomeAssistantError("Account changed. Retry shortly.")
-            try:
-                result = await self._enable_alarm(entity_id, resolved)
-            finally:
-                if operation.get("deleted"):
-                    raise HomeAssistantError("Alarm deleted during enable")
-                if operation["cancel"]:
-                    await self._finish_alarm_off(
-                        login,
-                        index,
-                        serial,
-                        entity_id,
-                        None,
-                        None,
-                        account,
-                        alarm,
-                        operation,
-                    )
-
-            if operation["cancel"]:
-                raise HomeAssistantError("Enable was superseded by a cancellation.")
-            self._check_alarm_result(operation)
-            return result
-
-    async def _enable_alarm(self, entity_id: str, resolved) -> bool:
-        """Enable using a settled schedule."""
-        login_obj, serial, alarm, time_zone = resolved
+        entity_id = call.data.get(ATTR_ENTITY_ID)
+        await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
+        login_obj, serial, alarm, time_zone = self._resolve_alarm(
+            entity_id, call.data.get(ATTR_ALARM_ID)
+        )
         try:
-            if not valid_alarm_clock(alarm.get("originalTime")):
-                raise ValueError("Invalid local alarm time")
-            alarm_time = datetime.time.fromisoformat(alarm["originalTime"]).replace(
-                microsecond=0
-            )
+            alarm_time = datetime.time.fromisoformat(alarm["originalTime"][:8])
             start = datetime.date.fromisoformat(alarm["originalDate"])
         except (KeyError, TypeError, ValueError) as err:
             raise ServiceValidationError(
@@ -2113,20 +1313,7 @@ class AlexaMediaServices:
             serial,
             entity_id,
             SERVICE_ENABLE_ALARM,
-            alarm_index=alarm["notificationIndex"],
         )
-
-    @staticmethod
-    def _check_alarm_result(operation):
-        """An index-addressed acknowledgement cannot confirm a replaced alarm."""
-        if operation.get("deleted"):
-            raise HomeAssistantError(
-                "Alarm deleted during the request. Check the Alexa app."
-            )
-        if operation.get("replaced") or operation.get("missing"):
-            raise HomeAssistantError(
-                "Alarm replaced or missing during the request. Check the alarm in the Alexa app."
-            )
 
     async def disable_alarm(self, call: ServiceCall) -> bool:
         """Turn an alarm off without deleting it.
@@ -2136,100 +1323,42 @@ class AlexaMediaServices:
             call.ATTR_ALARM_ID {str} -- Alarm id or notificationIndex.
 
         """
-        async with self._alarm_write(call, needs_schedule=False) as (
-            entity_id,
-            resolved,
-            original_account,
-            operation,
-        ):
-            login_obj, serial, alarm, _ = resolved
-            await self._change_alarm(
-                AlexaAPI.disable_alarm(login_obj, alarm["notificationIndex"]),
-                login_obj,
-                serial,
-                entity_id,
-                SERVICE_DISABLE_ALARM,
-                alarm_index=alarm["notificationIndex"],
-            )
-            self._check_alarm_result(operation)
-            self._publish_alarm_off(login_obj, serial, alarm, original_account)
-            return True
-
-    def _publish_alarm_off(self, login_obj, serial, alarm, original_account):
-        """Notify only the matching alarm in the original runtime."""
-        # Cancel the sensor callback without waiting for AlexaPy's read cooldown.
-        account = get_account_or_none(
-            self.hass, login_obj.email, getattr(login_obj, "url", None)
+        entity_id = call.data.get(ATTR_ENTITY_ID)
+        await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
+        login_obj, serial, alarm, _ = self._resolve_alarm(
+            entity_id, call.data.get(ATTR_ALARM_ID)
         )
-        alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
-        index = alarm["notificationIndex"]
-        current = alarms.get(index)
-        if account is original_account and account:
-            expected = account.get("expected_alarm_schedules", {}).get((serial, index))
-            if expected and expected.alarm_id == alarm.get("id"):
-                expected.restored_at = monotonic()
-                expected.observed_on = 0
-        if (
-            account is original_account
-            and current
-            and (
-                current is alarm
-                or (
-                    alarm.get("id")
-                    and current.get("id") == alarm["id"]
-                    and alarm.get("version") is not None
-                    and current.get("version") == alarm["version"]
-                    and current.get("status") == alarm.get("status")
-                )
-            )
-        ):
-            if current.get("status") in ("ON", "SNOOZED"):
-                account.setdefault("alarm_before_disable", {})[
-                    (serial, index)
-                ] = current
-            snapshot = account["notifications"]
-            account["notifications"] = {
-                **snapshot,
-                serial: {
-                    **snapshot[serial],
-                    "Alarm": {**alarms, index: {**current, "status": "OFF"}},
-                },
-            }
-            async_dispatcher_send(
-                self.hass,
-                f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
-                {
-                    "alarm_changed": (serial, index),
-                    "notification_update": {
-                        "dopplerId": {"deviceSerialNumber": serial}
-                    },
-                },
-            )
+        return await self._change_alarm(
+            AlexaAPI.disable_alarm(login_obj, alarm["notificationIndex"]),
+            login_obj,
+            serial,
+            entity_id,
+            SERVICE_DISABLE_ALARM,
+        )
 
     async def skip_next_alarm(self, call: ServiceCall) -> bool:
         """Request skipping the next occurrence of an active recurring alarm."""
-        async with self._alarm_write(call, require_fresh_list=False) as (
-            entity_id,
-            resolved,
-            _,
-            operation,
-        ):
-            login_obj, serial, alarm, _ = resolved
-            index = alarm["notificationIndex"]
-            if alarm.get("status") != "ON" or not alarm_days(alarm):
-                raise ServiceValidationError(
-                    f"Only active recurring alarms can be skipped on {entity_id}"
-                )
-            result = await self._change_alarm(
-                AlexaAPI.skip_next_alarm(login_obj, index),
-                login_obj,
-                serial,
-                entity_id,
-                SERVICE_SKIP_NEXT_ALARM,
-                alarm_index=index,
+        entity_id = call.data[ATTR_ENTITY_ID]
+        await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
+        login_obj, serial, alarm, _ = self._resolve_alarm(
+            entity_id, call.data[ATTR_ALARM_ID]
+        )
+        index = alarm.get("notificationIndex")
+        if not isinstance(index, str) or not index:
+            raise ServiceValidationError(
+                f"Alarm on {entity_id} has no notification index"
             )
-            self._check_alarm_result(operation)
-            return result
+        if alarm.get("status") != "ON" or not alarm_days(alarm):
+            raise ServiceValidationError(
+                f"Only active recurring alarms can be skipped on {entity_id}"
+            )
+        return await self._change_alarm(
+            AlexaAPI.skip_next_alarm(login_obj, index),
+            login_obj,
+            serial,
+            entity_id,
+            SERVICE_SKIP_NEXT_ALARM,
+        )
 
     async def delete_alarm(self, call: ServiceCall) -> bool:
         """Delete an alarm.
@@ -2239,36 +1368,25 @@ class AlexaMediaServices:
             call.ATTR_ALARM_ID {str} -- Alarm id or notificationIndex.
 
         """
-        async with self._alarm_write(call, needs_schedule=False, deleting=True) as (
+        entity_id = call.data.get(ATTR_ENTITY_ID)
+        await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
+        login_obj, serial, alarm, _ = self._resolve_alarm(
+            entity_id, call.data.get(ATTR_ALARM_ID)
+        )
+        # Send Amazon's own fields back. date_time is ours, and the sensors turn
+        # a snoozed alarm's snoozedToTime into a datetime, which isn't JSON.
+        notification = {
+            k: v
+            for k, v in alarm.items()
+            if k != "date_time" and not isinstance(v, datetime.datetime)
+        }
+        return await self._change_alarm(
+            AlexaAPI.delete_notification(login_obj, notification),
+            login_obj,
+            serial,
             entity_id,
-            resolved,
-            account,
-            operation,
-        ):
-            login_obj, serial, alarm, _ = resolved
-            # Exclude computed dates and converted snooze timestamps.
-            notification = {
-                k: v
-                for k, v in alarm.items()
-                if k != "date_time" and not isinstance(v, datetime.datetime)
-            }
-            result = await self._change_alarm(
-                AlexaAPI.delete_notification(login_obj, notification),
-                login_obj,
-                serial,
-                entity_id,
-                SERVICE_DELETE_ALARM,
-                alarm_index=alarm["notificationIndex"],
-            )
-            operation["deleted"] = True
-            operation["deleted_id"] = alarm.get("id")
-            # Bound deleted identities to this runtime, independent of index reuse.
-            if isinstance(alarm.get("id"), (str, int)):
-                deleted = account.setdefault("deleted_alarms", {})
-                deleted[(serial, alarm["id"])] = None
-                if len(deleted) > 128:
-                    deleted.pop(next(iter(deleted)))
-            return result
+            SERVICE_DELETE_ALARM,
+        )
 
     async def get_history_records(self, call: ServiceCall) -> bool:
         """Handle request to get history records and store them on the entity."""

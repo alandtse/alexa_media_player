@@ -640,16 +640,13 @@ def alarm_just_dismissed(
         # The alarm that was probably just deleted.
         or alarm.get("status") not in ("OFF", "ON")
         # A dismissed alarm is guaranteed to be turned off(one-off alarm) or left on(recurring alarm)
+        or previous_version == alarm.get("version")
+        # A dismissal always has a changed version.
+        or int(alarm.get("version", "0")) > 1 + int(previous_version)
     ):
         # This is an absurd thing to check, but it solves many, many edge cases.
         # Experimentally, when an alarm is dismissed, the version always increases by 1
         # When an alarm is edited either via app or voice, its version always increases by 2+
-        return False
-
-    try:
-        if int(alarm.get("version")) != 1 + int(previous_version):
-            return False
-    except (ValueError, TypeError, OverflowError):
         return False
 
     # It seems obvious that a check involving time should be necessary. It is not.

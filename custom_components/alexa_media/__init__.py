@@ -10,7 +10,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 import asyncio
 from collections.abc import AsyncIterator
 import contextlib
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from json import JSONDecodeError, loads
 import logging
 import os
@@ -112,7 +112,6 @@ from .const import (
     NOTIFICATION_COOLDOWN,
     NOTIFY_REFRESH_BACKOFF,
     NOTIFY_REFRESH_MAX_RETRIES,
-    RECURRING_DAY,
     SCAN_INTERVAL,
     STARTUP_MESSAGE,
 )
@@ -135,14 +134,7 @@ from .helpers import (
 from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
-from .services import (
-    AlexaMediaServices,
-    alarm_days,
-    alarm_schedule,
-    next_alarm_read,
-    valid_alarm_clock,
-    valid_alarm_id,
-)
+from .services import AlexaMediaServices
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -787,7 +779,7 @@ async def async_setup(hass, config):
             )
 
         def _service_schedule_notifications_refresh(
-            hass, email, device_serial=None, reason="", url=None, alarm_index=None
+            hass, email, device_serial=None, reason="", url=None
         ):
             """Route refreshes to the requested account's setup-local worker."""
             account = get_account_or_none(hass, email, url)
@@ -795,13 +787,7 @@ async def async_setup(hass, config):
                 return
             schedule = account.get("schedule_notifications_refresh")
             if callable(schedule):
-                schedule(
-                    hass,
-                    email,
-                    device_serial=device_serial,
-                    reason=reason,
-                    **({"alarm_index": alarm_index} if alarm_index is not None else {}),
-                )
+                schedule(hass, email, device_serial=device_serial, reason=reason)
 
         hass.data[DATA_ALEXAMEDIA]["services"] = alexa_services = AlexaMediaServices(
             hass,
@@ -1556,7 +1542,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     metrics = get_metrics(hass)
     email = login_obj.email
     account_data = get_account_for_entry_or_email(hass, config_entry)
-    account_data.pop("display_reload_scheduled", None)
     _register_account_device(hass, config_entry)
 
     def _owned_account():
@@ -2226,980 +2211,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         )
         return last_good_entity_state
 
-    def settle_alarm_edit(key, item):
-        """Use the same reconciliation for partial and complete publications."""
-        expected = account_data.get("expected_alarm_schedules", {})
-        if (
-            item
-            and key in expected
-            and expected[key].alarm_id == item.get("id")
-            and (
-                expected[key].restored_at is not None or not expected[key].settled(item)
-            )
-        ):
-            return
-        account_data.get("unsettled_edits", set()).discard(key)
-        expected.pop(key, None)
-
-    def prior_alarm(key, previous):
-        """Use the pre-disable status only for detecting a concurrent dismissal."""
-        baseline = account_data.get("alarm_before_disable", {}).get(key)
-        if (
-            baseline
-            and baseline.get("id") == previous.get("id")
-            and baseline.get("version") == previous.get("version")
-        ):
-            return baseline
-        return previous
-
-    def changed_alarms(snapshot):
-        """Keep unaffected alarms eligible on a partially updated Echo."""
-        before = snapshot or {}
-        current = account_data.get("notifications") or {}
-        changed = set()
-        for serial in before.keys() | current.keys():
-            if serial == "process_timestamp" or before.get(serial) is current.get(
-                serial
-            ):
-                continue
-            old = safe_get(before, [serial, "Alarm"], {})
-            new = safe_get(current, [serial, "Alarm"], {})
-            changed.update(
-                (serial, index)
-                for index in old.keys() | new.keys()
-                if old.get(index) is not new.get(index)
-            )
-        return changed
-
-    def notification_time(record):
-        """Older Echos report epoch milliseconds instead of a local clock."""
-        date, clock = record.get("originalDate"), record.get("originalTime")
-        if isinstance(date, str) and valid_alarm_clock(clock):
-            try:
-                return datetime.fromisoformat(f"{date} {clock}").isoformat(
-                    sep=" ", timespec="milliseconds"
-                )
-            except ValueError:
-                pass
-        stamp = record.get("alarmTime")
-        if type(stamp) not in (int, float) or stamp <= 0:
-            return None
-        try:
-            return dt.as_local(datetime.fromtimestamp(stamp / 1000, tz=dt.UTC))
-        except (OverflowError, OSError, ValueError):
-            return None
-
-    def valid_recurrence(record):
-        """Check the fields consumed by the recurring alarm sensor."""
-        rule = record.get("rRuleData")
-        if rule is not None:
-            if not isinstance(rule, dict):
-                return False
-            days = rule.get("byWeekDays")
-            if days is not None and (
-                not isinstance(days, list)
-                or any(
-                    not isinstance(day, str) or day not in RECURRING_DAY for day in days
-                )
-            ):
-                return False
-            triggers = rule.get("nextTriggerTimes")
-            if triggers is not None and not isinstance(triggers, list):
-                return False
-        if not isinstance(record.get("recurringPattern"), (str, type(None))):
-            return False
-        return True
-
-    def usable_schedule(record):
-        return notification_time(record) if valid_recurrence(record) else None
-
-    def deleted_alarm(serial, record):
-        alarm_id = record.get("id")
-        return isinstance(alarm_id, (str, int)) and (
-            serial,
-            alarm_id,
-        ) in account_data.get("deleted_alarms", {})
-
-    def alarm_record(record, previous):
-        """Keep a known schedule for an explicit OFF with missing time fields."""
-        when = usable_schedule(record)
-        if when is not None:
-            return {**record, "date_time": when}
-        if (
-            record.get("status") == "OFF"
-            and previous
-            and previous.get("id") == record.get("id")
-            and usable_schedule(previous) is not None
-        ):
-            return {
-                **previous,
-                "status": "OFF",
-                "version": record.get("version"),
-                "date_time": usable_schedule(previous),
-            }
-        return None
-
-    # An index-only confirmation advances the schedule but does not prove
-    # a dismissal. Keep that version independent of the last identified row.
-    confirmed_schedules = account_data.setdefault("confirmed_alarm_schedules", {})
-    unverified_ids = account_data.setdefault("unverified_alarm_ids", {})
-    # A dismissal can arrive before a usable schedule, even without an edit.
-    pending_schedules = account_data.setdefault("pending_dismissal_schedules", {})
-
-    replacements = account_data.setdefault("alarm_replacements", {})
-    omitted = account_data.setdefault("omitted_alarm_keys", set())
-
-    # Keep the latest confirming request, independent of response order,
-    # partial omissions and optimistic local OFF copies.
-    confirmations = account_data.setdefault("alarm_confirmations", {})
-    uncertain_reads = account_data.setdefault("alarm_uncertainty_reads", {})
-
-    def mark_uncertain(key, read_id):
-        uncertain_reads[key] = max(uncertain_reads.get(key, 0), read_id)
-
-    def note_identity(key, read_id):
-        confirmations[key] = max(confirmations.get(key, 0), read_id)
-
-    def confirm_identity(key, record, read_id):
-        """Require identified evidence at least as recent as the last ID-less row."""
-        marker = unverified_ids.get(key)
-        if read_id < uncertain_reads.get(key, 0):
-            return
-        if not valid_alarm_id(record.get("id")) or key in replacements:
-            return
-        if not marker or marker[0] != record.get("id"):
-            note_identity(key, read_id)
-            return
-        if marker[1] is not None:
-            try:
-                if int(record.get("version")) < marker[1]:
-                    return
-            except (TypeError, ValueError, OverflowError):
-                return
-        note_identity(key, read_id)
-        unverified_ids.pop(key)
-        omitted.discard(key)
-
-    def confirmed_snapshot(key, record, previous, read_id):
-        """Keep older schedule data out of both notification paths."""
-        floor = confirmed_schedules.get(key)
-        marker = unverified_ids.get(key)
-        if marker and marker[0] == record.get("id") and marker[1] is not None:
-            try:
-                stale = int(record.get("version")) < marker[1]
-            except (TypeError, ValueError, OverflowError):
-                return previous
-            # A confirmed schedule can still have a pending pre-disable
-            # dismissal. Only that path can consume older event evidence.
-            if stale and (floor != marker or previous.get("status") != "OFF"):
-                return previous
-        if not floor or floor[0] != record.get("id") or floor[0] != previous.get("id"):
-            return None
-        try:
-            version = int(record.get("version"))
-            if version > floor[1]:
-                return None
-            if previous.get("version") is not None and version < int(
-                previous["version"]
-            ):
-                return previous
-        except (TypeError, ValueError, OverflowError):
-            return previous
-        baseline = prior_alarm(key, previous)
-        if (
-            baseline is not previous
-            and record.get("type") == baseline.get("type")
-            and alarm_just_dismissed(
-                record, baseline.get("status"), baseline.get("version")
-            )
-        ):
-            updated = alarm_record(record, baseline)
-            if updated:
-                note_identity(key, read_id)
-                account_data["alarm_before_disable"].pop(key, None)
-                async_dispatcher_send(
-                    hass,
-                    f"{DOMAIN}_{hide_email(email)}"[:32],
-                    {"alarm_dismissed": (key[0], record["id"])},
-                )
-                hass.bus.async_fire(
-                    "alexa_media_alarm_dismissal_event",
-                    event_data={"device": {"id": key[0]}, "event": updated},
-                )
-        if (
-            version == floor[1]
-            and record.get("status") == previous.get("status")
-            and record.get("type") == previous.get("type")
-            and usable_schedule(record) is not None
-            and valid_alarm_clock(record.get("originalTime"))
-            and key not in account_data.get("alarm_updates", set())
-        ):
-            try:
-                date.fromisoformat(record["originalDate"])
-                if alarm_schedule(record) == alarm_schedule(previous):
-                    # An identified read can now satisfy the next edit preflight.
-                    confirm_identity(key, record, read_id)
-                    return {**previous, **record, "date_time": usable_schedule(record)}
-            except (KeyError, TypeError, ValueError, AttributeError):
-                pass
-        return previous
-
-    def observed_schedule(previous, record, when):
-        """Apply the reported schedule and media without changing identity."""
-        observed = {**previous, **record, "id": previous["id"], "date_time": when}
-        # A one-off may omit both recurrence fields entirely.
-        for field in ("recurringPattern", "rRuleData"):
-            observed[field] = record.get(field)
-        return observed
-
-    def consume_dismissal(key, previous, record, when, schedule, baseline, read_id):
-        """Keep event evidence separate from accepting the provider schedule."""
-        if (
-            valid_alarm_id(record.get("id"))
-            and record["id"] == previous.get("id")
-            and record.get("type") == previous.get("type")
-        ):
-            # A dismissal confirms identity even without a usable clock.
-            # Do not settle the schedule or clear other command guards.
-            note_identity(key, read_id)
-        version = record["version"]
-        pending_schedules[key] = (
-            previous.get("id"),
-            int(version),
-            record["status"],
-            schedule,
-        )
-        hold = previous.get("status") == "OFF"
-        floor = confirmed_schedules.get(key)
-        if (baseline is not previous and not hold) or (
-            floor
-            and floor[0] == previous.get("id")
-            and floor[1] + 1 == int(version)
-            and str(floor[1]) != str(previous.get("version"))
-        ):
-            async_dispatcher_send(
-                hass,
-                f"{DOMAIN}_{hide_email(email)}"[:32],
-                {"alarm_dismissed": (key[0], previous.get("id"))},
-            )
-        if hold:
-            account_data.setdefault("dismissed_while_off", {})[key] = (
-                previous.get("id"),
-                version,
-            )
-        account_data.get("alarm_before_disable", {}).pop(key, None)
-        hass.bus.async_fire(
-            "alexa_media_alarm_dismissal_event",
-            event_data={
-                "device": {"id": key[0]},
-                "event": {**record, "date_time": when},
-            },
-        )
-        return {
-            **previous,
-            "version": version,
-            "status": "OFF" if hold else record["status"],
-        }
-
-    def incomplete_dismissal(key, record, previous, read_id):
-        """Keep an identified dismissal even when the schedule is missing."""
-        if (
-            not previous
-            or record.get("id") != previous.get("id")
-            or record.get("type") != previous.get("type")
-            or not valid_recurrence(record)
-            or usable_schedule(record) is not None
-        ):
-            return None
-        baseline = prior_alarm(key, previous)
-        prior = baseline.get("version")
-        floor = confirmed_schedules.get(key)
-        if floor and floor[0] == previous.get("id"):
-            try:
-                prior = max(int(prior), floor[1])
-            except (TypeError, ValueError, OverflowError):
-                prior = floor[1]
-        if not alarm_just_dismissed(record, baseline.get("status"), prior):
-            return None
-        marker = unverified_ids.get(key)
-        if marker and marker[1] is not None and int(record["version"]) < marker[1]:
-            return None
-        return consume_dismissal(key, previous, record, None, None, baseline, read_id)
-
-    def index_observation(
-        key, record, previous, corrections, read_id, *, confirm=False, full=False
-    ):
-        """Use fresh index observations without guessing a replacement identity."""
-        floor = confirmed_schedules.get(key)
-        try:
-            version = int(record.get("version"))
-        except (TypeError, ValueError, OverflowError):
-            version = None
-        # Rejecting an old or different schedule does not prove that the
-        # remembered ID still owns this index. Keep the highest observation.
-        marker = unverified_ids.get(key)
-        if marker and marker[0] == previous["id"] and marker[1] is not None:
-            if version is None or version < marker[1]:
-                return previous
-        mark_uncertain(key, read_id)
-        unverified_ids[key] = (previous["id"], version)
-        if record.get("status") not in ("OFF", "ON", "SNOOZED") or record.get(
-            "type"
-        ) != previous.get("type"):
-            return previous
-        try:
-            prior = (
-                int(previous["version"])
-                if previous.get("version") is not None
-                else None
-            )
-            identified_version = prior
-            if floor and floor[0] == previous.get("id"):
-                prior = max(prior, floor[1]) if prior is not None else floor[1]
-            if prior is not None and (version is None or version < prior):
-                return previous
-        except (TypeError, ValueError, OverflowError):
-            return previous
-        off = record["status"] == "OFF"
-        if off and previous.get("status") in ("ON", "SNOOZED"):
-            account_data.setdefault("alarm_before_disable", {}).setdefault(
-                key, previous
-            )
-        retained = {**previous, "status": "OFF"} if off else previous
-        expected = account_data.get("expected_alarm_schedules", {}).get(key)
-        when = usable_schedule(record)
-        if version is None or not valid_recurrence(record):
-            return retained
-        schedule = None
-        if when is not None and valid_alarm_clock(record.get("originalTime")):
-            try:
-                date.fromisoformat(record["originalDate"])
-                schedule = alarm_schedule(record)
-            except (KeyError, TypeError, ValueError, AttributeError):
-                pass
-        try:
-            # A dismissed one-off turns OFF. A recurring alarm can stay ON.
-            # Publish the provider row without claiming it included an ID.
-            one_off_stopped = (
-                off
-                and not previous.get("recurringPattern")
-                and not record.get("recurringPattern")
-                and not alarm_days(previous)
-                and not alarm_days(record)
-            )
-            recurring = record.get("recurringPattern") == "P1M" or alarm_days(record)
-            # A sparse OFF can precede the complete row at the same version.
-            baseline = (
-                prior_alarm(key, previous) if one_off_stopped or expected else previous
-            )
-            dismissed = (
-                one_off_stopped or (record["status"] == "ON" and recurring)
-            ) and alarm_just_dismissed(record, baseline.get("status"), prior)
-            if version == prior and not (
-                full
-                and (
-                    pending_schedules.get(key)
-                    in (
-                        (previous["id"], version, record["status"], schedule),
-                        (previous["id"], version, record["status"], None),
-                    )
-                    or (
-                        expected
-                        and record["status"] == "ON"
-                        and schedule == alarm_schedule(previous)
-                        and (expected.observed_on or previous.get("status") == "ON")
-                    )
-                )
-            ):
-                return retained
-            if dismissed and (
-                schedule is None
-                or (not full and not off)
-                or (expected and expected.alarm_id == previous["id"])
-            ):
-                return consume_dismissal(
-                    key, previous, record, when, schedule, baseline, read_id
-                )
-            if not confirm or schedule is None:
-                return retained
-            if (
-                account_data.get("dismissed_while_off", {}).get(key)
-                == (previous.get("id"), record.get("version"))
-                and not off
-            ):
-                return retained
-            if expected and not off:
-                if (
-                    not full
-                    or record["status"] != "ON"
-                    or expected.alarm_id != previous.get("id")
-                    or key in account_data.get("alarm_writes", {})
-                ):
-                    return retained
-                active = {**record, "id": previous["id"]}
-                if expected.hold_off(active, read_id):
-                    return retained
-                settle_alarm_edit(key, active)
-                if key in account_data.get("unsettled_edits", set()):
-                    # Publish a confirmed activation while the original schedule
-                    # still awaits reversion confirmation. Recheck the same ON
-                    # version on later full reads until the edit settles.
-                    return observed_schedule(previous, record, when)
-                expected = None
-            if not expected:
-                # A complete dismissal can race a standalone write. Consume
-                # its version now even if a later read skips that revision.
-                if (
-                    (not off and not full)
-                    or (
-                        key in account_data.get("alarm_writes", {})
-                        and not (full and dismissed)
-                    )
-                    or key in account_data.get("unsettled_edits", set())
-                ):
-                    return retained
-                pending_schedules.pop(key, None)
-                observed = observed_schedule(previous, record, when)
-                confirmed_schedules[key] = (previous["id"], version)
-                if dismissed:
-                    account_data.get("alarm_before_disable", {}).pop(key, None)
-                    if prior != identified_version:
-                        async_dispatcher_send(
-                            hass,
-                            f"{DOMAIN}_{hide_email(email)}"[:32],
-                            {"alarm_dismissed": (key[0], previous["id"])},
-                        )
-                    hass.bus.async_fire(
-                        "alexa_media_alarm_dismissal_event",
-                        event_data={
-                            "device": {"id": key[0]},
-                            "event": {**record, "date_time": when},
-                        },
-                    )
-                    return observed
-                if previous.get("status") in ("ON", "SNOOZED"):
-                    account_data.setdefault("alarm_before_disable", {}).setdefault(
-                        key, previous
-                    )
-                if off or key in account_data.get("alarm_before_disable", {}):
-                    observed["version"] = previous.get("version")
-                return observed
-            if not off or expected.alarm_id != previous.get("id"):
-                return retained
-            # Duplicate rows from one response are not independent evidence.
-            if key in corrections:
-                return retained
-            corrections.add(key)
-            if expected.compensating_enable:
-                # A user can correct the schedule in Alexa after a cancelled
-                # enable. Require repeated OFF evidence past the recovery window.
-                if schedule != alarm_schedule(previous):
-                    repeated = expected.observed_correction == schedule
-                    expected.observed_correction = schedule
-                    if not repeated or expected.restored_at is None:
-                        return retained
-                else:
-                    expected.observed_correction = None
-            # After a lost response the user may have corrected the alarm
-            # in Alexa. Let the usual settlement rule accept that schedule.
-            elif not expected.accepts_index_schedule(schedule):
-                return retained
-        except (KeyError, TypeError, ValueError, AttributeError):
-            return retained
-        evidence = {**record, "id": previous["id"]}
-        expected.hold_off(evidence, read_id)
-        settle_alarm_edit(key, evidence)
-        if key in account_data.get("unsettled_edits", set()):
-            return retained
-        pending_schedules.pop(key, None)
-        confirmed_schedules[key] = (previous["id"], version)
-        observed = observed_schedule(previous, record, when)
-        observed["version"] = previous.get("version")
-        return observed
-
-    def publish_alarm(serial, index, alarms, updated):
-        """Notify listeners of an individual alarm change."""
-        # A new snapshot identity invalidates older periodic reads.
-        snapshot = account_data["notifications"]
-        account_data["notifications"] = {
-            **snapshot,
-            serial: {**snapshot[serial], "Alarm": {**alarms, index: updated}},
-        }
-        async_dispatcher_send(
-            hass,
-            f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
-            {
-                "alarm_changed": (serial, index),
-                "notification_update": {"dopplerId": {"deviceSerialNumber": serial}},
-            },
-        )
-
-    def alarm_revision(row):
-        """Group only rows referring to the same slot, identity and revision."""
-        if not isinstance(row, dict) or row.get("type") not in ("Alarm", "MusicAlarm"):
-            return None
-        key = row.get("deviceSerialNumber"), row.get("notificationIndex")
-        if not all(isinstance(part, str) and part for part in key):
-            return None
-        try:
-            version = int(row.get("version"))
-        except (TypeError, ValueError, OverflowError):
-            return None
-        identity = row.get("id")
-        return key, identity if valid_alarm_id(identity) else None, version
-
-    def distinct_notifications(records):
-        """Choose the best evidence for each revision after checking all IDs."""
-        rows = []
-        revisions = {}
-        for row in records:
-            revision = alarm_revision(row)
-            if revision is None:
-                rows.append(row)
-                continue
-            if revision not in revisions:
-                revisions[revision] = len(rows)
-                rows.append(row)
-                continue
-            # A repeated dismissal cannot emit a second event. Keep a usable
-            # schedule over an incomplete copy, and an explicit cancellation
-            # over a simultaneous activation of the same revision.
-            slot = revisions[revision]
-            prior = rows[slot]
-            if row.get("status") not in ("ON", "OFF", "SNOOZED"):
-                continue
-            if prior.get("status") not in ("ON", "OFF", "SNOOZED"):
-                rows[slot] = row
-                continue
-            if usable_schedule(prior) is None and usable_schedule(row) is not None:
-                rows[slot] = row
-            if "OFF" in (prior.get("status"), row.get("status")):
-                rows[slot] = {**rows[slot], "status": "OFF"}
-        return rows
-
-    def conflicting_slots(records):
-        """Detect ambiguous slots before any row changes their identity."""
-        seen = {}
-        conflicts = set()
-        for row in records:
-            if not isinstance(row, dict) or row.get("type") not in (
-                "Alarm",
-                "MusicAlarm",
-            ):
-                continue
-            key = row.get("deviceSerialNumber"), row.get("notificationIndex")
-            if not all(isinstance(part, str) and part for part in key):
-                continue
-            if deleted_alarm(key[0], row):
-                continue
-            identity = row.get("id")
-            if not valid_alarm_id(identity):
-                identity = None
-            if seen.setdefault(key, identity) != identity:
-                conflicts.add(key)
-        return conflicts
-
-    def guard_alarm_replacements(records, snapshot, read_id):
-        """A conflicting ID invalidates a write even on a superseded read."""
-        conflicts = conflicting_slots(records)
-        for record in records:
-            if not isinstance(record, dict) or record.get("notificationIndex") is None:
-                continue
-            serial = record.get("deviceSerialNumber")
-            index = record.get("notificationIndex")
-            if (
-                not isinstance(serial, str)
-                or not serial
-                or not isinstance(index, str)
-                or not index
-                or record.get("type") not in ("Alarm", "MusicAlarm")
-                or deleted_alarm(serial, record)
-            ):
-                continue
-            alarms = safe_get(account_data, ["notifications", serial, "Alarm"], {})
-            previous = alarms.get(index, {})
-            key = (serial, index)
-            original = safe_get(snapshot or {}, [serial, "Alarm", index], {})
-            if not previous or confirmations.get(key, 0) > read_id:
-                continue
-            if key not in confirmations and original.get("id") != previous.get("id"):
-                # Fall back to the snapshot only without ordered provider evidence.
-                continue
-            if key in conflicts or (
-                valid_alarm_id(record.get("id")) and record["id"] != previous.get("id")
-            ):
-                operation = account_data.get("alarm_writes", {}).get(key)
-                if operation:
-                    operation["replaced"] = True
-                account_data.get("reported_alarm_keys", set()).discard(key)
-                if valid_alarm_id(record.get("id")):
-                    was_verified = key not in unverified_ids
-                    record_replacement(key, previous, record)
-                    if was_verified:
-                        async_dispatcher_send(
-                            hass,
-                            f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
-                            {"alarm_changed": key, "unconfirmed": True},
-                        )
-
-    def publish_cancellations(records, excluded, *, preflight=False, read_id=None):
-        """Publish cancellations and dismissals for unaffected alarms."""
-        if "*" in excluded or not isinstance(records, list):
-            return
-        if read_id is None:
-            read_id = next_alarm_read(account_data)
-        corrections = set()
-        conflicts = conflicting_slots(records)
-        for record in distinct_notifications(records):
-            if not isinstance(record, dict) or record.get("notificationIndex") is None:
-                continue
-            serial = record.get("deviceSerialNumber")
-            index = record.get("notificationIndex")
-            if (
-                not isinstance(serial, str)
-                or not serial
-                or not isinstance(index, str)
-                or not index
-                or record.get("type") not in ("Alarm", "MusicAlarm")
-                or deleted_alarm(serial, record)
-            ):
-                continue
-            alarms = safe_get(account_data, ["notifications", serial, "Alarm"], {})
-            previous = alarms.get(index, {})
-            key = (serial, index)
-            operation = account_data.get("alarm_writes", {}).get(key)
-            if key in conflicts or (
-                previous
-                and valid_alarm_id(record.get("id"))
-                and record["id"] != previous.get("id")
-            ):
-                continue
-            if key in replacements:
-                continue
-            if record.get("status") not in ("OFF", "ON"):
-                continue
-            if (
-                preflight
-                and key in omitted
-                and read_id >= uncertain_reads.get(key, 0)
-                and key not in excluded
-                and not operation
-                and previous
-                and not deleted_alarm(serial, previous)
-                and record.get("type") == previous.get("type")
-                and usable_schedule(record) is not None
-            ):
-                # A fresh preflight confirms the position only. Keep the
-                # stricter identity and schedule guards for other commands.
-                try:
-                    version = int(record.get("version"))
-                    prior = int(previous["version"])
-                    floor = unverified_ids.get(key, (None, None))[1]
-                    if version > prior and (floor is None or version >= floor):
-                        account_data["reported_alarm_keys"].add(key)
-                except (KeyError, TypeError, ValueError, OverflowError):
-                    pass
-            was_unverified = key in unverified_ids
-            if key in excluded and not (
-                previous.get("status") == "OFF"
-                and prior_alarm(key, previous) is not previous
-                and valid_alarm_id(record.get("id"))
-                and record["id"] == previous.get("id")
-            ):
-                continue
-            if (
-                key in excluded
-                or serial in excluded
-                or key in account_data.get("alarm_updates", set())
-            ):
-                # A sibling write can invalidate the whole Echo's snapshot.
-                # Preserve a single dismissal on an unchanged alarm without
-                # adopting the superseded schedule or clearing edit guards.
-                if not valid_recurrence(record):
-                    continue
-                baseline = prior_alarm(key, previous)
-                when = usable_schedule(record)
-                marker = unverified_ids.get(key)
-                floor = confirmed_schedules.get(key)
-                try:
-                    version = int(record.get("version"))
-                    prior = int(baseline.get("version"))
-                    if floor and floor[0] == previous.get("id"):
-                        prior = max(prior, floor[1])
-                except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
-                    continue
-                if (
-                    not previous
-                    or record.get("type") != previous.get("type")
-                    or deleted_alarm(serial, previous)
-                    or (marker and marker[1] is not None and version < marker[1])
-                    or (
-                        valid_alarm_id(record.get("id"))
-                        and record["id"] != previous.get("id")
-                    )
-                    or not alarm_just_dismissed(record, baseline.get("status"), prior)
-                    or (
-                        record["status"] == "OFF"
-                        and (previous.get("recurringPattern") or alarm_days(previous))
-                    )
-                    or (
-                        record["status"] == "ON"
-                        and not (
-                            alarm_days(record)
-                            or record.get("recurringPattern") == "P1M"
-                        )
-                    )
-                ):
-                    continue
-                if not valid_alarm_id(record.get("id")) and valid_alarm_id(
-                    previous.get("id")
-                ):
-                    mark_uncertain(key, read_id)
-                    unverified_ids[key] = (previous["id"], version)
-                try:
-                    schedule = alarm_schedule(record)
-                except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
-                    schedule = None
-                updated = consume_dismissal(
-                    key, previous, record, when, schedule, baseline, read_id
-                )
-                publish_alarm(serial, index, alarms, updated)
-                continue
-            if valid_alarm_id(previous.get("id")) and not valid_alarm_id(
-                record.get("id")
-            ):
-                if not deleted_alarm(serial, previous):
-                    updated = index_observation(
-                        (serial, index),
-                        record,
-                        previous,
-                        corrections,
-                        read_id,
-                        confirm=True,
-                    )
-                    if updated != previous or was_unverified != (key in unverified_ids):
-                        publish_alarm(serial, index, alarms, updated)
-                continue
-            retained = confirmed_snapshot((serial, index), record, previous, read_id)
-            if retained is not None:
-                if retained != previous or was_unverified != (key in unverified_ids):
-                    publish_alarm(serial, index, alarms, retained)
-                continue
-            incomplete = incomplete_dismissal(key, record, previous, read_id)
-            if incomplete is not None:
-                publish_alarm(serial, index, alarms, incomplete)
-                continue
-            current = prior_alarm((serial, index), previous)
-            if (
-                current
-                and record.get("type") in ("Alarm", "MusicAlarm")
-                and current.get("id") == record.get("id")
-                and current.get("type") == record.get("type")
-            ):
-                active = current.get("status") in ("ON", "SNOOZED")
-                if not active:
-                    continue
-                if (
-                    operation
-                    and operation.get("deleted")
-                    and operation.get("deleted_id") == record.get("id")
-                ):
-                    continue
-                previous_version = current.get("version")
-                if previous_version is not None:
-                    try:
-                        if int(record.get("version")) <= int(previous_version):
-                            continue
-                    except (ValueError, TypeError, OverflowError):
-                        continue
-                updated = alarm_record(record, current)
-                if updated is None:
-                    continue
-                complete = usable_schedule(record) is not None
-                expectation = account_data.get("expected_alarm_schedules", {}).get(
-                    (serial, index)
-                )
-                dismissed = active and alarm_just_dismissed(
-                    updated, current.get("status"), previous_version
-                )
-                if (
-                    complete
-                    and read_id >= uncertain_reads.get(key, 0)
-                    and expectation
-                    and expectation.hold_off(updated, read_id)
-                    and not dismissed
-                ):
-                    continue
-                if dismissed:
-                    hass.bus.async_fire(
-                        "alexa_media_alarm_dismissal_event",
-                        event_data={"device": {"id": serial}, "event": updated},
-                    )
-                    if current is not alarms.get(index):
-                        updated = {**updated, "status": "OFF"}
-                        account_data.setdefault("dismissed_while_off", {})[
-                            (serial, index)
-                        ] = (updated.get("id"), updated.get("version"))
-                elif record.get("status") != "OFF":
-                    continue
-                account_data.get("alarm_before_disable", {}).pop((serial, index), None)
-                if complete and read_id >= uncertain_reads.get(key, 0):
-                    confirm_identity(key, record, read_id)
-                    settle_alarm_edit((serial, index), updated)
-                publish_alarm(serial, index, alarms, updated)
-
-    def valid_notification_time(row, timestamp):
-        kind = row["type"]
-        if kind not in ("Timer", "Reminder") or row.get("deviceSerialNumber") is None:
-            return True
-        value = row.get("remainingTime" if kind == "Timer" else "alarmTime")
-        if type(value) not in (int, float):
-            return False
-        try:
-            if kind == "Timer":
-                dt.as_local(timestamp + timedelta(milliseconds=value))
-            else:
-                dt.as_local(datetime.fromtimestamp(value / 1000, tz=dt.UTC))
-        except (OverflowError, OSError, ValueError):
-            return False
-        return True
-
-    notification_reads = account_data.setdefault("notification_reads", [])
-    # Each pending Echo can have no affected alarms (timer/reminder),
-    # individual local writes, or an unscoped push affecting all its alarms.
-    alarm_scopes = account_data.setdefault("pending_alarm_scopes", {})
-
-    def pending_alarms():
-        return {
-            key
-            for serial in account_data["notifications_pending"]
-            for key in alarm_scopes.get(serial, {serial})
-        }
-
-    async def read_notifications(login):
-        """Track pushes that can invalidate timers and reminders during this read."""
-        deadlines = set()
-        alarms = pending_alarms()
-        read = (deadlines, alarms)
-        notification_reads.append(read)
-        try:
-            return await AlexaAPI.get_notifications(login), deadlines, alarms
-        finally:
-            notification_reads[:] = [
-                item for item in notification_reads if item is not read
-            ]
-
-    def publish_unaffected_notifications(records, snapshot, excluded):
-        """Keep confirmed deadlines unless a concurrent push superseded them."""
-        current = account_data.get("notifications")
-        if (
-            current is None
-            or not isinstance(records, list)
-            or "*" in excluded
-            or current.get("process_timestamp")
-            is not (snapshot or {}).get("process_timestamp")
-        ):
-            return
-        timestamp = dt.utcnow()
-        # A complete response with no remaining rows also cancels the last
-        # timer or reminder. Only replace groups that this read can confirm.
-        groups = {
-            (serial, kind): {}
-            for serial, device in (snapshot or {}).items()
-            if isinstance(device, dict) and serial not in excluded
-            for kind in ("Timer", "Reminder")
-            if device.get(kind)
-        }
-        invalid = set()
-        for row in records:
-            # An unclassifiable row could be a missing member of any group.
-            if (
-                not isinstance(row, dict)
-                or not isinstance(row.get("type"), str)
-                or not row["type"]
-            ):
-                return
-            serial, kind = row.get("deviceSerialNumber"), row["type"]
-            if kind not in ("Timer", "Reminder") or serial is None:
-                continue
-            if not isinstance(serial, str) or not serial:
-                return
-            if serial in excluded:
-                continue
-            key = serial, kind
-            index = row.get("notificationIndex")
-            if (
-                not isinstance(index, str)
-                or not index
-                or not valid_notification_time(row, timestamp)
-                or not valid_recurrence(row)
-            ):
-                invalid.add(key)
-                continue
-            groups.setdefault(key, {})[index] = row
-        changed = {}
-        for (serial, kind), rows in groups.items():
-            previous = (snapshot or {}).get(serial, {})
-            device = current.get(serial, {})
-            if (
-                (serial, kind) in invalid
-                or (serial, kind) in excluded
-                or ("*", kind) in excluded
-                or previous.get(kind) is not device.get(kind)
-            ):
-                continue
-            updated = changed.setdefault(serial, dict(device))
-            updated[kind] = rows
-            if kind == "Timer":
-                updated["timer_timestamp"] = timestamp
-        if changed:
-            # Do not invalidate the newer alarm read that superseded this one.
-            current.update(changed)
-            for serial in changed:
-                async_dispatcher_send(
-                    hass,
-                    f"{DOMAIN}_{hide_email(login_obj.email)}"[:32],
-                    {
-                        "notification_update": {
-                            "dopplerId": {"deviceSerialNumber": serial}
-                        }
-                    },
-                )
-
-    def record_replacement(key, previous, record):
-        """Revoke both identity and index eligibility until a full read."""
-        confirmed_schedules.pop(key, None)
-        marker = unverified_ids.get(key)
-        floor = marker[1] if marker else None
-        try:
-            prior = int(previous.get("version"))
-            floor = max(floor, prior) if floor is not None else prior
-        except (ValueError, TypeError, OverflowError):
-            pass
-        versions = replacements.setdefault(key, {})
-        new_identity = record["id"] not in versions
-        observed = versions.pop(record["id"], None)
-        last_observed = observed
-        try:
-            version = int(record.get("version"))
-            observed = max(observed, version) if observed is not None else version
-        except (ValueError, TypeError, OverflowError):
-            pass
-        if notification_reads and (new_identity or observed != last_observed):
-            # Also hand off a final, invalidated read. Repeated evidence
-            # for the same replacement must not keep restarting the worker.
-            account_data["alarm_replacement_generation"] = (
-                account_data.get("alarm_replacement_generation", 0) + 1
-            )
-        versions[record["id"]] = observed
-        if len(versions) > 128:
-            versions.pop(next(iter(versions)))
-        unverified_ids[key] = (previous.get("id"), floor)
-
     @_catch_login_errors
-    async def process_notifications(
-        login_obj, raw_notifications=None, *, read_id=None
-    ) -> bool:
+    async def process_notifications(login_obj, raw_notifications=None) -> bool:
         """Process raw notifications json.
 
         Returns True if notifications were updated, False if we skipped
@@ -3208,8 +2221,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         email: str = login_obj.email
         account_dict = account_data
 
-        periodic = raw_notifications is None
-        if periodic:
+        if raw_notifications is None:
             now = time.time()
             last = account_dict.get("last_notif_poll", 0.0)
             delta = now - last
@@ -3224,522 +2236,58 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 )
                 return False
 
-            # Even a failed refresh invalidates older in-flight reads.
-            generation = account_dict.get("notifications_generation", 0)
-            replacements_at_start = account_dict.get("alarm_replacement_generation", 0)
-            snapshot = account_dict.get("notifications")
-
-            def superseded() -> bool:
-                """Prefer a running or completed worker refresh."""
-                worker = account_dict.get("notifications_refresh_task")
-                return (
-                    generation != account_dict.get("notifications_generation", 0)
-                    or replacements_at_start
-                    != account_dict.get("alarm_replacement_generation", 0)
-                    or account_dict.get("notifications") is not snapshot
-                    or (worker is not None and not worker.done())
-                )
-
             account_dict["last_notif_poll"] = now
 
             # Small delay to let Alexa settle if we're polling explicitly
             await asyncio.sleep(4)
-            if superseded():
-                if account_dict.get("last_notif_poll") == now:
-                    account_dict["last_notif_poll"] = last
-                return False
-            deadlines = dict(snapshot or {})
-            read_id = next_alarm_read(account_data)
-            raw_notifications, changed_devices, alarm_changes = (
-                await read_notifications(login_obj)
-            )
+            raw_notifications = await AlexaAPI.get_notifications(login_obj)
             if raw_notifications is None:
-                return False
-            if superseded():
-                if isinstance(raw_notifications, list):
-                    guard_alarm_replacements(raw_notifications, snapshot, read_id)
-                publish_unaffected_notifications(
-                    raw_notifications, deadlines, changed_devices
-                )
-                publish_cancellations(
-                    raw_notifications,
-                    changed_alarms(snapshot) | alarm_changes,
-                    read_id=read_id,
-                )
+                # Keep the last snapshot, or every alarm would look deleted.
                 return False
 
         previous = account_dict.get("notifications", {})
         notifications = {"process_timestamp": dt.utcnow()}
-        # Keep only alarms currently being written at their last settled value.
-        # The post-write refresh will reconcile them, including after a timeout.
-        protected = account_dict.get("alarm_updates", set())
-        rejected = set()
-        for serial, index in protected:
-            prior = safe_get(previous, [serial, "Alarm", index])
-            operation = account_dict.get("alarm_writes", {}).get((serial, index), {})
-            if (
-                prior
-                and not operation.get("deleted")
-                and not deleted_alarm(serial, prior)
-            ):
-                notifications.setdefault(serial, {}).setdefault("Alarm", {})[
-                    index
-                ] = prior
 
-        partial = False
-        invalid = {}
-        reported = set()
         if raw_notifications is not None:
-            if not isinstance(raw_notifications, list):
-                if periodic:
-                    account_dict["last_notif_poll"] = last
-                return False
-            # Reconcile every usable row through the same path. A damaged
-            # alarm list cannot prove that an omitted alarm was deleted.
-            rows = []
-            conflicts = conflicting_slots(raw_notifications)
-            unknown = False
-            for row in distinct_notifications(raw_notifications):
-                if (
-                    not isinstance(row, dict)
-                    or not isinstance(row.get("type"), str)
-                    or not row["type"]
-                ):
-                    unknown = partial = True
+            for notification in raw_notifications:
+                n_dev_id = notification.get("deviceSerialNumber")
+                if n_dev_id is None:
+                    # skip notifications untied to a device for now
+                    # https://github.com/alandtse/alexa_media_player/issues/633#issuecomment-610705651
                     continue
-                kind = row["type"]
-                serial, index = row.get("deviceSerialNumber"), row.get(
-                    "notificationIndex"
-                )
-                if not isinstance(serial, str) or not serial:
-                    if kind in ("Alarm", "MusicAlarm"):
-                        partial = True
-                    elif serial is not None:
-                        unknown = True
+                n_type = notification.get("type")
+                if n_type is None:
                     continue
-                if kind in ("Alarm", "MusicAlarm") and deleted_alarm(serial, row):
-                    continue
-                # A missing status invalidates the schedule, not the ID.
-                alarm_slot = (
-                    kind in ("Alarm", "MusicAlarm") and isinstance(index, str) and index
-                )
-                cached = (
-                    safe_get(previous, [serial, "Alarm", index], {})
-                    if alarm_slot
-                    else {}
-                )
-                if alarm_slot and (
-                    (serial, index) in conflicts
-                    or (
-                        cached
-                        and row.get("status") not in ("ON", "OFF", "SNOOZED")
-                        and valid_alarm_id(row.get("id"))
-                        and cached.get("id") != row["id"]
-                    )
-                ):
-                    partial = True
-                    key = (serial, index)
-                    operation = account_dict.get("alarm_writes", {}).get(key)
-                    if operation:
-                        operation["replaced"] = True
-                    if valid_alarm_id(row.get("id")):
-                        record_replacement(key, cached, row)
-                    continue
-                if (
-                    not isinstance(index, str)
-                    or not index
-                    or (
-                        kind in ("Alarm", "MusicAlarm")
-                        and row.get("status") not in ("ON", "OFF", "SNOOZED")
-                    )
-                    or (kind == "Reminder" and not valid_recurrence(row))
-                    or not valid_notification_time(
-                        row, notifications["process_timestamp"]
-                    )
-                ):
-                    if kind in ("Alarm", "MusicAlarm"):
-                        partial = True
-                    else:
-                        invalid.setdefault(serial, set()).add(kind)
-                    continue
-                rows.append(row)
-                if kind in ("Alarm", "MusicAlarm"):
-                    reported.add((serial, index))
-            if partial:
-                for serial, device in previous.items():
-                    if not isinstance(device, dict):
-                        continue
-                    alarms = device.get("Alarm", {})
-                    if alarms:
-                        retained = notifications.setdefault(serial, {}).setdefault(
-                            "Alarm", {}
-                        )
-                        for index, alarm in alarms.items():
-                            if (serial, index) not in reported and not deleted_alarm(
-                                serial, alarm
-                            ):
-                                retained[index] = alarm
-                                key = (serial, index)
-                                rejected.add(key)
-                                mark_uncertain(key, read_id)
-                                omitted.add(key)
-                                unverified_ids.setdefault(key, (alarm.get("id"), None))
-            # A protected snapshot preserves the display during a write.
-            # An accepted full list is independent evidence of disappearance.
-            writes = account_dict.get("alarm_writes", {})
-            if writes and not partial:
-                for missing in writes.keys() - reported:
-                    writes[missing]["missing"] = True
-                    if missing in protected:
-                        serial, index = missing
-                        cached = safe_get(previous, [serial, "Alarm", index], {})
-                        if valid_alarm_id(cached.get("id")):
-                            mark_uncertain(missing, read_id)
-                            unverified_ids.setdefault(missing, (cached["id"], None))
-            corrections = set()
-            for notification in rows:
-                n_dev_id = notification["deviceSerialNumber"]
-                n_type = notification["type"]
                 if n_type == "MusicAlarm":
                     n_type = "Alarm"
                 n_id = notification["notificationIndex"]
                 if n_type == "Alarm":
+                    n_date = notification.get("originalDate")
+                    n_time = notification.get("originalTime")
+                    notification["date_time"] = (
+                        f"{n_date} {n_time}" if n_date and n_time else None
+                    )
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
-                    key = (n_dev_id, n_id)
-                    if (
-                        partial
-                        and (
-                            unknown
-                            or key in writes
-                            or usable_schedule(notification) is None
-                        )
-                        and previous_alarm
-                        and valid_alarm_id(notification.get("id"))
-                        and notification["id"] != previous_alarm.get("id")
+                    if previous_alarm and alarm_just_dismissed(
+                        notification,
+                        previous_alarm.get("status"),
+                        previous_alarm.get("version"),
                     ):
-                        operation = account_dict.get("alarm_writes", {}).get(key)
-                        if operation:
-                            operation["replaced"] = True
-                        record_replacement(key, previous_alarm, notification)
-                        if not deleted_alarm(n_dev_id, previous_alarm):
-                            notifications.setdefault(n_dev_id, {}).setdefault(
-                                "Alarm", {}
-                            )[n_id] = previous_alarm
-                        rejected.add(key)
-                        continue
-                    if key in replacements:
-                        versions = replacements[key]
-                        identity = notification.get("id")
-                        floor = unverified_ids.get(key, (None, None))[1]
-                        try:
-                            version = int(notification.get("version"))
-                        except (TypeError, ValueError, OverflowError):
-                            version = None
-                        stale = not valid_alarm_id(identity)
-                        if not stale:
-                            observed = versions.get(identity)
-                            # Match the newest sighting and advance past the
-                            # cached predecessor, even if both IDs were seen.
-                            stale = (
-                                observed is not None
-                                and (version is None or version < observed)
-                            ) or (
-                                identity == previous_alarm.get("id")
-                                and (
-                                    floor is None
-                                    or version is None
-                                    or version <= floor
-                                    or key in protected
-                                )
-                            )
-                        if stale or usable_schedule(notification) is None:
-                            rejected.add(key)
-                            if previous_alarm and not deleted_alarm(
-                                n_dev_id, previous_alarm
-                            ):
-                                notifications.setdefault(n_dev_id, {}).setdefault(
-                                    "Alarm", {}
-                                )[n_id] = previous_alarm
-                            continue
-                        replacements.pop(key)
-                    if not valid_alarm_id(notification.get("id")):
-                        # An incomplete identity is not evidence of replacement.
-                        if valid_alarm_id(previous_alarm.get("id")):
-                            rejected.add(key)
-                            if not deleted_alarm(n_dev_id, previous_alarm):
-                                notifications.setdefault(n_dev_id, {}).setdefault(
-                                    "Alarm", {}
-                                )[n_id] = index_observation(
-                                    key,
-                                    notification,
-                                    previous_alarm,
-                                    corrections,
-                                    read_id,
-                                    confirm=key not in protected,
-                                    full=True,
-                                )
-                            continue
-                        notification = {**notification, "id": None}
-                    operation = account_dict.get("alarm_writes", {}).get(key, {})
-                    if operation.get("deleted") and operation.get(
-                        "deleted_id"
-                    ) == notification.get("id"):
-                        continue
-                    if previous_alarm and previous_alarm.get("id") != notification.get(
-                        "id"
-                    ):
-                        if operation:
-                            operation["replaced"] = True
-                        previous_alarm = {}
-                        notifications.get(n_dev_id, {}).get("Alarm", {}).pop(n_id, None)
-                    retained = confirmed_snapshot(
-                        key, notification, previous_alarm, read_id
-                    )
-                    if retained is not None:
-                        rejected.add(key)
-                        notifications.setdefault(n_dev_id, {}).setdefault("Alarm", {})[
-                            n_id
-                        ] = retained
-                        continue
-                    incomplete = incomplete_dismissal(
-                        key, notification, previous_alarm, read_id
-                    )
-                    if incomplete is not None:
-                        rejected.add(key)
-                        notifications.setdefault(n_dev_id, {}).setdefault("Alarm", {})[
-                            n_id
-                        ] = incomplete
-                        continue
-                    updated = alarm_record(notification, previous_alarm)
-                    if usable_schedule(notification) is None:
-                        rejected.add(key)
-                    if updated is None:
-                        if previous_alarm:
-                            notifications.setdefault(n_dev_id, {}).setdefault(
-                                "Alarm", {}
-                            )[n_id] = previous_alarm
-                        continue
-                    observed_alarm = notification = updated
-                    held = account_dict.get("dismissed_while_off", {}).get(key)
-                    if held and held == (
-                        notification.get("id"),
-                        notification.get("version"),
-                    ):
-                        if key not in protected and key not in rejected:
-                            confirm_identity(key, notification, read_id)
-                        if notification.get("status") != "OFF":
-                            notification = {**notification, "status": "OFF"}
-                            rejected.add(key)
-                        else:
-                            # A real OFF can confirm the schedule at this version.
-                            held = None
-                    baseline = prior_alarm(key, previous_alarm)
-                    if (
-                        baseline
-                        and baseline.get("id") == notification.get("id")
-                        and baseline.get("version") is not None
-                    ):
-                        try:
-                            delta = int(notification.get("version")) - int(
-                                baseline["version"]
-                            )
-                        except (TypeError, ValueError, OverflowError):
-                            delta = None
-                        if (delta is not None and delta < 0) or (
-                            (
-                                baseline is not previous_alarm
-                                or (held and held[0] == notification.get("id"))
-                            )
-                            and delta in (0, None)
-                        ):
-                            rejected.add(key)
-                            notification = previous_alarm
-                    expectation = account_dict.get("expected_alarm_schedules", {}).get(
-                        key
-                    )
-                    if key not in protected and key not in rejected:
-                        confirm_identity(key, notification, read_id)
-                    elif (
-                        key in protected
-                        and key not in rejected
-                        and previous_alarm
-                        and notification.get("id") == previous_alarm.get("id")
-                        and valid_alarm_id(notification.get("id"))
-                    ):
-                        note_identity(key, read_id)
-                    if (
-                        key not in protected
-                        and key not in rejected
-                        and expectation
-                        and expectation.hold_off(notification, read_id)
-                    ):
-                        notification = {**notification, "status": "OFF"}
-                    dismissed = (
-                        baseline
-                        and baseline.get("id") == notification.get("id")
-                        and alarm_just_dismissed(
-                            notification,
-                            baseline.get("status"),
-                            baseline.get("version"),
-                        )
-                    )
-                    if dismissed:
-                        if baseline is not previous_alarm:
-                            notification = {**notification, "status": "OFF"}
-                            account_dict.setdefault("dismissed_while_off", {})[key] = (
-                                notification.get("id"),
-                                notification.get("version"),
-                            )
                         hass.bus.async_fire(
                             "alexa_media_alarm_dismissal_event",
                             event_data={
                                 "device": {"id": n_dev_id},
-                                "event": observed_alarm,
+                                "event": notification,
                             },
                         )
 
-                    if (
-                        (n_dev_id, n_id) in protected
-                        and previous_alarm
-                        and previous_alarm.get("id") == notification.get("id")
-                    ):
-                        # Keep the settled schedule, but consume the dismissal version
-                        # so repeated reads cannot emit the same event twice.
-                        notification = (
-                            {
-                                **previous_alarm,
-                                "version": notification.get("version"),
-                                "status": (
-                                    "OFF"
-                                    if previous_alarm.get("status") == "OFF"
-                                    else notification.get("status")
-                                ),
-                            }
-                            if dismissed
-                            else previous_alarm
-                        )
                 if n_dev_id not in notifications:
                     notifications[n_dev_id] = {}
                 if n_type not in notifications[n_dev_id]:
                     notifications[n_dev_id][n_type] = {}
                 notifications[n_dev_id][n_type][n_id] = notification
 
-            # Retained timer durations must keep their original time base.
-            for serial, device in previous.items():
-                if not isinstance(device, dict):
-                    continue
-                keep = invalid.get(serial, set())
-                if unknown:
-                    keep = keep | (device.keys() - {"Alarm", "timer_timestamp"})
-                for kind in keep:
-                    if kind in device:
-                        notifications.setdefault(serial, {})[kind] = device[kind]
-                        if kind == "Timer":
-                            notifications[serial]["timer_timestamp"] = device.get(
-                                "timer_timestamp", previous.get("process_timestamp")
-                            )
-            if partial:
-                rejected.update(account_dict.get("unsettled_edits", set()) - reported)
-                if periodic:
-                    account_dict["last_notif_poll"] = last
-
-        for key in account_dict.get("unsettled_edits", set()) - protected - rejected:
-            serial, index = key
-            settle_alarm_edit(key, safe_get(notifications, [serial, "Alarm", index]))
-        held_versions = account_dict.get("dismissed_while_off", {})
-        for key, held in list(held_versions.items()):
-            observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
-            if held != (observed.get("id"), observed.get("version")):
-                held_versions.pop(key, None)
-        for key, (identity, version, _, _) in list(pending_schedules.items()):
-            observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
-            if (
-                observed.get("id") != identity
-                or str(observed.get("version")) != str(version)
-                or (key not in rejected and key not in protected)
-            ):
-                pending_schedules.pop(key, None)
-        for key, (identity, _) in list(unverified_ids.items()):
-            observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
-            if (
-                not observed
-                or observed.get("id") != identity
-                or (
-                    identity is None
-                    and key in reported
-                    and key not in rejected
-                    and key not in protected
-                )
-            ):
-                unverified_ids.pop(key)
-                omitted.discard(key)
-        if not partial:
-            for key in uncertain_reads.keys() - reported - protected:
-                uncertain_reads.pop(key)
-            for key in confirmations.keys() - reported - protected:
-                confirmations.pop(key)
-            for key in replacements.keys() - reported:
-                replacements.pop(key)
-        for key, (identity, version) in list(confirmed_schedules.items()):
-            observed = safe_get(notifications, [key[0], "Alarm", key[1]], {})
-            try:
-                newer = int(observed.get("version")) > version
-            except (TypeError, ValueError, OverflowError):
-                newer = False
-            if observed.get("id") != identity or newer:
-                confirmed_schedules.pop(key)
-        baselines = account_dict.get("alarm_before_disable", {})
-        for key, prior in list(baselines.items()):
-            serial, index = key
-            observed = safe_get(notifications, [serial, "Alarm", index])
-            if (
-                not observed
-                or observed.get("id") != prior.get("id")
-                or observed.get("version") != prior.get("version")
-            ):
-                baselines.pop(key, None)
         account_dict["notifications"] = notifications
-        # A retained row can preserve history without confirming that the
-        # corresponding index is still present in the provider response.
-        account_dict["reported_alarm_keys"] = reported
-        account_dict["alarm_list_incomplete"] = partial
-        account_dict["confirmed_partial_alarms"] = (
-            (reported - rejected - protected - unverified_ids.keys())
-            if partial
-            else set()
-        )
-        if periodic and not partial:
-            account_dict["notifications_pending"].clear()
-            alarm_scopes.clear()
-        if partial:
-            for serial, index in reported:
-                async_dispatcher_send(
-                    hass,
-                    f"{DOMAIN}_{hide_email(email)}"[:32],
-                    {
-                        "alarm_changed": (serial, index),
-                        "unconfirmed": (serial, index) in rejected
-                        or (serial, index) in protected,
-                        "notification_update": {
-                            "dopplerId": {"deviceSerialNumber": serial}
-                        },
-                    },
-                )
-            for serial in {
-                serial
-                for snapshot in (previous, notifications)
-                for serial, device in snapshot.items()
-                if isinstance(device, dict) and device.keys() - {"Alarm"}
-            } - {serial for serial, _ in reported}:
-                async_dispatcher_send(
-                    hass,
-                    f"{DOMAIN}_{hide_email(email)}"[:32],
-                    {
-                        "notification_update": {
-                            "dopplerId": {"deviceSerialNumber": serial}
-                        }
-                    },
-                )
         _LOGGER.debug(
             "%s: Updated %s notifications for %s devices at %s",
             hide_email(email),
@@ -3751,13 +2299,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         async_dispatcher_send(
             hass,
             f"{DOMAIN}_{hide_email(email)}"[0:32],
-            (
-                {"notifications_refreshed": True, "incomplete": True}
-                if partial
-                else {"notifications_refreshed": True}
-            ),
+            {"notifications_refreshed": True},
         )
-        return not partial
+        return True
 
     # ---------------------------------------------------------------------
     # Near-real-time last_called probing (customer history), single worker
@@ -4489,55 +3033,17 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         email: str,
         device_serial: str | None = None,
         reason: str = "",
-        notification_type: str | None = None,
-        alarm_index: str | None = None,
     ) -> None:
         """Mark notifications as needing refresh and ensure worker task is running.
 
-        Refresh the full list, but only invalidate in-flight deadlines
-        for notification types the push could have changed.
+        device_serial is just for debug; we track a set of pending devices but
+        we always refresh the full notifications payload once.
         """
 
         account = _owned_account()
         if not account:
             return
 
-        # Only known alarm services leave timer and reminder data independent.
-        # A later alarm request must not mask a push during the same read.
-        alarm_only = reason in (
-            "create_alarm",
-            "update_alarm",
-            "enable_alarm",
-            "disable_alarm",
-            "delete_alarm",
-            "skip_next_alarm",
-            "update_alarm_restore_disabled",
-            "alarm_changed",
-            "update_alarm_retry",
-        )
-        scope = device_serial or "*"
-        affected = alarm_scopes.setdefault(
-            scope, {scope} if scope in account["notifications_pending"] else set()
-        )
-        key = (
-            (scope, alarm_index)
-            if alarm_only and device_serial and alarm_index
-            else scope
-        )
-        # Creation needs discovery but does not mutate any existing slot.
-        if reason != "create_alarm" and notification_type not in ("Timer", "Reminder"):
-            affected.add(key)
-        for deadlines, alarms in notification_reads:
-            if notification_type in ("Timer", "Reminder"):
-                deadlines.add((scope, notification_type))
-            elif reason != "create_alarm":
-                alarms.add(key)
-                if not alarm_only and notification_type not in ("Alarm", "MusicAlarm"):
-                    deadlines.add(scope)
-        account.pop("confirmed_partial_alarms", None)
-        account["notifications_generation"] = (
-            account.get("notifications_generation", 0) + 1
-        )
         if device_serial:
             account["notifications_pending"].add(device_serial)
         else:
@@ -4567,7 +3073,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         - Uses alexapy.AlexaAPI.get_notifications(login)
         - Retries a few times if we only get None (cooldown/throttle)
-        - Keep changes arriving during a fetch for the next snapshot
+        - Clears notifications_pending when successful or when we give up
         """
         account = _owned_account()
         if not account:
@@ -4576,82 +3082,38 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if not login:
             return
 
-        handoff = False
         try:
             retries = 0
             while (
                 account.get("notifications_pending", set())
                 and retries <= NOTIFY_REFRESH_MAX_RETRIES
             ):
-                # Detach the batch before reading so a second request survives.
-                generation = account.get("notifications_generation", 0)
-                replacements_at_start = account.get("alarm_replacement_generation", 0)
-                snapshot = account.get("notifications")
-                batch = account["notifications_pending"]
-                alarm_batch = pending_alarms()
-                batch_scopes = alarm_scopes.copy()
-                alarm_scopes.clear()
-                account["notifications_fetching"] = batch
-                account["notifications_pending"] = set()
-                processed = False
                 try:
-                    try:
-                        deadlines = dict(snapshot or {})
-                        read_id = next_alarm_read(account_data)
-                        data, changed_devices, alarm_changes = await read_notifications(
-                            login
-                        )
-                    except Exception as ex:
-                        _LOGGER.warning(
-                            "%s: get_notifications failed: %s", hide_email(email), ex
-                        )
-                        data = None
-                    invalidated = replacements_at_start != account.get(
-                        "alarm_replacement_generation", 0
+                    data = await AlexaAPI.get_notifications(login)
+                except Exception as ex:
+                    _LOGGER.warning(
+                        "%s: get_notifications raised %s; treating as None. This may indicate an unexpected error.",
+                        hide_email(email),
+                        ex,
                     )
-                    if (
-                        invalidated
-                        or snapshot is not account.get("notifications")
-                        or generation != account.get("notifications_generation", 0)
-                    ):
-                        # Do not delay a cancellation on an unaffected Echo until retry.
-                        if data is not None:
-                            if isinstance(data, list):
-                                guard_alarm_replacements(data, snapshot, read_id)
-                            publish_unaffected_notifications(
-                                data, deadlines, changed_devices
-                            )
-                            publish_cancellations(
-                                data,
-                                alarm_batch | alarm_changes | changed_alarms(snapshot),
-                                read_id=read_id,
-                            )
-                    elif data is not None:
-                        processed = await process_notifications(
-                            login, raw_notifications=data, read_id=read_id
-                        )
-                finally:
-                    account["notifications_fetching"] = set()
-                    if not processed:
-                        # Preserve both the detached batch and any later push.
-                        for serial in batch:
-                            alarm_scopes.setdefault(serial, set()).update(
-                                batch_scopes.get(serial, {serial})
-                            )
-                        account["notifications_pending"].update(batch)
-                if processed:
-                    retries = account["notifications_retry_count"] = 0
-                    continue
+                    data = None
 
-                # Bound retries for both throttled and superseded reads.
+                if data is not None:
+                    # Success: update through the normal processing path
+                    await process_notifications(login, raw_notifications=data)
+                    account["notifications_retry_count"] = 0
+                    account["notifications_pending"].clear()
+
+                    _LOGGER.debug(
+                        "%s: Refreshed notifications snapshot (pending cleared)",
+                        hide_email(email),
+                    )
+                    return
+
+                # If we get here, alexapy side returned None (cooldown / throttle)
                 retries += 1
                 account["notifications_retry_count"] = retries
 
-                if retries > NOTIFY_REFRESH_MAX_RETRIES:
-                    handoff = invalidated or generation != account.get(
-                        "notifications_generation", 0
-                    )
-                    break
                 if not account["notifications_pending"]:
                     # Nothing to do anymore, bail early
                     break
@@ -4680,14 +3142,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         finally:
             # Always clear the task pointer so future pushes can schedule again
             account["notifications_refresh_task"] = None
-            if (
-                handoff
-                and account["notifications_pending"]
-                and _owned_account() is account
-            ):
-                account["notifications_refresh_task"] = hass.async_create_task(
-                    _run_notifications_refresh(hass, email)
-                )
 
     async def http2_connect() -> HTTP2EchoClient:
         """Open HTTP2 Push connection.
@@ -5073,11 +3527,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         email,
                         device_serial=serial,
                         reason="PUSH_NOTIFICATION_CHANGE",
-                        notification_type=(
-                            json_payload.get("notificationType")
-                            if isinstance(json_payload, dict)
-                            else None
-                        ),
                     )
 
                     if serial and serial in existing_serials:
@@ -5352,8 +3801,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
     # Services are registered once in async_setup; attach the setup-local callback.
     account_data["schedule_notifications_refresh"] = _schedule_notifications_refresh
-    account_data["guard_alarm_replacements"] = guard_alarm_replacements
-    account_data["publish_alarm_cancellations"] = publish_cancellations
     account_data["refresh_dnd_for_last_called"] = _refresh_dnd_for_last_called
 
     # Update last_called in background to avoid blocking
@@ -5409,14 +3856,12 @@ async def async_unload_entry(hass, entry) -> bool:
                 "%s: Error unloading the Alexa lists; keeping the account loaded",
                 hide_email(email),
             )
-            account.pop("display_reload_scheduled", None)
             return False
         if not todo_unloaded:
             _LOGGER.error(
                 "%s: Unable to unload the Alexa lists; keeping the account loaded",
                 hide_email(email),
             )
-            account.pop("display_reload_scheduled", None)
             return False
         account.pop("todo_forwarded", None)
     account["last_called_service_unloading"] = True

@@ -235,28 +235,6 @@
       },
       "name": "Abilita Amazon Kids"
     },
-    "update_alarm": {
-      "name": "Modifica sveglia",
-      "description": "Cambia ora o ripetizione mantenendo suoneria, musica o stazione radio. Amazon attiva brevemente le sveglie disattivate. Se la disattivazione non riesce, controlla Alexa.",
-      "fields": {
-        "entity_id": {
-          "name": "Dispositivo",
-          "description": "Echo associato alla sveglia."
-        },
-        "alarm_id": {
-          "name": "ID sveglia",
-          "description": "ID o notificationIndex da sorted_all del sensore della prossima sveglia."
-        },
-        "time": {
-          "name": "Ora",
-          "description": "Nuovo orario nel fuso dell’Echo. Il fuso deve essere noto."
-        },
-        "days": {
-          "name": "Giorni",
-          "description": "Ometti per mantenere ripetizione e data futura. Una lista vuota seleziona la prossima occorrenza singola, anche oggi. Usa le preimpostazioni singolarmente. Le sveglie mensili sono escluse. Per ogni modifica servono più di cinque minuti di anticipo."
-        }
-      }
-    },
     "create_alarm": {
       "description": "Crea un allarme su un Echo.",
       "fields": {

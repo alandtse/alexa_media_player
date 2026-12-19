@@ -736,8 +736,6 @@ class AlexaMediaNotificationSensor(SensorEntity):
         }
         self._attr_assumed_state = client.assumed_state
         self._client = client
-        self._alarm_account = None
-        self._scheduled_alarm = None
         self._n_dict = n_dict
         self._sensor_property = sensor_property
         self._account = account
@@ -752,7 +750,6 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._dismissed: Optional[datetime.datetime] = None
         self._status: Optional[str] = None
         self._amz_id: Optional[str] = None
-        self._pending_dismissals: dict[str, tuple[str, str]] = {}
         self._version: Optional[str] = None
 
     def _coerce_datetime(self, value) -> Optional[datetime.datetime]:
@@ -816,15 +813,6 @@ class AlexaMediaNotificationSensor(SensorEntity):
         # source of truth, matching the pre-5.15.1 behavior more closely.
         next_item["snoozedToTime"] = None
         return value
-
-    def _unconfirmed_alarm(self, index):
-        """A retained row keeps display history, not a confirmed deadline."""
-        if self._alarm_account is None:
-            return False
-        key = (self._client.device_serial_number, index)
-        return key in self._alarm_account.get(
-            "omitted_alarm_keys", ()
-        ) or key in self._alarm_account.get("alarm_replacements", {})
 
     def _is_active_notification(self, item, _now):
         """Return whether a notification should be considered active."""
@@ -978,12 +966,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
         now = dt.now()
 
         # Filter ACTIVE (ON / SNOOZED, excluding expired snoozes)
-        self._active = [
-            item
-            for item in self._all
-            if self._is_active_notification(item, now)
-            and not self._unconfirmed_alarm(item[0])
-        ]
+        self._active = list(
+            filter(lambda item: self._is_active_notification(item, now), self._all)
+        )
 
         self._drop_stale_expired_timer_events()
 
@@ -1028,30 +1013,13 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 len(self._all),
             )
 
-        # A local OFF may precede the cloud version that confirms dismissal.
-        # Keep its baseline independently of which alarm is selected next.
-        if (
-            isinstance(self._amz_id, (str, int))
-            and self._version is not None
-            and self._status in ("ON", "SNOOZED")
-        ):
-            self._pending_dismissals[self._amz_id] = (self._status, self._version)
-        records = {
-            record["id"]: record
-            for _, record in self._all
-            if isinstance(record.get("id"), (str, int))
-        }
-        for alarm_id, (status, version) in tuple(self._pending_dismissals.items()):
-            alarm = records.get(alarm_id)
-            if alarm and alarm.get("status") == "OFF":
-                try:
-                    if int(alarm.get("version")) <= int(version):
-                        continue
-                except (TypeError, ValueError, OverflowError):
-                    continue
-            self._pending_dismissals.pop(alarm_id)
-            if alarm_just_dismissed(alarm, status, version):
-                self._dismissed = dt.now().isoformat()
+        # Track dismissal and schedule events (existing behavior)
+        alarm = next(
+            (alarm[1] for alarm in self._all if alarm[1].get("id") == self._amz_id),
+            None,
+        )
+        if alarm_just_dismissed(alarm, self._status, self._version):
+            self._dismissed = dt.now().isoformat()
 
         self._attr_native_value = self._process_state(self._next)
         self._status = self._next.get("status", "OFF") if self._next else "OFF"
@@ -1059,8 +1027,6 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._amz_id = self._next.get("id") if self._next else None
 
         if self._attr_native_value is None or self._next != self._prior_value:
-            # Invalidate callbacks that may already be queued for delivery.
-            self._scheduled_alarm = None
             if self._tracker and self._timer_ran_out(self._prior_value):
                 # Amazon can report the timer at zero before its callback runs;
                 # its event still has to fire once, at the time already set.
@@ -1069,7 +1035,6 @@ class AlexaMediaNotificationSensor(SensorEntity):
             if self._tracker:
                 _LOGGER.debug("%s: Cancelling old event", self)
                 self._tracker()
-                self._tracker = None
             if self._attr_native_value is not None and self._status != "SNOOZED":
                 _LOGGER.debug(
                     "%s: Scheduling event in %s",
@@ -1079,49 +1044,18 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 # _next is not always _active[0]: an alarm that already rang
                 # can stay ON and still sort first.
                 scheduled = next(item for item in self._active if item[1] is self._next)
-                if self._type == "Alarm":
-                    self._scheduled_alarm = scheduled
                 self._schedule_event(scheduled, dt.as_utc(self._attr_native_value))
 
-    @callback
     def _trigger_event(self, time_date, event=None) -> None:
         if event is None:
             event = self._active[0] if self._active else None
-        if self._type == "Alarm":
-            if (
-                not event
-                or event is not self._scheduled_alarm
-                or self._unconfirmed_alarm(event[0])
-            ):
-                return
-            if self._alarm_account is not None:
-                # A complete read can remove or replace the row before HA
-                # dispatches the corresponding sensor refresh.
-                device = (self._alarm_account.get("notifications") or {}).get(
-                    self._client.device_serial_number, {}
-                )
-                current = device.get("Alarm", {}).get(event[0])
-                if not current or any(
-                    current.get(field) != event[1].get(field)
-                    for field in (
-                        "id",
-                        "status",
-                        "originalDate",
-                        "originalTime",
-                        "recurringPattern",
-                        "alarmTime",
-                        "rRuleData",
-                    )
-                ):
-                    return
-            self._scheduled_alarm = None
         _LOGGER.debug(
             "%s:Firing %s at %s",
             self,
             "alexa_media_notification_event",
             dt.as_local(time_date),
         )
-        self.hass.bus.async_fire(
+        self.hass.bus.fire(
             "alexa_media_notification_event",
             event_data={
                 "email": hide_email(self._account),
@@ -1201,11 +1135,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if r_rule_data:
             next_trigger_times = r_rule_data.get("nextTriggerTimes")
             weekdays = r_rule_data.get("byWeekDays")
-            if (
-                next_trigger_times
-                and isinstance(next_trigger_times[0], datetime.datetime)
-                and next_trigger_times[0].tzinfo is not None
-            ):
+            if next_trigger_times:
                 alarm = next_trigger_times[0]
             elif weekdays:
                 for day in weekdays:
@@ -1259,7 +1189,6 @@ class AlexaMediaNotificationSensor(SensorEntity):
         """Prepare to remove entity."""
         # Register event handler on bus
         self._listener()
-        self._scheduled_alarm = None
         if self._tracker:
             self._tracker()
         for cancel in list(self._expired_trackers.values()):
@@ -1278,14 +1207,6 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 return
         except AttributeError:
             pass
-
-        if "alarm_dismissed" in event:
-            serial, alarm_id = event["alarm_dismissed"]
-            if self._type == "Alarm" and serial == self._client.device_serial_number:
-                self._pending_dismissals.pop(alarm_id, None)
-                self._dismissed = dt.now().isoformat()
-                self.schedule_update_ha_state()
-            return
 
         # Global refresh: any time we rebuild the notifications snapshot
         if "notifications_refreshed" in event:
@@ -1356,8 +1277,6 @@ class AlexaMediaNotificationSensor(SensorEntity):
             self._account,
             getattr(getattr(self._client, "_login", None), "url", None),
         )
-        if self._type == "Alarm":
-            self._alarm_account = account_dict
         notifications = account_dict.get("notifications")
         if notifications is None:
             _LOGGER.debug(
@@ -1377,10 +1296,6 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._timestamp = notifications.get("process_timestamp")
 
         device_notifications = notifications.get(self._client.device_serial_number, {})
-        if self._type == "Timer":
-            self._timestamp = device_notifications.get(
-                "timer_timestamp", self._timestamp
-            )
         self._n_dict = device_notifications.get(self._type, {})
         self._process_raw_notifications()
         try:

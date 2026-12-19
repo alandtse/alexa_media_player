@@ -669,16 +669,7 @@ def _schedule_display_reload(hass: HomeAssistant, account_dict: dict[str, Any]) 
             # the only automatic retry on it.
             _display_reload_budget(hass, account_dict).pop(key, None)
             return
-        if account_dict.get("alarm_writes"):
-            # Keep the same retry budget and cancellation handle during an edit.
-            account_dict["display_reload_unsub"] = async_call_later(
-                hass, DISPLAY_PROBE_RELOAD_DELAY, _reload
-            )
-            return
-        # The scheduled reload runs on a later loop turn. Block new edits
-        # until this runtime is unloaded or the unload is refused.
         hass.config_entries.async_schedule_reload(entry.entry_id)
-        account_dict["display_reload_scheduled"] = True
 
     account_dict["display_reload_unsub"] = async_call_later(
         hass, DISPLAY_PROBE_RELOAD_DELAY, _reload

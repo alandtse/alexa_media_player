@@ -235,28 +235,6 @@
       },
       "name": "Habilitar Amazon Kids"
     },
-    "update_alarm": {
-      "name": "Editar alarma",
-      "description": "Cambia la hora o la repetición y conserva el tono, la música o la emisora. Amazon activa brevemente las alarmas desactivadas. Si no se vuelven a desactivar, comprueba Alexa.",
-      "fields": {
-        "entity_id": {
-          "name": "Dispositivo",
-          "description": "Echo de la alarma."
-        },
-        "alarm_id": {
-          "name": "ID de alarma",
-          "description": "ID o notificationIndex de sorted_all del sensor de próxima alarma."
-        },
-        "time": {
-          "name": "Hora",
-          "description": "Nueva hora en la zona horaria del Echo. La zona debe conocerse."
-        },
-        "days": {
-          "name": "Días",
-          "description": "Omitir conserva la repetición y la fecha futura. Si la hora ya ha pasado en la fecha original, se usa la siguiente hora posible. Una lista vacía elige la próxima activación única, que puede ser hoy. Usa cada opción predefinida por separado. Sin alarmas mensuales. Todos los cambios requieren más de cinco minutos de margen."
-        }
-      }
-    },
     "create_alarm": {
       "description": "Crea una alarma en un Echo.",
       "fields": {

@@ -235,28 +235,6 @@
       },
       "name": "Amazon Kids inschakelen"
     },
-    "update_alarm": {
-      "name": "Wekker wijzigen",
-      "description": "Wijzigt de tijd of herhaling en behoudt de toon, muziek of radiozender. Amazon schakelt uitgeschakelde wekkers kort in. Controleer Alexa als opnieuw uitschakelen mislukt.",
-      "fields": {
-        "entity_id": {
-          "name": "Apparaat",
-          "description": "Echo waarop de wekker staat."
-        },
-        "alarm_id": {
-          "name": "Wekker-ID",
-          "description": "ID of notificationIndex uit sorted_all van de sensor voor de volgende wekker."
-        },
-        "time": {
-          "name": "Tijd",
-          "description": "Nieuwe tijd in de tijdzone van de Echo. De tijdzone moet bekend zijn."
-        },
-        "days": {
-          "name": "Dagen",
-          "description": "Weglaten behoudt de herhaling en toekomstige datum. Een lege lijst kiest het eerstvolgende eenmalige tijdstip, mogelijk vandaag. Gebruik elke voorinstelling apart. Maandelijkse wekkers worden niet ondersteund. Alle wijzigingen vereisen meer dan vijf minuten aanlooptijd."
-        }
-      }
-    },
     "create_alarm": {
       "description": "Hiermee wordt een alarm op een Echo ingesteld.",
       "fields": {

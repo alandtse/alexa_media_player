@@ -235,28 +235,6 @@
       },
       "name": "Aktiver Amazon Kids"
     },
-    "update_alarm": {
-      "name": "Rediger alarm",
-      "description": "Endrer tidspunkt eller gjentakelse og beholder lyd, musikk eller radiostasjon. Amazon aktiverer avslåtte alarmer kortvarig. Sjekk Alexa hvis alarmen ikke slås av igjen.",
-      "fields": {
-        "entity_id": {
-          "name": "Enhet",
-          "description": "Echo-enheten alarmen tilhører."
-        },
-        "alarm_id": {
-          "name": "Alarm-ID",
-          "description": "ID eller notificationIndex fra sorted_all på sensoren for neste alarm."
-        },
-        "time": {
-          "name": "Tid",
-          "description": "Ny tid i Echo-enhetens tidssone. Tidssonen må være kjent."
-        },
-        "days": {
-          "name": "Dager",
-          "description": "Utelat for å beholde gjentakelse og fremtidig dato. En tom liste velger neste enkeltforekomst, som kan være i dag. Bruk hvert forhåndsvalg alene. Månedlige alarmer støttes ikke. Det nye tidspunktet må ligge mer enn fem minutter frem i tid."
-        }
-      }
-    },
     "create_alarm": {
       "description": "Oppretter en alarm på et ekko.",
       "fields": {

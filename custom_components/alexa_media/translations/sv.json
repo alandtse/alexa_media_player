@@ -235,28 +235,6 @@
       },
       "name": "Enable Amazon Kids"
     },
-    "update_alarm": {
-      "name": "Ändra väckning",
-      "description": "Ändrar tid eller upprepning och behåller signal, musik eller radiostation. Amazon aktiverar avstängda larm tillfälligt. Kontrollera Alexa om larmet inte stängs av igen.",
-      "fields": {
-        "entity_id": {
-          "name": "Enhet",
-          "description": "Echo-enheten som larmet tillhör."
-        },
-        "alarm_id": {
-          "name": "Larm-ID",
-          "description": "ID eller notificationIndex från sorted_all i sensorn för nästa larm."
-        },
-        "time": {
-          "name": "Tid",
-          "description": "Ny tid i Echo-enhetens tidszon. Tidszonen måste vara känd."
-        },
-        "days": {
-          "name": "Dagar",
-          "description": "Utelämna för att behålla upprepning och framtida datum. En tom lista väljer nästa enskilda tillfälle, som kan vara i dag. Använd varje förval separat. Månadslarm stöds inte. Den nya tiden måste ligga mer än fem minuter framåt i tiden."
-        }
-      }
-    },
     "create_alarm": {
       "description": "Creates an alarm on an Echo.",
       "fields": {

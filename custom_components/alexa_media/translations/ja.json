@@ -235,28 +235,6 @@
       },
       "name": "Enable Amazon Kids"
     },
-    "update_alarm": {
-      "name": "アラームを編集",
-      "description": "アラーム音、音楽、ラジオ局を維持して時刻や繰り返しを変更します。オフのアラームは Amazon によって一時的にオンになります。再度オフにできない場合は Alexa で確認してください。",
-      "fields": {
-        "entity_id": {
-          "name": "デバイス",
-          "description": "アラームを設定した Echo。"
-        },
-        "alarm_id": {
-          "name": "アラーム ID",
-          "description": "次のアラームセンサーの sorted_all にある ID または notificationIndex。"
-        },
-        "time": {
-          "name": "時刻",
-          "description": "Echo のタイムゾーンでの新しい時刻。タイムゾーンの取得が必要です。"
-        },
-        "days": {
-          "name": "曜日",
-          "description": "省略すると繰り返しと将来の日付を維持します。空のリストは次の1回のみを指定し、将来のアラームが今日に早まることがあります。プリセットは単独で指定してください。毎月のアラームは編集できません。変更後の時刻まで5分を超える余裕が必要です。"
-        }
-      }
-    },
     "create_alarm": {
       "description": "Creates an alarm on an Echo.",
       "fields": {

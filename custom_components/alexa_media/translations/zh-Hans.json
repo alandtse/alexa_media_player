@@ -235,28 +235,6 @@
       },
       "name": "Enable Amazon Kids"
     },
-    "update_alarm": {
-      "name": "编辑闹钟",
-      "description": "更改时间或重复规则，保留铃声、音乐或电台。亚马逊会短暂开启已关闭的闹钟。如果未能再次关闭，请在 Alexa 中检查。",
-      "fields": {
-        "entity_id": {
-          "name": "设备",
-          "description": "设置此闹钟的 Echo 设备。"
-        },
-        "alarm_id": {
-          "name": "闹钟 ID",
-          "description": "下一个闹钟传感器的 sorted_all 属性中的 ID 或 notificationIndex。"
-        },
-        "time": {
-          "name": "时间",
-          "description": "按 Echo 所在时区设置的新时间。必须能获取该时区。"
-        },
-        "days": {
-          "name": "重复日期",
-          "description": "省略可保留重复规则和未来的单次日期。空列表会选择下一次单次响铃，可能将未来的闹钟提前到今天。预设选项需单独使用。不支持编辑每月重复的闹钟。新的闹钟时间必须距现在超过五分钟。"
-        }
-      }
-    },
     "create_alarm": {
       "description": "Creates an alarm on an Echo.",
       "fields": {

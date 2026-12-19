@@ -71,7 +71,7 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.amazon_kids_disable`           | Release an Echo from Amazon Kids.                       |
 | `alexa_media.repeat_last_message`           | Repeat the last message sent to a media player.         |
 | `alexa_media.create_alarm`                  | Create an alarm on an Echo.                             |
-| `alexa_media.update_alarm`                  | Edit an existing Echo alarm's schedule.                 |
+| `alexa_media.update_alarm`                  | Edit an active Echo alarm's schedule.                   |
 | `alexa_media.list_alarms`                   | Return cached alarm metadata for one Echo.              |
 | `alexa_media.enable_alarm`                  | Turn on an Echo alarm.                                  |
 | `alexa_media.disable_alarm`                 | Turn off an Echo alarm without deleting it.             |
@@ -94,7 +94,7 @@ not yet available in Alexa Voice History. Home Assistant can deliver state and
 event updates after the action returns. An unchanged result emits no Last Called
 change event.
 
-## Editing an existing alarm
+## Editing an active alarm
 
 Use the alarm's ID or notification index from the next-alarm sensor's
 `sorted_all` attribute. The service checks control permission on the selected
@@ -116,106 +116,12 @@ This can move a future alarm to today.
 Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 `everyday` presets work as for `create_alarm`. Use each preset alone.
 
-After an edit, wait for the alarm list to refresh before editing again.
-If Alexa omits the alarm ID, Home Assistant can still show
-a newer schedule by index. Editing requires a stable ID in both the cached
-alarm and the fresh Alexa response, even when selecting by index. Check the alarm in Alexa if the ID stays missing.
-If the request times out, verify the schedule in Alexa and Home Assistant.
-After a timeout, lost response or refusal without an HTTP status, the
-service accepts a read showing the requested schedule or another changed
-schedule. If only the original schedule returns, the service requires two
-reads, the last at least a minute after the failure, before allowing another
-edit or enable. After an acknowledged edit,
-two reads of the original schedule can also indicate a reversion.
-The same waiting period applies to repeated observations of a different
-corrected OFF schedule without an ID. The last
-must be at least five minutes after the acknowledgement. This is a recovery
-heuristic because Amazon does not distinguish cached results from reversions. A dismissal alone does not
-confirm the schedule. Avoid reloading the integration during a write. Reloading clears local
-coordination. Pending OFF retries stop when the account reloads, but Amazon
-may still apply a request already sent. Verify the alarm in Alexa after a reload.
-An older background poll cannot replace the updated list.
-Monthly alarms (`P1M`) cannot be edited, even with explicit days.
-Wait for the next-alarm sensor to show the new time before relying on its
-events. The service result confirms the request before that sensor refresh.
-Retry an enable after any outstanding cancellation has finished.
-Editing requires the Echo's timezone. Before writing, the service checks the
-alarm against AlexaPy and rejects a detected change or an unavailable list.
-Amazon may return cached data. After changing an alarm in the Alexa app,
-wait until Home Assistant shows that change before editing. A stale ON
-record can reactivate an alarm. The account shares a read cooldown, so
-external or unacknowledged cancellations may reach sensors late. Avoid
-editing near a ring deadline, especially when automations rely on it.
-Automatic display recovery waits for alarm writes to finish. Once the reload
-is queued, wait for the integration to return before editing or enabling.
-Converting a repeating alarm to a one-off keeps its existing switch.
-Legacy repeating alarms without an ID use their notification index until
-an ID appears. A saved ID can preserve switch settings, but commands
-targeting that ID wait for Alexa to confirm it again after an index-only
-observation. A switch bound to that ID becomes unavailable in the meantime.
-Automations using it cannot silence the alarm. Use Alexa or verify the
-current index before disabling directly. Editing and deleting require a confirmed ID even when selecting
-by index. An explicit index allows immediate cancellation when the latest
-list contains that position without conflicting identities. If the alarm
-is visible only in cached history, wait for a refresh or use the Alexa app.
-Enabling or skipping by index requires a current schedule at that position.
-
-An alarm-only refresh can still publish timer and reminder changes on the
-same Echo. If a notification push lacks a recognized type, Home Assistant
-waits for the next read before applying either group on that Echo. During
-that delay, an automation can miss a short timer or fire for a cancelled one.
-Before downgrading, restore the repeat days of converted alarms and back up
-the entity registry. Older versions remove switches for one-off alarms.
-Editing, enabling and skipping share a lock per alarm. After editing, wait
-for the new schedule to appear before skipping the next occurrence. During a schedule edit, Home
-Assistant retains the last known state of that alarm while it remains listed.
-Disabling takes priority. An acknowledged cancellation updates Home Assistant
-immediately if the original alarm snapshot is still current. Otherwise wait
-for the refresh. A cancellation during a schedule write is repeated after
-that write. If a timed-out write reaches Amazon after a later cancellation,
-it may reactivate the alarm. Verify OFF in Alexa after a lost response.
-The integration cannot distinguish a delayed write from a manual activation.
-If an enable and disable overlap, verify the final status before relying on a
-new enable. A delayed cancellation can also override that later request.
-A lost cancellation response also triggers a refresh.
-During an overlapping edit, disable confirms the immediate request. If both
-subsequent OFF attempts fail, the edit reports the failure and Home Assistant
-fires `alexa_media_alarm_restore_failed` with `entity_id` and the notification
-index in `alarm_id`. Check the alarm in Alexa before relying on its state.
-If AlexaPy suppresses the verification read, the service waits ten seconds
-and retries once. A second unavailable result stops the edit.
-
-After a confirmed cancellation while a schedule edit is still pending or
-after a superseded enable, a cached active result can briefly disagree
-with Alexa. Home Assistant keeps the alarm off until it sees OFF or observes
-ON twice, the last time at least a minute after cancellation.
-
-Amazon activates an alarm when updating its schedule. For a disabled alarm,
-the service subsequently turns it off again, including after an uncertain
-update response. Cancellation is retried once on failure. A confirmed deletion stops
-retries. A rate-limited edit needs no compensating cancellation. All edits
-require a new ring time more than five minutes in the future because a
-concurrent disable can arrive while an active alarm is being edited. The service reserves
-at least two minutes for cancellation and reports late confirmation even if the request
-succeeds. After two failed attempts, it warns that the alarm may be enabled.
-Check that alarm in the Alexa app before retrying. Updating a disabled alarm
-is a two-request operation and cannot guarantee its disabled state during an
-Amazon outage or a Home Assistant shutdown between requests.
-AlexaPy targets both edits and cancellations by notification index.
-If Amazon reassigns that index after verification, an edit can change the
-replacement alarm and activate it with the original alarm's sound. Even if
-the edit reaches the right alarm, the separate OFF request for an initially
-disabled alarm can silence a replacement. The same risk applies to the final
-OFF when a disable overlaps an enable. A visible replacement stops restoration.
-A missing alarm or an unconfirmed identity also stops the final OFF, including retries after
-an edit. Home Assistant reports that the alarm may still be enabled. Check
-the alarm in Alexa immediately. If an index-only alarm gains
-an ID during the operation, Home Assistant cannot distinguish it from a
-replacement and reports that restoration failed. Check Alexa immediately.
-If Amazon reuses an index before
-Home Assistant sees the change, the request cannot check the alarm ID on the
-server. Avoid deleting and recreating an alarm during these operations.
-Verify the final state in Alexa after overlapping enable and disable requests.
+Amazon turns alarms on when it changes their schedule. This action only
+edits active alarms. It requires the Echo's timezone and a stable alarm ID.
+Monthly alarms are unsupported. The action checks the alarm with Alexa
+before writing. Alexa can return cached data, so wait for the alarm list to
+refresh after changes. If a request times out, check the alarm in Alexa
+before retrying.
 
 ## Smart-home groups and devices
 

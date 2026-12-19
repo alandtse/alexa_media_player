@@ -529,28 +529,6 @@
         }
       },
       "name": "Aktualisiere den zuletzt aufgerufenen Sensor"
-    },
-    "update_alarm": {
-      "name": "Wecker bearbeiten",
-      "description": "Ändert die Weckzeit oder die Wiederholung und erhält Weckton, Musik oder Radiosender. Amazon aktiviert deaktivierte Wecker kurzzeitig, anschließend werden sie wieder ausgeschaltet. Schlägt das fehl, den Wecker in Alexa prüfen.",
-      "fields": {
-        "entity_id": {
-          "name": "Entität",
-          "description": "Alexa-Media-Player-Gerät, zu dem der Wecker gehört."
-        },
-        "alarm_id": {
-          "name": "Wecker-ID",
-          "description": "Wecker-ID oder notificationIndex aus sorted_all des Sensors für den nächsten Wecker."
-        },
-        "time": {
-          "name": "Uhrzeit",
-          "description": "Neue Weckzeit in der Zeitzone des Echo."
-        },
-        "days": {
-          "name": "Wecktage",
-          "description": "Weglassen erhält Wiederholung und ein zukünftiges Einmaldatum. Ist die Uhrzeit am bisherigen Datum schon vorbei, gilt der nächste mögliche Termin. Eine leere Liste wählt den nächsten einmaligen Termin und kann einen künftigen Wecker auf heute vorziehen. Vorgaben einzeln verwenden. Monatliche Wecker lassen sich nicht bearbeiten. Die Zeitzone des Echo muss bekannt sein. Die neue Weckzeit muss mehr als fünf Minuten in der Zukunft liegen."
-        }
-      }
     }
   }
 }

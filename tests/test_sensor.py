@@ -393,7 +393,7 @@ def test_alarm_event_carries_the_alarm_it_was_scheduled_for() -> None:
     trigger(when)
 
     assert when == now + datetime.timedelta(hours=2)
-    event = sensor.hass.bus.async_fire.call_args.kwargs["event_data"]["event"]
+    event = sensor.hass.bus.fire.call_args.kwargs["event_data"]["event"]
     assert event == ("upcoming", sensor._n_dict["upcoming"])
 
 
@@ -498,7 +498,7 @@ def _fired_timer_ids(sensor):
     """Return the ids of the timers whose events were fired."""
     return [
         call.kwargs["event_data"]["event"][1]["id"]
-        for call in sensor.hass.bus.async_fire.call_args_list
+        for call in sensor.hass.bus.fire.call_args_list
     ]
 
 
@@ -568,7 +568,7 @@ def test_cancelled_timer_does_not_fire_its_event(after, status) -> None:
     _refresh_timers(sensor, after, scheduler, status)
     scheduler.run_pending()
 
-    sensor.hass.bus.async_fire.assert_not_called()
+    sensor.hass.bus.fire.assert_not_called()
 
 
 @pytest.mark.parametrize("ran_before_refresh", [True, False])
@@ -585,7 +585,7 @@ def test_timer_reaching_zero_after_its_deadline_fires_once(
     _refresh_timers(sensor, {"tea": 0}, scheduler)
     scheduler.run_pending()
 
-    assert sensor.hass.bus.async_fire.call_count == 1
+    assert sensor.hass.bus.fire.call_count == 1
     assert not sensor._expired_trackers
 
 
@@ -608,7 +608,7 @@ def test_two_timers_reaching_zero_each_fire_once() -> None:
     _refresh_timers(sensor, {"tea": 0, "pasta": 0}, scheduler)
     scheduler.run_pending()
 
-    assert sensor.hass.bus.async_fire.call_count == 2
+    assert sensor.hass.bus.fire.call_count == 2
     assert not sensor._expired_trackers
 
 
@@ -621,7 +621,7 @@ async def test_removing_sensor_cancels_every_pending_timer_event() -> None:
     await sensor.async_will_remove_from_hass()
     scheduler.run_pending()
 
-    sensor.hass.bus.async_fire.assert_not_called()
+    sensor.hass.bus.fire.assert_not_called()
 
 
 def test_timer_under_half_a_second_is_still_scheduled() -> None:
@@ -672,7 +672,7 @@ def test_due_timer_event_can_still_be_cancelled() -> None:
     _refresh_timers(sensor, {}, scheduler)
     scheduler.run_pending()
 
-    sensor.hass.bus.async_fire.assert_not_called()
+    sensor.hass.bus.fire.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -722,58 +722,3 @@ def test_temperature_sensor_update_ignores_impossible_value() -> None:
         sensor._handle_coordinator_update()
 
     assert sensor._attr_native_value is None
-
-
-@pytest.mark.parametrize("initial", ["42", 0])
-def test_dismissal_after_immediate_off(initial):
-    """Keep dismissal tracking while no alarm is active."""
-    client = SimpleNamespace(
-        unique_id="SERIAL123", device_serial_number="SERIAL123", assumed_state=False
-    )
-    sensor = AlarmSensor(client, {}, "test@example.com")
-    sensor.hass = MagicMock()
-    sensor.entity_id = "sensor.echo_next_alarm"
-    now = datetime.datetime(2026, 12, 14, 8, 0, tzinfo=datetime.UTC)
-    with (
-        patch("custom_components.alexa_media.sensor.dt.now", return_value=now),
-        patch("custom_components.alexa_media.sensor.async_track_point_in_utc_time"),
-    ):
-        for status, version in [
-            ("ON", initial),
-            ("OFF", initial),
-            ("OFF", int(initial) - 1),
-            ("OFF", int(initial) + 1),
-        ]:
-            sensor._n_dict = {
-                "a": {
-                    "id": "a",
-                    "type": "Alarm",
-                    "status": status,
-                    "version": version,
-                    "date_time": now + datetime.timedelta(hours=1),
-                }
-            }
-            sensor._n_dict["bad"] = {**sensor._n_dict["a"], "id": [], "status": "OFF"}
-            sensor._process_raw_notifications()
-            if status == "OFF":
-                assert sensor._next is None
-            if version != int(initial) + 1:
-                assert sensor._dismissed is None
-        assert sensor._dismissed == now.isoformat()
-
-
-def test_dismissal_after_immediate_off_signal():
-    client = SimpleNamespace(
-        unique_id="SERIAL123", device_serial_number="SERIAL123", assumed_state=False
-    )
-    sensor = AlarmSensor(client, {}, "test@example.com")
-    sensor.hass = MagicMock()
-    sensor.entity_id = "sensor.echo_next_alarm"
-    sensor._pending_dismissals["a"] = ("ON", "42")
-    with patch.object(sensor, "schedule_update_ha_state") as notify:
-        sensor._handle_event({"alarm_dismissed": ("other", "a")})
-        assert sensor._dismissed is None
-        sensor._handle_event({"alarm_dismissed": ("SERIAL123", "a")})
-        assert sensor._dismissed is not None
-        assert "a" not in sensor._pending_dismissals
-        notify.assert_called_once()

@@ -87,29 +87,7 @@ jobs:
         run: |
           if [ -d "/tmp/lokalise/locale" ] && [ "$(ls -A /tmp/lokalise/locale 2>/dev/null)" ]; then
             echo "Lokalise translations downloaded successfully, updating translation files..."
-            # Keep the checked-in action until Lokalise includes the new keys.
-            python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          def merge(base, translated):
-              for key, value in translated.items():
-                  if isinstance(value, dict) and isinstance(base.get(key), dict):
-                      merge(base[key], value)
-                  elif value:
-                      base[key] = value
-
-          for source in Path("/tmp/lokalise/locale").glob("*.json"):
-              target = Path("custom_components/alexa_media/translations") / source.name
-              data = json.loads(source.read_text(encoding="utf-8"))
-              if target.exists():
-                  local = json.loads(target.read_text(encoding="utf-8"))
-                  action = local.get("services", {}).get("update_alarm")
-                  if isinstance(action, dict):
-                      merge(action, data.setdefault("services", {}).get("update_alarm") or {})
-                      data["services"]["update_alarm"] = action
-              target.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-          PY
+            cp /tmp/lokalise/locale/* /home/runner/work/alexa_media_player/alexa_media_player/custom_components/alexa_media/translations/
           else
             echo "Lokalise download failed or no translations found, proceeding with existing translations..."
           fi

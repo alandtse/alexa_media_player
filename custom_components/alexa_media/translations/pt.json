@@ -235,28 +235,6 @@
       },
       "name": "Ative o Amazon Kids"
     },
-    "update_alarm": {
-      "name": "Editar alarme",
-      "description": "Altera a hora ou a repetição e mantém o toque, a música ou a estação de rádio. A Amazon ativa brevemente os alarmes desativados. Se a desativação falhar, verifique a Alexa.",
-      "fields": {
-        "entity_id": {
-          "name": "Dispositivo",
-          "description": "Echo associado ao alarme."
-        },
-        "alarm_id": {
-          "name": "ID do alarme",
-          "description": "ID ou notificationIndex em sorted_all do sensor do próximo alarme."
-        },
-        "time": {
-          "name": "Hora",
-          "description": "Novo horário no fuso do Echo. O fuso horário deve ser conhecido."
-        },
-        "days": {
-          "name": "Dias",
-          "description": "Omita para manter a repetição e a data futura. Uma lista vazia seleciona a próxima ocorrência única, que pode ser hoje. Use cada predefinição isoladamente. Alarmes mensais não são suportados. Todas as alterações exigem mais de cinco minutos de antecedência."
-        }
-      }
-    },
     "create_alarm": {
       "description": "Cria um alarme em um Echo.",
       "fields": {

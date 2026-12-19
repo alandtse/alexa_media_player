@@ -814,7 +814,7 @@ def test_process_raw_notifications_tracks_dismissal_and_cancels_tracker():
     sensor._amz_id = "a1"
     sensor._status = "ON"
     sensor._version = "1"
-    cancel = sensor._tracker = MagicMock()
+    sensor._tracker = MagicMock()
     sensor._n_dict = {
         "a1": {
             "id": "a1",
@@ -834,8 +834,7 @@ def test_process_raw_notifications_tracks_dismissal_and_cancels_tracker():
         sensor._process_raw_notifications()
 
     assert sensor._dismissed == now.isoformat()
-    cancel.assert_called_once()
-    assert sensor._tracker is None
+    sensor._tracker.assert_called_once()
     track.assert_not_called()
 
 
@@ -846,16 +845,11 @@ def test_trigger_event_without_event_uses_active_item():
     sensor._attr_name = "Echo next alarm"
     sensor._active = [("id", {"id": "id"})]
 
-    when = datetime.datetime(2025, 1, 1, 12, 0, tzinfo=UTC)
-    sensor._trigger_event(when)
-    sensor.hass.bus.async_fire.assert_not_called()
+    sensor._trigger_event(datetime.datetime(2025, 1, 1, 12, 0, tzinfo=UTC))
 
-    sensor._scheduled_alarm = sensor._active[0]
-    sensor._trigger_event(when)
-
-    sensor.hass.bus.async_fire.assert_called_once()
-    args = sensor.hass.bus.async_fire.call_args.args
-    data = sensor.hass.bus.async_fire.call_args.kwargs["event_data"]
+    sensor.hass.bus.fire.assert_called_once()
+    args = sensor.hass.bus.fire.call_args.args
+    data = sensor.hass.bus.fire.call_args.kwargs["event_data"]
     assert args[0] == "alexa_media_notification_event"
     assert data["email"] == hide_email(EMAIL)
     assert data["device"] == {

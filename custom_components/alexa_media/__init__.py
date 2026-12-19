@@ -2352,6 +2352,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # Keep the latest confirming request, independent of response order,
     # partial omissions and optimistic local OFF copies.
     confirmations = account_data.setdefault("alarm_confirmations", {})
+    uncertain_reads = account_data.setdefault("alarm_uncertainty_reads", {})
+
+    def mark_uncertain(key, read_id):
+        uncertain_reads[key] = max(uncertain_reads.get(key, 0), read_id)
 
     def note_identity(key, read_id):
         confirmations[key] = max(confirmations.get(key, 0), read_id)
@@ -2359,6 +2363,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     def confirm_identity(key, record, read_id):
         """Require identified evidence at least as recent as the last ID-less row."""
         marker = unverified_ids.get(key)
+        if read_id < uncertain_reads.get(key, 0):
+            return
         if not valid_alarm_id(record.get("id")) or key in replacements:
             return
         if not marker or marker[0] != record.get("id"):
@@ -2535,6 +2541,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if marker and marker[0] == previous["id"] and marker[1] is not None:
             if version is None or version < marker[1]:
                 return previous
+        mark_uncertain(key, read_id)
         unverified_ids[key] = (previous["id"], version)
         if record.get("status") not in ("OFF", "ON", "SNOOZED") or record.get(
             "type"
@@ -2727,17 +2734,48 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             },
         )
 
+    def alarm_revision(row):
+        """Group only rows referring to the same slot, identity and revision."""
+        if not isinstance(row, dict) or row.get("type") not in ("Alarm", "MusicAlarm"):
+            return None
+        key = row.get("deviceSerialNumber"), row.get("notificationIndex")
+        if not all(isinstance(part, str) and part for part in key):
+            return None
+        try:
+            version = int(row.get("version"))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        identity = row.get("id")
+        return key, identity if valid_alarm_id(identity) else None, version
+
     def distinct_notifications(records):
-        """Apply an identical alarm once, preserving conflicting rows for validation."""
-        seen = {}
+        """Choose the best evidence for each revision after checking all IDs."""
+        rows = []
+        revisions = {}
         for row in records:
-            if isinstance(row, dict) and row.get("type") in ("Alarm", "MusicAlarm"):
-                key = row.get("deviceSerialNumber"), row.get("notificationIndex")
-                if all(isinstance(part, str) and part for part in key):
-                    if seen.get(key) == row:
-                        continue
-                    seen[key] = row
-            yield row
+            revision = alarm_revision(row)
+            if revision is None:
+                rows.append(row)
+                continue
+            if revision not in revisions:
+                revisions[revision] = len(rows)
+                rows.append(row)
+                continue
+            # A repeated dismissal cannot emit a second event. Keep a usable
+            # schedule over an incomplete copy, and an explicit cancellation
+            # over a simultaneous activation of the same revision.
+            slot = revisions[revision]
+            prior = rows[slot]
+            if row.get("status") not in ("ON", "OFF", "SNOOZED"):
+                continue
+            if prior.get("status") not in ("ON", "OFF", "SNOOZED"):
+                rows[slot] = row
+                continue
+            if usable_schedule(prior) is None and usable_schedule(row) is not None:
+                rows[slot] = row
+            if "OFF" in (prior.get("status"), row.get("status")):
+                rows[slot] = {**rows[slot], "status": "OFF"}
+        return rows
 
     def conflicting_slots(records):
         """Detect ambiguous slots before any row changes their identity."""
@@ -2782,11 +2820,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             previous = alarms.get(index, {})
             key = (serial, index)
             original = safe_get(snapshot or {}, [serial, "Alarm", index], {})
-            if not previous or original.get("id") != previous.get("id"):
-                # The read predates a new occupant confirmed by a newer snapshot.
+            if not previous or confirmations.get(key, 0) > read_id:
                 continue
-            if confirmations.get(key, 0) > read_id:
-                # Only a later request can supersede this observation.
+            if key not in confirmations and original.get("id") != previous.get("id"):
+                # Fall back to the snapshot only without ordered provider evidence.
                 continue
             if key in conflicts or (
                 valid_alarm_id(record.get("id")) and record["id"] != previous.get("id")
@@ -2844,6 +2881,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if (
                 preflight
                 and key in omitted
+                and read_id >= uncertain_reads.get(key, 0)
                 and key not in excluded
                 and not operation
                 and previous
@@ -2916,6 +2954,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 if not valid_alarm_id(record.get("id")) and valid_alarm_id(
                     previous.get("id")
                 ):
+                    mark_uncertain(key, read_id)
                     unverified_ids[key] = (previous["id"], version)
                 try:
                     schedule = alarm_schedule(record)
@@ -2985,6 +3024,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 )
                 if (
                     complete
+                    and read_id >= uncertain_reads.get(key, 0)
                     and expectation
                     and expectation.hold_off(updated, read_id)
                     and not dismissed
@@ -3003,7 +3043,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 elif record.get("status") != "OFF":
                     continue
                 account_data.get("alarm_before_disable", {}).pop((serial, index), None)
-                if complete:
+                if complete and read_id >= uncertain_reads.get(key, 0):
                     confirm_identity(key, record, read_id)
                     settle_alarm_edit((serial, index), updated)
                 publish_alarm(serial, index, alarms, updated)
@@ -3341,6 +3381,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                 retained[index] = alarm
                                 key = (serial, index)
                                 rejected.add(key)
+                                mark_uncertain(key, read_id)
                                 omitted.add(key)
                                 unverified_ids.setdefault(key, (alarm.get("id"), None))
             # A protected snapshot preserves the display during a write.
@@ -3353,6 +3394,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         serial, index = missing
                         cached = safe_get(previous, [serial, "Alarm", index], {})
                         if valid_alarm_id(cached.get("id")):
+                            mark_uncertain(missing, read_id)
                             unverified_ids.setdefault(missing, (cached["id"], None))
             corrections = set()
             for notification in rows:
@@ -3632,6 +3674,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 unverified_ids.pop(key)
                 omitted.discard(key)
         if not partial:
+            for key in uncertain_reads.keys() - reported - protected:
+                uncertain_reads.pop(key)
             for key in confirmations.keys() - reported - protected:
                 confirmations.pop(key)
             for key in replacements.keys() - reported:

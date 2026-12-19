@@ -1471,6 +1471,9 @@ class AlexaMediaServices:
                 for row in self._alarm_rows(records, *key):
                     if not valid_alarm_id(row.get("id")):
                         operation["recheck"] = operation.get("recheck", 0) + 1
+                        operation["recheck_read"] = max(
+                            read_id, operation.get("recheck_read", 0)
+                        )
                         try:
                             version = int(row.get("version"))
                         except (TypeError, ValueError, OverflowError):
@@ -1490,10 +1493,29 @@ class AlexaMediaServices:
         """Only a fresh, unambiguous activation can justify a deferred OFF."""
         try:
             async with asyncio.timeout(budget):
-                records, _ = await self._read_alarm_list(login, account, key)
-                if records is None:
-                    await asyncio.sleep(_NOTIFICATION_COOLDOWN_SECONDS)
-                    records, _ = await self._read_alarm_list(login, account, key)
+                for attempt in range(2):
+                    records, read_id = await self._read_alarm_list(login, account, key)
+                    if records is None:
+                        await asyncio.sleep(_NOTIFICATION_COOLDOWN_SECONDS)
+                        records, read_id = await self._read_alarm_list(
+                            login, account, key
+                        )
+                    operation = account["alarm_writes"].get(key, {})
+                    if (
+                        operation.get("replaced")
+                        or operation.get("deleted")
+                        or operation.get("missing")
+                    ):
+                        return False
+                    if read_id >= max(
+                        account.get("alarm_uncertainty_reads", {}).get(key, 0),
+                        operation.get("recheck_read", 0),
+                    ):
+                        break
+                    # A later read lost the identity. Retry once inside the
+                    # same deadline, never relying on the earlier response.
+                    if attempt:
+                        return False
         except (
             AlexapyConnectionError,
             AlexapyLoginError,

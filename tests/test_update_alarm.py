@@ -434,6 +434,7 @@ async def test_refresh_during_fetch(throttled):
         "failed_worker",
         "recovered",
         "old_id",
+        "omission",
     ],
 )
 async def test_delayed_periodic_snapshot(delay):
@@ -483,6 +484,8 @@ async def test_delayed_periodic_snapshot(delay):
             if not started.is_set():
                 started.set()
                 await release.wait()
+                if delay == "omission":
+                    return [{**alarm, "version": "44", "status": "OFF"}]
                 if delay in ("old_id", "removed"):
                     return [alarm.copy()]
                 if delay in ("timer_push", "reminder_push", "pending_timer_push"):
@@ -498,6 +501,8 @@ async def test_delayed_periodic_snapshot(delay):
                 "pending_timer_push",
             ):
                 await finish_worker.wait()
+            if delay == "omission":
+                return [None, {**alarm, "id": "sibling", "deviceSerialNumber": "other"}]
             if delay == "failed_worker":
                 return None
             return [weekend.copy()]
@@ -555,6 +560,32 @@ async def test_delayed_periodic_snapshot(delay):
             task = account["notifications_init_task"]
             try:
                 await asyncio.wait_for(started.wait(), timeout=2)
+                if delay == "omission":
+                    alarm["version"] = "42"
+                    with patch.object(integration, "NOTIFY_REFRESH_MAX_RETRIES", 0):
+                        account["schedule_notifications_refresh"](
+                            hass, login.email, "other", "push"
+                        )
+                        await account["notifications_refresh_task"]
+                    release.set()
+                    await task
+                    assert (
+                        account["notifications"][SERIAL]["Alarm"]["idx-1"]["status"]
+                        == "OFF"
+                    )
+                    with pytest.raises(HomeAssistantError, match="refresh"):
+                        await services.enable_alarm(call(alarm_id="idx-1"))
+                    send.assert_not_awaited()
+                    reads.side_effect = None
+                    await refresh_alarm_rows(
+                        services,
+                        login,
+                        account,
+                        reads,
+                        [{**alarm, "version": "44", "status": "OFF"}],
+                    )
+                    assert (SERIAL, "idx-1") not in account["omitted_alarm_keys"]
+                    return
                 if delay == "old_id":
                     weekend["id"] = "new-alarm"
                     account["schedule_notifications_refresh"](
@@ -660,6 +691,8 @@ async def test_delayed_periodic_snapshot(delay):
                 assert "other" not in account["notifications"]
             if delay == "settling":
                 assert not account.get("last_notif_poll")
+            if delay == "omission":
+                return [None, {**alarm, "id": "sibling", "deviceSerialNumber": "other"}]
             if delay == "failed_worker":
                 assert account["notifications"][SERIAL]["Alarm"]["idx-1"] == alarm
                 assert SERIAL in account["notifications_pending"]
@@ -3344,7 +3377,7 @@ async def test_unverified_owner_during_enable():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("duplicate", [None, "identified", "index"])
+@pytest.mark.parametrize("duplicate", [None, "identified", "index", "label"])
 async def test_active_after_index_only_restore(duplicate):
     async with notification_workers() as (services, login, account, alarm, _):
         alarm.update(version="42", status="OFF")
@@ -3358,7 +3391,14 @@ async def test_active_after_index_only_restore(duplicate):
             patch.object(
                 AlexaAPI,
                 "get_notifications",
-                return_value=[row.copy() for _ in range(2 if duplicate else 1)],
+                return_value=(
+                    [
+                        row.copy(),
+                        {**row, "sound": {**row["sound"], "displayName": "other"}},
+                    ]
+                    if duplicate == "label"
+                    else [row.copy() for _ in range(2 if duplicate else 1)]
+                ),
             ),
             patch.object(AlexaAPI, "update_alarm", return_value=True),
             patch.object(AlexaAPI, "disable_alarm", return_value=True),
@@ -3378,6 +3418,10 @@ async def test_active_after_index_only_restore(duplicate):
                 clock.return_value += 61
             assert current["originalTime"] == row["originalTime"]
             assert not account["unsettled_edits"]
+            with patch.object(AlexaAPI, "enable_alarm", return_value=True) as enable:
+                assert await services.enable_alarm(call(alarm_id="idx-1"))
+                assert enable.await_args.args[2].endswith("T08:30:00")
+                assert enable.await_args.args[3] == "MUSIC-" + alarm["musicAlarmId"]
 
 
 @pytest.mark.asyncio
@@ -5381,6 +5425,8 @@ async def test_conflicting_refresh_rows(reverse, prior):
         (1, "46", False, True),
         (1, "47", True, True),
         (1, "46", "newer", False),
+        (1, "46", "same_version", False),
+        (1, "46", "reconfirmed", True),
     ],
 )
 async def test_recheck_latest_observation(identity, version, change, allowed):
@@ -5391,7 +5437,19 @@ async def test_recheck_latest_observation(identity, version, change, allowed):
         observed.pop("id")
 
         async def verify(*args):
-            if change == "newer":
+            if change in ("same_version", "reconfirmed"):
+                read.side_effect = None
+                await refresh_alarm_rows(
+                    services, login, account, read, [observed.copy(), other]
+                )
+                read.side_effect = AsyncMock(
+                    return_value=(
+                        [{**alarm, "status": "ON", "version": "46"}]
+                        if change == "reconfirmed"
+                        else []
+                    )
+                )
+            elif change == "newer":
                 read.side_effect = None
                 await refresh_alarm_rows(
                     services,
@@ -5435,6 +5493,8 @@ async def test_recheck_latest_observation(identity, version, change, allowed):
             )
             if allowed:
                 assert await action
+                if change == "reconfirmed":
+                    read.side_effect.assert_awaited_once()
                 off.assert_awaited_once_with(login, "idx-1")
             else:
                 with pytest.raises(HomeAssistantError, match="may be enabled"):
@@ -6439,6 +6499,7 @@ async def test_corrected_index_after_compensation(duplicate):
         "repeat",
         "dismissed",
         "older_refresh",
+        "new_occupant",
     ],
 )
 async def test_ordered_alarm_evidence(first):
@@ -6464,6 +6525,8 @@ async def test_ordered_alarm_evidence(first):
         newer = first in ("refresh", "same", "omitted", "dismissed")
         started = asyncio.Event()
         release = asyncio.Event()
+        if first == "new_occupant":
+            updated["id"] = "intermediate"
         if first == "dismissed":
             updated = {**alarm, "version": "43", "status": "OFF"}
             for field in ("originalTime", "originalDate", "date_time"):
@@ -6472,7 +6535,7 @@ async def test_ordered_alarm_evidence(first):
         schedule = account["schedule_notifications_refresh"]
 
         async def fetch(*args):
-            if first == "older_refresh":
+            if first in ("older_refresh", "new_occupant"):
                 if read.await_count == 1:
                     started.set()
                     await release.wait()
@@ -6543,7 +6606,7 @@ async def test_ordered_alarm_evidence(first):
                     assert account.get("notifications_refresh_task") is None
                     assert not account["notifications_pending"]
                     return
-            elif first == "older_refresh":
+            elif first in ("older_refresh", "new_occupant"):
                 schedule(services.hass, login.email, SERIAL, "push")
                 await asyncio.wait_for(started.wait(), timeout=2)
                 with pytest.raises(HomeAssistantError, match="changed"):
@@ -6557,6 +6620,7 @@ async def test_ordered_alarm_evidence(first):
             if newer:
                 if first == "dismissed":
                     services.hass.bus.async_fire.assert_called_once()
+                    assert_dismissal(services, SERIAL, "43")
                     assert (
                         account["notifications"][SERIAL]["Alarm"]["idx-1"]["version"]
                         == "43"
@@ -6593,3 +6657,43 @@ async def test_delete_during_index_command(method):
             with pytest.raises(HomeAssistantError, match="deleted"):
                 await getattr(services, method)(call(alarm_id="idx-1"))
             publish.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("version", ["43", 43])
+async def test_nonconsecutive_dismissal(version):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        first = {**alarm, "version": "43"}
+        newer = {**alarm, "version": "44", "originalTime": "08:30:00.000"}
+        services.hass.bus.async_fire.reset_mock()
+        with patch.object(AlexaAPI, "get_notifications") as read:
+            await refresh_alarm_rows(
+                services,
+                login,
+                account,
+                read,
+                [first, newer, {**first, "version": version}],
+            )
+        services.hass.bus.async_fire.assert_called_once()
+        assert_dismissal(services, SERIAL, "43")
+        assert account["notifications"][SERIAL]["Alarm"]["idx-1"]["version"] == "44"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [True, False])
+async def test_sparse_cancellation_and_complete_schedule(reverse):
+    async with notification_workers() as (services, login, account, alarm, _):
+        alarm["version"] = "42"
+        changed = {**alarm, "version": "44", "originalTime": "08:30:00.000"}
+        sparse = {**changed, "status": "OFF"}
+        for field in ("originalTime", "originalDate", "date_time"):
+            sparse.pop(field, None)
+        rows = [changed, sparse]
+        with patch.object(AlexaAPI, "get_notifications") as read:
+            await refresh_alarm_rows(
+                services, login, account, read, rows[::-1] if reverse else rows
+            )
+        current = account["notifications"][SERIAL]["Alarm"]["idx-1"]
+        assert current["originalTime"] == changed["originalTime"]
+        assert current["status"] == "OFF"

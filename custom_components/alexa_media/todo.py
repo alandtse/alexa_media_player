@@ -158,6 +158,12 @@ def _token_replaces(login, rejected: str | None) -> bool:
     )
 
 
+# How far ahead AlexaPy sets _oauth_retry_at after a successful cookie login.
+# A failed refresh sets it 15 minutes ahead, so more than this left means a
+# refresh failed.
+_LOGIN_RETRY_SECONDS = 60
+
+
 async def _async_renew_access_token(login, rejected: str | None) -> bool:
     """Replace the access token the list API refused, under the login's OAuth lock.
 
@@ -307,10 +313,15 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             or not getattr(login, "refresh_token", None)
         ):
             return
-        # AlexaPy waits after a failed refresh before it tries again; so does
-        # this renewal, which the first read's retries would otherwise repeat.
+        # AlexaPy waits 15 minutes after a failed refresh before it tries
+        # again, and so does this renewal. A cookie login also sets the same
+        # timer, 60 seconds ahead; that is no failure, so it doesn't hold the
+        # renewal back.
         retry_at = getattr(login, "_oauth_retry_at", 0)
-        if isinstance(retry_at, (int, float)) and time.monotonic() < retry_at:
+        if (
+            isinstance(retry_at, (int, float))
+            and retry_at - time.monotonic() > _LOGIN_RETRY_SECONDS
+        ):
             return
         self._early_renewal_tried = True
         try:

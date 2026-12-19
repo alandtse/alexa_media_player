@@ -1850,7 +1850,7 @@ async def test_the_early_renewal_waits_for_the_alexapy_backoff(
 ):
     """No renewal while AlexaPy waits after a failed refresh."""
     login = _expired_login(account, True)
-    login._oauth_retry_at = time.monotonic() + 600
+    login._oauth_retry_at = time.monotonic() + 15 * 60
     api.get_lists.side_effect = _lists_with_a_usable_token(login)
 
     await _load(hass, entry)
@@ -1858,11 +1858,30 @@ async def test_the_early_renewal_waits_for_the_alexapy_backoff(
     login.refresh_access_token.assert_not_awaited()
 
 
+async def test_the_early_renewal_runs_right_after_a_cookie_login(
+    hass, api, entry, account, caplog
+):
+    """A cookie login sets AlexaPy's retry time 60 s ahead: no failed refresh,
+    so the token is renewed and the first read succeeds."""
+    login = _expired_login(account, True)
+    login._oauth_retry_at = time.monotonic() + 60
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    login.refresh_access_token.assert_awaited_once()
+    api.get_lists.assert_awaited_once()
+    assert hass.states.get(_entity_id(hass, entry, "shop-1")).state == "1"
+    assert "Unable to read the Alexa lists" not in caplog.text
+
+
 async def test_no_early_renewal_after_a_relogin_was_reported(hass, api, entry, account):
     """After a reported relogin, the first read's retries leave the token alone."""
     login = _expired_login(account, True)
-    # AlexaPy's backoff holds the first renewal back; the read then fails.
-    login._oauth_retry_at = time.monotonic() + 5
+    # AlexaPy's backoff after a failed refresh holds the first renewal back;
+    # the read then fails.
+    login._oauth_retry_at = time.monotonic() + 15 * 60
     api.get_lists.side_effect = _lists_with_a_usable_token(login)
 
     with patch(

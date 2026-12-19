@@ -8,25 +8,29 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 """
 
 import asyncio
+from copy import deepcopy
 import logging
 
 from aiohttp import ClientError
 from alexapy import AlexaAPI, AlexapyConnectionError, AlexapyLoginError
+from alexapy.const import DEFAULT_LOCALE
 from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.components.button import ButtonDeviceClass, ButtonEntity
-from homeassistant.const import CONF_EMAIL
+from homeassistant.const import CONF_EMAIL, CONF_URL
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import EntityCategory
 
-from . import DATA_ALEXAMEDIA, DOMAIN, account_device_identifier
+from . import DOMAIN, account_device_identifier
 from .const import CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
 from .helpers import (
     add_devices,
     async_restart_device,
     config_entry_config,
+    get_account,
+    get_account_for_entry_or_email,
     hide_email,
     report_relogin_required,
     safe_get,
@@ -56,7 +60,10 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if account is None:
         raise ConfigEntryNotReady
 
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_url = (config or {}).get(CONF_URL)
+    if not account_url and discovery_info:
+        account_url = safe_get(discovery_info, ["config", CONF_URL])
+    account_dict = get_account(hass, account, account_url)
     config_entry = account_dict.get("config_entry")
     entities = account_dict.setdefault("entities", {})
     buttons = entities.setdefault("button", {})
@@ -125,8 +132,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
 
 async def async_unload_entry(hass, entry) -> bool:
     """Unload the Alexa button platform."""
-    account = entry.data[CONF_EMAIL]
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account_for_entry_or_email(hass, entry)
     _LOGGER.debug("Attempting to unload buttons")
     for button in account_dict.get("entities", {}).get("button", {}).values():
         await button.async_remove()
@@ -253,7 +259,7 @@ class AlexaRoutineButton(ButtonEntity):
             raise HomeAssistantError(f"Unable to run {self.name}: {ex}") from ex
 
     async def _run(self, client) -> None:
-        """Run the routine on client by its current name."""
+        """Run the routine on client."""
         async with asyncio.timeout(ROUTINES_TIMEOUT):
             automations = await AlexaAPI.get_automations(client._login)
         if automations is None:
@@ -261,7 +267,6 @@ class AlexaRoutineButton(ButtonEntity):
         automations = [
             automation for automation in automations if isinstance(automation, dict)
         ]
-        # alexapy runs routines by name, so use the name from the Alexa app
         automation = next(
             (
                 automation
@@ -270,42 +275,50 @@ class AlexaRoutineButton(ButtonEntity):
             ),
             {},
         )
-        if (name := _enabled_routine_name(automation)) is None:
+        if _enabled_routine_name(automation) is None:
             raise HomeAssistantError(f"{self.name} is not an enabled Alexa routine")
-        # alexapy runs the first routine whose name or phrase matches
-        if (
-            next(
-                (
-                    other
-                    for other in automations
-                    if name.casefold() in _run_names(other)
-                ),
-                None,
+        # Run the validated routine itself: alexapy's run_routine would fetch the
+        # routines again and run whichever one matches the name first
+        sequence = automation.get("sequence")
+        start_node = sequence.get("startNode") if isinstance(sequence, dict) else None
+        # A single-action start node has no nodesToExecute; a present one must
+        # be a non-empty list
+        nodes = start_node.get("nodesToExecute") if isinstance(start_node, dict) else []
+        if not (
+            isinstance(start_node, dict)
+            and start_node
+            and (
+                "nodesToExecute" not in start_node
+                or (isinstance(nodes, list) and nodes)
             )
-            is not automation
         ):
-            raise HomeAssistantError(f"Another Alexa routine is also called {name}")
+            raise HomeAssistantError(f"{self.name} has no actions to run")
+        start_node = _populate_current_device(deepcopy(start_node), client)
+        nodes = start_node.get("nodesToExecute")
         queue_delay = self._account_dict["options"].get(
             CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
         )
         # Cancelling during queue_delay would leave the routine in alexapy's queue
         await asyncio.shield(
-            client.alexa_api.run_routine(name, queue_delay=queue_delay)
+            client.alexa_api.run_behavior(
+                nodes if isinstance(nodes, list) else start_node,
+                queue_delay=queue_delay,
+            )
         )
 
 
-def _run_names(automation) -> set[str]:
-    """Return the casefolded name and phrases alexapy matches a routine by."""
-    names = [automation.get("name")]
-    triggers = automation.get("triggers")
-    if (
-        isinstance(triggers, list)
-        and triggers
-        and isinstance(triggers[0], dict)
-        and triggers[0].get("type") == "CustomUtterance"
-        and isinstance(payload := triggers[0].get("payload"), dict)
-    ):
-        names.append(payload.get("utterance"))
-        if isinstance(utterances := payload.get("utterances"), list):
-            names += utterances
-    return {name.casefold() for name in names if isinstance(name, str)}
+def _populate_current_device(node, client):
+    """Replace the ALEXA_CURRENT_* placeholders like alexapy's run_routine."""
+    if isinstance(node, list):
+        for item in node:
+            _populate_current_device(item, client)
+    elif isinstance(node, dict):
+        if node.get("deviceType") == "ALEXA_CURRENT_DEVICE_TYPE":
+            node["deviceType"] = client._device_type
+        if node.get("deviceSerialNumber") == "ALEXA_CURRENT_DSN":
+            node["deviceSerialNumber"] = client.device_serial_number
+        if node.get("locale") == "ALEXA_CURRENT_LOCALE":
+            node["locale"] = client._locale or DEFAULT_LOCALE
+        for value in node.values():
+            _populate_current_device(value, client)
+    return node

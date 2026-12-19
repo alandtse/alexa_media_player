@@ -46,7 +46,6 @@ from .const import (
     ATTR_NAME,
     ATTR_NUM_ENTRIES,
     ATTR_TIME,
-    DATA_ALEXAMEDIA,
     DOMAIN,
     RECURRING_PATTERN_ISO_SET,
     SERVICE_AMAZON_KIDS_DISABLE,
@@ -72,9 +71,20 @@ from .const import (
     SERVICE_SKIP_NEXT_ALARM,
     SERVICE_UPDATE_LAST_CALLED,
 )
-from .helpers import _catch_login_errors, report_relogin_required, safe_get
+from .helpers import (
+    _catch_login_errors,
+    get_account_or_none,
+    iter_account_runtime_data,
+    iter_accounts,
+    report_relogin_required,
+    safe_get,
+)
 
 _LOGGER = logging.getLogger(__name__)
+
+# AlexaPy raises these when an entry of a response is not what it expects, such
+# as null instead of a smart-home group.
+MALFORMED_RESPONSE_ERRORS = (AttributeError, TypeError)
 
 
 FORCE_LOGOUT_SCHEMA = vol.Schema(
@@ -514,7 +524,11 @@ class AlexaMediaServices:
 
     def _get_accounts(self, *, require_loaded: bool = True) -> dict[str, Any]:
         """Return usable accounts, allowing recovery during setup when requested."""
-        accounts = self.hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts") or {}
+        accounts: dict[str, Any] = {}
+        for email, runtime_data in iter_accounts(self.hass):
+            entry = runtime_data.get("config_entry")
+            key = getattr(entry, "entry_id", None) or f"{email}|{runtime_data.url}"
+            accounts[key] = runtime_data
         # Recovery needs a live relogin handler and an entry that can still
         # recover: a login object alone can be a setup or unload window where
         # the event would be lost.
@@ -534,7 +548,7 @@ class AlexaMediaServices:
             return bool(account.get("relogin_unsubs")) and state in recovery_states
 
         loaded = {
-            email: account for email, account in accounts.items() if _eligible(account)
+            key: account for key, account in accounts.items() if _eligible(account)
         }
         if not loaded:
             raise ServiceValidationError(
@@ -549,7 +563,15 @@ class AlexaMediaServices:
         """Reject requests that name accounts unavailable to this service."""
         if not requested_emails:
             return
-        missing = [email for email in requested_emails if email not in accounts]
+        missing = []
+        for email in requested_emails:
+            matches = [
+                account
+                for account in accounts.values()
+                if getattr(account, "email", None) == email
+            ]
+            if not matches:
+                missing.append(email)
         if missing:
             raise ServiceValidationError(
                 "No eligible Alexa Media account found for: " + ", ".join(missing)
@@ -572,7 +594,8 @@ class AlexaMediaServices:
         self._validate_requested_emails(requested_emails, accounts)
         success = False
 
-        for email, account_dict in accounts.items():
+        for account_key, account_dict in accounts.items():
+            email = getattr(account_dict, "email", "")
             if requested_emails and email not in requested_emails:
                 continue
 
@@ -618,11 +641,21 @@ class AlexaMediaServices:
         accounts = self._get_accounts()
         self._validate_requested_emails(requested_emails, accounts)
 
-        for email, account_dict in accounts.items():
+        tasks = []
+        for account_dict in accounts.values():
+            email = getattr(account_dict, "email", "")
             if requested_emails and email not in requested_emails:
+                continue
+            if account_dict.get("last_called_service_unloading"):
                 continue
 
             login_obj = account_dict["login_obj"]
+            existing_task = account_dict.get("service_update_last_called_task")
+            if existing_task and not existing_task.done():
+                if account_dict.get("service_update_last_called_login") is login_obj:
+                    tasks.append(existing_task)
+                    continue
+                existing_task.cancel()
 
             async def _run_update_last_called(email: str, login_obj) -> None:
                 try:
@@ -644,21 +677,16 @@ class AlexaMediaServices:
                     )
                 finally:
                     # Clean up task reference when done
-                    accounts = self.hass.data.get(DATA_ALEXAMEDIA, {}).get(
-                        "accounts", {}
+                    account = get_account_or_none(
+                        self.hass, email, getattr(login_obj, "url", None)
                     )
-                    account = accounts.get(email)
                     if (
                         account is not None
                         and account.get("service_update_last_called_task")
                         is asyncio.current_task()
                     ):
                         account.pop("service_update_last_called_task", None)
-
-            # Cancel any existing task for this account before creating a new one
-            existing_task = account_dict.get("service_update_last_called_task")
-            if existing_task and not existing_task.done():
-                existing_task.cancel()
+                        account.pop("service_update_last_called_login", None)
 
             # Store task handle for proper cleanup on unload
             task = self.hass.async_create_task(
@@ -666,6 +694,14 @@ class AlexaMediaServices:
                 name=f"alexa_media.update_last_called.{hide_email(email)}",
             )
             account_dict["service_update_last_called_task"] = task
+            account_dict["service_update_last_called_login"] = login_obj
+            tasks.append(task)
+
+        # Unload can cancel one account without ending the wait for the others.
+        # Cancelling this caller must leave work shared with other callers running.
+        await asyncio.gather(
+            *(asyncio.shield(task) for task in tasks), return_exceptions=True
+        )
 
     async def _check_entity_permissions(
         self, call: ServiceCall, entity_ids: Sequence[str], permission: str
@@ -750,15 +786,21 @@ class AlexaMediaServices:
             _LOGGER.error("Entity %s not found or not part of %s", entity_id, DOMAIN)
             return None, None, None
         unique_id = entity_entry.unique_id
-        for email, account_dict in self._get_accounts().items():
-            for device in AlexaAPI.devices.get(email, []):
-                serial = device.get("serialNumber")
-                if not serial:
+        for account_dict in self._get_accounts().values():
+            # The entity map is per account, so the owning marketplace wins even
+            # when another entry uses the same email.
+            entities = account_dict.get("entities", {}).get("media_player", {})
+            if not isinstance(entities, dict):
+                continue
+            for serial, entity in entities.items():
+                if getattr(entity, "unique_id", None) != unique_id:
                     continue
-                # Match the media_player unique id convention: raw serial for the
-                # primary account, slugify("<serial>_<email>") for secondaries.
-                if unique_id in (serial, slugify(f"{serial}_{email}")):
-                    return account_dict["login_obj"], serial, device.get("deviceType")
+                devices = account_dict.get("devices", {}).get("media_player", {})
+                device = devices.get(serial) if isinstance(devices, dict) else None
+                device_type = (
+                    device.get("deviceType") if isinstance(device, dict) else None
+                )
+                return account_dict.get("login_obj"), serial, device_type
         _LOGGER.error("No Alexa Media account/device found for entity %s", entity_id)
         return None, None, None
 
@@ -775,7 +817,7 @@ class AlexaMediaServices:
 
     async def _async_refresh_kids(self, login_obj) -> None:
         """Refresh the shared Amazon Kids state of the account."""
-        for account_dict in self.hass.data[DATA_ALEXAMEDIA]["accounts"].values():
+        for account_dict in iter_account_runtime_data(self.hass):
             if account_dict.get("login_obj") is not login_obj:
                 continue
             kids_state = account_dict.get("amazon_kids")
@@ -875,9 +917,12 @@ class AlexaMediaServices:
         login_obj, serial, device_type = self._resolve_device(entity_id)
         if not login_obj:
             raise ServiceValidationError(f"{entity_id} is not an Alexa Media device")
+        account = get_account_or_none(
+            self.hass, login_obj.email, getattr(login_obj, "url", None)
+        )
         time_zone_id = safe_get(
-            self.hass.data[DATA_ALEXAMEDIA]["accounts"],
-            [login_obj.email, "devices", "media_player", serial, "timeZoneId"],
+            account,
+            ["devices", "media_player", serial, "timeZoneId"],
         )
         time_zone = dt_util.get_time_zone(time_zone_id) if time_zone_id else None
         return login_obj, serial, device_type, time_zone
@@ -885,11 +930,10 @@ class AlexaMediaServices:
     def _resolve_alarm(self, entity_id, alarm_id):
         """Resolve a media_player entity_id and alarm id to (login_obj, serial, alarm, time_zone)."""
         login_obj, serial, _, time_zone = self._resolve_alarm_device(entity_id)
-        alarms = safe_get(
-            self.hass.data[DATA_ALEXAMEDIA]["accounts"],
-            [login_obj.email, "notifications", serial, "Alarm"],
-            {},
+        account = get_account_or_none(
+            self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
+        alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
         for index, alarm in alarms.items():
             if alarm_id in (index, alarm.get("id")):
                 return login_obj, serial, alarm, time_zone
@@ -920,7 +964,11 @@ class AlexaMediaServices:
         schedule_refresh = self._functions.get("schedule_notifications_refresh")
         if callable(schedule_refresh):
             schedule_refresh(
-                self.hass, login_obj.email, device_serial=serial, reason=service
+                self.hass,
+                login_obj.email,
+                device_serial=serial,
+                reason=service,
+                url=getattr(login_obj, "url", None),
             )
         return True
 
@@ -934,11 +982,10 @@ class AlexaMediaServices:
         import uuid
 
         result = {}
-        notifications = (
-            self.hass.data[DATA_ALEXAMEDIA]["accounts"]
-            .get(login_obj.email, {})
-            .get("notifications", {})
+        account = get_account_or_none(
+            self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
+        notifications = account.get("notifications", {}) if account else {}
         for device_notifications in notifications.values():
             if not isinstance(device_notifications, dict):
                 continue
@@ -1029,14 +1076,10 @@ class AlexaMediaServices:
         entity_id = call.data[ATTR_ENTITY_ID]
         await self._check_entity_permissions(call, (entity_id,), POLICY_READ)
         login_obj, serial, _, _ = self._resolve_alarm_device(entity_id)
-        alarms = (
-            safe_get(
-                self.hass.data[DATA_ALEXAMEDIA]["accounts"],
-                [login_obj.email, "notifications", serial, "Alarm"],
-                {},
-            )
-            or {}
+        account = get_account_or_none(
+            self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
+        alarms = safe_get(account, ["notifications", serial, "Alarm"], {}) or {}
         result = []
         for alarm in alarms.values():
             result.append(
@@ -1236,7 +1279,8 @@ class AlexaMediaServices:
                 history_data_total.append(entry)
 
         # Iterate accounts and collect history
-        for email, account_dict in self._get_accounts().items():
+        for account_key, account_dict in self._get_accounts().items():
+            email = getattr(account_dict, "email", "")
             login_obj = account_dict["login_obj"]
             try:
                 await _collect_history_for_account(login_obj)
@@ -1288,7 +1332,8 @@ class AlexaMediaServices:
         self._validate_requested_emails(target_emails, accounts)
         any_matched = False
 
-        for email, account_dict in accounts.items():
+        for account_key, account_dict in accounts.items():
+            email = getattr(account_dict, "email", "")
             if target_emails and email not in target_emails:
                 continue
 
@@ -1337,12 +1382,22 @@ class AlexaMediaServices:
                 )
             self._validate_requested_emails([email], accounts)
         elif len(accounts) == 1:
-            email = next(iter(accounts))
+            email = next(iter(accounts.values())).email
         else:
             raise ServiceValidationError(
                 "Several Alexa Media accounts are loaded; set email to choose one"
             )
-        return email, accounts[email]["login_obj"]
+        matches = [
+            account
+            for account in accounts.values()
+            if getattr(account, "email", None) == email
+        ]
+        if len(matches) != 1:
+            raise ServiceValidationError(
+                f"Multiple Alexa accounts use {email}; the service cannot "
+                "choose one by email"
+            )
+        return email, matches[0]["login_obj"]
 
     async def _smart_home_request(
         self, email: str, login_obj, action: str, request: Callable[..., Any], *args
@@ -1356,9 +1411,22 @@ class AlexaMediaServices:
                 f"Unable to {action}: the Alexa login of {hide_email(email)} "
                 "expired; reauthenticate the account"
             ) from err
-        except (AlexapyConnectionError, AlexapyTooManyRequestsError) as err:
+        except (
+            AlexapyConnectionError,
+            AlexapyTooManyRequestsError,
+            TimeoutError,
+        ) as err:
             raise HomeAssistantError(
                 f"Unable to {action}: Alexa did not respond ({type(err).__name__})"
+            ) from err
+        except AlexapyError as err:
+            raise HomeAssistantError(
+                f"Unable to {action}: Alexa returned an error ({type(err).__name__})"
+            ) from err
+        except MALFORMED_RESPONSE_ERRORS as err:
+            raise HomeAssistantError(
+                f"Unable to {action}: Alexa returned an unexpected response "
+                f"({type(err).__name__})"
             ) from err
 
     async def _change_smart_home(
@@ -1433,9 +1501,11 @@ class AlexaMediaServices:
                 )
         except HomeAssistantError as err:
             # The confirmation read runs after the request, so the group may
-            # exist even though the call failed.
-            if not isinstance(
-                err.__cause__, (AlexapyConnectionError, AlexapyTooManyRequestsError)
+            # exist even though the call failed. Only an expired login stops
+            # the request before it reaches Alexa.
+            cause = err.__cause__
+            if isinstance(cause, AlexapyLoginError) or not isinstance(
+                cause, (AlexapyError, TimeoutError, *MALFORMED_RESPONSE_ERRORS)
             ):
                 raise
             raise HomeAssistantError(
@@ -1454,6 +1524,8 @@ class AlexaMediaServices:
 
     async def rename_smart_home_group(self, call: ServiceCall) -> None:
         """Rename a smart-home group and keep its members."""
+        # Before the lock: a rejected call must not add an entry to the lock dict.
+        await self._require_admin(call)
         group_id = call.data[ATTR_GROUP_ID]
         async with self._smart_home_group_lock(group_id):
             await self._change_smart_home(
@@ -1465,59 +1537,19 @@ class AlexaMediaServices:
             )
 
     async def set_smart_home_group_members(self, call: ServiceCall) -> None:
-        """Replace the members of a smart-home group."""
+        """Replace the listed members of a smart-home group.
+
+        AlexaPy keeps members that are not appliance IDs in the group it writes.
+        """
+        await self._require_admin(call)
         group_id = call.data[ATTR_GROUP_ID]
         async with self._smart_home_group_lock(group_id):
-            await self._refuse_unlisted_members(call, group_id)
             await self._change_smart_home(
                 call,
                 f"change the members of the smart-home group {group_id}",
                 AlexaAPI.set_appliance_group_members,
                 group_id,
                 call.data[ATTR_APPLIANCE_IDS],
-            )
-
-    async def _refuse_unlisted_members(self, call: ServiceCall, group_id: str) -> None:
-        """Refuse a member change that would drop members the service cannot list.
-
-        The response lists appliance IDs (strings) only, and the replacement
-        writes the whole applianceIds list. A member Alexa stores in another
-        form could therefore not be carried forward and would be removed. If
-        the group cannot be checked, nothing is written either.
-        """
-        email, login_obj = await self._smart_home_account(call)
-        groups = await self._smart_home_request(
-            email,
-            login_obj,
-            f"read the smart-home group {group_id}",
-            AlexaAPI.get_appliance_groups,
-        )
-        if not isinstance(groups, list):
-            raise HomeAssistantError(
-                f"Unable to read the smart-home group {group_id}, "
-                "so its members were not changed"
-            )
-        group = next(
-            (
-                group
-                for group in groups
-                if isinstance(group, dict) and group.get("groupId") == group_id
-            ),
-            None,
-        )
-        if group is None:
-            raise ServiceValidationError(
-                f"Alexa has no smart-home group {group_id}; "
-                "check the IDs with get_smart_home_groups"
-            )
-        if any(
-            member is not None and not isinstance(member, str)
-            for member in group.get("applianceIds") or []
-        ):
-            raise ServiceValidationError(
-                f"The smart-home group {group_id} has members that "
-                "get_smart_home_groups cannot list; change its members in the "
-                "Alexa app so they are not removed"
             )
 
     async def delete_smart_home_group(self, call: ServiceCall) -> None:

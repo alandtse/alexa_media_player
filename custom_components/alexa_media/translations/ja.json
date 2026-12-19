@@ -21,6 +21,9 @@
         "data": {
           "use_reported_domain": "Change configuration to the Amazon-reported region"
         },
+        "data_description": {
+          "use_reported_domain": "Change the configured Amazon region to the one Amazon reported for this account."
+        },
         "description": "Amazon reports that this account belongs to **{reported_domain}**, but Alexa Media Player was configured to use **{configured_domain}**.\n\nYou can change to the reported region and authenticate again, or deselect and attempt to continue with your currently configured region.",
         "title": "Alexa Media Player - Amazon Region Mismatch"
       },
@@ -28,12 +31,18 @@
         "data": {
           "proxy_warning": "無視して続行 - この警告を回避することで、ログイン問題に関するサポートはされないことを承知しています。"
         },
+        "data_description": {
+          "proxy_warning": "Continue even though Home Assistant cannot reach the configured URL. Login issues are then unsupported."
+        },
         "description": "Home Assistant サーバーへ、指定された URL {hass_url}で接続できません。 \n> {error}\n\nこの問題を解決するには、あなたのHome Assistant サーバーに{hass_url}でアクセスできることを確認してください。このフィールドは、[設定] -> [全般] の [外部 URL] からのものですが、内部 URL を試すこともできます。クライアントがこの URL にアクセスできることが 確実であれば、この警告をバイパスできます。",
         "title": "Alexa Media Player - Home Assistant URLに接続できません"
       },
       "totp_register": {
         "data": {
           "registered": "はい、OTP コードを確認しました。"
+        },
+        "data_description": {
+          "registered": "Confirm that the OTP code was verified in Amazon two-step verification."
         },
         "description": "** {email} - alexa. {url} **\nAmazon 2段階認証で OTPコードを確認しましたか？ \n>OTP コード: {message}",
         "title": "Alexa Media Player - OTP の確認"
@@ -45,19 +54,33 @@
           "exclude_devices": "除外するデバイス（カンマ区切り）",
           "extended_entity_discovery": "Echo経由で接続されたデバイスを含める",
           "hass_url": "Home AssistantにアクセスするためのURL",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "含まれるデバイス（カンマ区切り）",
           "otp_secret": "Amazon 2段階認証用認証アプリキー(52桁)",
           "password": "パスワード",
           "public_url": "外部ホスティング・サービスと共有される公開URL",
           "queue_delay": "コマンドをキューにまとめて待機させる秒数",
-          "scan_interval": "スキャン間隔秒数",
+          "remove_otp_secret": "Remove stored authenticator key",
           "securitycode": "[%key_id:55616596%]",
           "should_get_network": "Alexaネットワークを探索",
           "url": "Amazon 地域ドメイン (例: amazon.co.jp)"
         },
         "data_description": {
           "debug": "Enables very verbose, trace-level logging for advanced troubleshooting.\nNot recommended for normal operation due to increased log volume.\nEnsure logger levels are set to DEBUG for full output.",
-          "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA"
+          "email": "Amazon account email address.",
+          "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
+          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "hass_url": "Local URL Home Assistant uses to reach the Alexa login proxy. Leave empty to detect it automatically.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
+          "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
+          "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
+          "password": "Amazon account password.",
+          "public_url": "External URL shared with external services. Leave the detected value, or clear it to keep the URL unset.",
+          "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
+          "remove_otp_secret": "Clear the saved two-step verification key and its generator. Leave unchecked to keep the current key.",
+          "securitycode": "One-time password from the authenticator app, if Amazon asks for it.",
+          "should_get_network": "Run Alexa network discovery during setup to find devices on the local network.",
+          "url": "Amazon region domain, for example amazon.com or amazon.co.uk."
         }
       }
     }
@@ -74,6 +97,14 @@
       },
       "notification_volume": {
         "name": "Alarm and notification volume"
+      }
+    },
+    "select": {
+      "alarm_sound": {
+        "name": "Alarm sound"
+      },
+      "bluetooth_source": {
+        "name": "Bluetooth source"
       }
     },
     "sensor": {
@@ -115,6 +146,12 @@
       "adaptive_brightness": {
         "name": "Adaptive brightness"
       },
+      "ascending_alarm": {
+        "name": "Ascending alarm"
+      },
+      "bluetooth": {
+        "name": "Bluetooth"
+      },
       "display_power": {
         "name": "Display"
       },
@@ -126,6 +163,14 @@
       },
       "shuffle": {
         "name": "Shuffle"
+      }
+    },
+    "todo": {
+      "shopping_list": {
+        "name": "Shopping list"
+      },
+      "to_do_list": {
+        "name": "To-do list"
       }
     }
   },
@@ -142,16 +187,23 @@
           "debug": "高度なデバッグ",
           "exclude_devices": "除外するデバイス（カンマ区切り）",
           "extended_entity_discovery": "Alexaデバイスに接続された追加のセンサー、スイッチ、ライトを含める",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "含まれるデバイス（カンマ区切り）",
           "otp_secret": "52-character Authenticator App Key for Amazon 2SV",
           "public_url": "Home Assistant にアクセスするための公開URL (末尾の '/' を含む)",
           "queue_delay": "コマンドをキューにまとめて待機させる秒数",
-          "scan_interval": "スキャン間隔秒数",
           "should_get_network": "Alexaネットワークを探索"
         },
         "data_description": {
           "debug": "Enables very verbose, trace-level logging for advanced troubleshooting.\nNot recommended for normal operation due to increased log volume.\nEnsure logger levels are set to DEBUG for full output.",
-          "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA"
+          "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
+          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
+          "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
+          "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
+          "public_url": "External URL shared with external services. Leave empty to keep it unset.",
+          "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
+          "should_get_network": "Run Alexa network discovery during setup to find devices on the local network."
         },
         "description": "* 必須エントリ\n注: **拡張エンティティ検出** を使用するには、**Alexa ネットワークの探索** を有効にする必要があります。",
         "title": "Alexa Media Player - 再設定"
@@ -211,6 +263,24 @@
       },
       "name": "Create alarm"
     },
+    "create_smart_home_group": {
+      "description": "Creates a smart-home group (room) and returns its ID.",
+      "fields": {
+        "appliance_ids": {
+          "description": "Appliance IDs of the devices to add to the group.",
+          "name": "Appliance IDs"
+        },
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "name": {
+          "description": "Name of the new group.",
+          "name": "Name"
+        }
+      },
+      "name": "Create smart-home group"
+    },
     "delete_alarm": {
       "description": "Deletes an Echo alarm.",
       "fields": {
@@ -225,6 +295,20 @@
       },
       "name": "Delete alarm"
     },
+    "delete_smart_home_group": {
+      "description": "Deletes a smart-home group. Its devices stay in the account.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "group_id": {
+          "description": "ID of the group, from get_smart_home_groups.",
+          "name": "Group ID"
+        }
+      },
+      "name": "Delete smart-home group"
+    },
     "disable_alarm": {
       "description": "Turns off an Echo alarm without deleting it.",
       "fields": {
@@ -238,6 +322,16 @@
         }
       },
       "name": "Disable alarm"
+    },
+    "discover_smart_home_devices": {
+      "description": "Starts an Alexa smart-home device search, like the device search in the Alexa app. Echo devices with a Zigbee hub search as well, so new devices can be added to the account without a group.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        }
+      },
+      "name": "Discover smart-home devices"
     },
     "enable_alarm": {
       "description": "Turns on an Echo alarm.",
@@ -273,6 +367,20 @@
       },
       "name": "強制ログアウト"
     },
+    "forget_smart_home_device": {
+      "description": "Removes a smart-home device from the Alexa account. A later device search can add it again.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "endpoint_id": {
+          "description": "Endpoint ID of the device, from get_smart_home_groups.",
+          "name": "Endpoint ID"
+        }
+      },
+      "name": "Forget smart-home device"
+    },
     "get_history_records": {
       "description": "指定したデバイスの履歴レコードを解析します",
       "fields": {
@@ -287,6 +395,16 @@
       },
       "name": "履歴レコードを取得する"
     },
+    "get_smart_home_groups": {
+      "description": "Returns the smart-home groups (rooms) of an Alexa account and its smart-home devices with their endpoint and appliance IDs.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        }
+      },
+      "name": "Get smart-home groups"
+    },
     "list_alarms": {
       "description": "Returns cached alarm metadata for one Echo, including music station/provider.",
       "fields": {
@@ -295,6 +413,42 @@
         }
       },
       "name": "List alarms (experimental)"
+    },
+    "rename_smart_home_device": {
+      "description": "Renames a smart-home device in the Alexa account. Alexa does not accept names with an underscore.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "endpoint_id": {
+          "description": "Endpoint ID of the device, from get_smart_home_groups.",
+          "name": "Endpoint ID"
+        },
+        "name": {
+          "description": "New name of the device.",
+          "name": "Name"
+        }
+      },
+      "name": "Rename smart-home device"
+    },
+    "rename_smart_home_group": {
+      "description": "Renames a smart-home group and keeps its devices.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "group_id": {
+          "description": "ID of the group, from get_smart_home_groups.",
+          "name": "Group ID"
+        },
+        "name": {
+          "description": "New name of the group.",
+          "name": "Name"
+        }
+      },
+      "name": "Rename smart-home group"
     },
     "repeat_last_message": {
       "description": "Sends the last TTS message or announcement sent to an Echo by the notify service again. Messages are kept until Home Assistant restarts or the integration reloads.",
@@ -315,6 +469,42 @@
         }
       },
       "name": "以前のボリュームを復元"
+    },
+    "set_smart_home_device_enabled": {
+      "description": "Enables or disables a smart-home device in the Alexa account.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "enabled": {
+          "description": "Whether the device is enabled.",
+          "name": "Enabled"
+        },
+        "endpoint_id": {
+          "description": "Endpoint ID of the device, from get_smart_home_groups.",
+          "name": "Endpoint ID"
+        }
+      },
+      "name": "Enable or disable smart-home device"
+    },
+    "set_smart_home_group_members": {
+      "description": "Replaces the appliance IDs of a smart-home group. Read the current appliance_ids with get_smart_home_groups and keep the ones that should stay. Echo devices assigned to the room keep their room.",
+      "fields": {
+        "appliance_ids": {
+          "description": "Appliance IDs of all devices the group should contain. Echo devices are not part of this list. An empty list removes all devices.",
+          "name": "Appliance IDs"
+        },
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "group_id": {
+          "description": "ID of the group, from get_smart_home_groups.",
+          "name": "Group ID"
+        }
+      },
+      "name": "Set smart-home group members"
     },
     "skip_next_alarm": {
       "description": "Requests skipping the next occurrence of an active recurring Echo alarm. Check the next alarm sensor after it refreshes before calling again.",

@@ -21,6 +21,9 @@
         "data": {
           "use_reported_domain": "Измените конфигурацию на регион, указанный Amazon."
         },
+        "data_description": {
+          "use_reported_domain": "Change the configured Amazon region to the one Amazon reported for this account."
+        },
         "description": "Компания Amazon сообщает, что этот аккаунт принадлежит **{reported_domain} **, но Alexa Media Player был настроен на использование **{configured_domain} **.\n\nВы можете изменить регион на указанный и пройти аутентификацию заново, или же снять выделение и попытаться продолжить с текущим настроенным регионом.",
         "title": "Alexa Media Player - несоответствие региона Amazon"
       },
@@ -28,12 +31,18 @@
         "data": {
           "proxy_warning": "Игнорировать и продолжить. Я понимаю, что для обхода этого предупреждения не предоставляется никакой поддержки при проблемах со входом в систему."
         },
+        "data_description": {
+          "proxy_warning": "Continue even though Home Assistant cannot reach the configured URL. Login issues are then unsupported."
+        },
         "description": "Home Assistant сервер не может подключиться по указанному адресу: {hass_url}.\n> {error}\n\nДля решения этой проблемы, пожалуйста, убедитесь, что ваш браузер имеет доступ к указанному ресурсу. {hass_url}. Это поле находится в разделе Настройки > Система > Сеть > URL-адрес Home Assistant.\n\nЕсли вы **уверены**, что ваш клиент может получить доступ к этому URL-адресу, вы можете обойти это предупреждение.",
         "title": "Алекса Медиа Проигрыватель - не может подключиться к Home Assistant адресу"
       },
       "totp_register": {
         "data": {
           "registered": "Да, код OTP был подтвержден."
+        },
+        "data_description": {
+          "registered": "Confirm that the OTP code was verified in Amazon two-step verification."
         },
         "description": "**{email} - Алекса.{url}**  \nВы подтвердили OTP-код в Amazon 2SV?\n  >OTP-код {message}",
         "title": "Алекса Медиа Проигрыватель — подтверждение OTP"
@@ -45,19 +54,33 @@
           "exclude_devices": "или Исключить эти устройства из всех (разделенных запятыми)",
           "extended_entity_discovery": "Включите дополнительные датчики, выключатели и осветительные приборы.",
           "hass_url": "URL-адрес локальной сети для доступа к Home Assistant",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "Укажите только эти устройства (разделенные запятыми).",
           "otp_secret": "52-символьный ключ приложения аутентификатора для Amazon 2SV",
           "password": "Пароль",
           "public_url": "Публичный URL-адрес, предоставленный внешним размещенным службам",
           "queue_delay": "Задержка для объединения нескольких команд в очередь (в секундах)",
-          "scan_interval": "Запланированный интервал опроса (в секундах)",
+          "remove_otp_secret": "Remove stored authenticator key",
           "securitycode": "Одноразовый пароль (OTP)",
           "should_get_network": "Откройте для себя сеть Alexa",
           "url": "Домен региона Amazon (например, amazon.co.uk)"
         },
         "data_description": {
           "debug": "Включает очень подробное логирование на уровне трассировки для расширенного поиска и устранения неисправностей. \n Не рекомендуется для обычной работы из-за увеличенного объема логов. \n Убедитесь, что уровни логирования установлены на DEBUG для получения полного вывода.",
-          "otp_secret": "Пример: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA"
+          "email": "Amazon account email address.",
+          "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
+          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "hass_url": "Local URL Home Assistant uses to reach the Alexa login proxy. Leave empty to detect it automatically.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
+          "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
+          "otp_secret": "Пример: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
+          "password": "Amazon account password.",
+          "public_url": "External URL shared with external services. Leave the detected value, or clear it to keep the URL unset.",
+          "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
+          "remove_otp_secret": "Clear the saved two-step verification key and its generator. Leave unchecked to keep the current key.",
+          "securitycode": "One-time password from the authenticator app, if Amazon asks for it.",
+          "should_get_network": "Run Alexa network discovery during setup to find devices on the local network.",
+          "url": "Amazon region domain, for example amazon.com or amazon.co.uk."
         }
       }
     }
@@ -74,6 +97,14 @@
       },
       "notification_volume": {
         "name": "Громкость сигналов тревоги и уведомлений"
+      }
+    },
+    "select": {
+      "alarm_sound": {
+        "name": "Alarm sound"
+      },
+      "bluetooth_source": {
+        "name": "Bluetooth source"
       }
     },
     "sensor": {
@@ -115,6 +146,12 @@
       "adaptive_brightness": {
         "name": "Адаптивная яркость"
       },
+      "ascending_alarm": {
+        "name": "Ascending alarm"
+      },
+      "bluetooth": {
+        "name": "Bluetooth"
+      },
       "display_power": {
         "name": "Вид"
       },
@@ -126,6 +163,14 @@
       },
       "shuffle": {
         "name": "Перетасовка"
+      }
+    },
+    "todo": {
+      "shopping_list": {
+        "name": "Shopping list"
+      },
+      "to_do_list": {
+        "name": "To-do list"
       }
     }
   },
@@ -142,16 +187,23 @@
           "debug": "Расширенные возможности отладки",
           "exclude_devices": "или Исключить эти устройства из всех (разделенных запятыми)",
           "extended_entity_discovery": "Включите дополнительные датчики, выключатели и осветительные приборы.",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "Укажите только эти устройства (разделенные запятыми).",
           "otp_secret": "52-символьный ключ приложения аутентификатора для Amazon 2SV",
           "public_url": "Публичный URL-адрес предоставляется внешним хостинг-сервисам.",
           "queue_delay": "Задержка для объединения нескольких команд в очередь (в секундах)",
-          "scan_interval": "Запланированная частота опроса (в секундах)",
           "should_get_network": "Откройте для себя сеть Alexa"
         },
         "data_description": {
           "debug": "Включает очень подробное логирование на уровне трассировки для расширенного поиска и устранения неисправностей. \n Не рекомендуется для обычной работы из-за увеличенного объема логов. \n Убедитесь, что уровни логирования установлены на DEBUG для получения полного вывода.",
-          "otp_secret": "Пример: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA"
+          "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
+          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
+          "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
+          "otp_secret": "Пример: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
+          "public_url": "External URL shared with external services. Leave empty to keep it unset.",
+          "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
+          "should_get_network": "Run Alexa network discovery during setup to find devices on the local network."
         },
         "description": "* Обязательные поля",
         "title": "Alexa Media Player - Перенастройка"
@@ -211,6 +263,24 @@
       },
       "name": "Создать будильник"
     },
+    "create_smart_home_group": {
+      "description": "Создает группу (комнату) умного дома и возвращает ее идентификатор.",
+      "fields": {
+        "appliance_ids": {
+          "description": "Идентификаторы устройств, которые необходимо добавить в группу.",
+          "name": "Идентификаторы устройств"
+        },
+        "email": {
+          "description": "Для использования требуется учетная запись Alexa. Необходимо указать, если настроено более одной учетной записи.",
+          "name": "Адрес электронной почты учетной записи"
+        },
+        "name": {
+          "description": "Название новой группы.",
+          "name": "Название"
+        }
+      },
+      "name": "Создать группу «умный дом»"
+    },
     "delete_alarm": {
       "description": "Удаляет будильник Echo.",
       "fields": {
@@ -225,6 +295,20 @@
       },
       "name": "Удалить будильник"
     },
+    "delete_smart_home_group": {
+      "description": "Удаляет группу устройств умного дома. При этом устройства остаются в учетной записи.",
+      "fields": {
+        "email": {
+          "description": "Для использования требуется учетная запись Alexa. Необходимо указать, если настроено более одной учетной записи.",
+          "name": "Адрес электронной почты учетной записи"
+        },
+        "group_id": {
+          "description": "Идентификатор группы из функции get_smart_home_groups.",
+          "name": "Идентификатор группы"
+        }
+      },
+      "name": "Удалить группу умного дома"
+    },
     "disable_alarm": {
       "description": "Отключает будильник Echo, не удаляя его.",
       "fields": {
@@ -238,6 +322,16 @@
         }
       },
       "name": "Отключить сигнализацию"
+    },
+    "discover_smart_home_devices": {
+      "description": "Запускает поиск устройств умного дома Alexa, аналогично поиску устройств в приложении Alexa. Также выполняет поиск устройств Echo с концентратором Zigbee, поэтому новые устройства можно добавлять в учетную запись без создания группы.",
+      "fields": {
+        "email": {
+          "description": "Для использования требуется учетная запись Alexa. Необходимо указать, если настроено более одной учетной записи.",
+          "name": "Адрес электронной почты учетной записи"
+        }
+      },
+      "name": "Откройте для себя устройства для умного дома"
     },
     "enable_alarm": {
       "description": "Включает будильник Echo.",
@@ -273,6 +367,20 @@
       },
       "name": "Принудительный выход"
     },
+    "forget_smart_home_device": {
+      "description": "Удаляет устройство умного дома из учетной записи Alexa. При последующем поиске устройства его можно будет добавить снова.",
+      "fields": {
+        "email": {
+          "description": "Для использования требуется учетная запись Alexa. Необходимо указать, если настроено более одной учетной записи.",
+          "name": "Адрес электронной почты учетной записи"
+        },
+        "endpoint_id": {
+          "description": "Идентификатор конечной точки устройства, полученный из функции get_smart_home_groups.",
+          "name": "Идентификатор конечной точки"
+        }
+      },
+      "name": "Забудьте об устройствах для умного дома."
+    },
     "get_history_records": {
       "description": "Анализирует записи истории для указанного устройства.",
       "fields": {
@@ -287,6 +395,16 @@
       },
       "name": "Получить исторические записи"
     },
+    "get_smart_home_groups": {
+      "description": "Возвращает группы умного дома (комнаты) учетной записи Alexa и ее устройств умного дома с их идентификаторами конечных точек и устройств.",
+      "fields": {
+        "email": {
+          "description": "Для использования требуется учетная запись Alexa. Необходимо указать, если настроено более одной учетной записи.",
+          "name": "Адрес электронной почты учетной записи"
+        }
+      },
+      "name": "Получите группы для умного дома"
+    },
     "list_alarms": {
       "description": "Returns cached alarm metadata for one Echo, including music station/provider.",
       "fields": {
@@ -295,6 +413,42 @@
         }
       },
       "name": "List alarms (experimental)"
+    },
+    "rename_smart_home_device": {
+      "description": "Переименовывает устройство умного дома в учетной записи Alexa. Alexa не принимает имена, содержащие нижнее подчеркивание.",
+      "fields": {
+        "email": {
+          "description": "Для использования требуется учетная запись Alexa. Необходимо указать, если настроено более одной учетной записи.",
+          "name": "Адрес электронной почты учетной записи"
+        },
+        "endpoint_id": {
+          "description": "Идентификатор конечной точки устройства, полученный из функции get_smart_home_groups.",
+          "name": "Идентификатор конечной точки"
+        },
+        "name": {
+          "description": "Новое название устройства.",
+          "name": "Название"
+        }
+      },
+      "name": "Переименовать устройство умного дома"
+    },
+    "rename_smart_home_group": {
+      "description": "Переименовывает группу устройств умного дома, сохраняя при этом их содержимое.",
+      "fields": {
+        "email": {
+          "description": "Для использования требуется учетная запись Alexa. Необходимо указать, если настроено более одной учетной записи.",
+          "name": "Адрес электронной почты учетной записи"
+        },
+        "group_id": {
+          "description": "Идентификатор группы из функции get_smart_home_groups.",
+          "name": "Идентификатор группы"
+        },
+        "name": {
+          "description": "Новое название группы.",
+          "name": "Название"
+        }
+      },
+      "name": "Переименовать группу «умный дом»"
     },
     "repeat_last_message": {
       "description": "Отправляет последнее сообщение или объявление, отправленное службой уведомлений на устройство Echo, повторно. Сообщения сохраняются до перезапуска Home Assistant или перезагрузки интеграции.",
@@ -315,6 +469,42 @@
         }
       },
       "name": "Восстановить предыдущий том"
+    },
+    "set_smart_home_device_enabled": {
+      "description": "Включает или отключает устройство умного дома в учетной записи Alexa.",
+      "fields": {
+        "email": {
+          "description": "Для использования требуется учетная запись Alexa. Необходимо указать, если настроено более одной учетной записи.",
+          "name": "Адрес электронной почты учетной записи"
+        },
+        "enabled": {
+          "description": "Включено ли устройство.",
+          "name": "Включено"
+        },
+        "endpoint_id": {
+          "description": "Идентификатор конечной точки устройства, полученный из функции get_smart_home_groups.",
+          "name": "Идентификатор конечной точки"
+        }
+      },
+      "name": "Включение или отключение устройства умного дома"
+    },
+    "set_smart_home_group_members": {
+      "description": "Заменяет идентификаторы устройств в группе умного дома. Считывает текущие идентификаторы устройств с помощью функции get_smart_home_groups и сохраняет те, которые должны остаться. Устройства Echo, назначенные в комнату, сохраняют свою комнату.",
+      "fields": {
+        "appliance_ids": {
+          "description": "Идентификаторы всех устройств, которые должны входить в группу. Устройства Echo в этот список не входят. Пустой список удаляет все устройства.",
+          "name": "Идентификаторы устройств"
+        },
+        "email": {
+          "description": "Для использования требуется учетная запись Alexa. Необходимо указать, если настроено более одной учетной записи.",
+          "name": "Адрес электронной почты учетной записи"
+        },
+        "group_id": {
+          "description": "Идентификатор группы из функции get_smart_home_groups.",
+          "name": "Идентификатор группы"
+        }
+      },
+      "name": "Настройте состав группы умного дома"
     },
     "skip_next_alarm": {
       "description": "Запросы пропускают следующее срабатывание активного повторяющегося сигнала тревоги Echo. Перед повторным вызовом проверьте датчик следующей тревоги после его обновления.",

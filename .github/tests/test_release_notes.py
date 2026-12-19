@@ -73,13 +73,33 @@ def test_actual_pr_author_cache_direct_commits_and_missing_users():
     client = client_for({10: user("alice"), 11: None, 12: 404})
     authors = prepare.collect_authors(history, client, "owner", "repo")
     assert authors == {
-        "0": " by [@alice](https://github.com/alice)",
-        "1": " by [@alice](https://github.com/alice)",
+        "0": {"#10": " by [@alice](https://github.com/alice)"},
+        "1": {"#10": " by [@alice](https://github.com/alice)"},
     }
     assert client.get.call_count == 3
     assert all(
         "/repos/owner/repo/pulls/" in c.args[0] for c in client.get.call_args_list
     )
+
+
+def test_shared_sha_keeps_each_pr_author():
+    """Credit each PR separately when one squash commit yields several records."""
+    history = SimpleNamespace(
+        unreleased={
+            "fix": [
+                SimpleNamespace(hexsha="abc", linked_merge_request=reference)
+                for reference in ["", "#10", "#11", "#10"]
+            ]
+        }
+    )
+    client = client_for({10: user("alice"), 11: user("bob")})
+    assert prepare.collect_authors(history, client, "owner", "repo") == {
+        "abc": {
+            "#10": " by [@alice](https://github.com/alice)",
+            "#11": " by [@bob](https://github.com/bob)",
+        }
+    }
+    assert client.get.call_count == 2
 
 
 @pytest.mark.parametrize(
@@ -313,7 +333,12 @@ def test_empty_snapshot_matches_upstream_byte_for_byte(project, monkeypatch):
         )
         == default_notes
     )
-    authors = {c.hexsha: " by [@alice](https://github.com/alice)" for c in project[2]}
+    authors = {
+        c.hexsha: {
+            f"#{n}": " by [@alice](https://github.com/alice)" for n in (10, 11, 12)
+        }
+        for c in project[2]
+    }
     Path("CHANGELOG.md").write_text(old, newline="\n")
     prepare.prepare_templates(prepare.TEMPLATE_DIR, authors)
     write_changelog_files(runtime, history, runtime.hvcs_client)
@@ -334,6 +359,39 @@ def test_empty_snapshot_matches_upstream_byte_for_byte(project, monkeypatch):
             r" by \[@alice\]\(https://github.com/alice\)", "", normalize(enriched_notes)
         )
     ) == normalize(default_notes)
+
+
+def test_squash_commit_credits_each_pr_in_both_artifacts(project, monkeypatch):
+    """Keep separate authors for PRs parsed from one squash commit (#3719)."""
+    repo, _, _ = project
+    Path("example.txt").write_text("squash")
+    repo.index.add(["example.txt"])
+    squash = repo.index.commit(
+        "fix: sync release\n\n* fix: repair queue (#20)\n\n* fix: restore volume (#21)\n"
+    )
+    _, history = runtime_and_history(repo)
+    records = [
+        commit
+        for commits in history.unreleased.values()
+        for commit in commits
+        if commit.hexsha == squash.hexsha
+    ]
+    assert {c.linked_merge_request for c in records} == {"", "#20", "#21"}
+    client = client_for(
+        {10: None, 11: None, 12: None, 20: user("alice"), 21: user("bob")}
+    )
+    prepare.prepare_templates(
+        prepare.TEMPLATE_DIR,
+        prepare.collect_authors(history, client, "alandtse", "alexa_media_player"),
+    )
+    published, _ = run_release(monkeypatch)
+    for text in map(
+        normalize, [Path("CHANGELOG.md").read_text(), published[0]["release_notes"]]
+    ):
+        assert re.search(r"Repair queue \(\[#20\]\([^)]*/pull/20\) by \[@alice\]", text)
+        assert re.search(r"Restore volume \(\[#21\]\([^)]*/pull/21\) by \[@bob\]", text)
+        assert text.count("by [@alice]") == 1
+        assert text.count("by [@bob]") == 1
 
 
 def test_main_prepares_snapshot_before_release(project, monkeypatch):

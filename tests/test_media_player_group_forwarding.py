@@ -8,8 +8,10 @@ group while the group is playing or paused.
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
+from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.media_player import AlexaClient
 
 EMAIL = "test@example.com"
@@ -52,9 +54,7 @@ def _make_client(hass, serial, parent_clusters=None, cluster_members=None):
         setattr(client.alexa_api, method, AsyncMock())
     client.schedule_update_ha_state = MagicMock()
     client.async_update = AsyncMock()
-    hass.data[DATA_ALEXAMEDIA]["accounts"][EMAIL]["entities"]["media_player"][
-        serial
-    ] = client
+    get_account(hass, EMAIL)["entities"]["media_player"][serial] = client
     return client
 
 
@@ -62,9 +62,7 @@ def _make_client(hass, serial, parent_clusters=None, cluster_members=None):
 def hass():
     """Return a mock hass holding one Alexa account."""
     mock_hass = MagicMock()
-    mock_hass.data = {
-        DATA_ALEXAMEDIA: {"accounts": {EMAIL: {"entities": {"media_player": {}}}}}
-    }
+    install_account(mock_hass, EMAIL, {"entities": {"media_player": {}}})
     mock_hass.async_create_task = MagicMock(side_effect=lambda coro: coro.close())
     return mock_hass
 

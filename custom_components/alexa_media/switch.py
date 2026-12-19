@@ -1,3 +1,5 @@
+from homeassistant.const import CONF_URL
+
 """
 Alexa Devices Switches.
 
@@ -29,12 +31,12 @@ from . import (
     CONF_EMAIL,
     CONF_EXCLUDE_DEVICES,
     CONF_INCLUDE_DEVICES,
-    DATA_ALEXAMEDIA,
     DOMAIN as ALEXA_DOMAIN,
     hide_email,
     hide_serial,
 )
 from .alexa_entity import (
+    control_refused,
     parse_availability_from_coordinator,
     parse_power_from_coordinator,
     parse_value_from_coordinator,
@@ -66,6 +68,9 @@ from .helpers import (
     _norm_filter_token,
     add_devices,
     config_entry_config,
+    get_account,
+    get_account_for_entry_or_email,
+    get_account_or_none,
     safe_get,
 )
 from .services import alarm_days
@@ -88,7 +93,10 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         raise ConfigEntryNotReady
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_url = (config or {}).get(CONF_URL)
+    if not account_url and discovery_info:
+        account_url = safe_get(discovery_info, ["config", CONF_URL])
+    account_dict = get_account(hass, account, account_url)
     media_devices = account_dict["devices"]["media_player"]
     entities = account_dict["entities"]
     clients = entities["media_player"]
@@ -169,6 +177,11 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
                 AscendingAlarmSwitch,
                 "ASCENDING_ALARM_VOLUME" in device.get("capabilities", []),
             ),
+            (
+                "bluetooth",
+                BluetoothSwitch,
+                "PAIR_BT_SOURCE" in device.get("capabilities", []),
+            ),
         )
         for kind, switch_class, supported in switch_types:
             if supported and kind not in switches:
@@ -203,7 +216,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
             continue
         device_name = _norm_filter_token(details["name"])
         if (led_include and device_name not in led_include) or (
-            not led_include and device_name in led_exclude
+            device_name in led_exclude
         ):
             continue
         unique_id = f"{details['id']}_led_indicator"
@@ -331,7 +344,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
     ):
         raise PlatformNotReady("Unable to schedule Alexa switches")
     account = config[CONF_EMAIL]
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account_for_entry_or_email(hass, config_entry)
     added: set[str] = set()
 
     @callback
@@ -390,9 +403,8 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
 
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
-    account = entry.data[CONF_EMAIL]
     _LOGGER.debug("Attempting to unload switch")
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account_for_entry_or_email(hass, entry)
     for switches in account_dict["entities"]["switch"].values():
         for device in switches.values():
             _LOGGER.debug("Removing %s", device)
@@ -560,6 +572,124 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
         return on if self.is_on else off
 
 
+class BluetoothSwitch(SwitchDevice, AlexaMedia):
+    """Connect or disconnect the Echo's Bluetooth audio source."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "bluetooth"
+
+    def __init__(self, client):
+        """Initialize the Bluetooth switch."""
+        self._client = client
+        self._attr_unique_id = f"{client.unique_id}_bluetooth"
+        self._attr_device_info = {
+            "identifiers": {(ALEXA_DOMAIN, client.unique_id)},
+        }
+        super().__init__(client, client._login)
+
+    async def async_added_to_hass(self) -> None:
+        """Follow the media player's source and availability."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                f"{ALEXA_DOMAIN}_{hide_email(self.email)}"[0:32],
+                self._handle_event,
+            )
+        )
+
+    @callback
+    def _handle_event(self, event) -> None:
+        """Refresh the switch after a media or availability event."""
+        change = event.get("bluetooth_change")
+        if isinstance(change, dict) and change.get("deviceSerialNumber") not in (
+            None,
+            self._client.device_serial_number,
+        ):
+            return
+        if not any(
+            key in event
+            for key in ("bluetooth_change", "player_state", "availability_update")
+        ):
+            return
+        try:
+            self.schedule_update_ha_state()
+        except NoEntitySpecifiedError:
+            pass
+
+    @property
+    def available(self):
+        """Return whether the Echo is available."""
+        return self._client.available
+
+    @property
+    def is_on(self):
+        """Return whether a Bluetooth audio source is connected."""
+        return self._client._has_connected_bluetooth_source
+
+    @property
+    def assumed_state(self):
+        """Return whether the state is assumed."""
+        return self._client.assumed_state
+
+    @property
+    def icon(self):
+        """Return a Bluetooth icon matching the state."""
+        return "mdi:bluetooth" if self.is_on else "mdi:bluetooth-off"
+
+    @property
+    def _connected_source(self):
+        """Return the connected source from the latest Bluetooth snapshot."""
+        if not self.is_on:
+            return None
+        source = self._client.source
+        if source not in (None, "Local Speaker"):
+            return source
+        connected = self._client._connected_bluetooth
+        sources = [s for s in self._client.source_list if s != "Local Speaker"]
+        return connected if connected in sources else None
+
+    @property
+    def extra_state_attributes(self):
+        """Return the connected and paired Bluetooth devices."""
+        sources = [s for s in self._client.source_list if s != "Local Speaker"]
+        return {
+            "connected_device": self._connected_source,
+            "paired_devices": sources,
+        }
+
+    async def async_turn_on(self, **kwargs):
+        """Connect the first paired Bluetooth source."""
+        # Suppress only when both signals agree, so a pending or failed
+        # command can still be retried before the next Bluetooth event.
+        if self.is_on and self._client.source not in (None, "Local Speaker"):
+            return
+        sources = [s for s in self._client.source_list if s != "Local Speaker"]
+        if not sources:
+            raise HomeAssistantError(
+                f"No paired Bluetooth audio source is available for "
+                f"{self._client.device_name}"
+            )
+        await self._client.async_select_source(sources[0])
+        self.schedule_update_ha_state()
+
+    async def async_turn_off(self, **kwargs):
+        """Disconnect the current Bluetooth source."""
+        # Suppress only when both signals agree, so a pending or failed
+        # command can still be retried before the next Bluetooth event.
+        if not self.is_on and self._client.source in (None, "Local Speaker"):
+            return
+        await self._client.async_select_source("Local Speaker")
+        self.schedule_update_ha_state()
+
+    async def async_update(self):
+        """Publish the source already read by the media player."""
+        try:
+            self.schedule_update_ha_state()
+        except NoEntitySpecifiedError:
+            pass
+
+
 class DNDSwitch(AlexaMediaSwitch):
     """Representation of a Alexa Media Do Not Disturb switch."""
 
@@ -588,6 +718,9 @@ class DNDSwitch(AlexaMediaSwitch):
         except AttributeError:
             pass
         if "dnd_update" in event:
+            url = event.get("url")
+            if url and url != getattr(self._client._login, "url", url):
+                return
             result = list(
                 filter(
                     lambda x: x["deviceSerialNumber"]
@@ -652,9 +785,9 @@ class AscendingAlarmSwitch(SwitchDevice, AlexaMedia):
 
     @property
     def _device(self) -> dict:
-        return self.hass.data[DATA_ALEXAMEDIA]["accounts"][self.email]["devices"][
-            "media_player"
-        ].get(self._client.device_serial_number, {})
+        return get_account(
+            self.hass, self.email, getattr(getattr(self, "_login", None), "url", None)
+        )["devices"]["media_player"].get(self._client.device_serial_number, {})
 
     @property
     def available(self):
@@ -759,17 +892,12 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
             power_on,
         )
 
-        if not isinstance(response, dict):
+        if control_refused(response):
             # If something failed any state is possible, fallback to a full refresh
             await self.coordinator.async_request_refresh()
-            return
-
-        control_responses = response.get("controlResponses", [])
-        for ctrl_resp in control_responses:
-            if ctrl_resp.get("code") != "SUCCESS":
-                # If something failed any state is possible, fallback to a full refresh
-                await self.coordinator.async_request_refresh()
-                return
+            raise HomeAssistantError(
+                f"Alexa did not accept the switch command for {self._name}"
+            )
 
         self._requested_power = power_on
         self._requested_state_at = datetime.datetime.now(
@@ -778,7 +906,9 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
         self.schedule_update_ha_state()
 
         # Confirm quickly, but debounce to avoid spamming across multiple entities.
-        account = self.hass.data[DATA_ALEXAMEDIA]["accounts"].get(self._login.email)
+        account = get_account_or_none(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        )
         if account:
             debouncer = account.get("confirm_refresh_debouncer")
             if debouncer:

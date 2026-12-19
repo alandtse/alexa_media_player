@@ -34,7 +34,8 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 - Run Alexa routines, skills, sounds and text commands from `play_media`.
 - Next alarm, timer and reminder sensors with dismissal events.
 - A switch for each repeating alarm.
-- Do Not Disturb, shuffle and repeat switches; alarm and notification volume.
+- Do Not Disturb, shuffle, repeat and Bluetooth switches; a Bluetooth source
+  select; alarm and notification volume.
 - Ascending alarm switch and alarm sound select.
 - Echo temperature, Amazon Indoor Air Quality Monitor sensors and Alexa Guard.
 - Amazon Kids child-mode switch, select and binary sensor.
@@ -45,10 +46,16 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 - Restart button for Echo devices that support remote reboot.
 - Alexa shopping, to-do and custom lists as to-do lists on the Alexa Account
   device: add, rename, check off and delete items. Changes made by voice or in
-  the Alexa app arrive through push; disable a list entity to stop reading
-  that list. Alexa keeps every completed item, and a list shows its open items
+  the Alexa app arrive through push while the HTTP2 push connection is up;
+  without it they show up with the next poll, within 5 minutes. Disable a list
+  entity to stop reading that list. Alexa keeps every completed item, and a list shows its open items
   and the newest completed ones: clearing the completed items removes those,
   and the next older ones show up afterwards.
+  Each list also has a diagnostic "last read" sensor, disabled by default: its
+  state is the time of the last complete read of the list, which a failed read
+  leaves as it is, and its `last_read_items` attribute the item count of that
+  read. `older_completed_unread` is true when that read left older completed
+  items out.
 - Button for each enabled Alexa routine.
 
 # Services
@@ -79,6 +86,13 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.forget_smart_home_device`      | Remove a smart-home device from the Alexa account.      |
 | `alexa_media.discover_smart_home_devices`   | Start an Alexa smart-home device search.                |
 
+`alexa_media.update_last_called` waits for a direct history refresh attempt for
+each selected account. An active rate-limit cooldown skips the attempt. Amazon
+may still return the previous voice interaction because the latest record is
+not yet available in Alexa Voice History. Home Assistant can deliver state and
+event updates after the action returns. An unchanged result emits no Last Called
+change event.
+
 ## Smart-home groups and devices
 
 The smart-home services change the Alexa account itself, so a call made by a
@@ -96,9 +110,8 @@ device services take the `endpoint_id`.
 group with `get_smart_home_groups` first, keep the IDs that should stay and add
 or remove only what should change. Echo devices assigned to the room are not in
 `appliance_ids`; they are listed as `echo_devices` and keep their room. Change
-the room of an Echo in the Alexa app. If a group holds a member that
-`get_smart_home_groups` cannot list, the service refuses the change instead of
-removing it.
+the room of an Echo in the Alexa app. Members that `get_smart_home_groups`
+cannot list are kept.
 
 ```yaml
 action: alexa_media.create_smart_home_group
@@ -135,6 +148,11 @@ with access to the Alexa devices. Two-step verification must be enabled with an
 authenticator app, and you need the authenticator app key (the setup secret),
 not a one-time password.
 
+The **Include Alexa shopping and to-do lists** option is enabled by default.
+Disable it in the account's integration options to skip discovery and
+synchronization of shopping, to-do and custom Alexa lists, including list API
+requests. Other Alexa Media Player functionality remains available.
+
 Detailed configuration options are documented in the
 [wiki](https://github.com/alandtse/alexa_media_player/wiki/Configuration).
 
@@ -163,6 +181,15 @@ the integration (with the account name obscured). The `force_logout` action mark
 accounts for reauthentication; it does not delete their cookie files. Cookie
 files contain authentication credentials and should not be shared or attached to
 issues.
+
+# Quality scale
+
+This integration declares the Home Assistant **Bronze** quality scale. The
+status of every rule is tracked in
+[`quality_scale.yaml`](custom_components/alexa_media/quality_scale.yaml), so the
+remaining Silver, Gold and Platinum work stays visible. See the
+[Home Assistant quality scale](https://developers.home-assistant.io/docs/core/integration-quality-scale/)
+for what each tier requires.
 
 # Further Documentation
 

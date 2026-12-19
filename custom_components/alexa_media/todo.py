@@ -4,7 +4,8 @@ Alexa shopping and to-do lists for Alexa Media Player.
 SPDX-License-Identifier: Apache-2.0
 
 Each list of the Alexa account (the shopping list, the to-do list and custom
-lists) becomes a to-do list entity on the virtual Alexa Account device. One
+lists) becomes a to-do list entity on the virtual Alexa Account device, with a
+diagnostic "last read" sensor that is disabled by default. One
 coordinator per account reads the lists and their items through the Alexa list
 API of AlexaPy. Alexa announces list changes through the HTTP2 push
 connection, which requests a refresh; polling only reconciles missed events.
@@ -14,22 +15,25 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+import contextlib
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import logging
+import time
 from typing import Any
 
 from aiohttp import ClientError
 from alexapy import AlexaAPI, hide_email
 from alexapy.const import LIST_MARKETPLACE_IDS
 from alexapy.errors import AlexapyError, AlexapyLoginError
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.components.todo import (
     TodoItem,
     TodoItemStatus,
     TodoListEntity,
     TodoListEntityFeature,
 )
-from homeassistant.const import CONF_EMAIL
+from homeassistant.const import CONF_EMAIL, CONF_URL, EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
@@ -39,10 +43,15 @@ from homeassistant.helpers.update_coordinator import (
     DataUpdateCoordinator,
     UpdateFailed,
 )
+from homeassistant.util import dt as dt_util
 
 from . import account_device_identifier
-from .const import DATA_ALEXAMEDIA, DOMAIN
-from .helpers import is_http2_enabled, report_relogin_required
+from .const import DOMAIN
+from .helpers import (
+    get_account_for_entry_or_email,
+    is_http2_enabled,
+    report_relogin_required,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -54,6 +63,8 @@ LISTS_SCAN_INTERVAL = timedelta(minutes=15)
 LISTS_SCAN_INTERVAL_WITHOUT_PUSH = timedelta(minutes=5)
 # Coalesce the burst of push events that one spoken request can cause.
 LISTS_REFRESH_COOLDOWN = 3.0
+# Seconds a renewal of the OAuth access token may take (it holds the OAuth lock)
+TOKEN_RENEWAL_TIMEOUT = 30
 
 # The account dict key of the coordinator; the HTTP2 push handler refreshes it.
 ACCOUNT_KEY = "alexa_lists"
@@ -70,6 +81,11 @@ LIST_DESCRIPTIONS = {
 }
 
 ITEM_COMPLETE = "COMPLETE"
+# State attributes of a list's "last read" sensor, whose state is when its items
+# were last read completely: how many items that read returned, and whether it
+# left older completed items unread.
+ATTR_LAST_READ_ITEMS = "last_read_items"
+ATTR_OLDER_COMPLETED_UNREAD = "older_completed_unread"
 # The largest page the list API returns.
 ITEMS_PAGE_SIZE = 100
 # The account setup does not wait for the first read of the lists. A failed
@@ -83,7 +99,10 @@ class AlexaList:
 
     ``items`` is None while the items of the list could not be read yet.
     ``older_completed`` is True when the last read stopped before older
-    completed items, which the entity does not show.
+    completed items, which the entity does not show. ``confirmed`` is False
+    while ``items`` are cached ones that the last read could not confirm.
+    ``read_at`` is when the items were last read completely, which a failed
+    read leaves as it is.
     """
 
     list_id: str
@@ -91,6 +110,8 @@ class AlexaList:
     name: str | None
     items: dict[str, dict[str, Any]] | None
     older_completed: bool = False
+    confirmed: bool = True
+    read_at: datetime | None = None
 
 
 def _unique_id(config_entry, list_id: str) -> str:
@@ -123,6 +144,55 @@ def _version(record: dict[str, Any], action: str) -> str | int:
     return version
 
 
+def _access_token_usable(login) -> bool:
+    """Return whether the login holds an OAuth access token that has not run out.
+
+    The list API refuses the request without one ("List API requires an active
+    OAuth session"), even when the cookies of the login are still valid.
+    """
+    token = getattr(login, "access_token", None)
+    expires = getattr(login, "expires_in", None)
+    if not isinstance(token, str) or not token:
+        return False
+    return not (
+        isinstance(expires, (int, float))
+        and not isinstance(expires, bool)
+        and expires
+        and expires <= time.time()
+    )
+
+
+def _token_replaces(login, rejected: str | None) -> bool:
+    """Return whether the login holds a usable access token other than the refused one."""
+    return (
+        _access_token_usable(login) and getattr(login, "access_token", None) != rejected
+    )
+
+
+async def _async_renew_access_token(login, rejected: str | None) -> bool:
+    """Replace the access token the list API refused, under the login's OAuth lock.
+
+    The list API also refuses a token that has not run out yet, so the refused
+    token is renewed whatever its expiry says. test_loggedin() holds the OAuth
+    lock while it validates a copy of the login and then adopts the copy's OAuth
+    state; a renewal outside the lock could be overwritten by such a copy with
+    the old token. Under the lock the token is checked again: another request
+    may have replaced it in the meantime. Waiting for the lock and the renewal
+    together are bounded, so neither can hold up the read or the write for long.
+
+    Return whether the login now holds a usable token other than the refused one.
+    """
+    if not getattr(login, "refresh_token", None):
+        return False
+    lock = getattr(login, "_oauth_lock", None)  # pylint: disable=protected-access
+    async with asyncio.timeout(TOKEN_RENEWAL_TIMEOUT):
+        async with lock if isinstance(lock, asyncio.Lock) else contextlib.nullcontext():
+            if _token_replaces(login, rejected):
+                return True
+            await login.refresh_access_token()
+    return _token_replaces(login, rejected)
+
+
 class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
     """Read the lists of one Alexa account and their items."""
 
@@ -141,6 +211,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         self._fetch_lock = asyncio.Lock()
         # Set while an authentication failure of the list API is reported.
         self._relogin_reported = False
+        self._renewed_token: str | None = None
         # A requested read that has not started yet, and the task that runs it.
         self._read_requested = False
         self._request_task: asyncio.Task | None = None
@@ -148,10 +219,11 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
     @property
     def login(self):
         """Return the current login of the account, which a relogin replaces."""
-        account = (
-            self.hass.data.get(DATA_ALEXAMEDIA, {}).get("accounts", {}).get(self.email)
-        )
-        login = account.get("login_obj") if isinstance(account, dict) else None
+        try:
+            account = get_account_for_entry_or_email(self.hass, self.config_entry)
+        except KeyError as err:
+            raise HomeAssistantError("The Alexa account is not loaded") from err
+        login = account.get("login_obj") if account is not None else None
         if login is None:
             raise HomeAssistantError("The Alexa account is not loaded")
         return login
@@ -185,7 +257,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             try:
                 records = await AlexaAPI.get_lists(login)
             except AlexapyLoginError as err:
-                self.report_login_error(login)
+                await self.async_report_login_error(login)
                 return self._keep_or_fail(f"Unable to read the Alexa lists: {err}")
             except (AlexapyError, ClientError, ValueError) as err:
                 # ValueError: AlexaPy rejected the account's retail endpoints.
@@ -193,6 +265,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             if not isinstance(records, list):
                 return self._keep_or_fail("Alexa returned no list data")
             self._relogin_reported = False
+            self._renewed_token = None
 
             previous = self.data or {}
             lists: dict[str, AlexaList] = {}
@@ -201,17 +274,26 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     continue
                 list_id = record["listId"]
                 old = previous.get(list_id)
-                items, older_completed = (
-                    (old.items, old.older_completed) if old else (None, False)
+                items, older_completed, confirmed = (
+                    (old.items, old.older_completed, old.confirmed)
+                    if old
+                    else (None, False, True)
                 )
+                read_at = old.read_at if old else None
                 if self._wanted(list_id):
-                    items, older_completed = await self._read_items(list_id, old)
+                    items, older_completed, confirmed = await self._read_items(
+                        list_id, old
+                    )
+                    if confirmed:
+                        read_at = dt_util.utcnow()
                 lists[list_id] = AlexaList(
                     list_id=list_id,
                     list_type=str(record.get("listType") or ""),
                     name=record.get("listName") or None,
                     items=items,
                     older_completed=older_completed,
+                    confirmed=confirmed,
+                    read_at=read_at,
                 )
         self._set_interval()
         return lists
@@ -227,32 +309,43 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
 
     async def _read_items(
         self, list_id: str, cached: AlexaList | None
-    ) -> tuple[dict[str, dict[str, Any]] | None, bool]:
+    ) -> tuple[dict[str, dict[str, Any]] | None, bool, bool]:
         """Read the items of one list, or return the cached items on failure.
 
-        Returns the items and whether older completed items were left unread.
+        Returns the items, whether older completed items were left unread and
+        whether this read confirmed the items (False for cached ones).
         """
-        kept = (cached.items, cached.older_completed) if cached else (None, False)
+        kept = (
+            (cached.items, cached.older_completed, False)
+            if cached
+            else (
+                None,
+                False,
+                False,
+            )
+        )
         login = None
         try:
             login = self.login
             result = await self._read_item_pages(login, list_id)
         except AlexapyLoginError as err:
-            self.report_login_error(login)
+            await self.async_report_login_error(login)
             _LOGGER.debug(
-                "%s: Unable to read the items of an Alexa list: %s",
+                "%s: Unable to read the items of Alexa list %s: %s",
                 hide_email(self.email),
+                list_id,
                 err,
             )
             return kept
         except (AlexapyError, ClientError, HomeAssistantError, ValueError) as err:
             _LOGGER.debug(
-                "%s: Unable to read the items of an Alexa list: %s",
+                "%s: Unable to read the items of Alexa list %s: %s",
                 hide_email(self.email),
+                list_id,
                 err,
             )
             return kept
-        return kept if result is None else result
+        return kept if result is None else (*result, True)
 
     async def _read_item_pages(
         self, login, list_id: str
@@ -294,21 +387,93 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 return items, True
             seen.add(token)
 
-    def report_login_error(self, login) -> None:
+    async def async_report_login_error(self, login) -> None:
         """Report an authentication failure of the list API once per episode.
 
         The episode ends with the next successful read of the lists.
+
+        The list API needs a valid OAuth access token, which runs out while
+        Home Assistant is stopped, and it can also refuse a token that has not
+        run out yet. Like the rest of the integration, test the login first;
+        test_loggedin() is satisfied by valid cookies alone and then leaves the
+        access token as it is, so the refused token is renewed as well. No
+        relogin is reported only when the login works and holds a usable token
+        other than the refused one: the next read uses it. A renewed token that
+        the list API refuses again within the same episode is not renewed again
+        while it has not run out; that ends in a relogin.
         """
         if self._relogin_reported:
             return
+        if login is not None:
+            rejected = getattr(login, "access_token", None)
+            replaced = False
+            try:
+                logged_in = await login.test_loggedin()
+                if logged_in:
+                    if _token_replaces(login, rejected):
+                        replaced = True  # test_loggedin() renewed the token
+                    elif (
+                        rejected is None
+                        or rejected != self._renewed_token
+                        or not _access_token_usable(login)
+                    ):
+                        # A token renewed in this episode is not renewed again
+                        # when the list API refuses it, unless it has run out.
+                        replaced = await _async_renew_access_token(login, rejected)
+            except (
+                AlexapyError,
+                ClientError,
+                TimeoutError,
+                ValueError,
+                TypeError,
+                AttributeError,
+            ) as err:
+                # AlexaPy does not wrap every renewal failure: a request timeout,
+                # a closed session (ValueError), an answer without a usable
+                # expires_in (TypeError/ValueError) or an answer that is not a
+                # JSON object (AttributeError) count as a failed renewal.
+                _LOGGER.debug(
+                    "%s: Unable to test the login or renew the access token: %s",
+                    hide_email(self.email),
+                    err,
+                )
+                logged_in = False
+            if self._relogin_reported:
+                # Another read reported it while this one was testing the login.
+                return
+            if logged_in and replaced:
+                self._renewed_token = getattr(login, "access_token", None)
+                _LOGGER.debug(
+                    "%s: The list API refused the access token; reading again "
+                    "with a renewed one",
+                    hide_email(self.email),
+                )
+                return
+        if login is not None and not self._is_current_login(login):
+            # A reauthentication replaced this login while it was being tested;
+            # reporting its failure would reset the replacement.
+            _LOGGER.debug(
+                "%s: Ignoring a login failure of a replaced login",
+                hide_email(self.email),
+            )
+            return
         if report_relogin_required(self.hass, login, self.email, require_status=False):
             self._relogin_reported = True
+
+    def _is_current_login(self, login) -> bool:
+        """Return whether ``login`` is still the account's current login."""
+        try:
+            return self.login is login
+        except HomeAssistantError:
+            return False
 
     def _set_interval(self) -> None:
         """Poll less often while the HTTP2 push connection is up."""
         self.update_interval = (
             LISTS_SCAN_INTERVAL
-            if is_http2_enabled(self.hass, self.email)
+            if is_http2_enabled(
+                self.hass, self.email, self.config_entry.data.get(CONF_URL)
+            )
             else LISTS_SCAN_INTERVAL_WITHOUT_PUSH
         )
 
@@ -318,10 +483,14 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             current = (self.data or {}).get(list_id)
             if current is None:
                 return
-            items, older_completed = await self._read_items(list_id, current)
+            items, older_completed, confirmed = await self._read_items(list_id, current)
             data = dict(self.data or {})
             data[list_id] = replace(
-                current, items=items, older_completed=older_completed
+                current,
+                items=items,
+                older_completed=older_completed,
+                confirmed=confirmed,
+                read_at=dt_util.utcnow() if confirmed else current.read_at,
             )
             # Publish without async_set_updated_data, which would restart the
             # polling timer.
@@ -375,7 +544,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities) -> bool:
     does not delay the setup of the account. The entities appear once the
     lists are read. Home Assistant cancels the task when the entry unloads.
     """
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][config_entry.data[CONF_EMAIL]]
+    account = get_account_for_entry_or_email(hass, config_entry)
     coordinator = AlexaListsCoordinator(hass, config_entry)
     account[ACCOUNT_KEY] = coordinator
 
@@ -401,6 +570,15 @@ async def async_setup_entry(hass, config_entry, async_add_entities) -> bool:
         async_add_entities(
             AlexaTodoList(coordinator, config_entry, alexa_list) for alexa_list in new
         )
+        # The sensor platform keeps its add callback on the account, as the
+        # media players use it; without it the lists get no read sensors.
+        if (add_sensors := account.get("sensor_add_devices")) is not None:
+            add_sensors(
+                [
+                    AlexaListReadSensor(coordinator, config_entry, alexa_list)
+                    for alexa_list in new
+                ]
+            )
 
     config_entry.async_on_unload(coordinator.async_add_listener(_async_add_new_lists))
 
@@ -441,10 +619,21 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
             identifiers={account_device_identifier(config_entry)},
         )
         description = LIST_DESCRIPTIONS.get(alexa_list.list_type)
+        # Built-in lists keep their translated names; custom lists show the
+        # name from Alexa and follow a rename there.
+        self._custom = description is None
         if description:
             self.entity_description = description
         else:
             self._attr_name = alexa_list.name or "List"
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Take over a new name of a custom list from Alexa."""
+        alexa_list = self._list
+        if self._custom and alexa_list is not None and alexa_list.name:
+            self._attr_name = alexa_list.name
+        super()._handle_coordinator_update()
 
     @property
     def _list(self) -> AlexaList | None:
@@ -493,7 +682,7 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
         try:
             result = await request(login)
         except AlexapyLoginError as err:
-            self.coordinator.report_login_error(login)
+            await self.coordinator.async_report_login_error(login)
             raise HomeAssistantError(f"Unable to {action}: {err}") from err
         except (AlexapyError, ClientError, ValueError) as err:
             raise HomeAssistantError(f"Unable to {action}: {err}") from err
@@ -517,18 +706,37 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
         finally:
             await self.coordinator.async_refresh_list(self._list_id)
 
-    async def async_update_todo_item(self, item: TodoItem) -> None:
-        """Rename an item or check it off, in one request."""
+    def _changes(
+        self, item: TodoItem
+    ) -> tuple[dict[str, Any], str | None, bool | None]:
+        """Return the cached record and the name and status that differ from it."""
         record = self._item(item.uid)
         name = (
             item.summary
             if item.summary and item.summary != record.get("itemName")
             else None
         )
-        completed = item.status == TodoItemStatus.COMPLETED
+        completed: bool | None = item.status == TodoItemStatus.COMPLETED
         if completed == (record.get("itemStatus") == ITEM_COMPLETE):
             completed = None
+        return record, name, completed
+
+    async def async_update_todo_item(self, item: TodoItem) -> None:
+        """Rename an item or check it off, in one request."""
+        record, name, completed = self._changes(item)
         if name is None and completed is None:
+            alexa_list = self._list
+            if alexa_list is None or alexa_list.confirmed:
+                return
+            # The cache may be older than Alexa. Home Assistant copies omitted
+            # fields from it, so after the read write nothing: a copy could undo Alexa.
+            await self.coordinator.async_refresh_list(self._list_id)
+            alexa_list = self._list
+            if alexa_list is None or not alexa_list.confirmed:
+                raise HomeAssistantError(
+                    "Unable to update the item: the Alexa list could not be read "
+                    "to confirm its current state"
+                )
             return
         try:
             version = _version(record, "update the item")
@@ -598,3 +806,76 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
                 self.entity_id,
                 len(completed),
             )
+
+
+class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity):
+    """When the items of one Alexa list were last read completely.
+
+    A failed read keeps the cached items of the list, so its to-do entity
+    cannot tell old items from fresh ones; this sensor can. It changes with
+    every poll, so it is a separate, diagnostic sensor that is disabled by
+    default, and the to-do entity stays unchanged while its items do.
+    """
+
+    _attr_has_entity_name = True
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+
+    def __init__(
+        self, coordinator: AlexaListsCoordinator, config_entry, alexa_list: AlexaList
+    ) -> None:
+        """Bind the sensor to one list on the virtual Alexa Account device."""
+        super().__init__(coordinator)
+        self._list_id = alexa_list.list_id
+        self._attr_unique_id = (
+            f"{_unique_id(config_entry, alexa_list.list_id)}_last_read"
+        )
+        self._attr_device_info = dr.DeviceInfo(
+            identifiers={account_device_identifier(config_entry)},
+        )
+        description = LIST_DESCRIPTIONS.get(alexa_list.list_type)
+        self._custom = description is None
+        list_name = description.name if description else alexa_list.name
+        self._attr_name = f"{list_name or 'List'} last read"
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Follow a new name of a custom list from Alexa."""
+        alexa_list = self._list
+        if self._custom and alexa_list is not None and alexa_list.name:
+            self._attr_name = f"{alexa_list.name} last read"
+        super()._handle_coordinator_update()
+
+    @property
+    def _list(self) -> AlexaList | None:
+        return (self.coordinator.data or {}).get(self._list_id)
+
+    @property
+    def available(self) -> bool:
+        """Return whether the list exists."""
+        return super().available and self._list is not None
+
+    @property
+    def native_value(self) -> datetime | None:
+        """Return when the items were last read completely.
+
+        A failed read of the list, or of all lists, leaves it as it is. The
+        readback after a write counts as a read.
+        """
+        alexa_list = self._list
+        return alexa_list.read_at if alexa_list is not None else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        """Return what the last complete read found.
+
+        Older completed items that the read left out are not counted.
+        """
+        alexa_list = self._list
+        if alexa_list is None or alexa_list.read_at is None:
+            return None
+        return {
+            ATTR_LAST_READ_ITEMS: len(alexa_list.items or {}),
+            ATTR_OLDER_COMPLETED_UNREAD: alexa_list.older_completed,
+        }

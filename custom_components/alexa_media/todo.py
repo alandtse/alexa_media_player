@@ -52,6 +52,7 @@ from .helpers import (
     is_http2_enabled,
     report_relogin_required,
 )
+from .todo_order import TodoOrder
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -130,6 +131,13 @@ def _is_active(record: dict[str, Any]) -> bool:
     return record.get("listStatus") != "ARCHIVED"
 
 
+def _active_item_ids(items: dict[str, dict[str, Any]]) -> list[str]:
+    """Return active items in the order Alexa supplied."""
+    return [
+        uid for uid, item in items.items() if item.get("itemStatus") != ITEM_COMPLETE
+    ]
+
+
 def _version(record: dict[str, Any], action: str) -> str | int:
     """Return the item version of the last read, which every write needs."""
     version = record.get("version")
@@ -196,7 +204,9 @@ async def _async_renew_access_token(login, rejected: str | None) -> bool:
 class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
     """Read the lists of one Alexa account and their items."""
 
-    def __init__(self, hass: HomeAssistant, config_entry) -> None:
+    def __init__(
+        self, hass: HomeAssistant, config_entry, order: TodoOrder | None = None
+    ) -> None:
         """Initialize the coordinator of one account."""
         super().__init__(
             hass,
@@ -206,6 +216,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             update_interval=LISTS_SCAN_INTERVAL,
         )
         self.email: str = config_entry.data[CONF_EMAIL]
+        self.order = order or TodoOrder(hass, config_entry.entry_id)
         # True once the account turned out to have no list API (marketplace).
         self.unsupported = False
         self._fetch_lock = asyncio.Lock()
@@ -286,6 +297,8 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     )
                     if confirmed:
                         read_at = dt_util.utcnow()
+                    if confirmed and items is not None:
+                        await self._reconcile_order(list_id, items)
                 lists[list_id] = AlexaList(
                     list_id=list_id,
                     list_type=str(record.get("listType") or ""),
@@ -306,6 +319,15 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             "%s: %s; keeping the cached lists", hide_email(self.email), message
         )
         return self.data
+
+    async def _reconcile_order(
+        self, list_id: str, items: dict[str, dict[str, Any]]
+    ) -> None:
+        """Reconcile only a confirmed read; a storage failure must not lose items."""
+        try:
+            await self.order.async_reconcile(list_id, _active_item_ids(items))
+        except (HomeAssistantError, OSError) as err:
+            _LOGGER.warning("Unable to save the local Alexa list order: %s", err)
 
     async def _read_items(
         self, list_id: str, cached: AlexaList | None
@@ -484,6 +506,8 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             if current is None:
                 return
             items, older_completed, confirmed = await self._read_items(list_id, current)
+            if confirmed and items is not None:
+                await self._reconcile_order(list_id, items)
             data = dict(self.data or {})
             data[list_id] = replace(
                 current,
@@ -496,6 +520,22 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             # polling timer.
             self.data = data
         self.async_update_listeners()
+
+    async def async_move_item(
+        self, list_id: str, uid: str, previous_uid: str | None
+    ) -> bool:
+        """Move an active item atomically with respect to Alexa reads."""
+        async with self._fetch_lock:
+            alexa_list = (self.data or {}).get(list_id)
+            if (
+                alexa_list is None
+                or alexa_list.items is None
+                or not alexa_list.confirmed
+            ):
+                raise HomeAssistantError("Unable to reorder an unconfirmed Alexa list")
+            return await self.order.async_move(
+                list_id, _active_item_ids(alexa_list.items), uid, previous_uid
+            )
 
     async def async_request_refresh(self) -> None:
         """Read the lists soon, after a push event or an update request.
@@ -545,7 +585,9 @@ async def async_setup_entry(hass, config_entry, async_add_entities) -> bool:
     lists are read. Home Assistant cancels the task when the entry unloads.
     """
     account = get_account_for_entry_or_email(hass, config_entry)
-    coordinator = AlexaListsCoordinator(hass, config_entry)
+    order = TodoOrder(hass, config_entry.entry_id)
+    await order.async_load()
+    coordinator = AlexaListsCoordinator(hass, config_entry, order)
     account[ACCOUNT_KEY] = coordinator
 
     async def _async_stop() -> None:
@@ -606,6 +648,7 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
         TodoListEntityFeature.CREATE_TODO_ITEM
         | TodoListEntityFeature.UPDATE_TODO_ITEM
         | TodoListEntityFeature.DELETE_TODO_ITEM
+        | TodoListEntityFeature.MOVE_TODO_ITEM
     )
 
     def __init__(
@@ -655,6 +698,15 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
         alexa_list = self._list
         if alexa_list is None or alexa_list.items is None:
             return None
+        item_ids = list(alexa_list.items)
+        if self.coordinator.order.customized(self._list_id):
+            item_ids = self.coordinator.order.ordered(
+                self._list_id, _active_item_ids(alexa_list.items)
+            ) + [
+                uid
+                for uid, item in alexa_list.items.items()
+                if item.get("itemStatus") == ITEM_COMPLETE
+            ]
         return [
             TodoItem(
                 uid=item_id,
@@ -665,8 +717,16 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
                     else TodoItemStatus.NEEDS_ACTION
                 ),
             )
-            for item_id, item in alexa_list.items.items()
+            for item_id in item_ids
+            for item in (alexa_list.items[item_id],)
         ]
+
+    async def async_move_todo_item(
+        self, uid: str, previous_uid: str | None = None
+    ) -> None:
+        """Move an active item locally, without changing the Alexa list."""
+        if await self.coordinator.async_move_item(self._list_id, uid, previous_uid):
+            self.async_write_ha_state()
 
     def _item(self, uid: str | None) -> dict[str, Any]:
         """Return the cached record of an item, which holds its version."""

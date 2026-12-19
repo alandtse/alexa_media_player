@@ -1156,15 +1156,28 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 await self.alexa_api.disconnect_bluetooth()
             self._source = "Local Speaker"
         elif self._bluetooth_state.get("pairedDeviceList"):
-            for devices in self._bluetooth_state["pairedDeviceList"]:
-                if devices["friendlyName"] == source:
-                    if self.hass:
-                        self.hass.async_create_task(
-                            self.alexa_api.set_bluetooth(devices["address"])
-                        )
-                    else:
-                        await self.alexa_api.set_bluetooth(devices["address"])
-                    self._source = source
+            matches = [
+                device
+                for device in self._bluetooth_state["pairedDeviceList"]
+                if device["friendlyName"] == source
+            ]
+            if matches:
+                # Names can repeat; connect one device, an audio source if any.
+                device = next(
+                    (
+                        item
+                        for item in matches
+                        if "A2DP-SOURCE" in (item.get("profiles") or [])
+                    ),
+                    matches[0],
+                )
+                if self.hass:
+                    self.hass.async_create_task(
+                        self.alexa_api.set_bluetooth(device["address"])
+                    )
+                else:
+                    await self.alexa_api.set_bluetooth(device["address"])
+                self._source = source
         # Safely access 'http2' setting
         if not is_http2_enabled(
             self.hass, self._login.email, getattr(self._login, "url", None)

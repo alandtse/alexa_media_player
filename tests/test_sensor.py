@@ -624,6 +624,57 @@ async def test_removing_sensor_cancels_every_pending_timer_event() -> None:
     sensor.hass.bus.fire.assert_not_called()
 
 
+def test_timer_under_half_a_second_is_still_scheduled() -> None:
+    """A timer about to end must not be rounded to zero and lose its event."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": 400}, scheduler)
+
+    assert sensor._next["id"] == "tea"
+    scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
+def test_kept_event_keeps_its_registered_deadline() -> None:
+    """A later read of an unchanged timer must not move its pending event."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": 44000}, scheduler)
+    registered = scheduler.pending[0][1]
+
+    sensor._timestamp += datetime.timedelta(seconds=20)
+    _refresh_timers(sensor, {"tea": 44000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0}, scheduler)
+
+    assert [when for _, when in scheduler.pending] == [registered]
+
+
+def test_fired_timer_event_is_not_rearmed() -> None:
+    """A stale reading after the event fired must not fire it again."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": 44000}, scheduler)
+    scheduler.run_pending()
+
+    sensor._timestamp += datetime.timedelta(seconds=20)
+    _refresh_timers(sensor, {"tea": 44000}, scheduler)
+    scheduler.pending.clear()
+    _refresh_timers(sensor, {"tea": 0}, scheduler)
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
+def test_due_timer_event_can_still_be_cancelled() -> None:
+    """A callback that is due but has not run stays cancellable."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": 44000}, scheduler)
+    sensor._timestamp += datetime.timedelta(seconds=50)
+    _refresh_timers(sensor, {"tea": 0}, scheduler)
+
+    _refresh_timers(sensor, {}, scheduler)
+    scheduler.run_pending()
+
+    sensor.hass.bus.fire.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [

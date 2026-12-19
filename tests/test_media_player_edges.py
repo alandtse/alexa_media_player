@@ -2855,3 +2855,24 @@ async def test_group_members_nested_and_edge_paths():
     everywhere._available = True
     pair.hass = None
     assert pair.group_members is None
+
+
+@pytest.mark.asyncio
+async def test_select_source_connects_one_of_two_devices_with_one_name():
+    """Devices sharing a name must not all be sent a connect request."""
+    hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {"friendlyName": "Phone", "address": "AA:BB", "profiles": []},
+            {"friendlyName": "Phone", "address": "CC:DD", "profiles": ["A2DP-SOURCE"]},
+            {"friendlyName": "Phone", "address": "EE:FF", "profiles": ["A2DP-SOURCE"]},
+        ]
+    }
+    with patch.object(mp, "is_http2_enabled", return_value=True):
+        await client.async_select_source("Phone")
+    await asyncio.gather(*tasks)
+
+    client.alexa_api.set_bluetooth.assert_awaited_once_with("CC:DD")

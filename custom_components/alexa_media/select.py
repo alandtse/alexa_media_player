@@ -289,8 +289,16 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
     def _async_retry_sounds(self, _now) -> None:
         self._sounds_retry_unsub = None
         self._sounds_retry_task = self.hass.async_create_task(
-            self._async_retry_sound_list(), f"{self.entity_id} alarm sound list"
+            self._async_tracked_sounds_retry(), f"{self.entity_id} alarm sound list"
         )
+
+    async def _async_tracked_sounds_retry(self) -> None:
+        """Stay cancellable until the login error handler has finished too."""
+        try:
+            await self._async_retry_sound_list()
+        finally:
+            if self._sounds_retry_task is asyncio.current_task():
+                self._sounds_retry_task = None
 
     @_catch_login_errors
     async def _async_retry_sound_list(self) -> None:
@@ -312,7 +320,6 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
                 ex,
             )
         finally:
-            self._sounds_retry_task = None
             self._schedule_sounds_retry()
         if self._sounds and not self._removed:
             self.async_write_ha_state()

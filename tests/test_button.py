@@ -23,7 +23,7 @@ DEVICE_TYPE = "A3S5BH2HU6VAYF"
 def no_routines():
     """Leave routine buttons out of the restart button tests."""
     with patch(
-        "custom_components.alexa_media.button.AlexaAPI.get_automations",
+        "custom_components.alexa_media.button.async_get_routines",
         new_callable=AsyncMock,
         return_value=[],
     ):

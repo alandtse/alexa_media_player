@@ -34,7 +34,8 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 - Run Alexa routines, skills, sounds and text commands from `play_media`.
 - Next alarm, timer and reminder sensors with dismissal events.
 - A switch for each repeating alarm.
-- Do Not Disturb, shuffle and repeat switches; alarm and notification volume.
+- Do Not Disturb, shuffle, repeat and Bluetooth switches; a Bluetooth source
+  select; alarm and notification volume.
 - Ascending alarm switch and alarm sound select.
 - Echo temperature, Amazon Indoor Air Quality Monitor sensors and Alexa Guard.
 - Amazon Kids child-mode switch, select and binary sensor.
@@ -50,6 +51,11 @@ Allows for control of Amazon Echo products as home assistant media devices with 
   entity to stop reading that list. Alexa keeps every completed item, and a list shows its open items
   and the newest completed ones: clearing the completed items removes those,
   and the next older ones show up afterwards.
+  Each list also has a diagnostic "last read" sensor, disabled by default: its
+  state is the time of the last complete read of the list, which a failed read
+  leaves as it is, and its `last_read_items` attribute the item count of that
+  read. `older_completed_unread` is true when that read left older completed
+  items out.
 - Button for each enabled Alexa routine.
 
 # Services

@@ -92,6 +92,10 @@ _CANCEL_RETRY_SECONDS = 1
 _CANCEL_RESERVE_SECONDS = 2 * _CANCEL_ATTEMPT_SECONDS + _CANCEL_RETRY_SECONDS
 _NOTIFICATION_COOLDOWN_SECONDS = 10
 
+# AlexaPy raises these when an entry of a response is not what it expects, such
+# as null instead of a smart-home group.
+MALFORMED_RESPONSE_ERRORS = (AttributeError, TypeError)
+
 
 FORCE_LOGOUT_SCHEMA = vol.Schema(
     {vol.Optional(ATTR_EMAIL, default=[]): vol.All(cv.ensure_list, [cv.string])}
@@ -2482,6 +2486,11 @@ class AlexaMediaServices:
             raise HomeAssistantError(
                 f"Unable to {action}: Alexa returned an error ({type(err).__name__})"
             ) from err
+        except MALFORMED_RESPONSE_ERRORS as err:
+            raise HomeAssistantError(
+                f"Unable to {action}: Alexa returned an unexpected response "
+                f"({type(err).__name__})"
+            ) from err
 
     async def _change_smart_home(
         self, call: ServiceCall, action: str, request: Callable[..., Any], *args
@@ -2559,7 +2568,7 @@ class AlexaMediaServices:
             # the request before it reaches Alexa.
             cause = err.__cause__
             if isinstance(cause, AlexapyLoginError) or not isinstance(
-                cause, (AlexapyError, TimeoutError)
+                cause, (AlexapyError, TimeoutError, *MALFORMED_RESPONSE_ERRORS)
             ):
                 raise
             raise HomeAssistantError(

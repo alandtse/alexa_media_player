@@ -670,7 +670,7 @@ async def test_delayed_periodic_snapshot(delay):
                             ):
                                 await sensor.async_update()
                             _, trigger, when = track.call_args.args
-                            assert is_callback(trigger.func)
+                            assert is_callback(trigger)
                             assert when == device["timer_timestamp"].replace(
                                 microsecond=0
                             ) + datetime.timedelta(seconds=30)
@@ -5726,7 +5726,9 @@ async def test_omitted_alarm_tracker(returns, delayed, expired):
                 "custom_components.alexa_media.sensor.async_track_point_in_utc_time"
             ) as track,
         ):
+            track.side_effect = lambda *_: MagicMock()
             await sensor.async_update()
+            cancel_first = sensor._tracker
             _, trigger, when = track.call_args.args
             await refresh_alarm_rows(
                 services, login, account, read, [None, second.copy()]
@@ -5739,7 +5741,10 @@ async def test_omitted_alarm_tracker(returns, delayed, expired):
             if not delayed:
                 await sensor.async_update()
                 assert sensor._next["id"] == "second"
-                track.return_value.assert_called_once()
+                if expired:
+                    cancel_first.assert_not_called()
+                else:
+                    cancel_first.assert_called_once()
             returned = alarm.copy()
             if expired:
                 returned.update(

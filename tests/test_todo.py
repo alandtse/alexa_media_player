@@ -284,6 +284,102 @@ async def test_lists_become_entities_on_the_account_device(hass, api, entry):
     ]
 
 
+async def test_local_reordering_survives_refresh_and_reload(hass, api, entry, account):
+    """Reordering is persisted locally and does not send requests to Alexa."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": "ACTIVE", "version": 1}
+        for uid in ("a", "b", "c")
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["todo"].get_entity(shop)
+    api.get_list_items_page.reset_mock()
+    await entity.async_move_todo_item("c", None)
+    assert [item["uid"] for item in await _items(hass, shop)] == ["c", "a", "b"]
+    api.get_list_items_page.assert_not_awaited()
+    api.update_list_item.assert_not_awaited()
+    api.add_list_item.assert_not_awaited()
+    api.delete_list_item.assert_not_awaited()
+
+    api.items["shop-1"].insert(
+        0, {"itemId": "d", "itemName": "d", "itemStatus": "ACTIVE", "version": 1}
+    )
+    await account[ACCOUNT_KEY].async_refresh()
+    assert [item["uid"] for item in await _items(hass, shop)] == ["c", "a", "b", "d"]
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [item["uid"] for item in await _items(hass, shop)] == ["c", "a", "b", "d"]
+
+
+async def test_unordered_list_keeps_alexa_order(hass, api, entry):
+    """A list without a local order keeps Alexa's exact item order."""
+    api.items["shop-1"] = [
+        {"itemId": "done", "itemName": "done", "itemStatus": "COMPLETE", "version": 1},
+        {"itemId": "open", "itemName": "open", "itemStatus": "ACTIVE", "version": 1},
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    assert [item["uid"] for item in await _items(hass, shop)] == ["done", "open"]
+
+
+async def test_order_completion_reopening_and_failed_refresh(hass, api, entry, account):
+    """Only confirmed reads reconcile completed and reopened items."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": "ACTIVE", "version": 1}
+        for uid in ("a", "b", "c")
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["todo"].get_entity(shop)
+    await entity.async_move_todo_item("c", None)
+    api.items["shop-1"][2]["itemStatus"] = "COMPLETE"
+    await account[ACCOUNT_KEY].async_refresh()
+    assert [item["uid"] for item in await _items(hass, shop)] == ["a", "b", "c"]
+    api.items["shop-1"][2]["itemStatus"] = "ACTIVE"
+    api.read_items.side_effect = AlexapyConnectionError("offline")
+    await account[ACCOUNT_KEY].async_refresh()
+    assert hass.states.get(shop).state != STATE_UNAVAILABLE
+    with pytest.raises(HomeAssistantError, match="unconfirmed"):
+        await entity.async_move_todo_item("a", "b")
+    api.read_items.side_effect = lambda login, list_id, **kwargs: deepcopy(
+        api.items[list_id]
+    )
+    await account[ACCOUNT_KEY].async_refresh()
+    assert [item["uid"] for item in await _items(hass, shop)] == ["a", "b", "c"]
+
+
+@pytest.fixture
+async def todo_ws_client(hass, hass_ws_client):
+    """Set up HTTP before the platform-only entry fixture marks it loaded."""
+    from homeassistant.setup import async_setup_component
+
+    assert await async_setup_component(hass, "http", {})
+    return await hass_ws_client()
+
+
+async def test_websocket_move_notifies_subscribers(hass, api, todo_ws_client, entry):
+    """Home Assistant's move command updates the subscribed list immediately."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": "ACTIVE", "version": 1}
+        for uid in ("a", "b")
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    client = todo_ws_client
+    await client.send_json({"id": 1, "type": "todo/item/subscribe", "entity_id": shop})
+    assert (await client.receive_json())["success"]
+    assert [
+        item["uid"] for item in (await client.receive_json())["event"]["items"]
+    ] == ["a", "b"]
+    await client.send_json(
+        {"id": 2, "type": "todo/item/move", "entity_id": shop, "uid": "b"}
+    )
+    messages = [await client.receive_json(), await client.receive_json()]
+    assert any(msg.get("id") == 2 and msg.get("success") for msg in messages)
+    event = next(msg["event"] for msg in messages if msg.get("type") == "event")
+    assert [item["uid"] for item in event["items"]] == ["b", "a"]
+
+
 async def test_add_rename_check_off_and_delete(hass, api, entry, account):
     """Writes pass the item version and read the list again."""
     await _load(hass, entry)

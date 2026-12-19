@@ -119,7 +119,9 @@ Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 Amazon turns alarms on when it changes their schedule. This action only
 edits active alarms. It requires the Echo's timezone and a stable alarm ID.
 Monthly alarms are unsupported. The action checks the alarm with Alexa
-before writing. Alexa can return cached data, so wait for the alarm list to
+before writing. An overlapping action on the same alarm is rejected while a
+change is in progress. Wait for it to finish before retrying. Alexa can
+return cached data, so wait for the alarm list to
 refresh after changes. If a request times out, check the alarm in Alexa
 before retrying.
 

@@ -9,6 +9,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 
 import asyncio
 from collections.abc import Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 import datetime
@@ -83,6 +84,9 @@ from .helpers import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# AlexaPy suppresses repeated notification reads independently of HA polling.
+ALEXAPY_NOTIFICATION_COOLDOWN = 10
 
 # AlexaPy raises these when an entry of a response is not what it expects, such
 # as null instead of a smart-home group.
@@ -521,7 +525,7 @@ class AlexaMediaServices:
     ):
         self.hass = hass
         self._functions = functions if functions is not None else {}
-        self._alarm_edits: set[tuple[str, str]] = set()
+        self._alarm_writes: set[tuple[str, str]] = set()
         # AlexaPy reads a group and writes the whole document back, so two
         # changes to one group must not overlap or the later one undoes the other.
         self._smart_home_group_locks: dict[str, asyncio.Lock] = {}
@@ -964,6 +968,20 @@ class AlexaMediaServices:
                 return login_obj, serial, alarm, time_zone
         raise ServiceValidationError(f"Alarm {alarm_id} not found on {entity_id}")
 
+    @contextmanager
+    def _alarm_write(self, serial: str, index: str):
+        """Keep edits and other writes to one alarm from overtaking each other."""
+        if not isinstance(index, str) or not index.strip():
+            raise ServiceValidationError("Missing or invalid alarm index")
+        key = (serial, index)
+        if key in self._alarm_writes:
+            raise HomeAssistantError("A change is already in progress for this alarm")
+        self._alarm_writes.add(key)
+        try:
+            yield
+        finally:
+            self._alarm_writes.remove(key)
+
     async def _change_alarm(
         self, request, login_obj, serial, entity_id, service
     ) -> bool:
@@ -1135,11 +1153,7 @@ class AlexaMediaServices:
         if alarm.get("recurringPattern") == "P1M":
             raise ServiceValidationError("Monthly alarms cannot be edited")
 
-        key = (serial, index)
-        if key in self._alarm_edits:
-            raise HomeAssistantError("An edit is already in progress for this alarm")
-        self._alarm_edits.add(key)
-        try:
+        with self._alarm_write(serial, index):
             await self._verify_active_alarm(login, serial, alarm, zone)
             clock = call.data[ATTR_TIME]
             if ATTR_DAYS in call.data:
@@ -1155,8 +1169,6 @@ class AlexaMediaServices:
                 entity_id,
                 "update_alarm",
             )
-        finally:
-            self._alarm_edits.remove(key)
 
     @staticmethod
     def _preserve_schedule(alarm, clock, zone):
@@ -1164,14 +1176,19 @@ class AlexaMediaServices:
         rule = alarm.get("rRuleData")
         if rule is None:
             rule = {}
-        weekdays = rule.get("byWeekDays") if isinstance(rule, dict) else None
+        # AlexaPy rebuilds a daily or weekly rule without an end bound.
+        if (
+            not isinstance(rule, dict)
+            or rule.get("interval", 1) != 1
+            or any(rule.get(k) is not None for k in ("until", "endDate", "count"))
+            or rule.get("freq", "WEEKLY") not in ("DAILY", "WEEKLY")
+        ):
+            raise ServiceValidationError("Cannot preserve this alarm recurrence")
+        weekdays = rule.get("byWeekDays")
         allowed = tuple(day[:2].upper() for day in ALARM_DAYS)
-        if not isinstance(rule, dict) or (
-            weekdays is not None
-            and (
-                not isinstance(weekdays, list)
-                or any(day not in allowed for day in weekdays)
-            )
+        if weekdays is not None and (
+            not isinstance(weekdays, list)
+            or any(day not in allowed for day in weekdays)
         ):
             raise ServiceValidationError("Invalid alarm recurrence")
         try:
@@ -1210,8 +1227,7 @@ class AlexaMediaServices:
         try:
             rows = await AlexaAPI.get_notifications(login)
             if rows is None:
-                # AlexaPy suppresses reads for ten seconds after a previous read.
-                await asyncio.sleep(10)
+                await asyncio.sleep(ALEXAPY_NOTIFICATION_COOLDOWN)
                 rows = await AlexaAPI.get_notifications(login)
         except AlexapyLoginError as err:
             if not await login.test_loggedin():
@@ -1305,15 +1321,16 @@ class AlexaMediaServices:
                 f"Can't tell when alarm {alarm.get('id')} on {entity_id} repeats"
             )
         when = next_alarm_time(alarm_time, days, start, time_zone)
-        return await self._change_alarm(
-            AlexaAPI.enable_alarm(
-                login_obj, alarm["notificationIndex"], when, alarm_sound(alarm)
-            ),
-            login_obj,
-            serial,
-            entity_id,
-            SERVICE_ENABLE_ALARM,
-        )
+        with self._alarm_write(serial, alarm.get("notificationIndex")):
+            return await self._change_alarm(
+                AlexaAPI.enable_alarm(
+                    login_obj, alarm["notificationIndex"], when, alarm_sound(alarm)
+                ),
+                login_obj,
+                serial,
+                entity_id,
+                SERVICE_ENABLE_ALARM,
+            )
 
     async def disable_alarm(self, call: ServiceCall) -> bool:
         """Turn an alarm off without deleting it.
@@ -1328,13 +1345,14 @@ class AlexaMediaServices:
         login_obj, serial, alarm, _ = self._resolve_alarm(
             entity_id, call.data.get(ATTR_ALARM_ID)
         )
-        return await self._change_alarm(
-            AlexaAPI.disable_alarm(login_obj, alarm["notificationIndex"]),
-            login_obj,
-            serial,
-            entity_id,
-            SERVICE_DISABLE_ALARM,
-        )
+        with self._alarm_write(serial, alarm.get("notificationIndex")):
+            return await self._change_alarm(
+                AlexaAPI.disable_alarm(login_obj, alarm["notificationIndex"]),
+                login_obj,
+                serial,
+                entity_id,
+                SERVICE_DISABLE_ALARM,
+            )
 
     async def skip_next_alarm(self, call: ServiceCall) -> bool:
         """Request skipping the next occurrence of an active recurring alarm."""
@@ -1352,13 +1370,14 @@ class AlexaMediaServices:
             raise ServiceValidationError(
                 f"Only active recurring alarms can be skipped on {entity_id}"
             )
-        return await self._change_alarm(
-            AlexaAPI.skip_next_alarm(login_obj, index),
-            login_obj,
-            serial,
-            entity_id,
-            SERVICE_SKIP_NEXT_ALARM,
-        )
+        with self._alarm_write(serial, alarm.get("notificationIndex")):
+            return await self._change_alarm(
+                AlexaAPI.skip_next_alarm(login_obj, index),
+                login_obj,
+                serial,
+                entity_id,
+                SERVICE_SKIP_NEXT_ALARM,
+            )
 
     async def delete_alarm(self, call: ServiceCall) -> bool:
         """Delete an alarm.
@@ -1380,13 +1399,14 @@ class AlexaMediaServices:
             for k, v in alarm.items()
             if k != "date_time" and not isinstance(v, datetime.datetime)
         }
-        return await self._change_alarm(
-            AlexaAPI.delete_notification(login_obj, notification),
-            login_obj,
-            serial,
-            entity_id,
-            SERVICE_DELETE_ALARM,
-        )
+        with self._alarm_write(serial, alarm.get("notificationIndex")):
+            return await self._change_alarm(
+                AlexaAPI.delete_notification(login_obj, notification),
+                login_obj,
+                serial,
+                entity_id,
+                SERVICE_DELETE_ALARM,
+            )
 
     async def get_history_records(self, call: ServiceCall) -> bool:
         """Handle request to get history records and store them on the entity."""

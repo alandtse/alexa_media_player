@@ -20,7 +20,10 @@ from test_alarm_services import (
 import voluptuous as vol
 
 from custom_components.alexa_media.helpers import get_account
-from custom_components.alexa_media.services import UPDATE_ALARM_SCHEMA
+from custom_components.alexa_media.services import (
+    ALEXAPY_NOTIFICATION_COOLDOWN,
+    UPDATE_ALARM_SCHEMA,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -238,7 +241,7 @@ async def test_one_off_after_cooldown():
         patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
     ):
         await services.update_alarm(edit())
-    wait.assert_awaited_once_with(10)
+    wait.assert_awaited_once_with(ALEXAPY_NOTIFICATION_COOLDOWN)
     update.assert_awaited_once_with(
         login, "idx-1", "2026-10-21T08:30:00", None, alarm["sound"]["id"]
     )
@@ -337,3 +340,121 @@ def test_local_time_required():
         UPDATE_ALARM_SCHEMA(
             call(alarm_id="idx-1", time=datetime.time(7, tzinfo=datetime.UTC)).data
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation,api",
+    [
+        ("enable_alarm", "enable_alarm"),
+        ("disable_alarm", "disable_alarm"),
+        ("skip_next_alarm", "skip_next_alarm"),
+        ("delete_alarm", "delete_notification"),
+    ],
+)
+@pytest.mark.parametrize("first", ["read", "write", "sibling"])
+async def test_alarm_writes_cannot_overlap(operation, api, first):
+    """Stop overlapping actions by full ID or by index, including during preflight."""
+    alarm = {
+        **RECURRING_ALARM,
+        "type": "MusicAlarm",
+        "musicAlarmId": "station",
+        "musicEntity": "Radio Bielefeld",
+    }
+    services, _, _ = services_with_timezone(alarm)
+    await services.register()
+    handlers = {
+        args[1]: (args[2], kwargs["schema"])
+        for args, kwargs in services.hass.services.async_register.call_args_list
+    }
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def invoke(action):
+        handler, schema = handlers[action]
+        data = (
+            call(alarm_id=alarm["id"], time="08:30:00")
+            if action == "update_alarm"
+            else call(alarm_id="idx-1")
+        )
+        data.data = schema(data.data)
+        return await handler(data)
+
+    async def pause(result):
+        entered.set()
+        await release.wait()
+        return result
+
+    async def read(_):
+        return await pause([alarm]) if first == "read" else [alarm]
+
+    async def write(*args):
+        return await pause(True) if first == "write" else True
+
+    async def sibling(*args):
+        return await pause(True) if first == "sibling" else True
+
+    with (
+        patch.object(AlexaAPI, "get_notifications", side_effect=read) as lookup,
+        patch.object(AlexaAPI, "update_alarm", side_effect=write) as change,
+        patch.object(AlexaAPI, api, side_effect=sibling) as other,
+    ):
+        before, after = (
+            (operation, "update_alarm")
+            if first == "sibling"
+            else ("update_alarm", operation)
+        )
+        task = asyncio.create_task(invoke(before))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            with pytest.raises(HomeAssistantError, match="in progress"):
+                await invoke(after)
+            if first == "sibling":
+                lookup.assert_not_awaited()
+                change.assert_not_awaited()
+            else:
+                other.assert_not_awaited()
+        finally:
+            release.set()
+            await task
+        assert await invoke(after)
+        change.assert_awaited_once()
+        other.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rule",
+    [{"interval": 2, "byWeekDays": ["MO"]}, {"endDate": "2027-01-01"}, {"count": 4}],
+)
+async def test_unsupported_repeat_constraints(rule):
+    alarm = {**RECURRING_ALARM, "rRuleData": rule}
+    services, _, _ = services_with_timezone(alarm)
+    with (
+        patch.object(AlexaAPI, "get_notifications", return_value=[alarm]),
+        patch.object(AlexaAPI, "update_alarm") as update,
+        pytest.raises(ServiceValidationError, match="recurrence"),
+    ):
+        await services.update_alarm(edit())
+    update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_custom_weekdays_survive_time_only_edit():
+    alarm = {
+        **RECURRING_ALARM,
+        "recurringPattern": "XXXX-WXX-1",
+        "rRuleData": {"byWeekDays": ["MO", "WE"], "interval": 1, "freq": "WEEKLY"},
+    }
+    services, login, _ = services_with_timezone(alarm)
+    with (
+        patch.object(AlexaAPI, "get_notifications", return_value=[alarm]),
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+    ):
+        await services.update_alarm(edit())
+    update.assert_awaited_once_with(
+        login,
+        "idx-1",
+        "2026-10-21T08:30:00",
+        {"freq": "WEEKLY", "byDay": ["MO", "WE"], "interval": 1},
+        alarm["sound"]["id"],
+    )

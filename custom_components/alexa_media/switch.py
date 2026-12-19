@@ -22,7 +22,7 @@ from homeassistant.exceptions import (
     NoEntitySpecifiedError,
     PlatformNotReady,
 )
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -355,11 +355,21 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
         """
         if "notifications_refreshed" not in event:
             return
-        # A media player without an entity id isn't added yet; its alarms wait.
+        # At startup the players are added alongside this platform, so the
+        # first snapshot can land before they are. An Echo whose device is
+        # already registered gets its switches anyway; a new Echo's alarms
+        # wait until its player is added and the next snapshot lands.
+        registered = {
+            identifier
+            for device in dr.async_entries_for_config_entry(
+                dr.async_get(hass), config_entry.entry_id
+            )
+            for identifier in device.identifiers
+        }
         clients = [
             client
             for client in account_dict["entities"]["media_player"].values()
-            if client.entity_id
+            if client.entity_id or (ALEXA_DOMAIN, client.unique_id) in registered
         ]
         alarms = {
             f"{client.unique_id}_alarm_{index}": (client, index)
@@ -1123,6 +1133,10 @@ class AlarmSwitch(SwitchDevice):
         self.schedule_update_ha_state()
 
     async def _set_alarm(self, service: str, state: bool) -> None:
+        if not self._client.entity_id:
+            raise HomeAssistantError(
+                f"{self._client.device_name} is not loaded yet; try again in a moment"
+            )
         await self.hass.services.async_call(
             ALEXA_DOMAIN,
             service,

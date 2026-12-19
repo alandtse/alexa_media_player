@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from alexapy import AlexaAPI, hide_email
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.util import dt as dt_util
 import pytest
@@ -266,3 +266,69 @@ async def test_failed_change_keeps_state(hass, entry, account_dict, alarm_servic
     ):
         await platform.entities[entity_id].async_turn_off()
     assert hass.states.get(entity_id).state == "on"
+
+
+async def test_alarms_added_before_media_player_at_startup(hass, entry, account_dict):
+    """At startup a known Echo's alarms get switches before its player is added.
+
+    The media players and the switches are set up in parallel, and the first
+    notifications refresh can land while the players are still being added.
+    Nothing refreshes the notifications again for a while, so the switches
+    the registry restored would stay unavailable until then.
+    """
+    client = account_dict["entities"]["media_player"][SERIAL]
+    client.entity_id = None
+    dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, SERIAL)}
+    )
+    await setup_switches(hass, entry)
+
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+    await hass.async_block_till_done()
+
+    weekdays = alarm_entity(hass, "idx-1")
+    assert weekdays is not None
+    assert hass.states.get(weekdays).state == "on"
+
+
+async def test_alarms_snapshot_before_switch_setup(hass, entry, account_dict):
+    """A snapshot that is already there when the switches are set up is used."""
+    account_dict["entities"]["media_player"][SERIAL].entity_id = None
+    dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, SERIAL)}
+    )
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    await setup_switches(hass, entry)
+
+    assert hass.states.get(alarm_entity(hass, "idx-1")).state == "on"
+
+
+async def test_new_echo_alarms_wait_for_its_device(hass, entry, account_dict):
+    """An Echo with no device yet gets its switches once its player is added."""
+    client = account_dict["entities"]["media_player"][SERIAL]
+    client.entity_id = None
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    await setup_switches(hass, entry)
+    assert alarm_entity(hass, "idx-1") is None
+
+    client.entity_id = "media_player.kitchen_echo"
+    async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+    await hass.async_block_till_done()
+    assert alarm_entity(hass, "idx-1") is not None
+
+
+async def test_toggle_before_media_player_added(hass, entry, account_dict):
+    """Toggling an alarm whose player isn't added yet fails with a reason."""
+    client = account_dict["entities"]["media_player"][SERIAL]
+    client.entity_id = None
+    client.device_name = "Kitchen Echo"
+    dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, SERIAL)}
+    )
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    platform = await setup_switches(hass, entry)
+    alarm = platform.entities[alarm_entity(hass, "idx-1")]
+
+    with pytest.raises(HomeAssistantError, match="not loaded yet"):
+        await alarm.async_turn_off()

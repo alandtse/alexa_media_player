@@ -601,8 +601,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         elif "bluetooth_change" in event:
             if event_serial == self.device_serial_number:
                 self._bluetooth_state = event["bluetooth_change"]
-                self._source = self._get_source()
                 self._source_list = self._get_source_list()
+                self._source = self._get_source()
                 self._connected_bluetooth = self._get_connected_bluetooth()
                 self._bluetooth_list = self._get_bluetooth_list()
                 streaming_state = self._bluetooth_state.get("streamingState")
@@ -938,8 +938,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             )
             self._assumed_state = False
             if "PAIR_BT_SOURCE" in self._capabilities:
-                self._source = self._get_source()
                 self._source_list = self._get_source_list()
+                self._source = self._get_source()
                 self._connected_bluetooth = self._get_connected_bluetooth()
                 self._bluetooth_list = self._get_bluetooth_list()
             new_last_called = self._get_last_called()

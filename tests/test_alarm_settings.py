@@ -498,3 +498,28 @@ async def test_select_retry_login_error_reaches_login_handler(select):
     # fix the broad except in the retry swallowed it as a read failure.
     select._login.test_loggedin.assert_awaited_once()
     assert not select.available
+
+
+@pytest.mark.asyncio
+async def test_retry_task_stays_tracked_until_it_finishes(select):
+    """Removal must reach a retry that is still handling a login error."""
+    import asyncio
+
+    release = asyncio.Event()
+
+    async def _login_handling():
+        await release.wait()
+
+    select._async_retry_sound_list = _login_handling
+    select.hass.async_create_task = lambda coro, *args, **kwargs: asyncio.ensure_future(
+        coro
+    )
+    select._async_retry_sounds(None)
+    task = select._sounds_retry_task
+    await asyncio.sleep(0)
+    assert select._sounds_retry_task is task
+
+    release.set()
+    await task
+    await asyncio.sleep(0)
+    assert select._sounds_retry_task is None

@@ -8,7 +8,6 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 """
 
 import datetime
-from functools import partial
 import logging
 from typing import Callable, ClassVar, Optional
 
@@ -889,28 +888,28 @@ class AlexaMediaNotificationSensor(SensorEntity):
             for item in self._active
         )
 
-    def _keep_expired_timer_event(self, timer_id, when) -> None:
+    def _keep_expired_timer_event(self, timer_id) -> None:
         """Move the pending event of a timer that reached zero out of _tracker."""
+        # Keep the original handle: it holds the deadline that was registered.
         tracker, self._tracker = self._tracker, None
-        if when is None or dt.as_utc(when) <= dt.utcnow():
-            # Already due, so that callback runs on its own.
-            return
-        tracker()
         if cancel := self._expired_trackers.pop(timer_id, None):
             cancel()
+        self._expired_trackers[timer_id] = tracker
 
-        event = next(
-            (item for item in self._active if item[1].get("id") == timer_id), None
-        )
+    def _schedule_event(self, event, when) -> None:
+        """Fire the event of the given notification at its deadline."""
+        timer_id = event[1].get("id")
 
         @callback
         def _fire(time_date) -> None:
-            self._expired_trackers.pop(timer_id, None)
+            if self._tracker is cancel:
+                self._tracker = None
+            else:
+                self._expired_trackers.pop(timer_id, None)
             self._trigger_event(time_date, event=event)
 
-        self._expired_trackers[timer_id] = async_track_point_in_utc_time(
-            self.hass, _fire, dt.as_utc(when)
-        )
+        cancel = async_track_point_in_utc_time(self.hass, _fire, when)
+        self._tracker = cancel
 
     def _drop_stale_expired_timer_events(self) -> None:
         """Cancel kept events whose timer was removed, stopped or restarted."""
@@ -1022,7 +1021,6 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if alarm_just_dismissed(alarm, self._status, self._version):
             self._dismissed = dt.now().isoformat()
 
-        prior_deadline = self._attr_native_value
         self._attr_native_value = self._process_state(self._next)
         self._status = self._next.get("status", "OFF") if self._next else "OFF"
         self._version = self._next.get("version", "0") if self._next else None
@@ -1032,7 +1030,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             if self._tracker and self._timer_ran_out(self._prior_value):
                 # Amazon can report the timer at zero before its callback runs;
                 # its event still has to fire once, at the time already set.
-                self._keep_expired_timer_event(self._prior_value["id"], prior_deadline)
+                self._keep_expired_timer_event(self._prior_value["id"])
             # cancel any event triggers
             if self._tracker:
                 _LOGGER.debug("%s: Cancelling old event", self)
@@ -1046,11 +1044,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 # _next is not always _active[0]: an alarm that already rang
                 # can stay ON and still sort first.
                 scheduled = next(item for item in self._active if item[1] is self._next)
-                self._tracker = async_track_point_in_utc_time(
-                    self.hass,
-                    partial(self._trigger_event, event=scheduled),
-                    dt.as_utc(self._attr_native_value),
-                )
+                self._schedule_event(scheduled, dt.as_utc(self._attr_native_value))
 
     def _trigger_event(self, time_date, event=None) -> None:
         if event is None:
@@ -1111,6 +1105,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
     def _update_recurring_alarm(self, value):
         if getattr(self, "_debug", False):
             _LOGGER.debug("Sensor value %s", value)
+        # A timer holds a duration; rounding would turn under 500 ms into zero.
+        if self._sensor_property == "remainingTime":
+            return value
         next_item = value[1]
         alarm = next_item[self._sensor_property]
         reminder = None

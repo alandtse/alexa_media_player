@@ -308,6 +308,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._media_player_state = None
         self._media_is_muted = False
         self._media_vol_level = None
+        # Last level taken from the account's device volumes
+        self._account_vol_level = None
         self._previous_volume = None
         self._saved_volume = None
         self._source = None
@@ -904,14 +906,19 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._capabilities = device["capabilities"]
             self._cluster_members = device["clusterMembers"]
             self._parent_clusters = device["parentClusters"]
-            # An idle Echo's now-playing state has no volume, so fill in an
-            # unknown volume from the account's device volumes. A known volume
-            # is left alone: a push or session volume is newer than this read.
-            if (
-                self._media_vol_level is None
-                and (speaker_volume := device.get("speaker_volume")) is not None
-            ):
-                self._media_vol_level = speaker_volume / 100
+            # An idle Echo's now-playing state has no volume, so take it from
+            # the account's device volumes when the level is unknown or the
+            # read changed since the previous read. A first or unchanged read
+            # is older than a level a push, a session or Home Assistant set,
+            # so it is not applied over it.
+            if (speaker_volume := device.get("speaker_volume")) is not None:
+                level = speaker_volume / 100
+                if self._media_vol_level is None or (
+                    self._account_vol_level is not None
+                    and level != self._account_vol_level
+                ):
+                    self._media_vol_level = level
+                self._account_vol_level = level
             self._bluetooth_state = device.get("bluetooth_state", {})
             self._locale = device["locale"] if "locale" in device else "en-US"
             self._timezone = device["timeZoneId"] if "timeZoneId" in device else "UTC"

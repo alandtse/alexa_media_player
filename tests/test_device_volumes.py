@@ -210,6 +210,55 @@ async def test_refresh_keeps_a_known_volume():
 
 
 @pytest.mark.asyncio
+async def test_refresh_follows_later_reads_of_its_own_volume():
+    """A volume an earlier read set follows later reads, as without push."""
+    client = _client()
+
+    await client.refresh(_device(speaker_volume=35), skip_api=True)
+    await client.refresh(_device(speaker_volume=20), skip_api=True)
+
+    assert client.volume_level == 0.2
+
+
+@pytest.mark.asyncio
+async def test_refresh_keeps_a_volume_changed_since_the_last_read():
+    """A push after a read is newer than the next, unchanged read."""
+    client = _client()
+
+    await client.refresh(_device(speaker_volume=35), skip_api=True)
+    client._media_vol_level = 0.6
+    await client.refresh(_device(speaker_volume=35), skip_api=True)
+
+    assert client.volume_level == 0.6
+
+
+@pytest.mark.asyncio
+async def test_refresh_takes_a_changed_read_over_an_older_push():
+    """A read that changed since the last one is newer than an earlier push."""
+    client = _client()
+
+    await client.refresh(_device(speaker_volume=35), skip_api=True)
+    client._media_vol_level = 0.6
+    await client.refresh(_device(speaker_volume=35), skip_api=True)
+    assert client.volume_level == 0.6
+
+    await client.refresh(_device(speaker_volume=20), skip_api=True)
+    assert client.volume_level == 0.2
+
+
+@pytest.mark.asyncio
+async def test_refresh_fills_in_after_volume_was_cleared():
+    """An unknown volume takes even an unchanged read."""
+    client = _client()
+
+    await client.refresh(_device(speaker_volume=35), skip_api=True)
+    client._media_vol_level = None
+    await client.refresh(_device(speaker_volume=35), skip_api=True)
+
+    assert client.volume_level == 0.35
+
+
+@pytest.mark.asyncio
 async def test_refresh_without_speaker_volume_leaves_volume_unknown():
     """A device the read did not cover keeps an unknown volume."""
     client = _client()

@@ -90,6 +90,10 @@ from .helpers import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# AlexaPy raises these when an entry of a response is not what it expects, such
+# as null instead of a smart-home group.
+MALFORMED_RESPONSE_ERRORS = (AttributeError, TypeError)
+
 
 FORCE_LOGOUT_SCHEMA = vol.Schema(
     {vol.Optional(ATTR_EMAIL, default=[]): vol.All(cv.ensure_list, [cv.string])}
@@ -1485,6 +1489,11 @@ class AlexaMediaServices:
             raise HomeAssistantError(
                 f"Unable to {action}: Alexa returned an error ({type(err).__name__})"
             ) from err
+        except MALFORMED_RESPONSE_ERRORS as err:
+            raise HomeAssistantError(
+                f"Unable to {action}: Alexa returned an unexpected response "
+                f"({type(err).__name__})"
+            ) from err
 
     async def _change_smart_home(
         self, call: ServiceCall, action: str, request: Callable[..., Any], *args
@@ -1562,7 +1571,7 @@ class AlexaMediaServices:
             # the request before it reaches Alexa.
             cause = err.__cause__
             if isinstance(cause, AlexapyLoginError) or not isinstance(
-                cause, (AlexapyError, TimeoutError)
+                cause, (AlexapyError, TimeoutError, *MALFORMED_RESPONSE_ERRORS)
             ):
                 raise
             raise HomeAssistantError(
@@ -1594,60 +1603,19 @@ class AlexaMediaServices:
             )
 
     async def set_smart_home_group_members(self, call: ServiceCall) -> None:
-        """Replace the members of a smart-home group."""
+        """Replace the listed members of a smart-home group.
+
+        AlexaPy keeps members that are not appliance IDs in the group it writes.
+        """
         await self._require_admin(call)
         group_id = call.data[ATTR_GROUP_ID]
         async with self._smart_home_group_lock(group_id):
-            await self._refuse_unlisted_members(call, group_id)
             await self._change_smart_home(
                 call,
                 f"change the members of the smart-home group {group_id}",
                 AlexaAPI.set_appliance_group_members,
                 group_id,
                 call.data[ATTR_APPLIANCE_IDS],
-            )
-
-    async def _refuse_unlisted_members(self, call: ServiceCall, group_id: str) -> None:
-        """Refuse a member change that would drop members the service cannot list.
-
-        The response lists appliance IDs (strings) only, and the replacement
-        writes the whole applianceIds list. A member Alexa stores in another
-        form could therefore not be carried forward and would be removed. If
-        the group cannot be checked, nothing is written either.
-        """
-        email, login_obj = await self._smart_home_account(call)
-        groups = await self._smart_home_request(
-            email,
-            login_obj,
-            f"read the smart-home group {group_id}",
-            AlexaAPI.get_appliance_groups,
-        )
-        if not isinstance(groups, list):
-            raise HomeAssistantError(
-                f"Unable to read the smart-home group {group_id}, "
-                "so its members were not changed"
-            )
-        group = next(
-            (
-                group
-                for group in groups
-                if isinstance(group, dict) and group.get("groupId") == group_id
-            ),
-            None,
-        )
-        if group is None:
-            raise ServiceValidationError(
-                f"Alexa has no smart-home group {group_id}; "
-                "check the IDs with get_smart_home_groups"
-            )
-        if any(
-            member is not None and not isinstance(member, str)
-            for member in group.get("applianceIds") or []
-        ):
-            raise ServiceValidationError(
-                f"The smart-home group {group_id} has members that "
-                "get_smart_home_groups cannot list; change its members in the "
-                "Alexa app so they are not removed"
             )
 
     async def delete_smart_home_group(self, call: ServiceCall) -> None:

@@ -14,6 +14,29 @@ from custom_components.alexa_media.const import DOMAIN
 from custom_components.alexa_media.runtime_data import AlexaRuntimeData
 
 
+def _resolve_entry(hass, entry_id: str) -> Any | None:
+    """Return the installed fake entry with ``entry_id``, or ``None``."""
+    for entry in getattr(hass, "_runtime_test_entries", []):
+        if entry.entry_id == entry_id:
+            return entry
+    return None
+
+
+def make_runtime(values: dict[str, Any] | None = None) -> AlexaRuntimeData:
+    """Return a runtime record with typed fields on the dataclass.
+
+    Keys without a typed field go to ``extra``; the caller's dictionary is not
+    kept as an alias, so later mutations target the returned record.
+    """
+    runtime = AlexaRuntimeData()
+    for key, value in (values or {}).items():
+        if key in type(runtime).__dataclass_fields__ and key != "extra":
+            setattr(runtime, key, value)
+        else:
+            runtime.extra[key] = value
+    return runtime
+
+
 def _runtime_entry(hass, email: str, url: str):
     """Return the fake entry that owns ``email`` on a mocked hass."""
     entries = list(getattr(hass, "_runtime_test_entries", []))
@@ -35,25 +58,22 @@ def _runtime_entry(hass, email: str, url: str):
 def install_account(
     hass,
     email: str,
-    values: dict[str, Any] | None = None,
+    values: dict[str, Any] | AlexaRuntimeData | None = None,
     url: str = "amazon.com",
-) -> dict[str, Any]:
+) -> AlexaRuntimeData:
     """Attach a runtime record to a config entry for ``email``.
 
-    The same dictionary is stored on the entry, so a test can mutate the
-    account it created and the production lookup sees the change.
+    The returned record is what production sees: mutate it (or use
+    ``make_runtime``) rather than the dictionary passed in, which is copied
+    and no longer consulted.
+
+    On a mocked hass, ``async_get_entry`` now follows the fixture registry:
+    use ``remove_account`` (or clear its ``side_effect``) instead of setting
+    ``return_value`` to simulate a missing entry.
     """
-    if isinstance(values, AlexaRuntimeData):
-        runtime_data = values
-    else:
-        runtime_data = AlexaRuntimeData()
-        source = values if values is not None else {}
-        for key, value in source.items():
-            if key in runtime_data.__dataclass_fields__ and key != "extra":
-                setattr(runtime_data, key, value)
-        # Keep the test's original dict as the extra view so later mutations
-        # remain visible without a second copy.
-        runtime_data.extra = source
+    runtime_data = (
+        values if isinstance(values, AlexaRuntimeData) else make_runtime(values)
+    )
 
     if isinstance(hass, HomeAssistant) and getattr(hass, "config_entries", None):
         unique_id = f"{email} - {url}"
@@ -84,7 +104,9 @@ def install_account(
         entry.runtime_data = runtime_data
         hass._runtime_test_entries = entries
         hass.config_entries.async_entries.return_value = entries
-        hass.config_entries.async_get_entry.return_value = entry
+        hass.config_entries.async_get_entry.side_effect = (
+            lambda entry_id: _resolve_entry(hass, entry_id)
+        )
 
     # Services resolve the owning entry from the runtime record. A test that
     # supplied its own entry (for example with a non-loaded state) keeps it.
@@ -93,17 +115,13 @@ def install_account(
     return runtime_data
 
 
-def attach_account(entry, values: dict[str, Any] | None = None) -> AlexaRuntimeData:
+def attach_account(
+    entry, values: dict[str, Any] | AlexaRuntimeData | None = None
+) -> AlexaRuntimeData:
     """Attach a runtime record to an existing entry object."""
-    if isinstance(values, AlexaRuntimeData):
-        runtime_data = values
-    else:
-        runtime_data = AlexaRuntimeData()
-        source = values if values is not None else {}
-        for key, value in source.items():
-            if key in runtime_data.__dataclass_fields__ and key != "extra":
-                setattr(runtime_data, key, value)
-        runtime_data.extra = source
+    runtime_data = (
+        values if isinstance(values, AlexaRuntimeData) else make_runtime(values)
+    )
     runtime_data.config_entry = entry
     entry.runtime_data = runtime_data
     return runtime_data

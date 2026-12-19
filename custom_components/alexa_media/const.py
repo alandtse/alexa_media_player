@@ -65,6 +65,7 @@ CONF_EXCLUDE_DEVICES = "exclude_devices"
 CONF_QUEUE_DELAY = "queue_delay"
 CONF_PUBLIC_URL = "public_url"
 CONF_EXTENDED_ENTITY_DISCOVERY = "extended_entity_discovery"
+CONF_INCLUDE_ALEXA_LISTS = "include_alexa_lists"
 CONF_SECURITYCODE = "securitycode"
 CONF_OTPSECRET = "otp_secret"
 CONF_OTPSECRET_REMOVE = "remove_otp_secret"
@@ -85,6 +86,7 @@ CONFIG_ENTRY_OPTION_KEYS = (
     CONF_SCAN_INTERVAL,
     CONF_QUEUE_DELAY,
     CONF_EXTENDED_ENTITY_DISCOVERY,
+    CONF_INCLUDE_ALEXA_LISTS,
     CONF_DEBUG,
 )
 
@@ -92,6 +94,7 @@ EXCEPTION_TEMPLATE = "An exception of type {0} occurred. Arguments:\n{1!r}"
 
 DEFAULT_DEBUG = False
 DEFAULT_EXTENDED_ENTITY_DISCOVERY = False
+DEFAULT_INCLUDE_ALEXA_LISTS = True
 DEFAULT_HASS_URL = "http://homeassistant.local:8123"
 DEFAULT_PUBLIC_URL = ""
 DEFAULT_QUEUE_DELAY = 1.5

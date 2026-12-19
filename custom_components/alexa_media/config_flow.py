@@ -60,6 +60,7 @@ from .const import (
     CONF_EXCLUDE_DEVICES,
     CONF_EXTENDED_ENTITY_DISCOVERY,
     CONF_HASS_URL,
+    CONF_INCLUDE_ALEXA_LISTS,
     CONF_INCLUDE_DEVICES,
     CONF_OAUTH,
     CONF_OTPSECRET,
@@ -75,6 +76,7 @@ from .const import (
     DEFAULT_DEBUG,
     DEFAULT_EXTENDED_ENTITY_DISCOVERY,
     DEFAULT_HASS_URL,
+    DEFAULT_INCLUDE_ALEXA_LISTS,
     DEFAULT_PUBLIC_URL,
     DEFAULT_QUEUE_DELAY,
     DOMAIN,
@@ -230,6 +232,12 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 (vol.Optional(CONF_EXCLUDE_DEVICES, default=""), str),
                 (vol.Optional(CONF_QUEUE_DELAY, default=1.5), float),
                 (vol.Optional(CONF_EXTENDED_ENTITY_DISCOVERY, default=False), bool),
+                (
+                    vol.Optional(
+                        CONF_INCLUDE_ALEXA_LISTS, default=DEFAULT_INCLUDE_ALEXA_LISTS
+                    ),
+                    bool,
+                ),
                 (vol.Optional(CONF_DEBUG, default=False), bool),
             ]
         )
@@ -335,6 +343,15 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                         default=self.config.get(
                             CONF_EXTENDED_ENTITY_DISCOVERY,
                             DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+                        ),
+                    ),
+                    bool,
+                ),
+                (
+                    vol.Optional(
+                        CONF_INCLUDE_ALEXA_LISTS,
+                        default=self.config.get(
+                            CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
                         ),
                     ),
                     bool,
@@ -1085,6 +1102,8 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             self.config[CONF_EXTENDED_ENTITY_DISCOVERY] = user_input[
                 CONF_EXTENDED_ENTITY_DISCOVERY
             ]
+        if CONF_INCLUDE_ALEXA_LISTS in user_input:
+            self.config[CONF_INCLUDE_ALEXA_LISTS] = user_input[CONF_INCLUDE_ALEXA_LISTS]
         if CONF_DEBUG in user_input:
             self.config[CONF_DEBUG] = user_input[CONF_DEBUG]
 
@@ -1128,6 +1147,12 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                     default=self.config.get(
                         CONF_EXTENDED_ENTITY_DISCOVERY,
                         DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+                    ),
+                ): bool,
+                vol.Optional(
+                    CONF_INCLUDE_ALEXA_LISTS,
+                    default=self.config.get(
+                        CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
                     ),
                 ): bool,
                 vol.Optional(
@@ -1205,6 +1230,17 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                             self.config_entry,
                             CONF_EXTENDED_ENTITY_DISCOVERY,
                             DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+                        ),
+                    ),
+                    bool,
+                ),
+                (
+                    vol.Optional(
+                        CONF_INCLUDE_ALEXA_LISTS,
+                        default=config_entry_option(
+                            self.config_entry,
+                            CONF_INCLUDE_ALEXA_LISTS,
+                            DEFAULT_INCLUDE_ALEXA_LISTS,
                         ),
                     ),
                     bool,

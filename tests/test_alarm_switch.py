@@ -64,7 +64,7 @@ def account_dict(hass):
         _login=SimpleNamespace(email=EMAIL),
     )
     account = {"entities": {"media_player": {SERIAL: client}}, "notifications": {}}
-    install_account(hass, EMAIL, account)
+    account = install_account(hass, EMAIL, account)
     return account
 
 

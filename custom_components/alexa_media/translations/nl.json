@@ -54,6 +54,7 @@
           "exclude_devices": "of Sluit deze apparaten uit van alles (gescheiden door komma's)",
           "extended_entity_discovery": "Voeg extra sensoren, schakelaars en lampen toe.",
           "hass_url": "Lokale netwerk-URL om toegang te krijgen tot Home Assistant",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "Vermeld alleen deze apparaten (gescheiden door komma's)",
           "otp_secret": "52-karakter Authenticator-appsleutel voor Amazon 2SV",
           "password": "Wachtwoord",
@@ -70,6 +71,7 @@
           "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
           "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
           "hass_url": "Local URL Home Assistant uses to reach the Alexa login proxy. Leave empty to detect it automatically.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
           "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
           "otp_secret": "Voorbeeld: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
           "password": "Amazon account password.",
@@ -100,6 +102,9 @@
     "select": {
       "alarm_sound": {
         "name": "Alarm sound"
+      },
+      "bluetooth_source": {
+        "name": "Bluetooth source"
       }
     },
     "sensor": {
@@ -144,6 +149,9 @@
       "ascending_alarm": {
         "name": "Ascending alarm"
       },
+      "bluetooth": {
+        "name": "Bluetooth"
+      },
       "display_power": {
         "name": "Weergave"
       },
@@ -179,6 +187,7 @@
           "debug": "Geavanceerde foutopsporing",
           "exclude_devices": "of Sluit deze apparaten uit van alles (gescheiden door komma's)",
           "extended_entity_discovery": "Voeg extra sensoren, schakelaars en lampen toe",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "Vermeld alleen deze apparaten (gescheiden door komma's)",
           "otp_secret": "52-karakter Authenticator-appsleutel voor Amazon 2SV",
           "public_url": "Openbare URL gedeeld met externe hostingdiensten",
@@ -189,6 +198,7 @@
           "debug": "Schakelt zeer gedetailleerde logboekregistratie op traceniveau in voor geavanceerde probleemoplossing. \n Niet aanbevolen voor normaal gebruik vanwege het toegenomen logvolume. \n Zorg ervoor dat de logniveaus zijn ingesteld op DEBUG voor volledige uitvoer.",
           "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
           "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
           "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
           "otp_secret": "Voorbeeld: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
           "public_url": "External URL shared with external services. Leave empty to keep it unset.",

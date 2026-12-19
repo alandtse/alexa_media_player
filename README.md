@@ -34,7 +34,8 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 - Run Alexa routines, skills, sounds and text commands from `play_media`.
 - Next alarm, timer and reminder sensors with dismissal events.
 - A switch for each repeating alarm.
-- Do Not Disturb, shuffle and repeat switches; alarm and notification volume.
+- Do Not Disturb, shuffle, repeat and Bluetooth switches; a Bluetooth source
+  select; alarm and notification volume.
 - Ascending alarm switch and alarm sound select.
 - Echo temperature, Amazon Indoor Air Quality Monitor sensors and Alexa Guard.
 - Amazon Kids child-mode switch, select and binary sensor.
@@ -50,6 +51,11 @@ Allows for control of Amazon Echo products as home assistant media devices with 
   entity to stop reading that list. Alexa keeps every completed item, and a list shows its open items
   and the newest completed ones: clearing the completed items removes those,
   and the next older ones show up afterwards.
+  Each list also has a diagnostic "last read" sensor, disabled by default: its
+  state is the time of the last complete read of the list, which a failed read
+  leaves as it is, and its `last_read_items` attribute the item count of that
+  read. `older_completed_unread` is true when that read left older completed
+  items out.
 - Button for each enabled Alexa routine.
 
 # Services
@@ -109,9 +115,8 @@ device services take the `endpoint_id`.
 group with `get_smart_home_groups` first, keep the IDs that should stay and add
 or remove only what should change. Echo devices assigned to the room are not in
 `appliance_ids`; they are listed as `echo_devices` and keep their room. Change
-the room of an Echo in the Alexa app. If a group holds a member that
-`get_smart_home_groups` cannot list, the service refuses the change instead of
-removing it.
+the room of an Echo in the Alexa app. Members that `get_smart_home_groups`
+cannot list are kept.
 
 ```yaml
 action: alexa_media.create_smart_home_group
@@ -171,6 +176,11 @@ integration from **Settings > Devices & services**. You need an Amazon account
 with access to the Alexa devices. Two-step verification must be enabled with an
 authenticator app, and you need the authenticator app key (the setup secret),
 not a one-time password.
+
+The **Include Alexa shopping and to-do lists** option is enabled by default.
+Disable it in the account's integration options to skip discovery and
+synchronization of shopping, to-do and custom Alexa lists, including list API
+requests. Other Alexa Media Player functionality remains available.
 
 Detailed configuration options are documented in the
 [wiki](https://github.com/alandtse/alexa_media_player/wiki/Configuration).

@@ -350,6 +350,11 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
         """
         if "notifications_refreshed" not in event:
             return
+        # The signal is per email, so another entry of the same account can
+        # send it before this one has fetched its notifications. Without a
+        # snapshot no alarm is known yet, and nothing may be removed.
+        if "process_timestamp" not in account_dict.get("notifications", {}):
+            return
         # At startup the players are added alongside this platform, so the
         # first snapshot can land before they are. An Echo whose device is
         # already registered gets its switches anyway; a new Echo's alarms
@@ -399,9 +404,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
             hass, f"{ALEXA_DOMAIN}_{hide_email(account)}"[0:32], update_alarm_switches
         )
     )
-    # Before the first fetch there is no snapshot, and no alarm is known yet.
-    if "process_timestamp" in account_dict.get("notifications", {}):
-        update_alarm_switches({"notifications_refreshed": True})
+    update_alarm_switches({"notifications_refreshed": True})
     return True
 
 

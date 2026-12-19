@@ -190,6 +190,23 @@ async def test_switches_kept_until_notifications_load(hass, entry, account_dict)
     assert alarm_entity(hass, "idx-1")
 
 
+async def test_switches_kept_when_another_entry_refreshes_first(
+    hass, entry, account_dict
+):
+    """Another entry of the same email can send the signal before this entry
+    has its notifications; its switches are kept."""
+    registry = er.async_get(hass)
+    registry.async_get_or_create(
+        "switch", DOMAIN, f"{SERIAL}_alarm_idx-1", config_entry=entry
+    )
+    await setup_switches(hass, entry)
+
+    async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+    await hass.async_block_till_done()
+
+    assert alarm_entity(hass, "idx-1")
+
+
 async def test_switches_wait_for_media_player(hass, entry, account_dict):
     """An Echo whose media player isn't added yet gets its switches once it is."""
     registry = er.async_get(hass)

@@ -904,6 +904,14 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._capabilities = device["capabilities"]
             self._cluster_members = device["clusterMembers"]
             self._parent_clusters = device["parentClusters"]
+            # An idle Echo's now-playing state has no volume, so fill in an
+            # unknown volume from the account's device volumes. A known volume
+            # is left alone: a push or session volume is newer than this read.
+            if (
+                self._media_vol_level is None
+                and (speaker_volume := device.get("speaker_volume")) is not None
+            ):
+                self._media_vol_level = speaker_volume / 100
             self._bluetooth_state = device.get("bluetooth_state", {})
             self._locale = device["locale"] if "locale" in device else "en-US"
             self._timezone = device["timeZoneId"] if "timeZoneId" in device else "UTC"

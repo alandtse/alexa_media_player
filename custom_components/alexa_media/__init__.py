@@ -133,9 +133,9 @@ from .helpers import (
 )
 from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
-from .todo_order import async_remove_order
 from .runtime_data import AlexaRuntimeData
 from .services import AlexaMediaServices
+from .todo_order import async_remove_order
 
 _LOGGER = logging.getLogger(__name__)
 

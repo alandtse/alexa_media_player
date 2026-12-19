@@ -623,6 +623,7 @@ async def test_alexa_errors_are_reported(
     [
         pytest.param(AsyncMock(return_value=False), id="logged_out"),
         pytest.param(AsyncMock(side_effect=TimeoutError), id="test_failed"),
+        pytest.param(AsyncMock(return_value=True), id="refresh_failed"),
     ],
 )
 async def test_refused_login_without_lists_asks_for_relogin(
@@ -635,6 +636,9 @@ async def test_refused_login_without_lists_asks_for_relogin(
     login.access_token = "expired"  # nosec B105
     login.expires_in = time.time() - 60
     login.test_loggedin = test_loggedin
+    login.refresh_token = "refresh"  # nosec B105
+    login._oauth_lock = asyncio.Lock()  # pylint: disable=protected-access
+    login.refresh_access_token = AsyncMock(return_value=False)
     amazon.get_lists.side_effect = AlexapyLoginError
 
     with (
@@ -647,15 +651,11 @@ async def test_refused_login_without_lists_asks_for_relogin(
     relogin.assert_called_once_with(hass, accounts[EMAIL]["login_obj"], EMAIL)
 
 
-async def test_refused_token_without_lists_is_renewed_first(
-    hass, call, amazon, accounts
-):
-    """Without a list coordinator, an expired token is renewed instead of
-    asking for a relogin; the request itself is not repeated."""
+def _renewable_login(accounts, expires_in):
     accounts[EMAIL].extra.pop(ACCOUNT_KEY)
     login = accounts[EMAIL]["login_obj"]
-    login.access_token = "expired"  # nosec B105
-    login.expires_in = time.time() - 60
+    login.access_token = "old"  # nosec B105
+    login.expires_in = expires_in
     login.refresh_token = "refresh"  # nosec B105
     login._oauth_lock = asyncio.Lock()  # pylint: disable=protected-access
     login.test_loggedin = AsyncMock(return_value=True)
@@ -666,6 +666,32 @@ async def test_refused_token_without_lists_is_renewed_first(
         return True
 
     login.refresh_access_token = AsyncMock(side_effect=_refresh)
+    return login
+
+
+async def test_expired_token_without_lists_is_renewed_before_the_request(
+    hass, call, amazon, accounts
+):
+    """Without a list coordinator, a token that ran out is renewed first, so
+    the request works instead of being refused by AlexaPy."""
+    login = _renewable_login(accounts, time.time() - 60)
+    seen = []
+    amazon.get_lists.side_effect = lambda login_obj: (
+        seen.append(login_obj.access_token) or LISTS
+    )
+
+    await call("get_lists")
+
+    login.refresh_access_token.assert_awaited_once()
+    assert seen == ["renewed"]
+
+
+async def test_refused_token_without_lists_is_renewed_not_relogged(
+    hass, call, amazon, accounts
+):
+    """Without a list coordinator, a token the list API refused is renewed
+    instead of asking for a relogin; the request itself is not repeated."""
+    login = _renewable_login(accounts, time.time() + 3600)
     amazon.get_lists.side_effect = AlexapyLoginError
 
     with (
@@ -678,6 +704,31 @@ async def test_refused_token_without_lists_is_renewed_first(
     login.refresh_access_token.assert_awaited_once()
     relogin.assert_not_called()
     amazon.get_lists.assert_awaited_once()
+
+
+async def test_a_replaced_login_is_not_reported(hass, call, amazon, accounts):
+    """A reauthentication that replaces the login during the renewal is not
+    reset by a relogin report for the old login."""
+    accounts[EMAIL].extra.pop(ACCOUNT_KEY)
+    login = accounts[EMAIL]["login_obj"]
+    login.access_token = "refused"  # nosec B105
+    login.expires_in = time.time() + 3600
+
+    async def _replaced():
+        accounts[EMAIL]["login_obj"] = MagicMock(email=EMAIL, url="amazon.com")
+        return False
+
+    login.test_loggedin = AsyncMock(side_effect=_replaced)
+    amazon.get_lists.side_effect = AlexapyLoginError
+
+    with (
+        patch(
+            "custom_components.alexa_media.services.report_relogin_required"
+        ) as relogin,
+        pytest.raises(HomeAssistantError, match="refused the login"),
+    ):
+        await call("get_lists")
+    relogin.assert_not_called()
 
 
 async def test_unsupported_marketplace_is_refused(call, amazon, accounts):

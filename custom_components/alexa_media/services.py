@@ -1745,21 +1745,41 @@ class AlexaMediaServices:
         The list API needs the OAuth access token of the login. A refused
         token is renewed when it can be, and a relogin is asked for only when
         it cannot: by the list coordinator of the account, or here when Alexa
-        lists are turned off. The request itself is not repeated: a create or
-        delete whose answer was lost would run twice.
+        lists are turned off. Without a coordinator, a token that has run out
+        is renewed before the request, since AlexaPy refuses it without
+        sending anything. A request the list API refused is not repeated: a
+        create or delete whose answer was lost would run twice.
         """
-        # pylint: disable-next=import-outside-toplevel
-        from .todo import ACCOUNT_KEY, async_renew_refused_token
+        # pylint: disable=import-outside-toplevel
+        from .todo import (
+            ACCOUNT_KEY,
+            _access_token_usable,
+            async_renew_refused_token,
+        )
 
         login_obj = account["login_obj"]
+        coordinator = account.get(ACCOUNT_KEY)
+        # A renewal that failed before the request is not tried again after it.
+        renewal_failed = False
+        if coordinator is None and not _access_token_usable(login_obj):
+            renewal_failed = not await async_renew_refused_token(
+                login_obj, getattr(login_obj, "access_token", None)
+            )
         rejected = getattr(login_obj, "access_token", None)
         try:
             return await request(login_obj, *args, **kwargs)
         except AlexapyLoginError as err:
-            coordinator = account.get(ACCOUNT_KEY)
             if coordinator is not None:
                 await coordinator.async_report_login_error(login_obj)
-            elif not await async_renew_refused_token(login_obj, rejected):
+            elif (
+                (
+                    renewal_failed
+                    or not await async_renew_refused_token(login_obj, rejected)
+                )
+                # A reauthentication may have replaced the login meanwhile;
+                # reporting the old one would reset the replacement.
+                and account.get("login_obj") is login_obj
+            ):
                 report_relogin_required(self.hass, login_obj, email)
             raise HomeAssistantError(
                 f"Unable to {action}: Alexa refused the login of "

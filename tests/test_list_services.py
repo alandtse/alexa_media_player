@@ -1,6 +1,7 @@
 """Tests for the services that create, rename, archive and delete Alexa lists."""
 
 import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import ClientError
@@ -433,25 +434,46 @@ async def test_entity_of_an_unloaded_account_is_refused(hass, call, amazon, acco
     assert amazon.mock_calls == []
 
 
+def _register_last_read_sensor(hass, accounts, list_id, email=EMAIL):
+    entry = accounts[email].config_entry
+    return (
+        er.async_get(hass)
+        .async_get_or_create(
+            "sensor",
+            DOMAIN,
+            f"{entry.entry_id}_list_{list_id}_last_read",
+            config_entry=entry,
+        )
+        .entity_id
+    )
+
+
 async def test_delete_removes_the_entity_of_the_list(hass, call, amazon, accounts):
-    """The to-do entity of a deleted list does not stay behind unavailable."""
+    """The to-do entity and the "last read" sensor of a deleted list do not
+    stay behind unavailable."""
     entity_id = _register_list_entity(hass, accounts, "custom-1")
+    sensor_id = _register_last_read_sensor(hass, accounts, "custom-1")
     kept = _register_list_entity(hass, accounts, "old-1")
+    kept_sensor = _register_last_read_sensor(hass, accounts, "old-1")
 
     await call("delete_list", {"entity_id": entity_id})
 
     registry = er.async_get(hass)
     assert registry.async_get(entity_id) is None
+    assert registry.async_get(sensor_id) is None
     assert registry.async_get(kept) is not None
+    assert registry.async_get(kept_sensor) is not None
 
 
 async def test_a_delete_retry_removes_the_left_entity(hass, call, amazon, accounts):
-    """A list already deleted loses its entity once the lists confirm it."""
+    """A list already deleted loses its entities once the lists confirm it."""
     entity_id = _register_list_entity(hass, accounts, "gone")
+    sensor_id = _register_last_read_sensor(hass, accounts, "gone")
 
     await call("delete_list", {"entity_id": entity_id})
 
     assert er.async_get(hass).async_get(entity_id) is None
+    assert er.async_get(hass).async_get(sensor_id) is None
     amazon.delete_list.assert_not_awaited()
     accounts[EMAIL][ACCOUNT_KEY].async_refresh.assert_awaited_once()
 
@@ -596,11 +618,23 @@ async def test_alexa_errors_are_reported(
         coordinator.async_report_login_error.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "test_loggedin",
+    [
+        pytest.param(AsyncMock(return_value=False), id="logged_out"),
+        pytest.param(AsyncMock(side_effect=TimeoutError), id="test_failed"),
+    ],
+)
 async def test_refused_login_without_lists_asks_for_relogin(
-    hass, call, amazon, accounts
+    hass, call, amazon, accounts, test_loggedin
 ):
-    """Without a list coordinator, a refused login asks for a relogin."""
+    """Without a list coordinator, a refused login that can't be renewed asks
+    for a relogin."""
     accounts[EMAIL].extra.pop(ACCOUNT_KEY)
+    login = accounts[EMAIL]["login_obj"]
+    login.access_token = "expired"  # nosec B105
+    login.expires_in = time.time() - 60
+    login.test_loggedin = test_loggedin
     amazon.get_lists.side_effect = AlexapyLoginError
 
     with (
@@ -611,6 +645,39 @@ async def test_refused_login_without_lists_asks_for_relogin(
     ):
         await call("get_lists")
     relogin.assert_called_once_with(hass, accounts[EMAIL]["login_obj"], EMAIL)
+
+
+async def test_refused_token_without_lists_is_renewed_first(
+    hass, call, amazon, accounts
+):
+    """Without a list coordinator, an expired token is renewed instead of
+    asking for a relogin; the request itself is not repeated."""
+    accounts[EMAIL].extra.pop(ACCOUNT_KEY)
+    login = accounts[EMAIL]["login_obj"]
+    login.access_token = "expired"  # nosec B105
+    login.expires_in = time.time() - 60
+    login.refresh_token = "refresh"  # nosec B105
+    login._oauth_lock = asyncio.Lock()  # pylint: disable=protected-access
+    login.test_loggedin = AsyncMock(return_value=True)
+
+    async def _refresh():
+        login.access_token = "renewed"  # nosec B105
+        login.expires_in = time.time() + 3600
+        return True
+
+    login.refresh_access_token = AsyncMock(side_effect=_refresh)
+    amazon.get_lists.side_effect = AlexapyLoginError
+
+    with (
+        patch(
+            "custom_components.alexa_media.services.report_relogin_required"
+        ) as relogin,
+        pytest.raises(HomeAssistantError, match="refused the login"),
+    ):
+        await call("get_lists")
+    login.refresh_access_token.assert_awaited_once()
+    relogin.assert_not_called()
+    amazon.get_lists.assert_awaited_once()
 
 
 async def test_unsupported_marketplace_is_refused(call, amazon, accounts):

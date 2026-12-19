@@ -1742,20 +1742,24 @@ class AlexaMediaServices:
     ) -> Any:
         """Run an AlexaAPI list request and report its errors.
 
-        The list API needs the OAuth access token of the login. The list
-        coordinator of the account reports a refused token: it renews the
-        token when it can and asks for a relogin only when it cannot.
+        The list API needs the OAuth access token of the login. A refused
+        token is renewed when it can be, and a relogin is asked for only when
+        it cannot: by the list coordinator of the account, or here when Alexa
+        lists are turned off. The request itself is not repeated: a create or
+        delete whose answer was lost would run twice.
         """
-        from .todo import ACCOUNT_KEY  # pylint: disable=import-outside-toplevel
+        # pylint: disable-next=import-outside-toplevel
+        from .todo import ACCOUNT_KEY, async_renew_refused_token
 
         login_obj = account["login_obj"]
+        rejected = getattr(login_obj, "access_token", None)
         try:
             return await request(login_obj, *args, **kwargs)
         except AlexapyLoginError as err:
             coordinator = account.get(ACCOUNT_KEY)
             if coordinator is not None:
                 await coordinator.async_report_login_error(login_obj)
-            else:
+            elif not await async_renew_refused_token(login_obj, rejected):
                 report_relogin_required(self.hass, login_obj, email)
             raise HomeAssistantError(
                 f"Unable to {action}: Alexa refused the login of "
@@ -1929,7 +1933,7 @@ class AlexaMediaServices:
         )
 
     async def delete_list(self, call: ServiceCall) -> None:
-        """Delete a custom Alexa list and the entity of the list."""
+        """Delete a custom Alexa list and the entities of the list."""
         from .todo import _unique_id  # pylint: disable=import-outside-toplevel
 
         email, account, list_id = await self._list_account(call)
@@ -1943,6 +1947,22 @@ class AlexaMediaServices:
             if config_entry is not None
             else None
         )
+        # The list's "last read" sensor goes with it.
+        sensor_id = (
+            registry.async_get_entity_id(
+                "sensor", DOMAIN, f"{_unique_id(config_entry, list_id)}_last_read"
+            )
+            if config_entry is not None
+            else None
+        )
+
+        def _remove_entities() -> None:
+            # Checked again with no await before each removal: an overlapping
+            # retry may have removed it in the meantime.
+            for removed in (entity_id, sensor_id):
+                if removed is not None and registry.async_get(removed) is not None:
+                    registry.async_remove(removed)
+
         try:
             record = await self._custom_list(email, account, list_id, action)
         except ServiceValidationError:
@@ -1951,16 +1971,13 @@ class AlexaMediaServices:
             # A retry after a delete whose answer was lost: the list is gone
             # but its entity is left. Remove the entity only when a complete
             # read of the lists confirms the list is gone.
-            if entity_id is None or not await self._list_is_gone(
-                email, account, list_id
-            ):
+            if (
+                entity_id is None and sensor_id is None
+            ) or not await self._list_is_gone(email, account, list_id):
                 raise
-            # Checked again with no await before the removal: an overlapping
-            # retry may have removed it while this one read the lists.
-            if registry.async_get(entity_id) is not None:
-                registry.async_remove(entity_id)
+            _remove_entities()
             await self._refresh_lists(account)
-            _LOGGER.debug("Removed the entity of a deleted Alexa list")
+            _LOGGER.debug("Removed the entities of a deleted Alexa list")
             return
         if not await self._list_request(
             email, account, action, AlexaAPI.delete_list, list_id, record["version"]
@@ -1970,8 +1987,7 @@ class AlexaMediaServices:
                 "try again"
             )
         await self._refresh_lists(account)
-        if entity_id is not None and registry.async_get(entity_id) is not None:
-            registry.async_remove(entity_id)
+        _remove_entities()
         _LOGGER.debug("Deleted an Alexa list for %s", hide_email(email))
 
     async def _list_is_gone(self, email: str, account: Any, list_id: str) -> bool:

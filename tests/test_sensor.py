@@ -624,6 +624,56 @@ async def test_removing_sensor_cancels_every_pending_timer_event() -> None:
     sensor.hass.bus.fire.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "timers",
+    [
+        # pasta was never the next timer.
+        [{"tea": 44000, "pasta": 45000}],
+        # pasta was the next timer until tea was set.
+        [{"pasta": 60000}, {"tea": 10000, "pasta": 59000}],
+    ],
+)
+def test_timer_reaching_zero_while_not_next_fires_once(timers) -> None:
+    """A timer that runs out while another one is next still fires its event."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor(timers[0], scheduler)
+    for later in timers[1:]:
+        _refresh_timers(sensor, later, scheduler)
+    scheduler.run_pending()
+
+    sensor._timestamp += datetime.timedelta(seconds=70)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 0}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 0}, scheduler)
+    scheduler.run_pending()
+
+    assert sorted(_fired_timer_ids(sensor)) == ["pasta", "tea"]
+
+
+def test_timer_without_id_reaching_zero_is_processed() -> None:
+    """A timer record without an id must not break the refresh at zero."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    timer = {"type": "Timer", "status": "ON", "version": "1"}
+
+    for remaining in (44000, 0):
+        sensor._n_dict = {"idx-1": {**timer, "remainingTime": remaining}}
+        with (
+            patch(
+                "custom_components.alexa_media.sensor.async_track_point_in_utc_time",
+                scheduler,
+            ),
+            patch(
+                "custom_components.alexa_media.sensor.dt.utcnow",
+                return_value=sensor._timestamp,
+            ),
+        ):
+            sensor._process_raw_notifications()
+
+    assert sensor._next is None
+    assert sensor.native_value is None
+    assert not sensor._expired_trackers
+
+
 def test_timer_under_half_a_second_is_still_scheduled() -> None:
     """A timer about to end must not be rounded to zero and lose its event."""
     scheduler = _FakeScheduler()

@@ -292,7 +292,7 @@ async def test_local_reordering_survives_refresh_and_reload(hass, api, entry, ac
     ]
     await _load(hass, entry)
     shop = _entity_id(hass, entry, "shop-1")
-    entity = hass.data["todo"].get_entity(shop)
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
     api.get_list_items_page.reset_mock()
     await entity.async_move_todo_item("c", None)
     assert [item["uid"] for item in await _items(hass, shop)] == ["c", "a", "b"]
@@ -330,7 +330,7 @@ async def test_order_completion_reopening_and_failed_refresh(hass, api, entry, a
     ]
     await _load(hass, entry)
     shop = _entity_id(hass, entry, "shop-1")
-    entity = hass.data["todo"].get_entity(shop)
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
     await entity.async_move_todo_item("c", None)
     api.items["shop-1"][2]["itemStatus"] = "COMPLETE"
     await account[ACCOUNT_KEY].async_refresh()
@@ -348,9 +348,102 @@ async def test_order_completion_reopening_and_failed_refresh(hass, api, entry, a
     assert [item["uid"] for item in await _items(hass, shop)] == ["a", "b", "c"]
 
 
+async def test_order_load_failure_does_not_block_lists(hass, api, entry, caplog):
+    """A storage read failure leaves the list available without local ordering."""
+    api.items["shop-1"].append(
+        {"itemId": "bread", "itemName": "bread", "itemStatus": "ACTIVE", "version": 1}
+    )
+    with patch(
+        "custom_components.alexa_media.todo_order.Store.async_load",
+        new_callable=AsyncMock,
+        side_effect=OSError("disk"),
+    ):
+        await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
+    assert hass.states.get(shop).state != STATE_UNAVAILABLE
+    assert [item["uid"] for item in await _items(hass, shop)] == [
+        "milk",
+        "eggs",
+        "bread",
+    ]
+    with pytest.raises(HomeAssistantError, match="could not be loaded"):
+        await entity.async_move_todo_item("bread", None)
+    assert "Unable to load the local Alexa list order" in caplog.text
+
+
+@pytest.mark.parametrize("single_list", [False, True])
+async def test_order_reconcile_save_failure_and_recovery(
+    hass, api, entry, account, caplog, single_list
+):
+    """A failed order save does not prevent item updates or later reconciliation."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": "ACTIVE", "version": 1}
+        for uid in ("a", "b", "c")
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
+    coordinator = account[ACCOUNT_KEY]
+    await entity.async_move_todo_item("c", None)
+    api.items["shop-1"].append(
+        {"itemId": "d", "itemName": "d", "itemStatus": "ACTIVE", "version": 1}
+    )
+    with patch.object(
+        coordinator.order._store, "async_save", AsyncMock(side_effect=OSError("disk"))
+    ):
+        if single_list:
+            await coordinator.async_refresh_list("shop-1")
+        else:
+            await coordinator.async_refresh()
+    assert hass.states.get(shop).state != STATE_UNAVAILABLE
+    assert [item["uid"] for item in await _items(hass, shop)] == ["c", "a", "b", "d"]
+    assert "Unable to save the local Alexa list order" in caplog.text
+    await coordinator.async_refresh()
+    api.items["shop-1"].insert(
+        0, {"itemId": "e", "itemName": "e", "itemStatus": "ACTIVE", "version": 1}
+    )
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [item["uid"] for item in await _items(hass, shop)] == [
+        "c",
+        "a",
+        "b",
+        "d",
+        "e",
+    ]
+
+
+async def test_order_with_completed_items(hass, api, entry):
+    """Only active items can be moved; completed items keep their relative order."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": status, "version": 1}
+        for uid, status in (
+            ("done1", "COMPLETE"),
+            ("a", "ACTIVE"),
+            ("done2", "COMPLETE"),
+            ("b", "ACTIVE"),
+        )
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
+    await entity.async_move_todo_item("b", None)
+    assert [item["uid"] for item in await _items(hass, shop)] == [
+        "b",
+        "a",
+        "done1",
+        "done2",
+    ]
+    with pytest.raises(HomeAssistantError, match="not an active"):
+        await entity.async_move_todo_item("done1", None)
+    with pytest.raises(HomeAssistantError, match="preceding item"):
+        await entity.async_move_todo_item("a", "done1")
+
+
 @pytest.fixture
 async def todo_ws_client(hass, hass_ws_client):
-    """Set up HTTP before the platform-only entry fixture marks it loaded."""
+    """Set up HTTP for the websocket client."""
     from homeassistant.setup import async_setup_component
 
     assert await async_setup_component(hass, "http", {})

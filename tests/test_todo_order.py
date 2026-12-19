@@ -60,13 +60,30 @@ async def test_noop_and_unknown(hass):
     "data",
     [[], {}, {"lists": []}, {"lists": {"list": ["a", "a"]}}, {"lists": {"list": [1]}}],
 )
-async def test_invalid_storage_is_not_overwritten(hass, data):
+async def test_invalid_storage_is_not_overwritten(hass, data, caplog):
     """Unexpected data cannot silently be replaced by a new order."""
     order = TodoOrder(hass, "entry")
     with patch.object(order._store, "async_load", AsyncMock(return_value=data)):
         await order.async_load()
-    with pytest.raises(HomeAssistantError, match="stored data is invalid"):
+    assert "local Alexa list order: invalid data" in caplog.text
+    with pytest.raises(HomeAssistantError, match="stored data could not be loaded"):
         await order.async_move("list", ["a", "b"], "b", None)
+
+
+@pytest.mark.parametrize("error", [OSError("disk"), HomeAssistantError("storage")])
+async def test_load_failure_preserves_storage(hass, error, caplog):
+    """A failed load disables writes rather than overwriting unknown data."""
+    order = TodoOrder(hass, "entry")
+    with (
+        patch.object(order._store, "async_load", AsyncMock(side_effect=error)),
+        patch.object(order._store, "async_save", new_callable=AsyncMock) as save,
+    ):
+        await order.async_load()
+        assert order.ordered("list", ["a", "b"]) == ["a", "b"]
+        with pytest.raises(HomeAssistantError, match="could not be loaded"):
+            await order.async_move("list", ["a", "b"], "b", None)
+        save.assert_not_awaited()
+    assert "Unable to load the local Alexa list order" in caplog.text
 
 
 async def test_failed_save_does_not_change_order(hass):
@@ -98,8 +115,12 @@ async def test_remove_and_entry_isolation(hass):
 async def test_concurrent_moves(hass):
     """Concurrent moves cannot overwrite each other's changes."""
     order = TodoOrder(hass, "entry")
-    await asyncio.gather(
+    results = await asyncio.gather(
         order.async_move("list", ["a", "b", "c", "d"], "d", None),
         order.async_move("list", ["a", "b", "c", "d"], "c", "d"),
     )
-    assert order.ordered("list", ["a", "b", "c", "d"]) == ["d", "c", "a", "b"]
+    assert all(results)
+    assert order.ordered("list", ["a", "b", "c", "d"]) in (
+        ["d", "c", "a", "b"],
+        ["d", "a", "b", "c"],
+    )

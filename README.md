@@ -156,8 +156,10 @@ requests. Other Alexa Media Player functionality remains available.
 Active items can be reordered in Home Assistant. The custom order is stored
 locally per account and list; it does not change the order in the Alexa app.
 New items and items reopened after completion are appended to the local order.
-Completed items remain in Alexa's order. Before the first move, items retain
-the order returned by Alexa. Removing the integration removes the local order.
+Completed items follow the active items in Alexa's relative order. Before the
+first move, items retain the order returned by Alexa. Only active items can be
+moved or used as the preceding item. Removing the integration removes the local
+order.
 
 Detailed configuration options are documented in the
 [wiki](https://github.com/alandtse/alexa_media_player/wiki/Configuration).

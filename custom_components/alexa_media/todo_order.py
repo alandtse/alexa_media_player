@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -12,6 +13,8 @@ from homeassistant.helpers.storage import Store
 from .const import DOMAIN
 
 STORAGE_VERSION = 1
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _store(hass: HomeAssistant, entry_id: str) -> Store:
@@ -42,11 +45,17 @@ class TodoOrder:
 
     async def async_load(self) -> None:
         """Load the ordering, without overwriting an unexpected storage format."""
-        data: Any = await self._store.async_load()
+        try:
+            data: Any = await self._store.async_load()
+        except (HomeAssistantError, OSError) as err:
+            self._valid = False
+            _LOGGER.warning("Unable to load the local Alexa list order: %s", err)
+            return
         if data is None:
             return
         if not isinstance(data, dict) or not isinstance(data.get("lists"), dict):
             self._valid = False
+            _LOGGER.warning("Unable to load the local Alexa list order: invalid data")
             return
         orders = data["lists"]
         if not all(
@@ -57,6 +66,7 @@ class TodoOrder:
             for key, value in orders.items()
         ):
             self._valid = False
+            _LOGGER.warning("Unable to load the local Alexa list order: invalid data")
             return
         self._orders = {key: list(value) for key, value in orders.items()}
 
@@ -77,7 +87,7 @@ class TodoOrder:
         """Save a snapshot before replacing the in-memory order."""
         if not self._valid:
             raise HomeAssistantError(
-                "Unable to save the Alexa list order: stored data is invalid"
+                "Unable to save the Alexa list order: stored data could not be loaded"
             )
         try:
             await self._store.async_save({"lists": orders})

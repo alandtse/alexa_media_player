@@ -427,3 +427,46 @@ def test_speaker_group_members_follows_refreshed_membership(hass, pair, speaker)
     pair._cluster_members = [SPEAKER, SUB]
 
     assert pair.speaker_group_members == ["media_player.echo", "media_player.echo_sub"]
+
+
+@pytest.mark.usefixtures("sub")
+def test_added_speaker_rewrites_its_groups(hass, pair, speaker):
+    """A speaker added after its groups makes them report it, pair and up."""
+    everywhere = _make_multiroom(hass, pair)
+    for group in (pair, everywhere):
+        group.schedule_update_ha_state.reset_mock()
+
+    speaker._update_parent_groups()
+
+    pair.schedule_update_ha_state.assert_called_once_with()
+    everywhere.schedule_update_ha_state.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("sub")
+async def test_removed_speaker_leaves_its_groups(hass, pair, speaker):
+    """A removed speaker drops out of its pair's and group's lists."""
+    everywhere = _make_multiroom(hass, pair)
+    speaker._listener = MagicMock()
+    for group in (pair, everywhere):
+        group.schedule_update_ha_state.reset_mock()
+
+    await speaker.async_will_remove_from_hass()
+
+    pair.schedule_update_ha_state.assert_called_once_with()
+    everywhere.schedule_update_ha_state.assert_called_once_with()
+    assert "media_player.echo" not in everywhere.speaker_group_members
+    assert everywhere.speaker_group_members == [
+        "media_player.office",
+        "media_player.echo_sub",
+    ]
+
+
+def test_update_parent_groups_without_account(hass, pair, speaker):
+    """A speaker whose account is gone rewrites no group."""
+    speaker._login.email = "gone@example.com"
+    pair.schedule_update_ha_state.reset_mock()
+
+    speaker._update_parent_groups()
+
+    pair.schedule_update_ha_state.assert_not_called()

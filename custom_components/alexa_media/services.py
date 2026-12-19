@@ -1751,11 +1751,7 @@ class AlexaMediaServices:
         create or delete whose answer was lost would run twice.
         """
         # pylint: disable=import-outside-toplevel
-        from .todo import (
-            ACCOUNT_KEY,
-            _access_token_usable,
-            async_renew_refused_token,
-        )
+        from .todo import ACCOUNT_KEY, _access_token_usable, async_renew_refused_token
 
         login_obj = account["login_obj"]
         coordinator = account.get(ACCOUNT_KEY)

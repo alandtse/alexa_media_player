@@ -276,7 +276,7 @@
       "name": "Create smart-home group"
     },
     "delete_alarm": {
-      "description": "Deletes an Echo alarm.",
+      "description": "Deletes an Echo alarm or timer.",
       "fields": {
         "alarm_id": {
           "description": "The alarm's id, from the sorted_all attribute of the device's next alarm sensor",

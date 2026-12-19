@@ -204,7 +204,7 @@ disable_alarm:
 
 delete_alarm:
   name: Delete alarm
-  description: Delete an Echo alarm.
+  description: Delete an Echo alarm or timer.
   fields: *alarm_fields
 
 skip_next_alarm:

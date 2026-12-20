@@ -193,6 +193,34 @@ async def _async_renew_access_token(login, rejected: str | None) -> bool:
     return _token_replaces(login, rejected)
 
 
+async def async_renew_refused_token(login, rejected: str | None) -> bool:
+    """Test the login and renew the access token the list API refused.
+
+    For a list request made without a list coordinator (Alexa lists turned
+    off): like AlexaListsCoordinator.async_report_login_error, the login is
+    tested first, and the refused token renewed when the test leaves it. Return
+    whether the login now holds a usable token other than the refused one.
+    """
+    try:
+        if not await login.test_loggedin():
+            return False
+        if _token_replaces(login, rejected):
+            return True
+        return await _async_renew_access_token(login, rejected)
+    except (
+        AlexapyError,
+        ClientError,
+        TimeoutError,
+        ValueError,
+        TypeError,
+        AttributeError,
+    ) as err:
+        # Not every renewal failure is wrapped by AlexaPy; see
+        # AlexaListsCoordinator.async_report_login_error.
+        _LOGGER.debug("Unable to renew the refused access token: %s", err)
+        return False
+
+
 class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
     """Read the lists of one Alexa account and their items."""
 

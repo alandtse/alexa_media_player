@@ -747,6 +747,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._timestamp: Optional[datetime.datetime] = None
         self._tracker: Optional[Callable] = None
         self._expired_trackers: dict[str, Callable] = {}
+        self._fired_timer_runs: set[tuple[Optional[str], Optional[str]]] = set()
         self._dismissed: Optional[datetime.datetime] = None
         self._status: Optional[str] = None
         self._amz_id: Optional[str] = None
@@ -907,7 +908,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 self._tracker = None
             else:
                 self._expired_trackers.pop(timer_id, None)
-            self._trigger_event(time_date, event=event)
+            self._trigger_timer_event(time_date, event)
 
         cancel = async_track_point_in_utc_time(self.hass, _fire, when)
         self._tracker = cancel
@@ -917,6 +918,12 @@ class AlexaMediaNotificationSensor(SensorEntity):
         for timer_id in list(self._expired_trackers):
             if not self._timer_ran_out({"id": timer_id}):
                 self._expired_trackers.pop(timer_id)()
+
+    def _trigger_timer_event(self, time_date, event) -> None:
+        """Fire the event of a notification and remember the run it ended."""
+        if self._type == "Timer":
+            self._fired_timer_runs.add((event[1].get("id"), event[1].get("version")))
+        self._trigger_event(time_date, event=event)
 
     def _fire_timers_that_ran_out_unselected(self, previous_active) -> None:
         """Fire the event of a timer that reached zero while it was not next."""
@@ -928,9 +935,20 @@ class AlexaMediaNotificationSensor(SensorEntity):
             if item[1] is not self._prior_value
             and (item[1].get(self._sensor_property) or 0) > 0
         }
+        active_ids = {item[1].get("id") for item in self._active}
+        self._fired_timer_runs = {
+            run for run in self._fired_timer_runs if run[0] in active_ids
+        }
         for item in self._active:
-            if item[1].get("id") in was_running and self._timer_ran_out(item[1]):
-                self._trigger_event(dt.utcnow(), event=item)
+            # A stale reading keeps the version of the run that already fired;
+            # restarting the timer changes it.
+            if (
+                item[1].get("id") in was_running
+                and self._timer_ran_out(item[1])
+                and (item[1].get("id"), item[1].get("version"))
+                not in self._fired_timer_runs
+            ):
+                self._trigger_timer_event(dt.utcnow(), item)
 
     def _process_raw_notifications(self):
         # Build full list for this device/type

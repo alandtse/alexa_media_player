@@ -437,14 +437,14 @@ class _FakeScheduler:
             action(when)
 
 
-def _refresh_timers(sensor, timers, scheduler=None, status="ON"):
+def _refresh_timers(sensor, timers, scheduler=None, status="ON", version="1"):
     """Process a notifications refresh holding the given timers."""
     sensor._n_dict = {
         timer_id: {
             "id": timer_id,
             "type": "Timer",
             "status": status,
-            "version": "1",
+            "version": version,
             "remainingTime": remaining,
         }
         for timer_id, remaining in timers.items()
@@ -710,6 +710,31 @@ def test_fired_timer_event_is_not_rearmed() -> None:
     scheduler.run_pending()
 
     assert _fired_timer_ids(sensor) == ["tea"]
+
+
+@pytest.mark.parametrize(
+    ("version", "events"),
+    [
+        # A stale reading of the run that already fired.
+        ("1", ["pasta", "tea"]),
+        # tea was restarted, which bumps its version.
+        ("2", ["pasta", "tea", "tea"]),
+    ],
+)
+def test_fired_timer_event_is_not_repeated_after_next_timer_changes(
+    version, events
+) -> None:
+    """A stale reading must not fire a timer again once another timer is next."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": 44000}, scheduler)
+    scheduler.run_pending()
+
+    sensor._timestamp += datetime.timedelta(seconds=20)
+    _refresh_timers(sensor, {"tea": 44000, "pasta": 10000}, scheduler, version=version)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 0}, scheduler, version=version)
+    scheduler.run_pending()
+
+    assert sorted(_fired_timer_ids(sensor)) == events
 
 
 def test_due_timer_event_can_still_be_cancelled() -> None:

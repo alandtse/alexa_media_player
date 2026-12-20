@@ -7,6 +7,7 @@ import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from homeassistant.core import is_callback
 import pytest
 from runtime_test_helpers import install_account
 
@@ -14,6 +15,7 @@ from custom_components.alexa_media.sensor import (
     AlarmSensor,
     AlexaMediaNotificationSensor,
     TemperatureSensor,
+    TimerSensor,
 )
 
 
@@ -416,6 +418,270 @@ def test_alarm_brief_lists_repeat_days() -> None:
     brief = sensor.extra_state_attributes["brief"]["all"]
 
     assert [entry["days"] for entry in brief] == [["mon", "wed"], ["sat", "sun"], []]
+
+
+# The timer most timer tests set, as Amazon reports it and as a duration.
+TEA_MS = 44000
+TEA_DURATION = datetime.timedelta(milliseconds=TEA_MS)
+# A refresh while that timer is still running, and one after its deadline.
+BEFORE_DEADLINE = datetime.timedelta(seconds=20)
+AFTER_DEADLINE = datetime.timedelta(seconds=50)
+
+
+class _FakeScheduler:
+    """Keep the callbacks passed to async_track_point_in_utc_time."""
+
+    def __init__(self):
+        self.pending = []
+
+    def __call__(self, _hass, action, when):
+        entry = (action, when)
+        self.pending.append(entry)
+        return lambda: entry in self.pending and self.pending.remove(entry)
+
+    def run_pending(self):
+        while self.pending:
+            action, when = self.pending.pop(0)
+            action(when)
+
+
+def _refresh_timers(sensor, timers, scheduler=None, status="ON"):
+    """Process a notifications refresh holding the given timers."""
+    sensor._n_dict = {
+        timer_id: {
+            "id": timer_id,
+            "type": "Timer",
+            "status": status,
+            "version": "1",
+            "remainingTime": remaining,
+        }
+        for timer_id, remaining in timers.items()
+    }
+    with (
+        patch(
+            "custom_components.alexa_media.sensor.async_track_point_in_utc_time",
+            scheduler or MagicMock(),
+        ),
+        patch(
+            "custom_components.alexa_media.sensor.dt.utcnow",
+            return_value=sensor._timestamp,
+        ),
+    ):
+        sensor._process_raw_notifications()
+
+
+def _timer_sensor(timers, scheduler=None):
+    """Return a timer sensor that has processed the given notifications."""
+    client = SimpleNamespace(
+        unique_id="SERIAL123",
+        device_serial_number="SERIAL123",
+        assumed_state=False,
+    )
+    sensor = TimerSensor(client, {}, "test@example.com")
+    sensor.hass = MagicMock()
+    sensor._attr_name = "Echo next timer"
+    sensor._timestamp = datetime.datetime(2026, 12, 13, 22, 0, tzinfo=datetime.UTC)
+    _refresh_timers(sensor, timers, scheduler)
+    return sensor
+
+
+def test_timer_sensor_skips_finished_timer() -> None:
+    """A finished timer left ON by Amazon must not hide a running one."""
+    sensor = _timer_sensor({"finished": 0, "running": TEA_MS})
+
+    assert sensor._next["id"] == "running"
+    assert sensor.native_value == sensor._timestamp + TEA_DURATION
+
+
+def test_timer_sensor_with_only_finished_timers_has_no_value() -> None:
+    """With no time left on any timer the sensor has no next timer."""
+    sensor = _timer_sensor({"finished": 0})
+
+    assert sensor._next is None
+    assert sensor.native_value is None
+    assert sensor._status == "OFF"
+
+
+def _fired_timer_ids(sensor):
+    """Return the ids of the timers whose events were fired."""
+    return [
+        call.kwargs["event_data"]["event"][1]["id"]
+        for call in sensor.hass.bus.fire.call_args_list
+    ]
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "events"),
+    [
+        ({"tea": TEA_MS}, {"tea": 0}, ["tea"]),
+        ({"tea": TEA_MS, "pasta": 60000}, {"tea": 0, "pasta": 16000}, ["tea", "pasta"]),
+    ],
+)
+def test_timer_reaching_zero_before_its_callback_still_fires_once(
+    before, after, events
+) -> None:
+    """A refresh that already shows the timer at zero must not drop its event."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor(before, scheduler)
+
+    _refresh_timers(sensor, after, scheduler)
+    _refresh_timers(sensor, after, scheduler)
+    scheduler.run_pending()
+
+    assert sorted(_fired_timer_ids(sensor)) == sorted(events)
+
+
+def test_kept_events_carry_their_own_timer() -> None:
+    """Each kept event reports the timer that ran out, not the first active one."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 60000, "egg": 90000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 16000, "egg": 46000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 0, "egg": 30000}, scheduler)
+    scheduler.run_pending()
+
+    assert sorted(_fired_timer_ids(sensor)) == ["egg", "pasta", "tea"]
+
+
+@pytest.mark.parametrize(
+    ("later", "status", "events"),
+    [
+        ({"pasta": 16000}, "ON", ["pasta"]),
+        ({}, "ON", []),
+        ({"tea": 0, "pasta": 16000}, "OFF", []),
+        ({"tea": 30000, "pasta": 16000}, "ON", ["pasta"]),
+    ],
+)
+def test_timer_at_zero_then_removed_stopped_or_restarted(later, status, events) -> None:
+    """A kept event is dropped once its timer is no longer ON at zero."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 60000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 16000}, scheduler)
+
+    _refresh_timers(sensor, later, scheduler, status)
+    scheduler.run_pending()
+
+    assert sorted(_fired_timer_ids(sensor)) == sorted(events)
+    assert not sensor._expired_trackers
+
+
+@pytest.mark.parametrize(
+    ("after", "status"),
+    [({}, "ON"), ({"tea": 30000}, "OFF")],
+)
+def test_cancelled_timer_does_not_fire_its_event(after, status) -> None:
+    """A timer the user cancels must not fire its event later."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+
+    _refresh_timers(sensor, after, scheduler, status)
+    scheduler.run_pending()
+
+    sensor.hass.bus.fire.assert_not_called()
+
+
+@pytest.mark.parametrize("ran_before_refresh", [True, False])
+def test_timer_reaching_zero_after_its_deadline_fires_once(
+    ran_before_refresh,
+) -> None:
+    """A refresh after the deadline leaves the due callback alone."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+
+    sensor._timestamp += AFTER_DEADLINE
+    if ran_before_refresh:
+        scheduler.run_pending()
+    _refresh_timers(sensor, {"tea": 0}, scheduler)
+    scheduler.run_pending()
+
+    assert sensor.hass.bus.fire.call_count == 1
+    assert not sensor._expired_trackers
+
+
+def _two_timers_at_zero(scheduler):
+    """Return a sensor where two timers reached zero before their callbacks."""
+    sensor = _timer_sensor({"tea": 2000, "pasta": 3000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 1000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 0}, scheduler)
+    return sensor
+
+
+def test_two_timers_reaching_zero_each_fire_once() -> None:
+    """Each timer that reaches zero keeps its own pending event."""
+    scheduler = _FakeScheduler()
+    sensor = _two_timers_at_zero(scheduler)
+    # Kept events touch _expired_trackers, so they must run on the event loop.
+    assert all(is_callback(action) for action, _ in scheduler.pending)
+
+    scheduler.run_pending()
+    _refresh_timers(sensor, {"tea": 0, "pasta": 0}, scheduler)
+    scheduler.run_pending()
+
+    assert sensor.hass.bus.fire.call_count == 2
+    assert not sensor._expired_trackers
+
+
+async def test_removing_sensor_cancels_every_pending_timer_event() -> None:
+    """Removing the entity cancels the events of all timers that reached zero."""
+    scheduler = _FakeScheduler()
+    sensor = _two_timers_at_zero(scheduler)
+    sensor._listener = MagicMock()
+
+    await sensor.async_will_remove_from_hass()
+    scheduler.run_pending()
+
+    sensor.hass.bus.fire.assert_not_called()
+
+
+def test_timer_under_half_a_second_is_still_scheduled() -> None:
+    """A timer about to end must not be rounded to zero and lose its event."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": 400}, scheduler)
+
+    assert sensor._next["id"] == "tea"
+    scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
+def test_kept_event_keeps_its_registered_deadline() -> None:
+    """A later read of an unchanged timer must not move its pending event."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    registered = scheduler.pending[0][1]
+    assert registered == sensor._timestamp + TEA_DURATION
+
+    sensor._timestamp += BEFORE_DEADLINE
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler)
+    _refresh_timers(sensor, {"tea": 0}, scheduler)
+
+    assert [when for _, when in scheduler.pending] == [registered]
+
+
+def test_fired_timer_event_is_not_rearmed() -> None:
+    """A stale reading after the event fired must not fire it again."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    scheduler.run_pending()
+
+    sensor._timestamp += BEFORE_DEADLINE
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler)
+    assert not scheduler.pending
+    _refresh_timers(sensor, {"tea": 0}, scheduler)
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
+def test_due_timer_event_can_still_be_cancelled() -> None:
+    """A callback that is due but has not run stays cancellable."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    sensor._timestamp += AFTER_DEADLINE
+    _refresh_timers(sensor, {"tea": 0}, scheduler)
+
+    _refresh_timers(sensor, {}, scheduler)
+    scheduler.run_pending()
+
+    sensor.hass.bus.fire.assert_not_called()
 
 
 @pytest.mark.parametrize(

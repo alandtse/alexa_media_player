@@ -16,9 +16,16 @@ from alexapy.errors import (
     AlexapyLoginError,
     AlexapyTooManyRequestsError,
 )
+from homeassistant.components.sensor import DOMAIN as SENSOR_DOMAIN
 from homeassistant.components.todo import DOMAIN as TODO_DOMAIN
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.const import CONF_EMAIL, CONF_URL, STATE_UNAVAILABLE
+from homeassistant.const import (
+    CONF_EMAIL,
+    CONF_URL,
+    STATE_UNAVAILABLE,
+    STATE_UNKNOWN,
+    EntityCategory,
+)
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
@@ -37,12 +44,16 @@ from custom_components.alexa_media import (
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
 from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.runtime_data import AlexaRuntimeData
+import custom_components.alexa_media.sensor as alexa_sensor
 from custom_components.alexa_media.todo import (
     ACCOUNT_KEY,
+    ATTR_LAST_READ_ITEMS,
+    ATTR_OLDER_COMPLETED_UNREAD,
     LISTS_DISCOVERY_RETRY_DELAYS,
     LISTS_REFRESH_COOLDOWN,
     LISTS_SCAN_INTERVAL,
     LISTS_SCAN_INTERVAL_WITHOUT_PUSH,
+    AlexaListReadSensor,
     AlexaListsCoordinator,
     _access_token_usable,
 )
@@ -128,17 +139,27 @@ def account():
 
 @pytest.fixture
 async def entry(hass, account):
-    """Set up only the to-do platform of an Alexa account."""
+    """Set up only the to-do platform of an Alexa account.
+
+    With the read_sensors fixture, a stand-in sensor platform is set up first,
+    as the account setup does, so the lists get their read sensors.
+    """
     hass.config.components.update({"http", "persistent_notification"})
+    platforms: list[str] = []
 
     async def _setup_entry(hass, config_entry):
         attach_account(config_entry, account)
         _register_account_device(hass, config_entry)
-        await hass.config_entries.async_forward_entry_setups(config_entry, ["todo"])
+        platforms[:] = ["sensor", "todo"] if account.get(WITH_SENSORS) else ["todo"]
+        # One after the other, as the account setup forwards them.
+        for platform in platforms:
+            await hass.config_entries.async_forward_entry_setups(
+                config_entry, [platform]
+            )
         return True
 
     async def _unload_entry(hass, config_entry):
-        return await hass.config_entries.async_unload_platforms(config_entry, ["todo"])
+        return await hass.config_entries.async_unload_platforms(config_entry, platforms)
 
     config_entry = MockConfigEntry(
         domain=DOMAIN, data={CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
@@ -153,6 +174,39 @@ async def entry(hass, account):
         if config_entry.state is ConfigEntryState.LOADED:
             assert await hass.config_entries.async_unload(config_entry.entry_id)
             await hass.async_block_till_done()
+
+
+# Set on the account by the read_sensors fixture.
+WITH_SENSORS = "_test_with_sensors"
+
+
+@pytest.fixture
+def read_sensors(account, monkeypatch):
+    """Set up a stand-in sensor platform and enable the list read sensors.
+
+    The real sensor platform needs a whole account; the lists only use the
+    add callback it keeps on the account.
+    """
+
+    async def _setup_sensors(hass, config_entry, async_add_entities):
+        account["sensor_add_devices"] = async_add_entities
+        return True
+
+    monkeypatch.setattr(alexa_sensor, "async_setup_entry", _setup_sensors)
+    monkeypatch.setattr(
+        AlexaListReadSensor, "_attr_entity_registry_enabled_default", True
+    )
+    account[WITH_SENSORS] = True
+
+
+def _sensor_id(hass, config_entry, list_id):
+    return er.async_get(hass).async_get_entity_id(
+        SENSOR_DOMAIN, DOMAIN, f"{config_entry.entry_id}_list_{list_id}_last_read"
+    )
+
+
+def _read_at(hass, entity_id):
+    return dt_util.parse_datetime(hass.states.get(entity_id).state)
 
 
 async def _load(hass, config_entry):
@@ -228,6 +282,195 @@ async def test_lists_become_entities_on_the_account_device(hass, api, entry):
         {"uid": "milk", "summary": "milk", "status": "needs_action"},
         {"uid": "eggs", "summary": "eggs", "status": "completed"},
     ]
+
+
+async def test_local_reordering_survives_refresh_and_reload(hass, api, entry, account):
+    """Reordering is persisted locally and does not send requests to Alexa."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": "ACTIVE", "version": 1}
+        for uid in ("a", "b", "c")
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
+    api.get_list_items_page.reset_mock()
+    await entity.async_move_todo_item("c", None)
+    assert [item["uid"] for item in await _items(hass, shop)] == ["c", "a", "b"]
+    api.get_list_items_page.assert_not_awaited()
+    api.update_list_item.assert_not_awaited()
+    api.add_list_item.assert_not_awaited()
+    api.delete_list_item.assert_not_awaited()
+
+    api.items["shop-1"].insert(
+        0, {"itemId": "d", "itemName": "d", "itemStatus": "ACTIVE", "version": 1}
+    )
+    await account[ACCOUNT_KEY].async_refresh()
+    assert [item["uid"] for item in await _items(hass, shop)] == ["c", "a", "b", "d"]
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [item["uid"] for item in await _items(hass, shop)] == ["c", "a", "b", "d"]
+
+
+async def test_unordered_list_keeps_alexa_order(hass, api, entry):
+    """A list without a local order keeps Alexa's exact item order."""
+    api.items["shop-1"] = [
+        {"itemId": "done", "itemName": "done", "itemStatus": "COMPLETE", "version": 1},
+        {"itemId": "open", "itemName": "open", "itemStatus": "ACTIVE", "version": 1},
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    assert [item["uid"] for item in await _items(hass, shop)] == ["done", "open"]
+
+
+async def test_order_completion_reopening_and_failed_refresh(hass, api, entry, account):
+    """Only confirmed reads reconcile completed and reopened items."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": "ACTIVE", "version": 1}
+        for uid in ("a", "b", "c")
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
+    await entity.async_move_todo_item("c", None)
+    api.items["shop-1"][2]["itemStatus"] = "COMPLETE"
+    await account[ACCOUNT_KEY].async_refresh()
+    assert [item["uid"] for item in await _items(hass, shop)] == ["a", "b", "c"]
+    api.items["shop-1"][2]["itemStatus"] = "ACTIVE"
+    api.read_items.side_effect = AlexapyConnectionError("offline")
+    await account[ACCOUNT_KEY].async_refresh()
+    assert hass.states.get(shop).state != STATE_UNAVAILABLE
+    with pytest.raises(HomeAssistantError, match="unconfirmed"):
+        await entity.async_move_todo_item("a", "b")
+    api.read_items.side_effect = lambda login, list_id, **kwargs: deepcopy(
+        api.items[list_id]
+    )
+    await account[ACCOUNT_KEY].async_refresh()
+    assert [item["uid"] for item in await _items(hass, shop)] == ["a", "b", "c"]
+
+
+async def test_order_load_failure_does_not_block_lists(hass, api, entry, caplog):
+    """A storage read failure leaves the list available without local ordering."""
+    api.items["shop-1"].append(
+        {"itemId": "bread", "itemName": "bread", "itemStatus": "ACTIVE", "version": 1}
+    )
+    with patch(
+        "custom_components.alexa_media.todo_order.Store.async_load",
+        new_callable=AsyncMock,
+        side_effect=OSError("disk"),
+    ):
+        await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
+    assert hass.states.get(shop).state != STATE_UNAVAILABLE
+    assert [item["uid"] for item in await _items(hass, shop)] == [
+        "milk",
+        "eggs",
+        "bread",
+    ]
+    with pytest.raises(HomeAssistantError, match="could not be loaded"):
+        await entity.async_move_todo_item("bread", None)
+    assert "Unable to load the local Alexa list order" in caplog.text
+
+
+@pytest.mark.parametrize("single_list", [False, True])
+async def test_order_reconcile_save_failure_and_recovery(
+    hass, api, entry, account, caplog, single_list
+):
+    """A failed order save does not prevent item updates or later reconciliation."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": "ACTIVE", "version": 1}
+        for uid in ("a", "b", "c")
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
+    coordinator = account[ACCOUNT_KEY]
+    await entity.async_move_todo_item("c", None)
+    api.items["shop-1"].append(
+        {"itemId": "d", "itemName": "d", "itemStatus": "ACTIVE", "version": 1}
+    )
+    with patch.object(
+        coordinator.order._store, "async_save", AsyncMock(side_effect=OSError("disk"))
+    ):
+        if single_list:
+            await coordinator.async_refresh_list("shop-1")
+        else:
+            await coordinator.async_refresh()
+    assert hass.states.get(shop).state != STATE_UNAVAILABLE
+    assert [item["uid"] for item in await _items(hass, shop)] == ["c", "a", "b", "d"]
+    assert "Unable to save the local Alexa list order" in caplog.text
+    await coordinator.async_refresh()
+    api.items["shop-1"].insert(
+        0, {"itemId": "e", "itemName": "e", "itemStatus": "ACTIVE", "version": 1}
+    )
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [item["uid"] for item in await _items(hass, shop)] == [
+        "c",
+        "a",
+        "b",
+        "d",
+        "e",
+    ]
+
+
+async def test_order_with_completed_items(hass, api, entry):
+    """Only active items can be moved; completed items keep their relative order."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": status, "version": 1}
+        for uid, status in (
+            ("done1", "COMPLETE"),
+            ("a", "ACTIVE"),
+            ("done2", "COMPLETE"),
+            ("b", "ACTIVE"),
+        )
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
+    await entity.async_move_todo_item("b", None)
+    assert [item["uid"] for item in await _items(hass, shop)] == [
+        "b",
+        "a",
+        "done1",
+        "done2",
+    ]
+    with pytest.raises(HomeAssistantError, match="not an active"):
+        await entity.async_move_todo_item("done1", None)
+    with pytest.raises(HomeAssistantError, match="preceding item"):
+        await entity.async_move_todo_item("a", "done1")
+
+
+@pytest.fixture
+async def todo_ws_client(hass, hass_ws_client):
+    """Set up HTTP for the websocket client."""
+    from homeassistant.setup import async_setup_component
+
+    assert await async_setup_component(hass, "http", {})
+    return await hass_ws_client()
+
+
+async def test_websocket_move_notifies_subscribers(hass, api, todo_ws_client, entry):
+    """Home Assistant's move command updates the subscribed list immediately."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": "ACTIVE", "version": 1}
+        for uid in ("a", "b")
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    client = todo_ws_client
+    await client.send_json({"id": 1, "type": "todo/item/subscribe", "entity_id": shop})
+    assert (await client.receive_json())["success"]
+    assert [
+        item["uid"] for item in (await client.receive_json())["event"]["items"]
+    ] == ["a", "b"]
+    await client.send_json(
+        {"id": 2, "type": "todo/item/move", "entity_id": shop, "uid": "b"}
+    )
+    messages = [await client.receive_json(), await client.receive_json()]
+    assert any(msg.get("id") == 2 and msg.get("success") for msg in messages)
+    event = next(msg["event"] for msg in messages if msg.get("type") == "event")
+    assert [item["uid"] for item in event["items"]] == ["b", "a"]
 
 
 async def test_add_rename_check_off_and_delete(hass, api, entry, account):
@@ -1895,3 +2138,176 @@ async def test_no_early_renewal_after_a_relogin_was_reported(hass, api, entry, a
             await _advance(hass, delay + 1)
 
     login.refresh_access_token.assert_not_awaited()
+
+
+async def test_last_read_sensors_follow_complete_reads(
+    hass, api, entry, account, read_sensors, freezer
+):
+    """A good read sets the read time and count; a failed read keeps both."""
+    freezer.move_to("2026-01-05 08:00:00+00:00")
+    first = dt_util.utcnow()
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    shop = _sensor_id(hass, entry, "shop-1")
+    custom = _sensor_id(hass, entry, "custom-1")
+
+    assert _read_at(hass, shop) == first
+    attributes = hass.states.get(shop).attributes
+    assert attributes[ATTR_LAST_READ_ITEMS] == 2
+    assert attributes[ATTR_OLDER_COMPLETED_UNREAD] is False
+
+    # The items of one list cannot be read: its read time and count stay,
+    # while the other list moves on.
+    freezer.tick(timedelta(minutes=15))
+    second = dt_util.utcnow()
+    api.items["custom-1"].append(
+        {"itemId": "nails", "itemName": "nails", "itemStatus": "ACTIVE", "version": 1}
+    )
+    api.read_items.side_effect = lambda login, list_id, **kwargs: (
+        None if list_id == "shop-1" else deepcopy(api.items[list_id])
+    )
+    await coordinator.async_refresh()
+    assert _read_at(hass, shop) == first
+    assert hass.states.get(shop).attributes[ATTR_LAST_READ_ITEMS] == 2
+    assert _read_at(hass, custom) == second
+    assert hass.states.get(custom).attributes[ATTR_LAST_READ_ITEMS] == 2
+
+    # The whole read fails: every list keeps its read time.
+    freezer.tick(timedelta(minutes=15))
+    api.get_lists.side_effect = AlexapyConnectionError("down")
+    await coordinator.async_refresh()
+    assert _read_at(hass, shop) == first
+    assert _read_at(hass, custom) == second
+
+    # Recovery moves the read time on.
+    freezer.tick(timedelta(minutes=15))
+    third = dt_util.utcnow()
+    api.get_lists.side_effect = lambda login, **kwargs: deepcopy(LISTS)
+    api.read_items.side_effect = lambda login, list_id, **kwargs: deepcopy(
+        api.items[list_id]
+    )
+    await coordinator.async_refresh()
+    assert _read_at(hass, shop) == third
+
+
+async def test_a_poll_with_the_same_items_leaves_the_list_entity_unchanged(
+    hass, api, entry, account, read_sensors, freezer
+):
+    """Only the read sensor moves; the to-do entity's state and attributes stay."""
+    freezer.move_to("2026-01-05 08:00:00+00:00")
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    shop = _entity_id(hass, entry, "shop-1")
+    before = hass.states.get(shop)
+
+    freezer.tick(timedelta(minutes=15))
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    after = hass.states.get(shop)
+    assert after.state == before.state
+    assert after.attributes == before.attributes
+    assert after.last_changed == before.last_changed
+    assert after.last_updated == before.last_updated
+    assert _read_at(hass, _sensor_id(hass, entry, "shop-1")) == dt_util.utcnow()
+
+
+async def test_a_readback_after_a_write_sets_the_read_time(
+    hass, api, entry, read_sensors, freezer
+):
+    """The read after a change counts as a complete read."""
+    freezer.move_to("2026-01-05 08:00:00+00:00")
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    sensor = _sensor_id(hass, entry, "shop-1")
+
+    freezer.tick(timedelta(minutes=1))
+    api.items["shop-1"].append(
+        {"itemId": "bread", "itemName": "bread", "itemStatus": "ACTIVE", "version": 1}
+    )
+    await hass.services.async_call(
+        TODO_DOMAIN,
+        "add_item",
+        {"item": "bread"},
+        target={"entity_id": shop},
+        blocking=True,
+    )
+    assert _read_at(hass, sensor) == dt_util.utcnow()
+    assert hass.states.get(sensor).attributes[ATTR_LAST_READ_ITEMS] == 3
+
+    # A readback that fails keeps the time of the read before it.
+    before = dt_util.utcnow()
+    freezer.tick(timedelta(minutes=1))
+    api.read_items.side_effect = AlexapyConnectionError("down")
+    await hass.services.async_call(
+        TODO_DOMAIN,
+        "add_item",
+        {"item": "jam"},
+        target={"entity_id": shop},
+        blocking=True,
+    )
+    assert _read_at(hass, sensor) == before
+
+
+async def test_the_read_sensor_reports_unread_completed_items(
+    hass, api, entry, read_sensors
+):
+    """A read that stops before older completed items says so."""
+    records = _records("ACTIVE", 16, "open") + _records("COMPLETE", 400, "done")
+    api.get_list_items_page.side_effect = _paged(records)
+    await _load(hass, entry)
+    sensor = _sensor_id(hass, entry, "shop-1")
+
+    attributes = hass.states.get(sensor).attributes
+    # Two pages of 100: the open items and the newest completed ones.
+    assert attributes[ATTR_LAST_READ_ITEMS] == 200
+    assert attributes[ATTR_OLDER_COMPLETED_UNREAD] is True
+    assert hass.states.get(_entity_id(hass, entry, "shop-1")).state == "16"
+
+
+async def test_a_list_never_read_has_no_read_time(hass, api, entry, read_sensors):
+    """Without a complete read there is no read time to report."""
+    api.read_items.side_effect = lambda login, list_id, **kwargs: (
+        None if list_id == "shop-1" else deepcopy(api.items[list_id])
+    )
+    await _load(hass, entry)
+    shop = _sensor_id(hass, entry, "shop-1")
+
+    assert hass.states.get(shop).state == STATE_UNKNOWN
+    assert ATTR_LAST_READ_ITEMS not in hass.states.get(shop).attributes
+    assert _read_at(hass, _sensor_id(hass, entry, "custom-1")) is not None
+
+
+async def test_read_sensors_are_diagnostic_and_disabled_by_default(
+    hass, api, entry, account
+):
+    """Only people who need the read time enable it."""
+
+    async def _setup_sensors(hass, config_entry, async_add_entities):
+        account["sensor_add_devices"] = async_add_entities
+        return True
+
+    account[WITH_SENSORS] = True
+    with patch.object(alexa_sensor, "async_setup_entry", _setup_sensors):
+        await _load(hass, entry)
+
+    registry = er.async_get(hass)
+    for list_id in ("shop-1", "todo-1", "custom-1"):
+        entity = registry.async_get(_sensor_id(hass, entry, list_id))
+        assert entity.disabled_by is er.RegistryEntryDisabler.INTEGRATION
+        assert entity.entity_category is EntityCategory.DIAGNOSTIC
+        assert (
+            entity.device_id
+            == registry.async_get(_entity_id(hass, entry, list_id)).device_id
+        )
+    assert (
+        "last_read" not in hass.states.get(_entity_id(hass, entry, "shop-1")).attributes
+    )
+
+
+async def test_lists_without_the_sensor_platform_get_no_read_sensors(hass, api, entry):
+    """The to-do entities do not depend on the sensor platform."""
+    await _load(hass, entry)
+
+    assert _entity_id(hass, entry, "shop-1") is not None
+    assert _sensor_id(hass, entry, "shop-1") is None

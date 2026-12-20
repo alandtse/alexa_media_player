@@ -135,6 +135,7 @@ from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
 from .services import AlexaMediaServices
+from .todo_order import async_remove_order
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -4085,6 +4086,10 @@ def _stop_display_recovery(hass, email: str, entry, *, clear_caches=False) -> No
 
 async def async_remove_entry(hass, entry) -> bool:
     """Handle removal of an entry."""
+    try:
+        await async_remove_order(hass, entry.entry_id)
+    except OSError as err:
+        _LOGGER.warning("Unable to remove the local Alexa list order: %s", err)
     email = entry.data["email"]
     obfuscated_email = hide_email(email)
     account = getattr(entry, "runtime_data", None)

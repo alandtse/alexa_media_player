@@ -737,6 +737,29 @@ def test_fired_timer_event_is_not_repeated_after_next_timer_changes(
     assert sorted(_fired_timer_ids(sensor)) == events
 
 
+@pytest.mark.parametrize(
+    ("version", "events"),
+    [
+        # The run that already fired reports time left again.
+        ("1", ["tea"]),
+        # tea was restarted, which bumps its version.
+        ("2", ["tea", "tea"]),
+    ],
+)
+def test_rescheduled_timer_event_fires_once_per_run(version, events) -> None:
+    """A run that already fired is not fired again by a new deadline."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": 44000}, scheduler)
+    scheduler.run_pending()
+
+    sensor._timestamp += datetime.timedelta(seconds=20)
+    _refresh_timers(sensor, {"tea": 0}, scheduler)
+    _refresh_timers(sensor, {"tea": 30000}, scheduler, version=version)
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == events
+
+
 def test_due_timer_event_can_still_be_cancelled() -> None:
     """A callback that is due but has not run stays cancellable."""
     scheduler = _FakeScheduler()

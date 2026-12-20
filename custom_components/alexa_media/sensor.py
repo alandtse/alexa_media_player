@@ -920,9 +920,12 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 self._expired_trackers.pop(timer_id)()
 
     def _trigger_timer_event(self, time_date, event) -> None:
-        """Fire the event of a notification and remember the run it ended."""
+        """Fire the event of a notification once for the run it ended."""
         if self._type == "Timer":
-            self._fired_timer_runs.add((event[1].get("id"), event[1].get("version")))
+            run = (event[1].get("id"), event[1].get("version"))
+            if run in self._fired_timer_runs:
+                return
+            self._fired_timer_runs.add(run)
         self._trigger_event(time_date, event=event)
 
     def _fire_timers_that_ran_out_unselected(self, previous_active) -> None:

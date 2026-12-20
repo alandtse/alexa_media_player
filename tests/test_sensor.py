@@ -760,6 +760,20 @@ def test_rescheduled_timer_event_fires_once_per_run(version, events) -> None:
     assert _fired_timer_ids(sensor) == events
 
 
+def test_timer_events_without_id_all_fire() -> None:
+    """Timers without an id are not taken for the same run."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": 44000}, scheduler)
+    sensor.hass.bus.fire.reset_mock()
+    first = ("0", {"type": "Timer", "version": "1"})
+    second = ("1", {"type": "Timer", "version": "1"})
+
+    sensor._trigger_timer_event(sensor._timestamp, first)
+    sensor._trigger_timer_event(sensor._timestamp, second)
+
+    assert sensor.hass.bus.fire.call_count == 2
+
+
 def test_due_timer_event_can_still_be_cancelled() -> None:
     """A callback that is due but has not run stays cancellable."""
     scheduler = _FakeScheduler()

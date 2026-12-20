@@ -921,7 +921,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
 
     def _trigger_timer_event(self, time_date, event) -> None:
         """Fire the event of a notification once for the run it ended."""
-        if self._type == "Timer":
+        # A timer without an id cannot be told apart from another one.
+        if self._type == "Timer" and event[1].get("id") is not None:
             run = (event[1].get("id"), event[1].get("version"))
             if run in self._fired_timer_runs:
                 return

@@ -55,7 +55,9 @@ Allows for control of Amazon Echo products as home assistant media devices with 
   state is the time of the last complete read of the list, which a failed read
   leaves as it is, and its `last_read_items` attribute the item count of that
   read. `older_completed_unread` is true when that read left older completed
-  items out.
+  items out. Active items can be reordered in Home Assistant. The order is
+  stored locally per account and list; it does not change the order in the Alexa
+  app. New and reopened items are appended.
 - Button for each enabled Alexa routine.
 
 # Services

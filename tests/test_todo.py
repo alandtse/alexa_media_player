@@ -1999,6 +1999,147 @@ async def test_a_renewed_token_that_ran_out_is_renewed_again(hass, api, entry, a
         report.assert_not_called()
 
 
+def _expired_login(account, renewal):
+    """Give the account's login an access token that ran out while HA was stopped."""
+    login = account["login_obj"]
+    login.access_token = "expired"  # nosec B105
+    login.expires_in = time.time() - 60
+    login.refresh_token = "refresh"  # nosec B105
+
+    async def _refresh():
+        if isinstance(renewal, Exception):
+            raise renewal
+        if renewal:
+            login.access_token = "renewed"  # nosec B105
+            login.expires_in = time.time() + 3600
+        return renewal
+
+    login.refresh_access_token = AsyncMock(side_effect=_refresh)
+    return login
+
+
+def _lists_with_a_usable_token(login):
+    """Answer like AlexaPy: refuse the list API without a usable access token."""
+
+    def _get_lists(_login, **kwargs):
+        if login.access_token != "renewed":  # nosec B105
+            raise AlexapyLoginError("List API requires an active OAuth session")
+        return deepcopy(LISTS)
+
+    return _get_lists
+
+
+async def test_an_expired_token_is_renewed_before_the_first_read(
+    hass, api, entry, account, caplog
+):
+    """After a restart the lists are read at once, without a failed first read."""
+    login = _expired_login(account, True)
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    login.refresh_access_token.assert_awaited_once()
+    api.get_lists.assert_awaited_once()
+    assert hass.states.get(_entity_id(hass, entry, "shop-1")).state == "1"
+    assert "Unable to read the Alexa lists" not in caplog.text
+
+
+@pytest.mark.parametrize("renewal", [False, AlexapyError("network")])
+async def test_a_failed_early_renewal_is_left_to_the_read(
+    hass, api, entry, account, renewal
+):
+    """When the early renewal fails, the read fails and is retried as before."""
+    login = _expired_login(account, renewal)
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+
+    assert entry.state is ConfigEntryState.LOADED
+    login.refresh_access_token.assert_awaited_once()
+    api.get_lists.assert_awaited_once()
+    assert _entity_id(hass, entry, "shop-1") is None
+
+
+async def test_a_usable_token_is_not_renewed_before_a_read(hass, api, entry, account):
+    """A token that has not run out is used as it is."""
+    login = account["login_obj"]
+    login.access_token = "renewed"  # nosec B105
+    login.expires_in = time.time() + 3600
+    login.refresh_token = "refresh"  # nosec B105
+    login.refresh_access_token = AsyncMock(return_value=True)
+
+    await _load(hass, entry)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    login.refresh_access_token.assert_not_awaited()
+    assert hass.states.get(_entity_id(hass, entry, "shop-1")).state == "1"
+
+
+async def test_the_early_renewal_is_tried_once(hass, api, entry, account):
+    """The first read's retries don't renew again after a failed renewal."""
+    login = _expired_login(account, False)
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+    for delay in LISTS_DISCOVERY_RETRY_DELAYS:
+        await _advance(hass, delay + 1)
+
+    login.refresh_access_token.assert_awaited_once()
+
+
+async def test_the_early_renewal_waits_for_the_alexapy_backoff(
+    hass, api, entry, account
+):
+    """No renewal while AlexaPy waits after a failed refresh."""
+    login = _expired_login(account, True)
+    login._oauth_retry_at = time.monotonic() + 15 * 60
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+
+    login.refresh_access_token.assert_not_awaited()
+
+
+async def test_the_early_renewal_runs_right_after_a_cookie_login(
+    hass, api, entry, account, caplog
+):
+    """A cookie login sets AlexaPy's retry time 60 s ahead: no failed refresh,
+    so the token is renewed and the first read succeeds."""
+    login = _expired_login(account, True)
+    login._oauth_retry_at = time.monotonic() + 60
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    login.refresh_access_token.assert_awaited_once()
+    api.get_lists.assert_awaited_once()
+    assert hass.states.get(_entity_id(hass, entry, "shop-1")).state == "1"
+    assert "Unable to read the Alexa lists" not in caplog.text
+
+
+async def test_no_early_renewal_after_a_relogin_was_reported(hass, api, entry, account):
+    """After a reported relogin, the first read's retries leave the token alone."""
+    login = _expired_login(account, True)
+    # AlexaPy's backoff after a failed refresh holds the first renewal back;
+    # the read then fails.
+    login._oauth_retry_at = time.monotonic() + 15 * 60
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        await _load(hass, entry)
+        assert report.called
+        login._oauth_retry_at = 0.0
+        for delay in LISTS_DISCOVERY_RETRY_DELAYS:
+            await _advance(hass, delay + 1)
+
+    login.refresh_access_token.assert_not_awaited()
+
+
 async def test_last_read_sensors_follow_complete_reads(
     hass, api, entry, account, read_sensors, freezer
 ):

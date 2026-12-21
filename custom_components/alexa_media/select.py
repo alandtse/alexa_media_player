@@ -9,13 +9,22 @@ For more details about this platform, please refer to the documentation at
 https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers-needed/58639
 """
 
+import asyncio
+import contextlib
 from datetime import timedelta
 import logging
 
-from alexapy import AlexaAPI
+from alexapy import AlexaAPI, AlexapyLoginError
 from homeassistant.components.select import SelectEntity
-from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
+from homeassistant.core import callback
+from homeassistant.exceptions import (
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    NoEntitySpecifiedError,
+)
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import EntityCategory
+from homeassistant.helpers.event import async_call_later
 
 from . import CONF_EMAIL, DATA_ALEXAMEDIA, DOMAIN as ALEXA_DOMAIN, hide_email
 from .alexa_media import AlexaMedia
@@ -34,6 +43,9 @@ _LOGGER = logging.getLogger(__name__)
 # Only the alarm sound select polls, one request per Echo
 SCAN_INTERVAL = timedelta(minutes=30)
 PARALLEL_UPDATES = 1
+# A failed sound-list read is retried sooner than SCAN_INTERVAL, a few times
+SOUNDS_RETRY_DELAY = timedelta(minutes=1)
+SOUNDS_MAX_RETRIES = 5
 
 
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
@@ -46,7 +58,10 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account = safe_get(discovery_info, ["config", CONF_EMAIL])
     if account is None:
         raise ConfigEntryNotReady
-    account_dict = get_account(hass, account, (config or {}).get(CONF_URL))
+    account_url = (config or {}).get(CONF_URL)
+    if not account_url and discovery_info:
+        account_url = safe_get(discovery_info, ["config", CONF_URL])
+    account_dict = get_account(hass, account, account_url)
     login_obj = account_dict["login_obj"]
     kids_state = async_get_state(hass, account_dict, login_obj)
     media_players = account_dict["entities"]["media_player"]
@@ -81,6 +96,21 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         ):
             return False
         account_dict["entities"]["select"].extend(sound_devices)
+
+    bluetooth_selects: list[SelectEntity] = []
+    for key, device in account_dict["devices"]["media_player"].items():
+        client = media_players.get(key)
+        if client is None or "PAIR_BT_SOURCE" not in device.get("capabilities", []):
+            continue
+        bluetooth_select = BluetoothSourceSelect(client)
+        if bluetooth_select.unique_id not in listed:
+            bluetooth_selects.append(bluetooth_select)
+    if bluetooth_selects:
+        if not await add_devices(
+            hide_email(account), bluetooth_selects, add_devices_callback
+        ):
+            return False
+        account_dict["entities"]["select"].extend(bluetooth_selects)
 
     if not devices:
         return True
@@ -204,6 +234,11 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
         self._client = client
         self._sounds: dict[str, str] = {}
         self._sound_id: str | None = None
+        self._sounds_retries = 0
+        self._sounds_retry_unsub = None
+        self._sounds_retry_task = None
+        # Home Assistant keeps self.hass after removal, so track it here.
+        self._removed = False
         self._attr_unique_id = f"{client.unique_id}_alarm_sound"
         self._attr_device_info = {"identifiers": {(ALEXA_DOMAIN, client.unique_id)}}
         super().__init__(client, client._login)
@@ -231,28 +266,109 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
 
     async def async_added_to_hass(self):
         """Read the sounds once the entity is added."""
+        self._removed = False
         self.async_schedule_update_ha_state(True)
+
+    async def async_will_remove_from_hass(self):
+        """Cancel a pending sound-list retry and any retry already running."""
+        self._removed = True
+        self._cancel_sounds_retry()
+        task = self._sounds_retry_task
+        self._sounds_retry_task = None
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    def _cancel_sounds_retry(self) -> None:
+        if self._sounds_retry_unsub:
+            self._sounds_retry_unsub()
+            self._sounds_retry_unsub = None
+
+    @callback
+    def _async_retry_sounds(self, _now) -> None:
+        self._sounds_retry_unsub = None
+        self._sounds_retry_task = self.hass.async_create_task(
+            self._async_tracked_sounds_retry(), f"{self.entity_id} alarm sound list"
+        )
+
+    async def _async_tracked_sounds_retry(self) -> None:
+        """Stay cancellable until the login error handler has finished too."""
+        try:
+            await self._async_retry_sound_list()
+        finally:
+            if self._sounds_retry_task is asyncio.current_task():
+                self._sounds_retry_task = None
+
+    @_catch_login_errors
+    async def _async_retry_sound_list(self) -> None:
+        """Read only the sound list; the default sound keeps the normal poll."""
+        if self._removed:
+            return
+        try:
+            await self._async_read_sound_list()
+        except AlexapyLoginError:
+            # Re-raised so _catch_login_errors can attempt the relogin;
+            # the broad handler below would swallow it as a read failure.
+            raise
+        except Exception as ex:  # pylint: disable=broad-except
+            # Logged rather than raised: nothing awaits this task, and the
+            # next retry or the normal poll reads the list again.
+            _LOGGER.debug(
+                "%s: alarm sound list read failed: %s",
+                hide_email(self.email),
+                ex,
+            )
+        finally:
+            self._schedule_sounds_retry()
+        if self._sounds and not self._removed:
+            self.async_write_ha_state()
+
+    async def _async_read_sound_list(self) -> None:
+        device = self._device
+        sounds = await AlexaAPI.get_notification_sounds(
+            self._login,
+            self._client.device_serial_number,
+            device["deviceType"],
+            device.get("softwareVersion", ""),
+        )
+        for sound in sounds or []:
+            name = sound.get("displayName")
+            if sound.get("id") and name:
+                self._sounds[sound["id"]] = name
+
+    def _schedule_sounds_retry(self) -> None:
+        """Retry an empty sound list soon instead of at the next poll."""
+        if self._sounds:
+            self._sounds_retries = 0
+            self._cancel_sounds_retry()
+            return
+        if (
+            self.hass is None
+            or self._removed
+            or self._sounds_retry_unsub
+            or self._sounds_retries >= SOUNDS_MAX_RETRIES
+        ):
+            return
+        self._sounds_retries += 1
+        self._sounds_retry_unsub = async_call_later(
+            self.hass, SOUNDS_RETRY_DELAY, self._async_retry_sounds
+        )
 
     @_catch_login_errors
     async def async_update(self) -> None:
-        """Read the default alarm sound, and the sound list the first time."""
+        """Read the default alarm sound, and the sound list until it is read."""
         device = self._device
-        if not self._sounds:
-            sounds = await AlexaAPI.get_notification_sounds(
-                self._login,
-                self._client.device_serial_number,
-                device["deviceType"],
-                device.get("softwareVersion", ""),
+        try:
+            if not self._sounds:
+                await self._async_read_sound_list()
+            sound = await AlexaAPI.get_default_notification_sound(
+                self._login, self._client.device_serial_number, device["deviceType"]
             )
-            for sound in sounds or []:
-                name = sound.get("displayName")
-                if sound.get("id") and name:
-                    self._sounds[sound["id"]] = name
-        sound = await AlexaAPI.get_default_notification_sound(
-            self._login, self._client.device_serial_number, device["deviceType"]
-        )
-        if sound:
-            self._sound_id = sound.get("id")
+            if sound:
+                self._sound_id = sound.get("id")
+        finally:
+            self._schedule_sounds_retry()
 
     @_catch_login_errors
     async def async_select_option(self, option: str) -> None:
@@ -268,4 +384,94 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
                 f"Could not set the alarm sound of {self._client.device_name}"
             )
         self._sound_id = sound_id
+        self.async_write_ha_state()
+
+
+class BluetoothSourceSelect(SelectEntity, AlexaMedia):
+    """Choose which paired Bluetooth device the Echo is connected to."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "bluetooth_source"
+    _attr_icon = "mdi:bluetooth-connect"
+    _attr_should_poll = False
+
+    def __init__(self, client) -> None:
+        """Initialize the Bluetooth source select."""
+        self._client = client
+        self._attr_unique_id = f"{client.unique_id}_bluetooth_source"
+        self._attr_device_info = {
+            "identifiers": {(ALEXA_DOMAIN, client.unique_id)},
+        }
+        super().__init__(client, client._login)
+
+    @property
+    def options(self) -> list[str]:
+        """Return the paired Bluetooth audio sources."""
+        return [s for s in self._client.source_list if s != "Local Speaker"]
+
+    @property
+    def current_option(self) -> str | None:
+        """Return the connected source, if it is still paired."""
+        source = self._client.source
+        if source in self.options:
+            return source
+        connected = self._client._connected_bluetooth
+        return connected if connected in self.options else None
+
+    @property
+    def available(self) -> bool:
+        """Only offer the list while a Bluetooth source is connected."""
+        return bool(
+            self._client.available and self._client._has_connected_bluetooth_source
+        )
+
+    @property
+    def assumed_state(self) -> bool:
+        """Return whether the state is assumed."""
+        return self._client.assumed_state
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        """Return the connected and paired devices."""
+        return {
+            "connected_device": self.current_option,
+            "paired_devices": self.options,
+        }
+
+    async def async_added_to_hass(self) -> None:
+        """Follow the media player's source and availability."""
+        await super().async_added_to_hass()
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass,
+                f"{ALEXA_DOMAIN}_{hide_email(self.email)}"[0:32],
+                self._handle_event,
+            )
+        )
+
+    @callback
+    def _handle_event(self, event) -> None:
+        """Refresh the select after a media or availability event."""
+        change = event.get("bluetooth_change")
+        if isinstance(change, dict) and change.get("deviceSerialNumber") not in (
+            None,
+            self._client.device_serial_number,
+        ):
+            return
+        if not any(
+            key in event
+            for key in ("bluetooth_change", "player_state", "availability_update")
+        ):
+            return
+        try:
+            self.schedule_update_ha_state()
+        except NoEntitySpecifiedError:
+            pass
+
+    @_catch_login_errors
+    async def async_select_option(self, option: str) -> None:
+        """Connect the Echo to the chosen Bluetooth source."""
+        if option not in self.options:
+            raise HomeAssistantError(f"Unknown Bluetooth source: {option}")
+        await self._client.async_select_source(option)
         self.async_write_ha_state()

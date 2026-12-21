@@ -539,6 +539,28 @@ async def test_test_login_success_pops_ephemeral_fields():
 
 
 @pytest.mark.asyncio
+async def test_reauth_success_applies_otp_removal_to_a_borrowed_login():
+    """A login borrowed from setup loses its generator once it authenticates."""
+    flow = _flow()
+    flow.login = _login({"login_successful": True})
+    flow._loaded_login = flow.login
+    flow.explicitly_removed.add(CONF_OTPSECRET)
+    existing = MagicMock(entry_id="entry", data={CONF_EMAIL: EMAIL}, options={})
+    flow.reauth_entry = existing
+    flow.config = {CONF_EMAIL: EMAIL}
+    flow.hass.config_entries.async_reload = AsyncMock()
+    flow.hass.config_entries.async_entries.return_value = []
+    flow.hass.bus.async_fire = MagicMock()
+
+    with patch(
+        "custom_components.alexa_media.config_flow.async_dismiss_persistent_notification"
+    ):
+        await flow._test_login()
+
+    flow.login.set_totp.assert_called_once_with("")
+
+
+@pytest.mark.asyncio
 async def test_test_login_reauth_account_ownership_and_email_move():
     """Reauth rejects a runtime account owned by another entry and moves email."""
     flow = _flow()
@@ -1556,3 +1578,121 @@ async def test_options_flow_normalizes_public_url_and_device_lists():
     assert data[CONF_QUEUE_DELAY] == 4.0
     assert data[CONF_INCLUDE_DEVICES] == "kitchen"
     assert data[CONF_EXCLUDE_DEVICES] == "garage"
+
+
+@pytest.mark.asyncio
+async def test_reload_closes_the_displaced_login_when_setup_fails():
+    """A successful unload releases the old login even if setup then fails."""
+    flow = _flow()
+    displaced = _login()
+    flow._displaced_login = displaced
+    flow.login = _login()
+    entry = MagicMock(
+        entry_id="entry",
+        state=config_entries.ConfigEntryState.SETUP_RETRY,
+    )
+    flow.hass.config_entries.async_reload = AsyncMock(return_value=False)
+
+    assert await flow._reload_after_reauth(entry) is False
+
+    flow.hass.config_entries.async_reload.assert_awaited_once_with("entry")
+    displaced.close.assert_awaited_once()
+    assert flow._displaced_login is None
+
+
+@pytest.mark.asyncio
+async def test_reload_keeps_the_displaced_login_when_unload_fails():
+    """A failed unload keeps using the displaced login, so it stays open."""
+    flow = _flow()
+    displaced = _login()
+    flow._displaced_login = displaced
+    flow.login = _login()
+    entry = MagicMock(
+        entry_id="entry",
+        state=config_entries.ConfigEntryState.FAILED_UNLOAD,
+    )
+    flow.hass.config_entries.async_reload = AsyncMock(return_value=False)
+
+    assert await flow._reload_after_reauth(entry) is False
+
+    displaced.close.assert_not_awaited()
+    assert flow._displaced_login is displaced
+
+    # A later successful unload releases the login kept by the failed one.
+    entry.state = config_entries.ConfigEntryState.SETUP_RETRY
+    flow.hass.config_entries.async_reload = AsyncMock(return_value=False)
+
+    assert await flow._reload_after_reauth(entry) is False
+
+    displaced.close.assert_awaited_once()
+    assert flow._displaced_login is None
+
+
+@pytest.mark.asyncio
+async def test_reload_closes_the_displaced_login_on_success():
+    """A fully successful reload closes the displaced login once."""
+    flow = _flow()
+    displaced = _login()
+    flow._displaced_login = displaced
+    flow.login = _login()
+    entry = MagicMock(
+        entry_id="entry",
+        state=config_entries.ConfigEntryState.LOADED,
+    )
+    flow.hass.config_entries.async_reload = AsyncMock(return_value=True)
+
+    assert await flow._reload_after_reauth(entry) is True
+
+    displaced.close.assert_awaited_once()
+    assert flow._displaced_login is None
+
+
+@pytest.mark.asyncio
+async def test_reauth_closes_the_displaced_login_when_reload_setup_fails():
+    """The reauth call site releases the old login when setup fails."""
+    flow = _flow()
+    flow.config = {CONF_EMAIL: EMAIL, CONF_URL: URL}
+    flow.login = _login(status={"login_successful": True})
+    displaced = _login()
+    flow._displaced_login = displaced
+    flow.hass.config_entries.async_entries = MagicMock(return_value=[])
+    entry = MagicMock(
+        entry_id="entry",
+        state=config_entries.ConfigEntryState.SETUP_RETRY,
+        data={CONF_EMAIL: EMAIL, CONF_URL: URL},
+        options={},
+        unique_id=f"{EMAIL} - {URL}",
+        runtime_data=None,
+    )
+    flow.async_set_unique_id = AsyncMock(return_value=entry)
+    flow.hass.config_entries.async_update_entry = MagicMock()
+    flow.hass.config_entries.async_reload = AsyncMock(return_value=False)
+    flow.hass.bus.async_fire = MagicMock()
+
+    with patch(
+        "custom_components.alexa_media.config_flow.async_dismiss_persistent_notification"
+    ):
+        await flow._test_login()
+
+    flow.hass.config_entries.async_reload.assert_awaited_once_with("entry")
+    displaced.close.assert_awaited_once()
+    flow.async_abort.assert_called_once_with(reason="reauth_successful")
+
+
+@pytest.mark.asyncio
+async def test_reload_keeps_the_displaced_login_loaded_by_older_home_assistant():
+    """On HA 2025.2 a failed unload leaves the entry LOADED and still in use."""
+    flow = _flow()
+    displaced = _login()
+    flow._displaced_login = displaced
+    flow.login = _login()
+    entry = MagicMock(
+        entry_id="entry",
+        state=config_entries.ConfigEntryState.LOADED,
+    )
+    flow.hass.config_entries.async_reload = AsyncMock(return_value=False)
+
+    assert await flow._reload_after_reauth(entry) is False
+
+    displaced.close.assert_not_awaited()
+    assert flow._displaced_login is displaced

@@ -112,7 +112,11 @@ async def test_skip_next_alarm_registered(alarm_id):
     registry.return_value.async_get.assert_called_once_with(ENTITY_ID)
     skip.assert_awaited_once_with(login, "idx-1")
     schedule.assert_called_once_with(
-        services.hass, EMAIL, device_serial=SERIAL, reason="skip_next_alarm"
+        services.hass,
+        EMAIL,
+        device_serial=SERIAL,
+        reason="skip_next_alarm",
+        url=login.url,
     )
 
 
@@ -202,7 +206,11 @@ async def test_create_alarm(days, when, recurrence):
 
     create.assert_awaited_once_with(login, SERIAL, DEVICE_TYPE, when, recurrence, None)
     schedule.assert_called_once_with(
-        services.hass, EMAIL, device_serial=SERIAL, reason="create_alarm"
+        services.hass,
+        EMAIL,
+        device_serial=SERIAL,
+        reason="create_alarm",
+        url=login.url,
     )
 
 
@@ -257,7 +265,11 @@ async def test_enable_alarm(changes, when, sound_id):
 
     enable.assert_awaited_once_with(login, "idx-1", when, sound_id)
     schedule.assert_called_once_with(
-        services.hass, EMAIL, device_serial=SERIAL, reason="enable_alarm"
+        services.hass,
+        EMAIL,
+        device_serial=SERIAL,
+        reason="enable_alarm",
+        url=login.url,
     )
 
 
@@ -315,7 +327,11 @@ async def test_delete_alarm_drops_date_time(date_time):
     assert "date_time" not in sent
     assert sent["id"] == ALARM["id"]
     schedule.assert_called_once_with(
-        services.hass, EMAIL, device_serial=SERIAL, reason="delete_alarm"
+        services.hass,
+        EMAIL,
+        device_serial=SERIAL,
+        reason="delete_alarm",
+        url=login.url,
     )
 
 

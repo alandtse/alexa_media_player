@@ -37,6 +37,7 @@ SETTINGS = {
     "scan_interval": 90,
     "queue_delay": 0.0,
     "extended_entity_discovery": False,
+    "include_alexa_lists": False,
     "debug": False,
 }
 
@@ -193,7 +194,12 @@ def _reauth_flow(data, options):
 @pytest.mark.parametrize("options", [{}, {"debug": False}, {**SETTINGS, "future": 7}])
 async def test_reauth_shows_effective_options_and_saves_edits(options):
     """Reauth reconciles legacy, partial and full options without stale copies."""
-    legacy = {**SETTINGS, "debug": True, "public_url": "https://old.example/"}
+    legacy = {
+        **SETTINGS,
+        "debug": True,
+        "include_alexa_lists": True,
+        "public_url": "https://old.example/",
+    }
     data = {"email": EMAIL, "url": "amazon.com", "retained": 42, **legacy}
     flow, entry = _reauth_flow(data, options)
 

@@ -283,14 +283,14 @@ tzdata = ">=2024.1"
 
 [[package]]
 name = "alexapy"
-version = "1.40.1"
+version = "1.40.2"
 description = "Python API to control Amazon Echo Devices Programmatically."
 optional = false
 python-versions = "<4,>=3.11"
 groups = ["main"]
 files = [
-    {file = "alexapy-1.40.1-py3-none-any.whl", hash = "sha256:227c80c43c722c56c72a40870df70d354cc4787b0a3a382d383444e719907147"},
-    {file = "alexapy-1.40.1.tar.gz", hash = "sha256:0b8d67f839d022e291c04be8cc9d4635b830fa024437fb4458fd4e268711bf14"},
+    {file = "alexapy-1.40.2-py3-none-any.whl", hash = "sha256:74240f333ce80ff995faa0cbfb7491e3b45666018cd849d02a1a0ad9d3734a12"},
+    {file = "alexapy-1.40.2.tar.gz", hash = "sha256:621a9b7e48e694d4fa54b00e185a8728bfbdba3e751142ffd48d5a800fdebc55"},
 ]
 
 [package.dependencies]
@@ -6027,4 +6027,4 @@ ifaddr = ">=0.1.7"
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.13,<4.0"
-content-hash = "7067e14e1646ee3b719c395bab18db97495fc7c978705ae68131e31faef20bdb"
+content-hash = "85a626c774d639d90dbd202b29d9dfb1b6150053a8eb881cc23395855e132d85"

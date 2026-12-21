@@ -226,8 +226,10 @@ class AlexaRuntimeData:
     def __setitem__(self, key: str, value: Any) -> None:
         """Store a runtime value under its legacy dictionary key."""
         if key in self.__dataclass_fields__ and key != "extra":
+            # Typed keys live on the dataclass; extra is only for untyped ones.
             setattr(self, key, value)
-        self.extra[key] = value
+        else:
+            self.extra[key] = value
 
     def __delitem__(self, key: str) -> None:
         """Delete a runtime value by its legacy dictionary key."""
@@ -278,13 +280,10 @@ class AlexaRuntimeData:
     def setdefault(self, key: str, default: Any = None) -> Any:
         """Return a legacy key, creating it with ``default`` when absent."""
         try:
-            value = self[key]
+            return self[key]
         except KeyError:
             self[key] = default
             return default
-        if key in self.__dataclass_fields__ and key != "extra":
-            self.extra.setdefault(key, value)
-        return value
 
     def update(self, values: dict[str, Any]) -> None:
         """Apply several legacy keys at once."""

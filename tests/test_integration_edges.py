@@ -1,0 +1,1252 @@
+"""Edge-case tests for module helpers and setup closures in __init__.py."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from alexapy import AlexapyConnectionError, AlexapyLoginError
+from alexapy.errors import AlexapyTooManyRequestsError
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.const import CONF_EMAIL, CONF_URL
+from homeassistant.core import callback
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from integration_test_helpers import (
+    ECHO,
+    EMAIL,
+    _FakeHTTP2,
+    _make_login,
+    _StopSetup,
+    _timed_out,
+    capture_setup,
+)
+import pytest
+from runtime_test_helpers import install_account
+
+import custom_components.alexa_media as alexa_media
+from custom_components.alexa_media.const import CONF_DEBUG, DATA_ALEXAMEDIA, DOMAIN
+from custom_components.alexa_media.runtime_data import AlexaRuntimeData
+
+OTHER_SERIAL = "G090EDGE00000002"
+
+
+@pytest.fixture(autouse=True)
+def auto_enable_custom_integrations(enable_custom_integrations):
+    """Allow Home Assistant to load the custom integration."""
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _reset_fake_state():
+    """Keep class-level fake state from leaking between tests."""
+    _FakeHTTP2.last = None
+    _FakeHTTP2.run_error = None
+    _FakeLogin.instances = []
+    _FakeLogin.login_error = None
+    yield
+    _FakeHTTP2.last = None
+    _FakeHTTP2.run_error = None
+    _FakeLogin.instances = []
+    _FakeLogin.login_error = None
+
+
+def _closure_value(func, name):
+    """Return one free variable captured by a nested closure."""
+    index = func.__code__.co_freevars.index(name)
+    return func.__closure__[index].cell_contents
+
+
+def _captured_update_last_called(account):
+    trigger = account["last_called_probe_trigger"]
+    worker = _closure_value(trigger, "_last_called_probe_worker")
+    return _closure_value(worker, "update_last_called")
+
+
+def test_queue_activity_ignores_empty_serial_and_bad_timestamp():
+    account: dict = {}
+    alexa_media._queue_last_called_activity(
+        account,
+        device_serial="",
+        customer_id="CUSTOMER",
+        activity_ts=10,
+        command="PUSH",
+    )
+    assert "last_called_activity_queue" not in account
+
+    alexa_media._queue_last_called_activity(
+        account,
+        device_serial=ECHO,
+        customer_id="CUSTOMER",
+        activity_ts="not-a-number",
+        command="PUSH",
+    )
+    assert account["last_called_activity_queue"] == [
+        {
+            "serial": ECHO,
+            "customer_id": "CUSTOMER",
+            "activity_ts": 0,
+            "latest_activity_ts": 0,
+            "pushes": 1,
+            "command": "PUSH",
+        }
+    ]
+
+    alexa_media._queue_last_called_activity(
+        account,
+        device_serial=ECHO,
+        customer_id="CUSTOMER",
+        activity_ts=200,
+        command="PUSH_VOLUME_CHANGE",
+    )
+    item = account["last_called_activity_queue"][0]
+    assert item["activity_ts"] == 200
+    assert item["latest_activity_ts"] == 200
+    assert item["pushes"] == 2
+    assert item["command"] == "PUSH_VOLUME_CHANGE"
+
+    alexa_media._queue_last_called_activity(
+        account,
+        device_serial=ECHO,
+        customer_id="CUSTOMER",
+        activity_ts=100,
+        command="PUSH",
+    )
+    item = account["last_called_activity_queue"][0]
+    assert item["activity_ts"] == 100
+    assert item["latest_activity_ts"] == 200
+    assert item["pushes"] == 3
+
+    alexa_media._queue_last_called_activity(
+        account,
+        device_serial=ECHO,
+        customer_id="CUSTOMER",
+        activity_ts=None,
+        command="PUSH",
+    )
+    item = account["last_called_activity_queue"][0]
+    assert item["activity_ts"] == 100
+    assert item["latest_activity_ts"] == 0
+    assert item["pushes"] == 4
+
+
+def test_push_healthy_variants(monkeypatch):
+    now = 1_700_000_000.0
+    monkeypatch.setattr(alexa_media.time, "time", lambda: now)
+
+    assert alexa_media._push_healthy({}) is False
+    assert alexa_media._push_healthy({"http2": None}) is False
+
+    http2 = MagicMock()
+    http2.client.is_closed = False
+    http2._last_ping = None
+    account = {"http2": http2}
+    assert alexa_media._push_healthy(account) is True
+
+    account["http2error"] = alexa_media.HTTP2_ERROR_THRESHOLD
+    assert alexa_media._push_healthy(account) is False
+    account["http2error"] = 0
+
+    account["last_push_activity"] = now - alexa_media.LAST_PUSH_INACTIVITY_SECONDS - 1
+    assert alexa_media._push_healthy(account) is False
+    account["last_push_activity"] = now - 1
+    assert alexa_media._push_healthy(account) is True
+
+    http2._last_ping = SimpleNamespace(timestamp=lambda: now - 10)
+    assert alexa_media._push_healthy(account) is True
+
+    http2._last_ping = SimpleNamespace(
+        timestamp=lambda: now - alexa_media.LAST_PING_MAX_AGE_SECONDS - 10
+    )
+    assert alexa_media._push_healthy(account) is True
+
+    def _bad_timestamp():
+        raise RuntimeError("broken")
+
+    http2._last_ping = SimpleNamespace(timestamp=_bad_timestamp)
+    assert alexa_media._push_healthy(account) is True
+
+
+def test_entity_backed_device_identifiers_cache_and_defensive_checks():
+    class BrokenInfo:
+        @property
+        def identifiers(self):
+            raise RuntimeError("boom")
+
+    good_info = SimpleNamespace(
+        identifiers={
+            (DOMAIN, "GOOD1"),
+            (DOMAIN, "X", "extra"),
+            "not-a-tuple",
+        }
+    )
+    dict_info = {"identifiers": [(DOMAIN, "GOOD2"), (DOMAIN,)]}
+    entity = SimpleNamespace(device_info=good_info)
+    dict_entity = SimpleNamespace(device_info=dict_info)
+    broken = SimpleNamespace(device_info=BrokenInfo())
+
+    account = {
+        "entities": {
+            "media_player": {ECHO: entity},
+            "sensor": None,
+            "light": [dict_entity, broken, None],
+            "binary_sensor": (entity,),
+            "switch": {("tuple", "key")},
+        }
+    }
+
+    assert alexa_media._entity_backed_device_identifiers(account) == {
+        "GOOD1",
+        "GOOD2",
+    }
+    assert alexa_media._entity_backed_device_identifiers({}) == set()
+    assert alexa_media._entity_backed_serials({"entities": None}) == set()
+
+
+def test_state_entity_ids_handles_single_sensor_and_alarm_panel():
+    temp = MagicMock(enabled=True, alexa_entity_id="sensor.temp")
+    disabled = MagicMock(enabled=False, alexa_entity_id="sensor.disabled")
+    single_air = MagicMock(enabled=True, alexa_entity_id="sensor.air")
+    guard = MagicMock(enabled=True, unique_id="guard-1")
+    entities = {
+        "sensor": {
+            "S1": "legacy-invalid",
+            "S2": {
+                "Temperature": temp,
+                "Battery": disabled,
+                "Air_Quality": single_air,
+            },
+        },
+        "light": [],
+        "binary_sensor": [],
+        "smart_switch": [],
+        "alarm_control_panel": {"S1": guard},
+    }
+
+    registered, enabled = alexa_media._state_entity_ids(entities)
+
+    assert registered == {
+        "sensor.temp",
+        "sensor.disabled",
+        "sensor.air",
+        "guard-1",
+    }
+    assert enabled == {"sensor.temp", "sensor.air", "guard-1"}
+
+
+def test_select_payload_filters_invalid_and_stale_records():
+    queue = [
+        {
+            "serial": ECHO,
+            "customer_id": "CUSTOMER",
+            "activity_ts": 200_000,
+            "latest_activity_ts": 200_000,
+        }
+    ]
+    records = [
+        # Invalid timestamp sorts last, then is rejected on the second parse.
+        {
+            "deviceSerialNumber": ECHO,
+            "creationTimestamp": "bad",
+            "description": {"summary": "bad timestamp"},
+        },
+        # Missing serial.
+        {"description": {"summary": "no serial"}, "creationTimestamp": 300_000},
+        # Unknown serial.
+        {
+            "deviceSerialNumber": OTHER_SERIAL,
+            "creationTimestamp": 300_000,
+            "description": {"summary": "other device"},
+        },
+        # Invalid utterance type.
+        {
+            "deviceSerialNumber": ECHO,
+            "creationTimestamp": 300_000,
+            "utteranceType": "WAKE_WORD_ONLY",
+            "description": {"summary": "wake word"},
+        },
+        # Invalid summary.
+        {
+            "deviceSerialNumber": ECHO,
+            "creationTimestamp": 300_000,
+            "description": {"summary": "!!!"},
+        },
+        # At or below the watermark.
+        {
+            "deviceSerialNumber": ECHO,
+            "creationTimestamp": 50_000,
+            "description": {"summary": "too old"},
+        },
+        # Newer than the watermark but older than the queued hint fudge window.
+        {
+            "deviceSerialNumber": ECHO,
+            "creationTimestamp": 100_000,
+            "description": {"summary": "stale hint"},
+        },
+    ]
+    account = {
+        "last_called_customer_history_ts": 50_000,
+        "last_called_last_pushed_activity": {},
+    }
+
+    payload, resolved = alexa_media._select_last_called_payload_from_records(
+        records, queue, account, {ECHO}
+    )
+    assert payload is None
+    assert resolved == set()
+
+    fresh = {
+        "deviceSerialNumber": ECHO,
+        "creationTimestamp": 250_000,
+        "description": {"summary": "  turn on the lights  "},
+        "alexaResponse": "  okay  ",
+    }
+    payload, resolved = alexa_media._select_last_called_payload_from_records(
+        [fresh], queue, account, {ECHO}
+    )
+    assert payload == {
+        "serialNumber": ECHO,
+        "timestamp": 250_000,
+        "summary": "turn on the lights",
+        "response": "okay",
+    }
+    assert resolved == {(ECHO, "CUSTOMER")}
+    assert alexa_media._select_last_called_payload_from_records(
+        [], queue, account, {ECHO}
+    ) == (None, set())
+
+
+def test_superseded_keys_ignore_invalid_activity_timestamps():
+    record = {
+        "deviceSerialNumber": ECHO,
+        "creationTimestamp": 1_000_000,
+        "description": {"summary": "hello"},
+    }
+    queue = [{"serial": ECHO, "latest_activity_ts": "invalid"}]
+    assert (
+        alexa_media._superseded_last_called_activity_keys([record], queue, {ECHO})
+        == set()
+    )
+
+
+def test_store_and_dispatch_converts_seconds_and_invalid_timestamp():
+    hass = MagicMock()
+    account = install_account(hass, EMAIL, {"last_called": None})
+    with patch.object(alexa_media, "async_dispatcher_send") as dispatch:
+        alexa_media._store_and_dispatch_last_called(
+            hass,
+            EMAIL,
+            {"serialNumber": ECHO, "timestamp": 1_780_000_001, "summary": "hi"},
+            account=account,
+        )
+
+    assert account["last_called"]["timestamp"] == 1_780_000_001_000
+    assert account["last_called_customer_history_ts"] == 1_780_000_001_000
+    dispatch.assert_called_once()
+    args = dispatch.call_args.args
+    assert args[1] == f"{DOMAIN}_{alexa_media.hide_email(EMAIL)}"[0:32]
+    assert args[2] == {"last_called_change": account["last_called"]}
+
+    # Invalid/non-numeric timestamps are left untouched and do not advance state.
+    with patch.object(alexa_media, "async_dispatcher_send") as dispatch:
+        alexa_media._store_and_dispatch_last_called(
+            hass,
+            EMAIL,
+            {"serialNumber": ECHO, "timestamp": "oops", "summary": "new"},
+            force=True,
+            account=account,
+        )
+    assert account["last_called"]["timestamp"] == "oops"
+    assert account["last_called_customer_history_ts"] == 1_780_000_001_000
+    dispatch.assert_called_once()
+
+
+def test_store_and_dispatch_skips_without_account():
+    hass = MagicMock()
+    with patch.object(alexa_media, "async_dispatcher_send") as dispatch:
+        alexa_media._store_and_dispatch_last_called(
+            hass, "missing@example.com", {"summary": "hi"}
+        )
+    dispatch.assert_not_called()
+
+
+def test_cooldown_helpers_handle_missing_account():
+    assert alexa_media._in_last_called_429_cooldown(None) is False
+    assert alexa_media._in_last_called_429_cooldown({}) is False
+
+
+@pytest.mark.asyncio
+async def test_global_last_called_update_failure_paths():
+    hass = MagicMock()
+    login = _make_login()
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "login_obj": login,
+            "last_called_api_lock": asyncio.Lock(),
+            "last_called_probe_trigger": MagicMock(),
+        },
+    )
+
+    with patch.object(
+        alexa_media.AlexaAPI, "get_last_device_serial", AsyncMock()
+    ) as history:
+        # Network not allowed returns before any API call.
+        login.close_requested = True
+        await alexa_media._async_update_last_called_global(hass, login, EMAIL)
+        login.close_requested = False
+        history.assert_not_awaited()
+
+        # Direct update with a replaced/mismatched login is ignored.
+        other_login = _make_login()
+        await alexa_media._async_update_last_called_global(
+            hass, other_login, EMAIL, direct=True
+        )
+        history.assert_not_awaited()
+
+    # Success clears a previous 429 backoff.
+    account["last_called_probe_backoff_s"] = 30.0
+    account["last_called_probe_next_allowed"] = 0.0
+    valid = {
+        "serialNumber": ECHO,
+        "timestamp": 1_780_000_000_000,
+        "summary": "hello",
+    }
+    with (
+        patch.object(
+            alexa_media.AlexaAPI,
+            "get_last_device_serial",
+            AsyncMock(return_value=valid),
+        ),
+        patch.object(alexa_media, "async_dispatcher_send"),
+    ):
+        await alexa_media._async_update_last_called_global(
+            hass, login, EMAIL, direct=True
+        )
+    assert account["last_called_probe_backoff_s"] == 0.0
+    assert account["last_called_probe_next_allowed"] == 0.0
+    assert account["last_called"] == valid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("effect", "expected"),
+    [
+        (AlexapyConnectionError("down"), None),
+        (AlexapyLoginError("login"), None),
+        (TypeError("bad header"), None),
+        (None, None),
+        ("not-a-dict", None),
+        ({"serialNumber": ECHO, "summary": "!!!"}, None),
+    ],
+)
+async def test_global_last_called_update_handles_bad_results(effect, expected):
+    hass = MagicMock()
+    login = _make_login()
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "login_obj": login,
+            "last_called_api_lock": asyncio.Lock(),
+            "last_called_probe_trigger": MagicMock(),
+        },
+    )
+    if isinstance(effect, BaseException):
+        history = AsyncMock(side_effect=effect)
+    else:
+        history = AsyncMock(return_value=effect)
+    with (
+        patch.object(alexa_media.AlexaAPI, "get_last_device_serial", history),
+        patch.object(alexa_media, "report_relogin_required") as report,
+        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+    ):
+        await alexa_media._async_update_last_called_global(
+            hass, login, EMAIL, direct=True
+        )
+
+    assert account.get("last_called") is None
+    dispatch.assert_not_called()
+    if isinstance(effect, AlexapyLoginError):
+        report.assert_called_once_with(hass, login, EMAIL)
+    else:
+        report.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_global_last_called_update_propagates_cancellation():
+    hass = MagicMock()
+    login = _make_login()
+    install_account(
+        hass,
+        EMAIL,
+        {
+            "login_obj": login,
+            "last_called_api_lock": asyncio.Lock(),
+            "last_called_probe_trigger": MagicMock(),
+        },
+    )
+    with patch.object(
+        alexa_media.AlexaAPI,
+        "get_last_device_serial",
+        AsyncMock(side_effect=asyncio.CancelledError),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await alexa_media._async_update_last_called_global(
+                hass, login, EMAIL, direct=True
+            )
+
+
+@pytest.mark.asyncio
+async def test_async_setup_rejects_deprecated_yaml_config():
+    hass = MagicMock()
+    hass.data = {}
+    metrics = MagicMock()
+    services = MagicMock()
+    services.register = AsyncMock()
+    config = {DOMAIN: {"accounts": []}}
+
+    with (
+        patch.object(alexa_media, "AlexaMetrics", return_value=metrics),
+        patch.object(alexa_media, "AlexaMediaServices", return_value=services),
+        patch.object(
+            alexa_media,
+            "async_get_integration",
+            AsyncMock(return_value=MagicMock(name="Alexa", version="1.0")),
+        ),
+        patch.object(alexa_media, "async_create_issue") as issue,
+    ):
+        assert await alexa_media.async_setup(hass, config) is False
+
+    issue.assert_called_once()
+    assert issue.call_args.args[2] == "deprecated_yaml_configuration"
+    assert issue.call_args.kwargs["severity"] == alexa_media.IssueSeverity.ERROR
+
+
+class _FakeLogin:
+    """Minimal AlexaLogin replacement for setup_entry edge tests."""
+
+    instances: list[_FakeLogin] = []
+    login_error: BaseException | None = None
+
+    def __init__(self, url, email, **kwargs):
+        self.url = url
+        self.email = email
+        self.status = {}
+        self.stats = {"login_timestamp": datetime(1, 1, 1), "api_calls": 0}
+        self.session = MagicMock(closed=False)
+        self.close = AsyncMock()
+        self.save_cookiefile = AsyncMock()
+        self.load_cookie = AsyncMock(return_value=None)
+        self.reset = AsyncMock()
+        type(self).instances.append(self)
+
+    async def login(self, cookies=None):
+        if type(self).login_error is not None:
+            raise type(self).login_error
+        self.status["login_successful"] = True
+
+
+def _entry(email: str = EMAIL):
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    return MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_EMAIL: email,
+            "password": "secret",  # noqa: S105  # nosec B105
+            CONF_URL: "amazon.com",
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_setup_entry_session_closed_requires_reauth(hass):
+    _FakeLogin.instances = []
+    _FakeLogin.login_error = RuntimeError("Session is closed")
+    entry = _entry()
+    entry.add_to_hass(hass)
+    with (
+        patch.object(alexa_media, "AlexaLogin", _FakeLogin),
+        patch.object(
+            alexa_media,
+            "calculate_uuid",
+            AsyncMock(return_value={"uuid": "u", "index": 0}),
+        ),
+        pytest.raises(ConfigEntryAuthFailed),
+    ):
+        await alexa_media.async_setup_entry(hass, entry)
+
+
+@pytest.mark.asyncio
+async def test_setup_entry_runtime_error_is_reraised(hass):
+    _FakeLogin.instances = []
+    _FakeLogin.login_error = RuntimeError("unexpected login failure")
+    entry = _entry()
+    entry.add_to_hass(hass)
+    with (
+        patch.object(alexa_media, "AlexaLogin", _FakeLogin),
+        patch.object(
+            alexa_media,
+            "calculate_uuid",
+            AsyncMock(return_value={"uuid": "u", "index": 0}),
+        ),
+        pytest.raises(RuntimeError, match="unexpected login failure"),
+    ):
+        await alexa_media.async_setup_entry(hass, entry)
+    assert entry.runtime_data["login_in_progress"] is False
+
+
+@pytest.mark.asyncio
+async def test_setup_entry_cancellation_releases_login_ownership(hass):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    with (
+        patch.object(
+            alexa_media,
+            "calculate_uuid",
+            AsyncMock(side_effect=asyncio.CancelledError),
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await alexa_media.async_setup_entry(hass, entry)
+    assert entry.runtime_data["login_in_progress"] is False
+
+
+@pytest.mark.asyncio
+async def test_clear_relogin_state_falls_back_to_hass_lookup(hass):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    runtime = AlexaRuntimeData(config_entry=entry)
+    entry.runtime_data = runtime
+    captured = {}
+    account = MagicMock()
+    unsub = MagicMock()
+    account.pop.side_effect = lambda key, default=None: (
+        (unsub,) if key == "relogin_unsubs" else default
+    )
+
+    def _capture(_entry, callback):
+        captured["callback"] = callback
+        return MagicMock()
+
+    with (
+        patch.object(
+            alexa_media, "_async_on_state_change_if_supported", side_effect=_capture
+        ),
+        patch.object(alexa_media, "get_account_or_none", return_value=account),
+        patch.object(alexa_media, "_stop_display_recovery"),
+        patch.object(alexa_media.asyncio, "sleep", AsyncMock()),
+        pytest.raises(ConfigEntryNotReady),
+    ):
+        runtime["login_in_progress"] = True
+        await alexa_media.async_setup_entry(hass, entry)
+
+    entry.runtime_data = None
+    entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+    with patch.object(alexa_media, "get_account_or_none", return_value=account):
+        captured["callback"]()
+    unsub.assert_called_once()
+    account.pop.assert_any_call("relogin_pending", None)
+
+
+@pytest.mark.asyncio
+async def test_setup_entry_deferred_relogin_without_handler_stays_pending(hass):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    runtime = AlexaRuntimeData(config_entry=entry)
+    runtime["relogin_unsubs"] = ()
+    runtime["relogin_pending"] = True
+    entry.runtime_data = runtime
+
+    async def _fail_uuid(*_args, **_kwargs):
+        raise RuntimeError("uuid failure")
+
+    scheduled = []
+
+    def _capture(callback, *args):
+        scheduled.append((callback, args))
+        return MagicMock()
+
+    with (
+        patch.object(alexa_media, "calculate_uuid", side_effect=_fail_uuid),
+        patch.object(alexa_media, "AlexaLogin", _FakeLogin),
+        patch.object(hass.loop, "call_soon", side_effect=_capture),
+        pytest.raises(RuntimeError, match="uuid failure"),
+    ):
+        await alexa_media.async_setup_entry(hass, entry)
+    assert scheduled
+    for callback, args in scheduled:
+        callback(*args)
+    assert runtime["relogin_pending"] is True
+
+
+@pytest.mark.asyncio
+async def test_deferred_dnd_update_exit_paths():
+    hass = MagicMock()
+    account = install_account(hass, EMAIL, {"login_obj": MagicMock()})
+    lock = asyncio.Lock()
+    refresh = AsyncMock()
+
+    # Pending already cleared: clean up task entry and return.
+    tasks = {EMAIL: object()}
+    await alexa_media._run_deferred_dnd_update(
+        hass,
+        account,
+        EMAIL,
+        account["login_obj"],
+        lock=lock,
+        pending={EMAIL: False},
+        last_run_times={},
+        tasks=tasks,
+        refresh=refresh,
+    )
+    assert tasks == {}
+    refresh.assert_not_awaited()
+
+    # Pending cleared while sleeping: return without refreshing.
+    pending = {EMAIL: True}
+    last_run_times = {EMAIL: datetime.utcnow()}
+
+    async def _clear_pending(_delay):
+        pending[EMAIL] = False
+
+    await alexa_media._run_deferred_dnd_update(
+        hass,
+        account,
+        EMAIL,
+        account["login_obj"],
+        lock=lock,
+        pending=pending,
+        last_run_times=last_run_times,
+        tasks={},
+        refresh=refresh,
+        sleep=_clear_pending,
+    )
+    refresh.assert_not_awaited()
+
+    # Cooldown still active after waking: loop once, then finish.
+    pending = {EMAIL: True}
+    last_run_times = {EMAIL: datetime.utcnow() - timedelta(seconds=1)}
+    sleep_calls = 0
+
+    async def _sleep_then_finish(_delay):
+        nonlocal sleep_calls
+        sleep_calls += 1
+        if sleep_calls == 1:
+            last_run_times[EMAIL] = datetime.utcnow()
+        else:
+            pending[EMAIL] = False
+
+    current = asyncio.current_task()
+    tasks = {EMAIL: current}
+    with patch.object(alexa_media, "MIN_TIME_BETWEEN_SCANS", timedelta(seconds=60)):
+        await alexa_media._run_deferred_dnd_update(
+            hass,
+            account,
+            EMAIL,
+            account["login_obj"],
+            lock=lock,
+            pending=pending,
+            last_run_times=last_run_times,
+            tasks=tasks,
+            refresh=refresh,
+            sleep=_sleep_then_finish,
+        )
+    assert sleep_calls >= 2
+    assert EMAIL not in tasks
+    refresh.assert_not_awaited()
+
+    # Missing login object skips the refresh.
+    pending = {EMAIL: True}
+    account["login_obj"] = None
+    await alexa_media._run_deferred_dnd_update(
+        hass,
+        account,
+        EMAIL,
+        None,
+        lock=lock,
+        pending=pending,
+        last_run_times={},
+        tasks={},
+        refresh=refresh,
+    )
+    refresh.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_background_last_called_metrics_cancel_and_error_paths():
+    hass = MagicMock()
+    login = MagicMock(email=EMAIL)
+    metrics = MagicMock()
+
+    with (
+        patch.object(alexa_media, "_async_update_last_called_global", AsyncMock()),
+        patch.object(alexa_media, "get_metrics", return_value=metrics),
+    ):
+        await alexa_media._async_update_last_called_background(hass, login, EMAIL)
+    metrics.record_boot_stage.assert_called_once()
+
+    with (
+        patch.object(
+            alexa_media,
+            "_async_update_last_called_global",
+            AsyncMock(side_effect=asyncio.CancelledError),
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await alexa_media._async_update_last_called_background(hass, login, EMAIL)
+
+    with (
+        patch.object(
+            alexa_media,
+            "_async_update_last_called_global",
+            AsyncMock(side_effect=RuntimeError("boom")),
+        ),
+        patch.object(alexa_media, "get_metrics", return_value=None),
+    ):
+        await alexa_media._async_update_last_called_background(hass, login, EMAIL)
+
+
+def test_pop_relogin_listeners_without_account():
+    hass = MagicMock()
+    with patch.object(alexa_media, "get_account_or_none", return_value=None) as lookup:
+        alexa_media._pop_relogin_listeners(hass, EMAIL)
+    lookup.assert_called_once_with(hass, EMAIL)
+
+
+@pytest.mark.asyncio
+async def test_update_listener_ignores_entry_without_runtime_data():
+    hass = MagicMock()
+    entry = MagicMock()
+    entry.runtime_data = None
+    await alexa_media.update_listener(hass, entry)
+    hass.config_entries.async_reload.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unload_aborts_orphaned_unknown_config_flow(hass):
+    entry = _entry()
+    entry.add_to_hass(hass)
+    account = AlexaRuntimeData(config_entry=entry)
+    entry.runtime_data = account
+    login = _make_login()
+    account["login_obj"] = login
+    hass.data[DATA_ALEXAMEDIA] = {
+        "config_flows": {
+            f"{EMAIL} - amazon.com": {
+                "context": {"entry_id": entry.entry_id},
+                "flow_id": "gone-flow",
+            }
+        }
+    }
+    with (
+        patch.object(alexa_media, "ALEXA_COMPONENTS", []),
+        patch.object(alexa_media, "DEPENDENT_ALEXA_COMPONENTS", []),
+        patch.object(alexa_media, "close_connections", AsyncMock()),
+        patch.object(
+            hass.config_entries.flow,
+            "async_abort",
+            side_effect=alexa_media.UnknownFlow,
+        ) as abort,
+    ):
+        assert await alexa_media.async_unload_entry(hass, entry)
+
+    abort.assert_called_once_with("gone-flow")
+    assert f"{EMAIL} - amazon.com" not in hass.data.get(DATA_ALEXAMEDIA, {}).get(
+        "config_flows", {}
+    )
+
+
+@pytest.mark.asyncio
+async def test_retire_runtime_account_cancels_tasks_and_swallows_close_errors():
+    entry = _entry()
+    cancel_seen = asyncio.Event()
+
+    async def _wait_forever():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancel_seen.set()
+            raise
+
+    task = asyncio.create_task(_wait_forever())
+    await asyncio.sleep(0)
+    login = MagicMock()
+    login.close = AsyncMock(side_effect=RuntimeError("close failed"))
+    account = AlexaRuntimeData(login_obj=login, config_entry=entry)
+    account["deferred_dnd_tasks"] = {task}
+    entry.runtime_data = account
+
+    await alexa_media._retire_runtime_account(MagicMock(), EMAIL, entry)
+
+    assert cancel_seen.is_set()
+    assert account["deferred_dnd_tasks"] == set()
+    assert entry.runtime_data is None
+    login.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_remove_entry_fallback_cookie_delete_error_is_logged(hass, caplog):
+    from pathlib import Path
+
+    entry = _entry()
+    entry.add_to_hass(hass)
+    cookie = Path(hass.config.path(f".storage/{DOMAIN}.{EMAIL}.cookies"))
+    cookie.parent.mkdir(parents=True, exist_ok=True)
+    cookie.write_text("{}")
+
+    class _NoDeleteLogin:
+        delete_cookiefile = None
+
+        def __init__(self, **kwargs):
+            self.kwargs = kwargs
+
+    with (
+        patch.object(alexa_media, "AlexaLogin", _NoDeleteLogin),
+        patch.object(
+            alexa_media,
+            "alexapy_delete_cookie",
+            AsyncMock(side_effect=OSError("denied")),
+        ),
+    ):
+        assert await alexa_media.async_remove_entry(hass, entry)
+    assert cookie.exists()
+    assert "alexapy_delete_cookie() exception" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_login_status_reports_elapsed_and_handles_orphaned_flow():
+    hass = MagicMock()
+    hass.data = {DATA_ALEXAMEDIA: {"config_flows": {}, "in_progress": []}}
+    login = MagicMock(email=EMAIL, url="https://alexa.amazon.com")
+    login.status = {"login_successful": False}
+    login.stats = {
+        "login_timestamp": datetime.now() - timedelta(seconds=5),
+        "api_calls": 3,
+    }
+    entry = MagicMock(
+        data={
+            "email": EMAIL,
+            "password": "secret",  # noqa: S105  # nosec B105
+            "url": "amazon.com",
+        },
+        options={},
+    )
+    flow_key = f"{EMAIL} - amazon.com"
+    hass.data[DATA_ALEXAMEDIA]["config_flows"][flow_key] = {"flow_id": "old-flow"}
+    entry.async_get_active_flows.return_value = iter(())
+
+    with (
+        patch.object(
+            alexa_media, "async_create_persistent_notification"
+        ) as notification,
+        patch.object(alexa_media, "in_progress_instances", return_value=[]),
+    ):
+        result = await alexa_media.test_login_status(hass, entry, login)
+
+    assert result is False
+    assert "Relogin required after" in notification.call_args.kwargs["message"]
+    hass.config_entries.flow.async_abort.assert_called_once_with("old-flow")
+    assert hass.data[DATA_ALEXAMEDIA]["config_flows"][flow_key] is None
+    entry.async_start_reauth.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_login_status_returns_false_when_flow_already_in_progress():
+    hass = MagicMock()
+    hass.data = {DATA_ALEXAMEDIA: {"config_flows": {}, "in_progress": []}}
+    login = MagicMock(email=EMAIL, url="amazon.com")
+    login.status = {"login_successful": False}
+    login.stats = {"login_timestamp": datetime(1, 1, 1), "api_calls": 0}
+    entry = MagicMock(
+        data={"email": EMAIL, "password": "secret", "url": "amazon.com"},  # nosec B105
+        options={},
+    )
+    flow_key = f"{EMAIL} - amazon.com"
+    hass.data[DATA_ALEXAMEDIA]["config_flows"][flow_key] = {"flow_id": "live-flow"}
+
+    with (
+        patch.object(alexa_media, "async_create_persistent_notification"),
+        patch.object(alexa_media, "in_progress_instances", return_value=["live-flow"]),
+    ):
+        assert await alexa_media.test_login_status(hass, entry, login) is False
+
+    hass.config_entries.flow.async_abort.assert_not_called()
+    entry.async_start_reauth.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_login_status_handles_no_active_flow_after_reauth_start():
+    hass = MagicMock()
+    hass.data = {DATA_ALEXAMEDIA: {"config_flows": {}}}
+    login = MagicMock(email=EMAIL, url="amazon.com")
+    login.status = {"login_successful": False}
+    login.stats = {"login_timestamp": datetime(1, 1, 1), "api_calls": 0}
+    entry = MagicMock(
+        data={"email": EMAIL, "password": "secret", "url": "amazon.com"},  # nosec B105
+        options={},
+    )
+    entry.async_get_active_flows.return_value = iter(())
+
+    with patch.object(alexa_media, "async_create_persistent_notification"):
+        assert await alexa_media.test_login_status(hass, entry, login) is False
+
+    entry.async_start_reauth.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_update_last_called_closure_fetch_and_failure_paths(hass):
+    captured = await capture_setup(hass)
+    account = captured.account
+    login = captured.login
+    update_last_called = _captured_update_last_called(account)
+    valid = {
+        "serialNumber": ECHO,
+        "timestamp": 1_780_000_000_000,
+        "summary": "turn on lights",
+        "response": "",
+    }
+
+    # Explicit invalid summary is ignored before any API call.
+    with patch.object(
+        alexa_media.AlexaAPI, "get_last_device_serial", AsyncMock()
+    ) as history:
+        await update_last_called(login, {"summary": "!!!", "response": ""})
+        history.assert_not_awaited()
+
+    # No account record falls back to a direct API read.
+    with (
+        patch.object(alexa_media, "get_account_or_none", return_value=None),
+        patch.object(
+            alexa_media.AlexaAPI,
+            "get_last_device_serial",
+            AsyncMock(return_value=valid),
+        ) as history,
+        patch.object(alexa_media, "async_dispatcher_send"),
+    ):
+        await update_last_called(login)
+    history.assert_awaited_once_with(login)
+    assert account["last_called"] == valid
+
+    # Cooldown prevents the API call and returns early.
+    account["last_called_probe_backoff_s"] = 30.0
+    account["last_called_probe_next_allowed"] = 1e18
+    with patch.object(
+        alexa_media.AlexaAPI, "get_last_device_serial", AsyncMock()
+    ) as history:
+        await update_last_called(login)
+        history.assert_not_awaited()
+    account["last_called_probe_backoff_s"] = 0.0
+    account["last_called_probe_next_allowed"] = 0.0
+
+    error_cases = [
+        (AlexapyTooManyRequestsError("rate"), False),
+        (AlexapyLoginError("login"), True),
+        (AlexapyConnectionError("down"), False),
+        (TypeError("bad"), False),
+        ("not-a-dict", False),
+        ({"serialNumber": ECHO, "summary": "!!!"}, False),
+    ]
+    for effect, reports in error_cases:
+        account["last_called_probe_backoff_s"] = 0.0
+        account["last_called_probe_next_allowed"] = 0.0
+        history = (
+            AsyncMock(side_effect=effect)
+            if isinstance(effect, BaseException)
+            else AsyncMock(return_value=effect)
+        )
+        with (
+            patch.object(alexa_media.AlexaAPI, "get_last_device_serial", history),
+            patch.object(alexa_media, "report_relogin_required") as report,
+            patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+        ):
+            await update_last_called(login)
+        assert report.called is reports
+        dispatch.assert_not_called()
+
+    # Cancellation is propagated unchanged.
+    account["last_called_probe_backoff_s"] = 0.0
+    account["last_called_probe_next_allowed"] = 0.0
+    with patch.object(
+        alexa_media.AlexaAPI,
+        "get_last_device_serial",
+        AsyncMock(side_effect=asyncio.CancelledError),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await update_last_called(login)
+    await captured.close()
+
+
+@pytest.mark.asyncio
+async def test_refresh_dnd_handles_timeout_error_and_missing_payload(hass):
+    captured = await capture_setup(hass)
+    account = captured.account
+    login = captured.login
+    hook = account["refresh_dnd_for_last_called"]
+    payload = {"summary": "turn off do not disturb", "response": ""}
+    attempts = 0
+
+    async def _dnd_results(_login):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            await _timed_out()
+        if attempts == 2:
+            raise RuntimeError("boom")
+        return {}
+
+    with (
+        patch.object(alexa_media, "MIN_TIME_BETWEEN_SCANS", timedelta(0)),
+        patch.object(
+            alexa_media.AlexaAPI,
+            "get_dnd_state",
+            AsyncMock(side_effect=_dnd_results),
+        ) as get_dnd,
+        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+    ):
+        await hook(login, payload)
+        await hook(login, payload)
+        await hook(login, payload)
+
+    assert get_dnd.await_count == 3
+    dispatch.assert_not_called()
+
+    # Stopped updates return without calling the API.
+    account["dnd_updates_stopped"] = True
+    with (
+        patch.object(alexa_media, "MIN_TIME_BETWEEN_SCANS", timedelta(0)),
+        patch.object(alexa_media.AlexaAPI, "get_dnd_state", AsyncMock()) as get_dnd,
+    ):
+        await hook(login, payload)
+    get_dnd.assert_not_awaited()
+    await captured.close()
+
+
+@pytest.mark.asyncio
+async def test_dnd_throttle_logs_when_deferred_task_already_scheduled(hass):
+    captured = await capture_setup(hass)
+    account = captured.account
+    login = captured.login
+    hook = account["refresh_dnd_for_last_called"]
+    payload = {"summary": "turn off do not disturb", "response": ""}
+
+    with (
+        patch.object(alexa_media, "MIN_TIME_BETWEEN_SCANS", timedelta(seconds=60)),
+        patch.object(
+            alexa_media.AlexaAPI,
+            "get_dnd_state",
+            AsyncMock(return_value={"doNotDisturbDeviceStatusList": []}),
+        ),
+    ):
+        await hook(login, payload)
+        second = asyncio.create_task(hook(login, payload))
+        await second
+        # A third call sees the scheduled deferred task and returns.
+        await hook(login, payload)
+        deferred = list(account.get("deferred_dnd_tasks") or ())
+        assert len(deferred) == 1
+        for task in deferred:
+            task.cancel()
+        for task in deferred:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    await captured.close()
+
+
+@pytest.mark.asyncio
+async def test_notifications_refresh_schedule_and_worker_paths(hass):
+    captured = await capture_setup(hass)
+    account = captured.account
+    login = captured.login
+    schedule = account["schedule_notifications_refresh"]
+    run_refresh = _closure_value(schedule, "_run_notifications_refresh")
+
+    notifications = [
+        {"deviceSerialNumber": None, "type": "Alarm"},
+        {"deviceSerialNumber": ECHO, "type": None, "notificationIndex": "x"},
+        {
+            "deviceSerialNumber": ECHO,
+            "type": "MusicAlarm",
+            "notificationIndex": "1",
+            "originalDate": "2026-01-02",
+            "originalTime": "07:30",
+            "status": "OFF",
+            "version": "2",
+        },
+    ]
+    account["notifications"] = {
+        ECHO: {"Alarm": {"1": {"status": "SNOOZED", "version": "1"}}}
+    }
+    events = []
+
+    @callback
+    def _record_dismissal(event):
+        events.append(event)
+
+    hass.bus.async_listen("alexa_media_alarm_dismissal_event", _record_dismissal)
+
+    # No account: scheduling and running the worker are no-ops.
+    with patch.object(alexa_media, "get_account_or_none", return_value=None):
+        schedule(hass, EMAIL, device_serial=ECHO, reason="missing")
+        await run_refresh(hass, EMAIL)
+    assert account.get("notifications_refresh_task") is None
+    assert account["notifications_pending"] == set()
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _blocking_notifications(_login):
+        started.set()
+        await release.wait()
+        return notifications
+
+    with patch.object(
+        alexa_media.AlexaAPI,
+        "get_notifications",
+        AsyncMock(side_effect=_blocking_notifications),
+    ) as get_notifications:
+        schedule(hass, EMAIL, device_serial=ECHO, reason="push")
+        first_task = account["notifications_refresh_task"]
+        await asyncio.wait_for(started.wait(), timeout=1)
+        # A second schedule while the task is running only updates pending.
+        schedule(hass, EMAIL, device_serial=None, reason="second")
+        assert account["notifications_pending"] == {ECHO, "*"}
+        release.set()
+        await first_task
+        get_notifications.assert_awaited_once_with(login)
+
+    assert account["notifications_pending"] == set()
+    assert account["notifications_retry_count"] == 0
+    assert account["notifications_refresh_task"] is None
+    alarm = account["notifications"][ECHO]["Alarm"]["1"]
+    assert alarm["date_time"] == "2026-01-02 07:30"
+    await hass.async_block_till_done()
+    assert events and events[0].data["device"]["id"] == ECHO
+
+    # Exceptions and retries: data None until max retries, leaving pending set.
+    account["notifications_pending"] = {ECHO}
+    with (
+        patch.object(
+            alexa_media.AlexaAPI,
+            "get_notifications",
+            AsyncMock(side_effect=RuntimeError("unexpected")),
+        ) as get_notifications,
+        patch.object(alexa_media, "NOTIFY_REFRESH_MAX_RETRIES", 1),
+        patch.object(alexa_media, "NOTIFY_REFRESH_BACKOFF", 0),
+    ):
+        await run_refresh(hass, EMAIL)
+    assert get_notifications.await_count == 2
+    assert account["notifications_pending"] == {ECHO}
+    assert account["notifications_retry_count"] == 2
+    assert account["notifications_refresh_task"] is None
+
+    # Missing login returns early without clearing pending.
+    account["notifications_pending"] = {ECHO}
+    account["login_obj"] = None
+    await run_refresh(hass, EMAIL)
+    account["login_obj"] = login
+    assert account["notifications_pending"] == {ECHO}
+    await captured.close()

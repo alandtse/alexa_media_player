@@ -29,6 +29,7 @@ from homeassistant.helpers.event import async_call_later
 from . import CONF_EMAIL, DATA_ALEXAMEDIA, DOMAIN as ALEXA_DOMAIN, hide_email
 from .alexa_media import AlexaMedia
 from .amazon_kids import KIDS_CAPABLE_FAMILIES, OPTION_NONE, async_get_state
+from .const import LOCAL_SPEAKER
 from .helpers import (
     _catch_login_errors,
     add_devices,
@@ -407,16 +408,13 @@ class BluetoothSourceSelect(SelectEntity, AlexaMedia):
     @property
     def options(self) -> list[str]:
         """Return the paired Bluetooth audio sources."""
-        return [s for s in self._client.source_list if s != "Local Speaker"]
+        return [s for s in self._client.source_list if s != LOCAL_SPEAKER]
 
     @property
     def current_option(self) -> str | None:
         """Return the connected source, if it is still paired."""
-        source = self._client.source
-        if source in self.options:
-            return source
-        connected = self._client._connected_bluetooth
-        return connected if connected in self.options else None
+        source = self._client._get_source()
+        return source if source in self.options else None
 
     @property
     def available(self) -> bool:

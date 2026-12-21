@@ -38,7 +38,11 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
 )
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
+from homeassistant.exceptions import (
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    ServiceValidationError,
+)
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.discovery import async_load_platform
 from homeassistant.helpers.dispatcher import (
@@ -61,6 +65,7 @@ from . import (
 from .alexa_media import AlexaMedia
 from .const import (
     DEPENDENT_ALEXA_COMPONENTS,
+    LOCAL_SPEAKER,
     MIN_TIME_BETWEEN_FORCED_SCANS,
     MIN_TIME_BETWEEN_SCANS,
     MODEL_IDS,
@@ -1149,66 +1154,99 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     @_catch_login_errors
     async def async_select_source(self, source):
         """Select input source."""
-        if source == "Local Speaker":
+        if source == LOCAL_SPEAKER:
             if self.hass:
                 self.hass.async_create_task(self.alexa_api.disconnect_bluetooth())
             else:
                 await self.alexa_api.disconnect_bluetooth()
-            self._source = "Local Speaker"
+            self._source = LOCAL_SPEAKER
         elif self._bluetooth_state.get("pairedDeviceList"):
-            matches = [
-                device
-                for device in self._bluetooth_state["pairedDeviceList"]
-                if device["friendlyName"] == source
-            ]
-            if matches:
-                device = next(
-                    (
-                        item
-                        for item in matches
-                        if "A2DP-SOURCE" in (item.get("profiles") or [])
-                    ),
-                    matches[0],
-                )
-                if self.hass:
-                    self.hass.async_create_task(
-                        self.alexa_api.set_bluetooth(device["address"])
+            label, device = self._find_bluetooth_source(source)
+            if device is not None:
+                address = device.get("address")
+                if not address:
+                    raise HomeAssistantError(
+                        f"Bluetooth source {label or source} has no address for "
+                        f"{self._device_name}"
                     )
+                if self.hass:
+                    self.hass.async_create_task(self.alexa_api.set_bluetooth(address))
                 else:
-                    await self.alexa_api.set_bluetooth(device["address"])
-                self._source = source
+                    await self.alexa_api.set_bluetooth(address)
+                self._source = label
         # Safely access 'http2' setting
         if not is_http2_enabled(
             self.hass, self._login.email, getattr(self._login, "url", None)
         ):
             await self.async_update()
 
+    def _bluetooth_source_entries(self):
+        """Return paired devices with stable, distinct source labels."""
+        paired = (self._bluetooth_state or {}).get("pairedDeviceList") or []
+        name_counts = {}
+        for device in paired:
+            name = device["friendlyName"]
+            name_counts[name] = name_counts.get(name, 0) + 1
+        seen = {}
+        used = set()
+        entries = []
+        for device in paired:
+            name = device["friendlyName"]
+            seen[name] = seen.get(name, 0) + 1
+            base = name
+            if name_counts[name] > 1:
+                address = device.get("address")
+                base = f"{name} ({address})" if address else f"{name} #{seen[name]}"
+            label = base
+            suffix = 2
+            while label in used:
+                label = f"{base} {suffix}"
+                suffix += 1
+            used.add(label)
+            entries.append((label, device))
+        return entries
+
+    def _find_bluetooth_source(self, source):
+        """Return the label and device selected by a source option or name."""
+        entries = self._bluetooth_source_entries()
+        for label, device in entries:
+            if label == source and "A2DP-SOURCE" in (device.get("profiles") or []):
+                return label, device
+        matches = [
+            (label, device)
+            for label, device in entries
+            if device["friendlyName"] == source
+        ]
+        if not matches:
+            return None, None
+        return next(
+            (
+                pair
+                for pair in matches
+                if "A2DP-SOURCE" in (pair[1].get("profiles") or [])
+            ),
+            matches[0],
+        )
+
     def _get_source(self):
-        source = "Local Speaker"
-        if self._bluetooth_state.get("pairedDeviceList"):
-            for device in self._bluetooth_state["pairedDeviceList"]:
-                if (
-                    device["connected"] is True
-                    and device["friendlyName"] in self.source_list
-                ):
-                    return device["friendlyName"]
-        return source
+        for label, device in self._bluetooth_source_entries():
+            if device.get("connected") is True and label in self.source_list:
+                return label
+        return LOCAL_SPEAKER
 
     def _get_source_list(self):
-        sources = []
-        if self._bluetooth_state.get("pairedDeviceList"):
-            for devices in self._bluetooth_state["pairedDeviceList"]:
-                if devices["profiles"] and "A2DP-SOURCE" in devices["profiles"]:
-                    sources.append(devices["friendlyName"])
-        return ["Local Speaker"] + sources
+        sources = [
+            label
+            for label, device in self._bluetooth_source_entries()
+            if "A2DP-SOURCE" in (device.get("profiles") or [])
+        ]
+        return [LOCAL_SPEAKER] + sources
 
     def _get_connected_bluetooth(self):
-        source = None
-        if self._bluetooth_state.get("pairedDeviceList"):
-            for device in self._bluetooth_state["pairedDeviceList"]:
-                if device["connected"] is True:
-                    return device["friendlyName"]
-        return source
+        for label, device in self._bluetooth_source_entries():
+            if device.get("connected") is True:
+                return label
+        return None
 
     @property
     def _has_connected_bluetooth_source(self) -> bool:
@@ -1222,11 +1260,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         )
 
     def _get_bluetooth_list(self):
-        sources = []
-        if self._bluetooth_state.get("pairedDeviceList"):
-            for devices in self._bluetooth_state["pairedDeviceList"]:
-                sources.append(devices["friendlyName"])
-        return sources
+        return [label for label, _device in self._bluetooth_source_entries()]
 
     def _get_last_called(self):
         try:

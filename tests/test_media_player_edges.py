@@ -18,7 +18,11 @@ from homeassistant.components.media_player.const import (
     RepeatMode,
 )
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_URL, STATE_UNAVAILABLE
-from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
+from homeassistant.exceptions import (
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    ServiceValidationError,
+)
 import pytest
 from runtime_test_helpers import attach_account, install_account
 
@@ -29,6 +33,7 @@ from custom_components.alexa_media.const import (
     DATA_ALEXAMEDIA,
     DEFAULT_PUBLIC_URL,
     DEFAULT_QUEUE_DELAY,
+    LOCAL_SPEAKER,
     PUBLIC_URL_ERROR_MESSAGE,
     STREAMING_ERROR_MESSAGE,
     UPLOAD_PATH,
@@ -697,7 +702,7 @@ async def test_handle_event_bluetooth_synthesizes_and_clears_session():
     runtime["login_obj"] = client._login
     client._media_is_muted = True
     client._media_vol_level = 0.4
-    client._source_list = ["Local Speaker", "Phone"]
+    client._source_list = [LOCAL_SPEAKER, "Phone"]
     bluetooth_event = {
         "bluetooth_change": {
             "deviceSerialNumber": SERIAL,
@@ -715,7 +720,7 @@ async def test_handle_event_bluetooth_synthesizes_and_clears_session():
     await client._handle_event(bluetooth_event)
 
     assert client.source == "Phone"
-    assert client.source_list == ["Local Speaker", "Phone"]
+    assert client.source_list == [LOCAL_SPEAKER, "Phone"]
     assert client._connected_bluetooth == "Phone"
     assert client._bluetooth_list == ["Phone", "Tablet"]
     assert client._session["mediaId"] == "BluetoothMediaId"
@@ -1149,11 +1154,11 @@ async def test_refresh_device_metadata_skip_api_and_bt_sources():
         },
     )
     device.pop("deviceTypeFriendlyName")
-    client._source_list = ["Local Speaker", "Phone"]
+    client._source_list = [LOCAL_SPEAKER, "Phone"]
     await client.refresh(device, skip_api=True)
 
     assert client.source == "Phone"
-    assert client.source_list == ["Local Speaker", "Phone"]
+    assert client.source_list == [LOCAL_SPEAKER, "Phone"]
     assert client._connected_bluetooth == "Phone"
     assert client._bluetooth_list == ["Phone", "Tablet"]
     assert client.device_name == "Living room"
@@ -1662,7 +1667,7 @@ def test_source_helpers_and_has_connected_bluetooth_source():
         ]
     }
     client._source_list = client._get_source_list()
-    assert client._source_list == ["Local Speaker", "Phone"]
+    assert client._source_list == [LOCAL_SPEAKER, "Phone"]
     assert client._get_source() == "Phone"
     assert client._get_connected_bluetooth() == "Phone"
     assert client._get_bluetooth_list() == ["Phone", "Tablet"]
@@ -1673,12 +1678,12 @@ def test_source_helpers_and_has_connected_bluetooth_source():
             {"friendlyName": "Phone", "connected": True, "profiles": []}
         ]
     }
-    client._source_list = ["Local Speaker"]
-    assert client._get_source() == "Local Speaker"
+    client._source_list = [LOCAL_SPEAKER]
+    assert client._get_source() == LOCAL_SPEAKER
     assert client._get_connected_bluetooth() == "Phone"
     assert client._has_connected_bluetooth_source is False
     client._bluetooth_state = {}
-    assert client._get_source_list() == ["Local Speaker"]
+    assert client._get_source_list() == [LOCAL_SPEAKER]
     assert client._get_connected_bluetooth() is None
     assert client._get_bluetooth_list() == []
     assert client._has_connected_bluetooth_source is False
@@ -1696,11 +1701,11 @@ async def test_async_select_source_local_and_bluetooth_paths():
         ]
     }
     with patch.object(mp, "is_http2_enabled", return_value=True):
-        await client.async_select_source("Local Speaker")
+        await client.async_select_source(LOCAL_SPEAKER)
     await asyncio.gather(*tasks)
     tasks.clear()
     client.alexa_api.disconnect_bluetooth.assert_awaited_once()
-    assert client.source == "Local Speaker"
+    assert client.source == LOCAL_SPEAKER
     client.async_update.assert_not_awaited()
 
     client.alexa_api.set_bluetooth.reset_mock()
@@ -1729,7 +1734,7 @@ async def test_async_select_source_local_and_bluetooth_paths():
         patch.object(mp, "get_account", return_value={"options": {}}),
         patch.object(mp, "is_http2_enabled", return_value=True),
     ):
-        await client.async_select_source("Local Speaker")
+        await client.async_select_source(LOCAL_SPEAKER)
     client.alexa_api.disconnect_bluetooth.assert_awaited_once()
     with patch.object(mp, "is_http2_enabled", return_value=True):
         await client.async_select_source("Phone")
@@ -2876,3 +2881,119 @@ async def test_select_source_connects_one_of_two_devices_with_one_name():
     await asyncio.gather(*tasks)
 
     client.alexa_api.set_bluetooth.assert_awaited_once_with("CC:DD")
+
+
+@pytest.mark.asyncio
+async def test_select_source_uses_distinct_labels_for_duplicate_bluetooth_names():
+    hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {"friendlyName": "Phone", "address": "AA:BB", "profiles": []},
+            {"friendlyName": "Phone", "address": "CC:DD", "profiles": ["A2DP-SOURCE"]},
+            {"friendlyName": "Phone", "address": "EE:FF", "profiles": ["A2DP-SOURCE"]},
+        ]
+    }
+    client._source_list = client._get_source_list()
+
+    assert client.source_list == [
+        LOCAL_SPEAKER,
+        "Phone (CC:DD)",
+        "Phone (EE:FF)",
+    ]
+    assert client._get_bluetooth_list() == [
+        "Phone (AA:BB)",
+        "Phone (CC:DD)",
+        "Phone (EE:FF)",
+    ]
+
+    with patch.object(mp, "is_http2_enabled", return_value=True):
+        await client.async_select_source("Phone (CC:DD)")
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.set_bluetooth.assert_awaited_once_with("CC:DD")
+    assert client.source == "Phone (CC:DD)"
+
+    client.alexa_api.set_bluetooth.reset_mock()
+    with patch.object(mp, "is_http2_enabled", return_value=True):
+        await client.async_select_source("Phone (EE:FF)")
+    await asyncio.gather(*tasks)
+    tasks.clear()
+    client.alexa_api.set_bluetooth.assert_awaited_once_with("EE:FF")
+    assert client.source == "Phone (EE:FF)"
+
+    client._bluetooth_state["pairedDeviceList"][2]["connected"] = True
+    client._source_list = client._get_source_list()
+    client._source = client._get_source()
+    assert client.source == "Phone (EE:FF)"
+    assert client._get_connected_bluetooth() == "Phone (EE:FF)"
+
+
+def test_bluetooth_source_labels_are_unique_for_collisions_and_missing_addresses():
+    client = _client()
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {"friendlyName": "Phone", "profiles": ["A2DP-SOURCE"]},
+            {"friendlyName": "Phone", "profiles": ["A2DP-SOURCE"]},
+        ]
+    }
+    assert client._get_source_list() == [
+        LOCAL_SPEAKER,
+        "Phone #1",
+        "Phone #2",
+    ]
+
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {"friendlyName": "Phone", "address": "AA:BB", "profiles": ["A2DP-SOURCE"]},
+            {"friendlyName": "Phone", "address": "CC:DD", "profiles": ["A2DP-SOURCE"]},
+            {
+                "friendlyName": "Phone (AA:BB)",
+                "address": "EE:FF",
+                "profiles": ["A2DP-SOURCE"],
+            },
+        ]
+    }
+    labels = client._get_source_list()[1:]
+    assert len(set(labels)) == 3
+    assert labels == ["Phone (AA:BB)", "Phone (CC:DD)", "Phone (AA:BB) 2"]
+
+
+@pytest.mark.asyncio
+async def test_bluetooth_source_labels_select_collisions_and_child_indexes():
+    hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {"friendlyName": "Phone", "profiles": ["A2DP-SOURCE"]},
+            {"friendlyName": "Phone", "profiles": ["A2DP-SOURCE"]},
+        ]
+    }
+    first, second = client._bluetooth_state["pairedDeviceList"]
+    assert client._find_bluetooth_source("Phone #1")[1] is first
+    assert client._find_bluetooth_source("Phone #2")[1] is second
+    with patch.object(mp, "is_http2_enabled", return_value=True):
+        with pytest.raises(HomeAssistantError, match="has no address"):
+            await client.async_select_source("Phone #2")
+    client.alexa_api.set_bluetooth.assert_not_awaited()
+
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {"friendlyName": "Phone", "address": "AA:BB", "profiles": ["A2DP-SOURCE"]},
+            {"friendlyName": "Phone", "address": "CC:DD", "profiles": ["A2DP-SOURCE"]},
+            {
+                "friendlyName": "Phone (AA:BB)",
+                "address": "EE:FF",
+                "profiles": ["A2DP-SOURCE"],
+            },
+        ]
+    }
+    with patch.object(mp, "is_http2_enabled", return_value=True):
+        await client.async_select_source("Phone (AA:BB) 2")
+    await asyncio.gather(*tasks)
+    client.alexa_api.set_bluetooth.assert_awaited_once_with("EE:FF")
+    assert client.source == "Phone (AA:BB) 2"

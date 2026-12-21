@@ -39,6 +39,7 @@ import voluptuous as vol
 from .const import (
     ATTR_ALARM_ID,
     ATTR_APPLIANCE_IDS,
+    ATTR_ARCHIVED,
     ATTR_CHILD,
     ATTR_DAYS,
     ATTR_EMAIL,
@@ -46,6 +47,7 @@ from .const import (
     ATTR_ENDPOINT_ID,
     ATTR_ENTITY_ID,
     ATTR_GROUP_ID,
+    ATTR_LIST_ID,
     ATTR_NAME,
     ATTR_NUM_ENTRIES,
     ATTR_TIME,
@@ -53,9 +55,12 @@ from .const import (
     RECURRING_PATTERN_ISO_SET,
     SERVICE_AMAZON_KIDS_DISABLE,
     SERVICE_AMAZON_KIDS_ENABLE,
+    SERVICE_ARCHIVE_LIST,
     SERVICE_CREATE_ALARM,
+    SERVICE_CREATE_LIST,
     SERVICE_CREATE_SMART_HOME_GROUP,
     SERVICE_DELETE_ALARM,
+    SERVICE_DELETE_LIST,
     SERVICE_DELETE_SMART_HOME_GROUP,
     SERVICE_DISABLE_ALARM,
     SERVICE_DISCOVER_SMART_HOME_DEVICES,
@@ -64,7 +69,9 @@ from .const import (
     SERVICE_FORCE_LOGOUT,
     SERVICE_FORGET_SMART_HOME_DEVICE,
     SERVICE_GET_HISTORY_RECORDS,
+    SERVICE_GET_LISTS,
     SERVICE_GET_SMART_HOME_GROUPS,
+    SERVICE_RENAME_LIST,
     SERVICE_RENAME_SMART_HOME_DEVICE,
     SERVICE_RENAME_SMART_HOME_GROUP,
     SERVICE_REPEAT_LAST_MESSAGE,
@@ -151,7 +158,9 @@ UPDATE_ALARM_SCHEMA = vol.Schema(
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
         vol.Required(ATTR_ALARM_ID): cv.string,
         vol.Required(ATTR_TIME): local_alarm_time,
-        vol.Optional(ATTR_DAYS): vol.All(cv.ensure_list, [vol.In(ALARM_DAY_OPTIONS)]),
+        vol.Optional(ATTR_DAYS): vol.Maybe(
+            vol.All(cv.ensure_list, [vol.In(ALARM_DAY_OPTIONS)])
+        ),
     }
 )
 CREATE_ALARM_SCHEMA = vol.Schema(
@@ -213,6 +222,32 @@ SET_SMART_HOME_DEVICE_ENABLED_SCHEMA = SMART_HOME_SCHEMA.extend(
 SMART_HOME_DEVICE_SCHEMA = SMART_HOME_SCHEMA.extend(
     {vol.Required(ATTR_ENDPOINT_ID): NON_EMPTY_STRING}
 )
+
+# List services change one Alexa list: either the list of a to-do entity of
+# this integration, or a list by its ID (from get_lists), which also reaches
+# archived lists that have no entity.
+LIST_TARGET_MESSAGE = "set either entity_id or list_id"
+CREATE_LIST_SCHEMA = SMART_HOME_SCHEMA.extend(
+    {vol.Required(ATTR_NAME): NON_EMPTY_STRING}
+)
+LIST_TARGET = SMART_HOME_SCHEMA.extend(
+    {
+        vol.Exclusive(ATTR_ENTITY_ID, "list", msg=LIST_TARGET_MESSAGE): cv.entity_id,
+        vol.Exclusive(ATTR_LIST_ID, "list", msg=LIST_TARGET_MESSAGE): NON_EMPTY_STRING,
+    }
+)
+HAS_LIST_TARGET = cv.has_at_least_one_key(ATTR_ENTITY_ID, ATTR_LIST_ID)
+LIST_SCHEMA = vol.All(LIST_TARGET, HAS_LIST_TARGET)
+RENAME_LIST_SCHEMA = vol.All(
+    LIST_TARGET.extend({vol.Required(ATTR_NAME): NON_EMPTY_STRING}), HAS_LIST_TARGET
+)
+ARCHIVE_LIST_SCHEMA = vol.All(
+    LIST_TARGET.extend({vol.Optional(ATTR_ARCHIVED, default=True): cv.boolean}),
+    HAS_LIST_TARGET,
+)
+# Alexa does not let the built-in shopping and to-do lists be renamed,
+# archived or deleted.
+BUILT_IN_LIST_TYPES = frozenset({"SHOP", "TODO"})
 
 
 def alarm_days(alarm: dict[str, Any]) -> list[str]:
@@ -513,6 +548,33 @@ SERVICE_DEFS: tuple[AlexaServiceDef, ...] = (
         name=SERVICE_DISCOVER_SMART_HOME_DEVICES,
         schema=SMART_HOME_SCHEMA,
         handler="discover_smart_home_devices",
+    ),
+    AlexaServiceDef(
+        name=SERVICE_GET_LISTS,
+        schema=SMART_HOME_SCHEMA,
+        handler="get_lists",
+        supports_response=SupportsResponse.ONLY,
+    ),
+    AlexaServiceDef(
+        name=SERVICE_CREATE_LIST,
+        schema=CREATE_LIST_SCHEMA,
+        handler="create_list",
+        supports_response=SupportsResponse.OPTIONAL,
+    ),
+    AlexaServiceDef(
+        name=SERVICE_RENAME_LIST,
+        schema=RENAME_LIST_SCHEMA,
+        handler="rename_list",
+    ),
+    AlexaServiceDef(
+        name=SERVICE_ARCHIVE_LIST,
+        schema=ARCHIVE_LIST_SCHEMA,
+        handler="archive_list",
+    ),
+    AlexaServiceDef(
+        name=SERVICE_DELETE_LIST,
+        schema=LIST_SCHEMA,
+        handler="delete_list",
     ),
 )
 
@@ -987,9 +1049,11 @@ class AlexaMediaServices:
     ) -> bool:
         """Send an alarm change and refresh the alarm list, or raise if it failed."""
         success = False
+        refresh_on_failure = service == "update_alarm"
         try:
             success = await request
         except AlexapyLoginError as err:
+            refresh_on_failure = False
             if not await login_obj.test_loggedin():
                 report_relogin_required(self.hass, login_obj, login_obj.email)
             raise HomeAssistantError(
@@ -1007,7 +1071,7 @@ class AlexaMediaServices:
         finally:
             # Amazon can apply an edit even when the response is lost.
             schedule_refresh = self._functions.get("schedule_notifications_refresh")
-            if (success or service == "update_alarm") and callable(schedule_refresh):
+            if (success or refresh_on_failure) and callable(schedule_refresh):
                 schedule_refresh(
                     self.hass,
                     login_obj.email,
@@ -1156,7 +1220,7 @@ class AlexaMediaServices:
         with self._alarm_write(serial, index):
             await self._verify_active_alarm(login, serial, alarm, zone)
             clock = call.data[ATTR_TIME]
-            if ATTR_DAYS in call.data:
+            if call.data.get(ATTR_DAYS) is not None:
                 when, recurrence = resolve_alarm_schedule(
                     clock, call.data[ATTR_DAYS], zone
                 )
@@ -1179,9 +1243,9 @@ class AlexaMediaServices:
         # AlexaPy rebuilds a daily or weekly rule without an end bound.
         if (
             not isinstance(rule, dict)
-            or rule.get("interval", 1) != 1
+            or rule.get("interval") not in (None, 1)
             or any(rule.get(k) is not None for k in ("until", "endDate", "count"))
-            or rule.get("freq", "WEEKLY") not in ("DAILY", "WEEKLY")
+            or rule.get("freq") not in (None, "DAILY", "WEEKLY")
         ):
             raise ServiceValidationError("Cannot preserve this alarm recurrence")
         weekdays = rule.get("byWeekDays")
@@ -1571,6 +1635,11 @@ class AlexaMediaServices:
 
     async def _smart_home_account(self, call: ServiceCall) -> tuple[str, Any]:
         """Return the email and login of the account a smart-home call targets."""
+        email, account = await self._account_for_call(call)
+        return email, account["login_obj"]
+
+    async def _account_for_call(self, call: ServiceCall) -> tuple[str, Any]:
+        """Return the email and account an account-wide call targets."""
         await self._require_admin(call)
         accounts = self._get_accounts()
         email = call.data.get(ATTR_EMAIL)
@@ -1598,7 +1667,7 @@ class AlexaMediaServices:
                 f"Multiple Alexa accounts use {email}; the service cannot "
                 "choose one by email"
             )
-        return email, matches[0]["login_obj"]
+        return email, matches[0]
 
     async def _smart_home_request(
         self, email: str, login_obj, action: str, request: Callable[..., Any], *args
@@ -1807,4 +1876,349 @@ class AlexaMediaServices:
             call,
             "start a smart-home device search",
             AlexaAPI.discover_appliances,
+        )
+
+    async def _list_account(self, call: ServiceCall) -> tuple[str, Any, str | None]:
+        """Return the email, account and list ID a list call targets.
+
+        The list ID is None for calls that do not target a list.
+        """
+        entity_id = call.data.get(ATTR_ENTITY_ID)
+        if entity_id is None:
+            email, account = await self._account_for_call(call)
+            list_id = call.data.get(ATTR_LIST_ID)
+        else:
+            await self._require_admin(call)
+            email, account, list_id = self._list_of_entity(
+                entity_id, call.data.get(ATTR_EMAIL)
+            )
+        # The list helpers live in todo.py, which imports this package's
+        # __init__ (and so this module); they are imported where they are used.
+        from .todo import _has_list_api  # pylint: disable=import-outside-toplevel
+
+        if not _has_list_api(account["login_obj"].url):
+            raise ServiceValidationError(
+                "Alexa lists are not available for the Amazon domain of this account"
+            )
+        return email, account, list_id
+
+    def _list_of_entity(
+        self, entity_id: str, email: str | None
+    ) -> tuple[str, Any, str]:
+        """Return the email, account and list ID of an Alexa to-do list entity."""
+        entry = er.async_get(self.hass).async_get(entity_id)
+        if entry is None or entry.platform != DOMAIN or entry.domain != "todo":
+            raise ServiceValidationError(
+                f"{entity_id} is not an Alexa list of Alexa Media Player"
+            )
+        # Same form as todo._unique_id: "<entry id>_list_<list id>".
+        prefix = f"{entry.config_entry_id}_list_"
+        if not entry.unique_id.startswith(prefix):
+            raise ServiceValidationError(
+                f"{entity_id} is not an Alexa list of Alexa Media Player"
+            )
+        matches = [
+            account
+            for account in self._get_accounts().values()
+            if getattr(account.get("config_entry"), "entry_id", None)
+            == entry.config_entry_id
+        ]
+        if not matches:
+            raise ServiceValidationError(
+                f"The Alexa account of {entity_id} is not loaded"
+            )
+        account = matches[0]
+        account_email = getattr(account, "email", None)
+        if email is not None and email != account_email:
+            raise ServiceValidationError(
+                f"{entity_id} belongs to another Alexa account than the email set"
+            )
+        return account_email, account, entry.unique_id.removeprefix(prefix)
+
+    async def _list_request(
+        self,
+        email: str,
+        account: Any,
+        action: str,
+        request: Callable[..., Any],
+        *args,
+        **kwargs,
+    ) -> Any:
+        """Run an AlexaAPI list request and report its errors.
+
+        The list API needs the OAuth access token of the login. A refused
+        token is renewed when it can be, and a relogin is asked for only when
+        it cannot: by the list coordinator of the account, or here when Alexa
+        lists are turned off. Without a coordinator, a token that has run out
+        is renewed before the request, since AlexaPy refuses it without
+        sending anything. A request the list API refused is not repeated: a
+        create or delete whose answer was lost would run twice.
+        """
+        # pylint: disable=import-outside-toplevel
+        from .todo import ACCOUNT_KEY, _access_token_usable, async_renew_refused_token
+
+        login_obj = account["login_obj"]
+        coordinator = account.get(ACCOUNT_KEY)
+        # A renewal that failed before the request is not tried again after it.
+        renewal_failed = False
+        if coordinator is None and not _access_token_usable(login_obj):
+            renewal_failed = not await async_renew_refused_token(
+                login_obj, getattr(login_obj, "access_token", None)
+            )
+        rejected = getattr(login_obj, "access_token", None)
+        try:
+            return await request(login_obj, *args, **kwargs)
+        except AlexapyLoginError as err:
+            if coordinator is not None:
+                await coordinator.async_report_login_error(login_obj)
+            elif (
+                (
+                    renewal_failed
+                    or not await async_renew_refused_token(login_obj, rejected)
+                )
+                # A reauthentication may have replaced the login meanwhile;
+                # reporting the old one would reset the replacement.
+                and account.get("login_obj") is login_obj
+            ):
+                report_relogin_required(self.hass, login_obj, email)
+            raise HomeAssistantError(
+                f"Unable to {action}: Alexa refused the login of "
+                f"{hide_email(email)}; try again, and reauthenticate the "
+                "account if it keeps failing"
+            ) from err
+        except (
+            AlexapyConnectionError,
+            AlexapyTooManyRequestsError,
+            TimeoutError,
+            ClientError,
+        ) as err:
+            raise HomeAssistantError(
+                f"Unable to {action}: Alexa did not respond ({type(err).__name__})"
+            ) from err
+        except (AlexapyError, ValueError) as err:
+            raise HomeAssistantError(
+                f"Unable to {action}: Alexa returned an error ({type(err).__name__})"
+            ) from err
+
+    async def _refresh_lists(self, account: Any) -> None:
+        """Read the lists again, so the to-do entities follow the change."""
+        from .todo import ACCOUNT_KEY  # pylint: disable=import-outside-toplevel
+
+        coordinator = account.get(ACCOUNT_KEY)
+        if coordinator is not None and not coordinator.unsupported:
+            await coordinator.async_refresh()
+
+    async def _custom_list(
+        self, email: str, account: Any, list_id: str, action: str
+    ) -> dict[str, Any]:
+        """Read a list again for its current version; refuse built-in lists."""
+        envelope = await self._list_request(
+            email, account, action, AlexaAPI.get_list, list_id
+        )
+        record = envelope.get("listInfo") if isinstance(envelope, dict) else None
+        if not isinstance(record, dict):
+            raise HomeAssistantError(
+                f"Unable to {action}: Alexa did not return the list; check the "
+                "ID with get_lists"
+            )
+        if record.get("listType") in BUILT_IN_LIST_TYPES:
+            raise ServiceValidationError(
+                "Alexa does not allow the shopping list or the to-do list to be "
+                "renamed, archived or deleted"
+            )
+        version = record.get("version")
+        if (
+            isinstance(version, bool)
+            or not isinstance(version, (str, int))
+            or (isinstance(version, str) and not version.strip())
+        ):
+            raise HomeAssistantError(
+                f"Unable to {action}: Alexa returned the list without a version"
+            )
+        return record
+
+    async def get_lists(self, call: ServiceCall) -> dict[str, Any]:
+        """Return the lists of an Alexa account, archived ones included."""
+        from .todo import _unique_id  # pylint: disable=import-outside-toplevel
+
+        email, account, _ = await self._list_account(call)
+        records = await self._list_request(
+            email, account, "read the lists", AlexaAPI.get_lists
+        )
+        if not isinstance(records, list):
+            raise HomeAssistantError("Alexa did not return the lists")
+        registry = er.async_get(self.hass)
+        config_entry = account.get("config_entry")
+        lists = []
+        for record in records:
+            if not isinstance(record, dict) or not record.get("listId"):
+                continue
+            list_id = record["listId"]
+            lists.append(
+                {
+                    "list_id": list_id,
+                    "name": record.get("listName") or None,
+                    "type": record.get("listType") or None,
+                    "archived": record.get("listStatus") == "ARCHIVED",
+                    "entity_id": (
+                        registry.async_get_entity_id(
+                            "todo", DOMAIN, _unique_id(config_entry, list_id)
+                        )
+                        if config_entry is not None
+                        else None
+                    ),
+                }
+            )
+        _LOGGER.debug("Read %s lists for %s", len(lists), hide_email(email))
+        return {"lists": lists}
+
+    async def create_list(self, call: ServiceCall) -> dict[str, Any]:
+        """Create a custom Alexa list and return its ID."""
+        email, account, _ = await self._list_account(call)
+        name = call.data[ATTR_NAME]
+        action = f"create the list {name}"
+        try:
+            envelope = await self._list_request(
+                email, account, action, AlexaAPI.create_list, name
+            )
+        except HomeAssistantError as err:
+            # The request may have reached Alexa before the error. Only a
+            # refused login stops it before it is sent.
+            if isinstance(err.__cause__, AlexapyLoginError):
+                raise
+            raise HomeAssistantError(
+                f"{err}; the list may have been created, check get_lists "
+                "before trying again"
+            ) from err.__cause__
+        record = envelope.get("listInfo") if isinstance(envelope, dict) else None
+        if not isinstance(record, dict) or not record.get("listId"):
+            raise HomeAssistantError(
+                f"Alexa did not confirm the list {name}; check get_lists "
+                "before trying again"
+            )
+        await self._refresh_lists(account)
+        _LOGGER.debug("Created an Alexa list for %s", hide_email(email))
+        return {"list_id": record["listId"], "name": record.get("listName") or name}
+
+    async def _change_list(
+        self,
+        call: ServiceCall,
+        verb: str,
+        *,
+        name: str | None = None,
+        archived: bool | None = None,
+    ) -> None:
+        """Rename, archive or restore one custom Alexa list."""
+        email, account, list_id = await self._list_account(call)
+        action = f"{verb} the list {list_id}"
+        record = await self._custom_list(email, account, list_id, action)
+        if name is not None and record.get("listName") == name:
+            name = None
+        if archived is not None and archived == (
+            record.get("listStatus") == "ARCHIVED"
+        ):
+            archived = None
+        if name is None and archived is None:
+            # A retry after a change whose answer was lost lands here: read
+            # the lists, so the entity shows the change.
+            _LOGGER.debug("The Alexa list %s needs no change", list_id)
+            await self._refresh_lists(account)
+            return
+        result = await self._list_request(
+            email,
+            account,
+            action,
+            AlexaAPI.update_list,
+            list_id,
+            record["version"],
+            name=name,
+            archived=archived,
+        )
+        if not result:
+            raise HomeAssistantError(
+                f"Alexa did not {action}; it may have changed in the meantime, "
+                "try again"
+            )
+        await self._refresh_lists(account)
+
+    async def rename_list(self, call: ServiceCall) -> None:
+        """Rename a custom Alexa list."""
+        await self._change_list(call, "rename", name=call.data[ATTR_NAME])
+
+    async def archive_list(self, call: ServiceCall) -> None:
+        """Archive a custom Alexa list, or restore an archived one."""
+        archived = call.data[ATTR_ARCHIVED]
+        await self._change_list(
+            call, "archive" if archived else "restore", archived=archived
+        )
+
+    async def delete_list(self, call: ServiceCall) -> None:
+        """Delete a custom Alexa list and the entities of the list."""
+        from .todo import _unique_id  # pylint: disable=import-outside-toplevel
+
+        email, account, list_id = await self._list_account(call)
+        action = f"delete the list {list_id}"
+        config_entry = account.get("config_entry")
+        registry = er.async_get(self.hass)
+        entity_id = (
+            registry.async_get_entity_id(
+                "todo", DOMAIN, _unique_id(config_entry, list_id)
+            )
+            if config_entry is not None
+            else None
+        )
+        # The list's "last read" sensor goes with it.
+        sensor_id = (
+            registry.async_get_entity_id(
+                "sensor", DOMAIN, f"{_unique_id(config_entry, list_id)}_last_read"
+            )
+            if config_entry is not None
+            else None
+        )
+
+        def _remove_entities() -> None:
+            # Checked again with no await before each removal: an overlapping
+            # retry may have removed it in the meantime.
+            for removed in (entity_id, sensor_id):
+                if removed is not None and registry.async_get(removed) is not None:
+                    registry.async_remove(removed)
+
+        try:
+            record = await self._custom_list(email, account, list_id, action)
+        except ServiceValidationError:
+            raise
+        except HomeAssistantError:
+            # A retry after a delete whose answer was lost: the list is gone
+            # but its entity is left. Remove the entity only when a complete
+            # read of the lists confirms the list is gone.
+            if (
+                entity_id is None and sensor_id is None
+            ) or not await self._list_is_gone(email, account, list_id):
+                raise
+            _remove_entities()
+            await self._refresh_lists(account)
+            _LOGGER.debug("Removed the entities of a deleted Alexa list")
+            return
+        if not await self._list_request(
+            email, account, action, AlexaAPI.delete_list, list_id, record["version"]
+        ):
+            raise HomeAssistantError(
+                f"Alexa did not {action}; it may have changed in the meantime, "
+                "try again"
+            )
+        await self._refresh_lists(account)
+        _remove_entities()
+        _LOGGER.debug("Deleted an Alexa list for %s", hide_email(email))
+
+    async def _list_is_gone(self, email: str, account: Any, list_id: str) -> bool:
+        """Return whether a complete read of the lists lacks the list."""
+        try:
+            records = await self._list_request(
+                email, account, "read the lists", AlexaAPI.get_lists
+            )
+        except HomeAssistantError:
+            return False
+        return isinstance(records, list) and all(
+            not isinstance(record, dict) or record.get("listId") != list_id
+            for record in records
         )

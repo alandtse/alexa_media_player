@@ -52,6 +52,7 @@ def services_with_timezone(alarm):
 @pytest.mark.parametrize(
     "days,expected",
     [
+        ("omit", ["MO", "TU", "WE", "TH", "FR"]),
         (None, ["MO", "TU", "WE", "TH", "FR"]),
         ([], None),
         (["tue", "sat"], ["TU", "SA"]),
@@ -78,7 +79,7 @@ async def test_registered_update_preserves_alarm(selector, music, days, expected
     }
     handler, schema = registered["update_alarm"]
     data = {"alarm_id": alarm[selector], "time": "08:30:00"}
-    if days is not None:
+    if days != "omit":
         data["days"] = days
     response = MagicMock(status=204)
     with (
@@ -439,11 +440,14 @@ async def test_unsupported_repeat_constraints(rule):
 
 
 @pytest.mark.asyncio
-async def test_custom_weekdays_survive_time_only_edit():
+@pytest.mark.parametrize(
+    "interval, freq", [(1, "WEEKLY"), (None, "WEEKLY"), (1, None), (None, None)]
+)
+async def test_custom_weekdays_survive_time_only_edit(interval, freq):
     alarm = {
         **RECURRING_ALARM,
         "recurringPattern": "XXXX-WXX-1",
-        "rRuleData": {"byWeekDays": ["MO", "WE"], "interval": 1, "freq": "WEEKLY"},
+        "rRuleData": {"byWeekDays": ["MO", "WE"], "interval": interval, "freq": freq},
     }
     services, login, _ = services_with_timezone(alarm)
     with (
@@ -458,3 +462,23 @@ async def test_custom_weekdays_survive_time_only_edit():
         {"freq": "WEEKLY", "byDay": ["MO", "WE"], "interval": 1},
         alarm["sound"]["id"],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("logged_in", [True, False])
+async def test_update_login_error_skips_refresh(logged_in):
+    services, login, refresh = services_with_timezone(RECURRING_ALARM)
+    login.test_loggedin = AsyncMock(return_value=logged_in)
+    with (
+        patch.object(AlexaAPI, "get_notifications", return_value=[RECURRING_ALARM]),
+        patch.object(AlexaAPI, "update_alarm", side_effect=AlexapyLoginError) as write,
+        patch(
+            "custom_components.alexa_media.services.report_relogin_required"
+        ) as relogin,
+        pytest.raises(HomeAssistantError, match="login failed"),
+    ):
+        await services.update_alarm(edit())
+    write.assert_awaited_once()
+    login.test_loggedin.assert_awaited_once()
+    assert relogin.called is not logged_in
+    refresh.assert_not_called()

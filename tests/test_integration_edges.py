@@ -1183,10 +1183,10 @@ async def test_notifications_refresh_schedule_and_worker_paths(hass):
     events = []
 
     @callback
-    def record_dismissal(event):
+    def _record_dismissal(event):
         events.append(event)
 
-    hass.bus.async_listen("alexa_media_alarm_dismissal_event", record_dismissal)
+    hass.bus.async_listen("alexa_media_alarm_dismissal_event", _record_dismissal)
 
     # No account: scheduling and running the worker are no-ops.
     with patch.object(alexa_media, "get_account_or_none", return_value=None):
@@ -1211,24 +1211,26 @@ async def test_notifications_refresh_schedule_and_worker_paths(hass):
         schedule(hass, EMAIL, device_serial=ECHO, reason="push")
         first_task = account["notifications_refresh_task"]
         await asyncio.wait_for(started.wait(), timeout=1)
-        # A second schedule while the task is running only updates pending.
+        # A request during the read needs a fresh result from the same worker.
         schedule(hass, EMAIL, device_serial=None, reason="second")
         assert account["notifications_pending"] == {ECHO, "*"}
         release.set()
         await first_task
-        get_notifications.assert_awaited_once_with(login)
+        assert get_notifications.await_count == 2
+        get_notifications.assert_awaited_with(login)
 
     assert account["notifications_pending"] == set()
     assert account["notifications_retry_count"] == 0
     assert account["notifications_refresh_task"] is None
     alarm = account["notifications"][ECHO]["Alarm"]["1"]
     assert alarm["date_time"] == "2026-01-02 07:30"
+    await hass.async_block_till_done()
     assert len(events) == 1
     assert events[0].data["device"]["id"] == ECHO
     assert events[0].data["event"]["notificationIndex"] == "1"
     assert events[0].data["event"]["version"] == "2"
 
-    # Exceptions and retries: data None until max retries, leaving pending set.
+    # Exhaustion releases the edit guard without dropping the cached alarm.
     account["notifications_pending"] = {ECHO}
     with (
         patch.object(
@@ -1241,9 +1243,30 @@ async def test_notifications_refresh_schedule_and_worker_paths(hass):
     ):
         await run_refresh(hass, EMAIL)
     assert get_notifications.await_count == 2
-    assert account["notifications_pending"] == {ECHO}
+    assert account["notifications_pending"] == set()
+    assert account["notifications"][ECHO]["Alarm"]["1"] is alarm
     assert account["notifications_retry_count"] == 2
     assert account["notifications_refresh_task"] is None
+
+    # A new request during the last read must still get its own attempt.
+    async def reschedule(login):
+        if read.await_count == 1:
+            schedule(hass, EMAIL, device_serial=ECHO, reason="update_alarm")
+            return None
+        return [{**alarm, "version": "4", "originalTime": "08:15"}]
+
+    with (
+        patch.object(
+            alexa_media.AlexaAPI, "get_notifications", side_effect=reschedule
+        ) as read,
+        patch.object(alexa_media, "NOTIFY_REFRESH_MAX_RETRIES", 0),
+        patch.object(alexa_media, "NOTIFY_REFRESH_BACKOFF", 0),
+    ):
+        schedule(hass, EMAIL, device_serial=ECHO, reason="push")
+        await account["notifications_refresh_task"]
+    assert read.await_count == 2
+    assert not account["notifications_pending"]
+    assert account["notifications"][ECHO]["Alarm"]["1"]["originalTime"] == "08:15"
 
     # Missing login returns early without clearing pending.
     account["notifications_pending"] = {ECHO}

@@ -710,3 +710,62 @@ async def test_kids_switch_turn_off_disables_and_refreshes():
 
     disable.assert_awaited_once_with(login, SERIAL, "echo")
     kids.async_refresh.assert_awaited_once()
+
+
+def test_smart_switch_available_follows_coordinator():
+    """SmartSwitch.available reflects coordinator health and entity connectivity."""
+    coordinator = MagicMock()
+    coordinator.last_update_success = True
+    switch = SmartSwitch(
+        coordinator, MagicMock(), {"id": "switch-1", "name": "Coffee Maker"}
+    )
+
+    coordinator.data = {
+        "switch-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "OK"},
+            }
+        ]
+    }
+    assert switch.available is True
+
+    coordinator.data = {
+        "switch-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "UNREACHABLE"},
+            }
+        ]
+    }
+    assert switch.available is False
+
+    coordinator.data = {
+        "switch-1": [
+            {
+                "namespace": "__alexa_media_polling_error__",
+                "error": "DEVICE_OFFLINE",
+            }
+        ]
+    }
+    assert switch.available is False
+
+    coordinator.data = {"switch-1": []}
+    assert switch.available is False
+
+    coordinator.data = {"other": []}
+    assert switch.available is True
+
+    coordinator.data = {
+        "switch-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "OK"},
+            }
+        ]
+    }
+    coordinator.last_update_success = False
+    assert switch.available is False

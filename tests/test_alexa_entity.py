@@ -644,6 +644,77 @@ class TestParseAvailabilityFromCoordinator:
             is True
         )
 
+    def test_retain_entity_samples_keeps_hard_error_over_transient_error(self):
+        """A non-hard polling error must not clear a retained hard offline error."""
+        offline_error = {
+            "namespace": "__alexa_media_polling_error__",
+            "error": "DEVICE_OFFLINE",
+        }
+        transient_error = {
+            "namespace": "__alexa_media_polling_error__",
+            "error": "TEMPORARY_THROTTLE",
+        }
+        merged1, seen1 = retain_entity_samples(
+            ["dev1"],
+            None,
+            None,
+            {"dev1": [offline_error]},
+            poll_sequence=1,
+            now=100.0,
+            ttl=timedelta(minutes=5),
+        )
+        merged2, _seen2 = retain_entity_samples(
+            ["dev1"],
+            merged1,
+            seen1,
+            {"dev1": [transient_error]},
+            poll_sequence=2,
+            now=130.0,
+            ttl=timedelta(minutes=5),
+        )
+        assert merged2 == {"dev1": [offline_error]}
+        assert (
+            parse_availability_from_coordinator(self.MockCoordinator(merged2), "dev1")
+            is False
+        )
+
+    @pytest.mark.asyncio
+    async def test_get_entity_data_logs_invalid_capability_state(
+        self, monkeypatch, caplog
+    ):
+        """Malformed or non-dict capabilityStates emit debug logs without failing."""
+        valid_power = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+        }
+        monkeypatch.setattr(
+            AlexaAPI,
+            "get_entity_state",
+            AsyncMock(
+                return_value={
+                    "deviceStates": [
+                        {
+                            "entity": {"entityId": "dev1"},
+                            "capabilityStates": [
+                                "{not-json",
+                                "null",
+                                json.dumps(valid_power),
+                            ],
+                        }
+                    ]
+                }
+            ),
+        )
+        logger = "custom_components.alexa_media.alexa_entity"
+        with caplog.at_level(logging.DEBUG, logger=logger):
+            data = await get_entity_data(object(), ["dev1"])
+
+        assert data == {"dev1": [valid_power]}
+        assert "Failed to parse capability state for dev1" in caplog.text
+        assert "Ignoring non-dict capability state for dev1" in caplog.text
+        assert "{not-json" not in caplog.text
+
 
 @pytest.mark.asyncio
 async def test_graphql_sensor_poll_keeps_missing_instances_and_recovers(monkeypatch):

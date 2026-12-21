@@ -870,6 +870,14 @@ def retain_entity_samples(
         for state in current.get(entity_id, []):
             key = _sample_key(state)
             existing = key if key in retained else _sample_rival(retained, key)
+            if (
+                _is_polling_error(state)
+                and state.get("error") not in _HARD_ERROR_CODES
+                and existing is not None
+                and _is_polling_error(retained[existing])
+                and retained[existing].get("error") in _HARD_ERROR_CODES
+            ):
+                continue
             if existing is not None and (
                 _newest_sample(
                     retained[existing], observed[(entity_id, existing)], state, seen_now
@@ -928,8 +936,18 @@ async def _get_legacy_entity_data(
                             parsed = json.loads(cap_state)
                             if isinstance(parsed, dict):
                                 entities[entity_id].append(parsed)
-                        except (json.JSONDecodeError, TypeError):
-                            pass
+                            else:
+                                _LOGGER.debug(
+                                    "Ignoring non-dict capability state for %s: %s",
+                                    entity_id,
+                                    type(parsed).__name__,
+                                )
+                        except (json.JSONDecodeError, TypeError) as err:
+                            _LOGGER.debug(
+                                "Failed to parse capability state for %s: %s",
+                                entity_id,
+                                err,
+                            )
 
             for err in raw.get("errors") or []:
                 if not isinstance(err, dict):

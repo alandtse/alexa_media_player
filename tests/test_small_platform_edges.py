@@ -713,3 +713,60 @@ def test_connectivity_inventory_ignores_devices_without_serial():
     )
 
     assert state.values == {"A": True}
+
+
+def test_contact_sensor_available_follows_coordinator():
+    """AlexaContact.available reflects coordinator health and entity connectivity."""
+    coordinator = MagicMock()
+    coordinator.last_update_success = True
+    contact = AlexaContact(coordinator, {"id": "contact-1", "name": "Back Door"})
+
+    coordinator.data = {
+        "contact-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "OK"},
+            }
+        ]
+    }
+    assert contact.available is True
+
+    coordinator.data = {
+        "contact-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "UNREACHABLE"},
+            }
+        ]
+    }
+    assert contact.available is False
+
+    coordinator.data = {
+        "contact-1": [
+            {
+                "namespace": "__alexa_media_polling_error__",
+                "error": "DEVICE_OFFLINE",
+            }
+        ]
+    }
+    assert contact.available is False
+
+    coordinator.data = {"contact-1": []}
+    assert contact.available is False
+
+    coordinator.data = {"other": []}
+    assert contact.available is True
+
+    coordinator.data = {
+        "contact-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "OK"},
+            }
+        ]
+    }
+    coordinator.last_update_success = False
+    assert contact.available is False

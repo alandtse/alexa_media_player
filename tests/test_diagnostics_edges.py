@@ -106,8 +106,17 @@ def test_sample_names_from_mapping_and_objects():
 
 
 def test_sample_names_breaks_at_limit_for_mapping():
-    val = {index: {"title": f"Room {index}"} for index in range(10)}
+    consumed = []
+
+    class RecordingDict(dict):
+        def values(self):
+            for value in super().values():
+                consumed.append(value)
+                yield value
+
+    val = RecordingDict({index: {"title": f"Room {index}"} for index in range(10)})
     assert _sample_names(val, limit=2) == ["Room 0", "Room 1"]
+    assert consumed == [{"title": "Room 0"}, {"title": "Room 1"}]
 
 
 def test_sample_names_list_limit_and_empty():
@@ -208,7 +217,6 @@ def test_summarize_coordinator_data_mapping_fallbacks():
     )
     assert summary["last_called"]["timestamp"] == "raw-time"
     assert summary["players_sample_names"] == ["Living Room"]
-    # A non-mapping last_called is ignored.
     assert "last_called" not in _summarize_coordinator_data({"last_called": None})
 
 

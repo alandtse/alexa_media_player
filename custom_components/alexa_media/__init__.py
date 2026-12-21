@@ -139,6 +139,9 @@ from .todo_order import async_remove_order
 
 _LOGGER = logging.getLogger(__name__)
 
+PER_TASK_API_TIMEOUT = 45
+ENTITY_POLL_TIMEOUT = 10
+
 
 ACCOUNT_CONFIG_SCHEMA = vol.Schema(
     {
@@ -1655,8 +1658,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if metrics:
             cached_devices = metrics.api_cache.get(f"{cache_key_prefix}_devices")
 
-        _PER_TASK_TIMEOUT = 45
-
         async def _timed(coro, fallback, label):
             """Wrap a coroutine with a per-task timeout and a safe fallback.
 
@@ -1665,13 +1666,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             the whole block.
             """
             try:
-                return await asyncio.wait_for(coro, timeout=_PER_TASK_TIMEOUT)
+                return await asyncio.wait_for(coro, timeout=PER_TASK_API_TIMEOUT)
             except asyncio.TimeoutError:
                 _LOGGER.warning(
-                    "%s: API call '%s' timed out after %ds; using default",
+                    "%s: API call '%s' timed out after %ss; using default",
                     hide_email(email),
                     label,
-                    _PER_TASK_TIMEOUT,
+                    PER_TASK_API_TIMEOUT,
                 )
                 return fallback
 
@@ -1874,13 +1875,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                             login_obj,
                                             list(_entities_to_monitor),
                                         ),
-                                        timeout=10.0,
+                                        timeout=ENTITY_POLL_TIMEOUT,
                                     )
                                 except asyncio.TimeoutError:
                                     _LOGGER.warning(
-                                        "%s: get_entity_data timed out after 10s, "
+                                        "%s: get_entity_data timed out after %ss, "
                                         "entity states will be fetched on next cycle",
                                         hide_email(email),
+                                        ENTITY_POLL_TIMEOUT,
                                     )
                                 _LOGGER.debug(
                                     "[BOOT] get_entity_data (network) in %.2fs",

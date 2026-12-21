@@ -99,8 +99,7 @@ def test_empty_form_action_on_new_otp_rewrites_to_proxied_current_page():
 
     assert mfa_form is not None
     assert (
-        mfa_form["action"]
-        == f"{proxy_base}/ap/mfa/new-otp?ie=UTF8&arb=arb-token-123"
+        mfa_form["action"] == f"{proxy_base}/ap/mfa/new-otp?ie=UTF8&arb=arb-token-123"
     )
     assert other_form is not None
     assert other_form["action"] == f"{proxy_base}/ap/mfa/get"

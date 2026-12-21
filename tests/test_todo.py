@@ -619,12 +619,16 @@ async def test_transient_failures_keep_the_cached_lists(hass, api, entry, accoun
     ):
         api.get_lists.side_effect = failure
         await coordinator.async_refresh()
+        assert coordinator.last_update_success is False
         assert hass.states.get(shop).state == "1"
+        assert len(coordinator.data["shop-1"].items) == 2
 
     api.get_lists.side_effect = None
     api.get_lists.return_value = None  # malformed or unsuccessful response
     await coordinator.async_refresh()
+    assert coordinator.last_update_success is False
     assert hass.states.get(shop).state == "1"
+    assert len(coordinator.data["shop-1"].items) == 2
 
     # One list failing keeps its items; another list still updates.
     api.get_lists.side_effect = lambda login, **kwargs: deepcopy(LISTS)
@@ -776,6 +780,255 @@ async def test_disabled_lists_are_not_read(hass, api, entry, account):
     assert read == {"shop-1", "todo-1"}
 
 
+async def test_all_lists_disabled_stops_the_poll(hass, api, entry, account):
+    """With every list entity disabled the List API is not polled at all."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    registry = er.async_get(hass)
+    for list_id in ("shop-1", "todo-1", "custom-1"):
+        registry.async_update_entity(
+            _entity_id(hass, entry, list_id),
+            disabled_by=er.RegistryEntryDisabler.USER,
+        )
+    api.get_lists.reset_mock()
+    api.read_items.reset_mock()
+
+    await coordinator.async_refresh()
+
+    api.get_lists.assert_not_awaited()
+    api.read_items.assert_not_awaited()
+    assert coordinator.last_update_success
+    assert coordinator.data
+
+    # Re-enabling a list resumes the poll.
+    registry.async_update_entity(_entity_id(hass, entry, "shop-1"), disabled_by=None)
+    await coordinator.async_refresh()
+    api.get_lists.assert_awaited_once()
+
+
+async def test_all_lists_disabled_before_first_load_stops_the_poll(
+    hass, api, entry, account
+):
+    """Lists disabled before the first read are not polled at startup.
+
+    With every list entity already disabled in the registry, the
+    coordinator has no cached lists yet, so only the registry can tell
+    it that nothing is wanted.
+    """
+    registry = er.async_get(hass)
+    for list_id in ("shop-1", "todo-1", "custom-1"):
+        registered = registry.async_get_or_create(
+            TODO_DOMAIN,
+            DOMAIN,
+            f"{entry.entry_id}_list_{list_id}",
+            config_entry=entry,
+            disabled_by=er.RegistryEntryDisabler.USER,
+        )
+        assert registered.disabled_by is er.RegistryEntryDisabler.USER
+        assert registered.config_entry_id == entry.entry_id
+    api.get_lists.reset_mock()
+    api.read_items.reset_mock()
+    api.get_list_items_page.reset_mock()
+
+    await _load(hass, entry)
+
+    api.get_lists.assert_not_awaited()
+    api.read_items.assert_not_awaited()
+    api.get_list_items_page.assert_not_awaited()
+    assert not account[ACCOUNT_KEY].data
+    assert hass.states.get(_entity_id(hass, entry, "shop-1")) is None
+
+    # Enabling one list and reloading reads the lists again.
+    registry.async_update_entity(_entity_id(hass, entry, "shop-1"), disabled_by=None)
+    api.get_lists.reset_mock()
+    api.get_list_items_page.reset_mock()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    api.get_lists.assert_awaited_once()
+    read = [call.args[1] for call in api.get_list_items_page.await_args_list]
+    assert read == ["shop-1"]
+    assert hass.states.get(_entity_id(hass, entry, "shop-1")).state == "1"
+
+
+async def test_a_refused_token_is_retried_with_the_renewed_token(
+    hass, api, entry, account
+):
+    """A renewed token is used again in the same refresh, not the next one."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    shop = _entity_id(hass, entry, "shop-1")
+    login = account["login_obj"]
+    login.test_loggedin = AsyncMock(return_value=True)
+    login.access_token = "refused"  # nosec B105
+    login.expires_in = time.time() + 3600
+    login.refresh_token = "refresh"  # nosec B105
+
+    async def _refresh():
+        login.access_token = "renewed"  # nosec B105
+        login.expires_in = time.time() + 3600
+        return True
+
+    login.refresh_access_token = AsyncMock(side_effect=_refresh)
+    api.items["shop-1"].append(
+        {"itemId": "bread", "itemName": "bread", "itemStatus": "ACTIVE", "version": 1}
+    )
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        api.get_lists.reset_mock()
+        api.get_lists.side_effect = [
+            AlexapyLoginError("401"),
+            deepcopy(LISTS),
+        ]
+        await coordinator.async_refresh()
+
+        assert login.refresh_access_token.await_count == 1
+        assert api.get_lists.await_count == 2
+        report.assert_not_called()
+        assert coordinator.last_update_success
+        assert hass.states.get(shop).state == "2"
+
+
+async def test_a_refused_item_read_is_retried_with_the_renewed_token(
+    hass, api, entry, account
+):
+    """A renewed token is used again for the items of a list at once."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    shop = _entity_id(hass, entry, "shop-1")
+    login = account["login_obj"]
+    login.test_loggedin = AsyncMock(return_value=True)
+    login.access_token = "refused"  # nosec B105
+    login.expires_in = time.time() + 3600
+    login.refresh_token = "refresh"  # nosec B105
+
+    async def _refresh():
+        login.access_token = "renewed"  # nosec B105
+        login.expires_in = time.time() + 3600
+        return True
+
+    login.refresh_access_token = AsyncMock(side_effect=_refresh)
+    api.items["shop-1"].append(
+        {"itemId": "bread", "itemName": "bread", "itemStatus": "ACTIVE", "version": 1}
+    )
+    refused = []
+
+    async def _flaky_page(login, list_id, *, limit=100, next_token=None):
+        if list_id == "shop-1" and not refused:
+            refused.append(True)
+            raise AlexapyLoginError("401")
+        return {"itemInfoList": deepcopy(api.items[list_id])}
+
+    api.get_list_items_page.side_effect = _flaky_page
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        await coordinator.async_refresh()
+
+        assert login.refresh_access_token.await_count == 1
+        report.assert_not_called()
+        assert "bread" in [item["uid"] for item in await _items(hass, shop)]
+
+
+async def test_a_renewed_token_refused_on_the_retry_reports_a_relogin(
+    hass, api, entry, account
+):
+    """A renewed token refused at once reports a relogin, not a later poll."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    shop = _entity_id(hass, entry, "shop-1")
+    login = account["login_obj"]
+    login.test_loggedin = AsyncMock(return_value=True)
+    login.access_token = "refused"  # nosec B105
+    login.expires_in = time.time() + 3600
+    login.refresh_token = "refresh"  # nosec B105
+
+    async def _refresh():
+        login.access_token = "renewed"  # nosec B105
+        login.expires_in = time.time() + 3600
+        return True
+
+    login.refresh_access_token = AsyncMock(side_effect=_refresh)
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        api.get_lists.reset_mock()
+        api.get_lists.side_effect = [
+            AlexapyLoginError("401"),
+            AlexapyLoginError("401"),
+        ]
+        await coordinator.async_refresh()
+
+        assert api.get_lists.await_count == 2
+        assert login.refresh_access_token.await_count == 1
+        report.assert_called_once_with(hass, login, EMAIL, require_status=False)
+        assert coordinator.last_update_success is False
+        assert hass.states.get(shop).state == "1"
+
+
+async def test_a_renewed_token_refused_on_an_item_retry_reports_a_relogin(
+    hass, api, entry, account
+):
+    """An item read refused with the renewed token reports a relogin at once."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    shop = _entity_id(hass, entry, "shop-1")
+    login = account["login_obj"]
+    login.test_loggedin = AsyncMock(return_value=True)
+    login.access_token = "refused"  # nosec B105
+    login.expires_in = time.time() + 3600
+    login.refresh_token = "refresh"  # nosec B105
+
+    async def _refresh():
+        login.access_token = "renewed"  # nosec B105
+        login.expires_in = time.time() + 3600
+        return True
+
+    login.refresh_access_token = AsyncMock(side_effect=_refresh)
+
+    async def _refusing_page(login, list_id, *, limit=100, next_token=None):
+        if list_id == "shop-1":
+            raise AlexapyLoginError("401")
+        return {"itemInfoList": deepcopy(api.items[list_id])}
+
+    api.get_list_items_page.side_effect = _refusing_page
+    api.get_list_items_page.reset_mock()
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        await coordinator.async_refresh()
+
+        assert api.get_list_items_page.await_count == 4
+        assert login.refresh_access_token.await_count == 1
+        report.assert_called_once_with(hass, login, EMAIL, require_status=False)
+        assert hass.states.get(shop).state == "1"
+
+
+async def test_a_failed_read_is_not_reported_as_a_success(hass, api, entry, account):
+    """A failed List API read marks the update unsuccessful, cache kept."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    shop = _entity_id(hass, entry, "shop-1")
+    assert coordinator.last_update_success
+
+    api.get_lists.side_effect = AlexapyConnectionError("down")
+    await coordinator.async_refresh()
+
+    assert coordinator.last_update_success is False
+    assert "shop-1" in coordinator.data
+    assert hass.states.get(shop).state == "1"
+
+    api.get_lists.side_effect = lambda login, **kwargs: deepcopy(LISTS)
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    assert hass.states.get(shop).state == "1"
+
+
 async def test_unsupported_marketplace_creates_nothing(hass, api, entry, account):
     """A marketplace without the list API gets no entities and no requests."""
     account["login_obj"].url = "amazon.nl"
@@ -801,7 +1054,9 @@ async def test_rejected_retail_endpoints_keep_the_cached_lists(
     await account[ACCOUNT_KEY].async_refresh()
 
     assert account[ACCOUNT_KEY].unsupported is False
+    assert account[ACCOUNT_KEY].last_update_success is False
     assert hass.states.get(shop).state == "1"
+    assert "shop-1" in account[ACCOUNT_KEY].data
 
 
 async def test_interval_uses_the_entry_marketplace(hass, api, entry, account):
@@ -983,13 +1238,16 @@ async def test_item_read_errors_keep_the_cached_items(hass, api, entry, account)
     api.read_items.side_effect = AlexapyConnectionError("down")
     await coordinator.async_refresh()
     assert hass.states.get(shop).state == "1"
+    assert "shop-1" in coordinator.data
 
     api.read_items.side_effect = lambda login, list_id, **kwargs: deepcopy(
         api.items[list_id]
     )
     account["login_obj"] = None
     await coordinator.async_refresh()
+    assert coordinator.last_update_success is False
     assert hass.states.get(shop).state == "1"
+    assert "shop-1" in coordinator.data
     api.get_lists.reset_mock()
     with pytest.raises(HomeAssistantError, match="not loaded"):
         await hass.services.async_call(
@@ -1075,8 +1333,10 @@ async def test_login_errors_report_relogin_once_per_episode(hass, api, entry, ac
         await coordinator.async_refresh()
         await coordinator.async_refresh()
         report.assert_called_once_with(hass, login, EMAIL, require_status=False)
-        # Cached lists stay available during the episode.
+        # The failed reads are unsuccessful, but the cached lists stay.
+        assert coordinator.last_update_success is False
         assert hass.states.get(shop).state == "1"
+        assert "shop-1" in coordinator.data
 
         api.add_list_item.side_effect = AlexapyLoginError("401")
         with pytest.raises(HomeAssistantError, match="Unable to add the item"):
@@ -1124,6 +1384,7 @@ async def test_an_expired_token_is_renewed_without_a_relogin(hass, api, entry, a
         "custom_components.alexa_media.todo.report_relogin_required",
         return_value=True,
     ) as report:
+        api.get_lists.reset_mock()
         api.get_lists.side_effect = [
             AlexapyLoginError("List API requires an active OAuth session"),
             deepcopy(LISTS),
@@ -1132,9 +1393,8 @@ async def test_an_expired_token_is_renewed_without_a_relogin(hass, api, entry, a
         login.test_loggedin.assert_awaited_once()
         login.refresh_access_token.assert_not_awaited()
         assert hass.states.get(shop).state == "1"
-        # The next read uses the renewed token.
-        await coordinator.async_refresh()
         assert coordinator.last_update_success
+        assert api.get_lists.await_count == 2
         report.assert_not_called()
 
 
@@ -1594,7 +1854,7 @@ async def test_item_read_errors_name_the_list(hass, api, entry, account, caplog)
 @pytest.mark.parametrize(
     ("renewed", "reported"),
     [
-        (True, False),
+        (True, True),
         (False, True),
         (AlexapyError("network"), True),
         (TimeoutError(), True),
@@ -1612,8 +1872,9 @@ async def test_cookies_alone_do_not_hide_an_expired_token(
     """A login that passes on its cookies still needs a valid access token.
 
     test_loggedin() succeeds on valid cookies and leaves an expired access
-    token as it is. The token is renewed then; a relogin is reported only when
-    that fails, so the list API cannot stay refused without a notice.
+    token as it is. The token is renewed then and retried at once; a relogin
+    is reported when that renewal fails or when the renewed token is refused
+    again, so the list API cannot stay refused without a notice.
     """
     await _load(hass, entry)
     coordinator = account[ACCOUNT_KEY]
@@ -1897,9 +2158,11 @@ async def test_a_refused_token_that_has_not_run_out_is_renewed(
         await coordinator.async_refresh()
         login.refresh_access_token.assert_awaited_once()
         assert login.access_token == "renewed"  # nosec B105
-        report.assert_not_called()
+        # The immediate retry with the renewed token is refused as well:
+        # no second renewal, and a relogin is reported right away.
+        report.assert_called_once_with(hass, login, EMAIL, require_status=False)
 
-        # The renewed token is refused as well: no second renewal, a relogin.
+        # The same episode is not reported again on the next poll.
         await coordinator.async_refresh()
         login.refresh_access_token.assert_awaited_once()
         report.assert_called_once_with(hass, login, EMAIL, require_status=False)
@@ -1911,7 +2174,7 @@ async def test_a_refused_token_that_has_not_run_out_is_renewed(
         await coordinator.async_refresh()
         assert login.refresh_access_token.await_count == 2
         assert login.access_token == "renewed again"  # nosec B105
-        report.assert_called_once()
+        assert report.call_count == 2
 
 
 async def test_a_refused_token_without_refresh_token_reports_a_relogin(
@@ -2176,6 +2439,7 @@ async def test_last_read_sensors_follow_complete_reads(
     freezer.tick(timedelta(minutes=15))
     api.get_lists.side_effect = AlexapyConnectionError("down")
     await coordinator.async_refresh()
+    assert coordinator.last_update_success is False
     assert _read_at(hass, shop) == first
     assert _read_at(hass, custom) == second
 

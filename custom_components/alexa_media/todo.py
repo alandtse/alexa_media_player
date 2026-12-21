@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import logging
 import time
-from typing import Any
+from typing import Any, NoReturn
 
 from aiohttp import ClientError
 from alexapy import AlexaAPI, hide_email
@@ -286,6 +286,26 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         entry = registry.async_get(entity_id)
         return entry is None or entry.disabled_by is None
 
+    def _any_list_wanted(self) -> bool:
+        """Return whether any known list should be read.
+
+        Lists read before are checked one by one; before the first read,
+        the registered entities decide, so a disabled list is not polled
+        for after a reload either.
+        """
+        if self.data:
+            return any(self._wanted(list_id) for list_id in self.data)
+        prefix = f"{self.config_entry.entry_id}_list_"
+        entries = [
+            entry
+            for entry in er.async_entries_for_config_entry(
+                er.async_get(self.hass), self.config_entry.entry_id
+            )
+            if entry.entity_id.startswith("todo.")
+            and entry.unique_id.startswith(prefix)
+        ]
+        return not entries or any(entry.disabled_by is None for entry in entries)
+
     async def _async_update_data(self) -> dict[str, AlexaList]:
         """Read all lists, keeping the last good items of a list on failure."""
         async with self._fetch_lock:
@@ -301,16 +321,30 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 )
                 self.unsupported = True
                 return {}
+            if not self._any_list_wanted():
+                self._set_interval()
+                _LOGGER.debug(
+                    "%s: All list entities are disabled; skipping the lists read",
+                    hide_email(self.email),
+                )
+                return self.data or {}
             if self.data is None:
                 await self._async_renew_expired_token(login)
-            try:
-                records = await AlexaAPI.get_lists(login)
-            except AlexapyLoginError as err:
-                await self.async_report_login_error(login)
-                return self._keep_or_fail(f"Unable to read the Alexa lists: {err}")
-            except (AlexapyError, ClientError, ValueError) as err:
-                # ValueError: AlexaPy rejected the account's retail endpoints.
-                return self._keep_or_fail(f"Unable to read the Alexa lists: {err}")
+            records: Any = None
+            for attempt in range(2):
+                try:
+                    records = await AlexaAPI.get_lists(login)
+                    break
+                except AlexapyLoginError as err:
+                    # A renewed token is retried at once; a second refusal
+                    # reports a relogin right away instead of waiting for
+                    # the next poll, when the renewed token has run out.
+                    if await self.async_report_login_error(login) and attempt == 0:
+                        continue
+                    return self._keep_or_fail(f"Unable to read the Alexa lists: {err}")
+                except (AlexapyError, ClientError, ValueError) as err:
+                    # ValueError: AlexaPy rejected the account's retail endpoints.
+                    return self._keep_or_fail(f"Unable to read the Alexa lists: {err}")
             if not isinstance(records, list):
                 return self._keep_or_fail("Alexa returned no list data")
             self._relogin_reported = False
@@ -405,14 +439,17 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 hide_email(self.email),
             )
 
-    def _keep_or_fail(self, message: str) -> dict[str, AlexaList]:
-        """Keep the cached lists on a transient failure, else fail."""
-        if self.data is None:
-            raise UpdateFailed(message)
-        _LOGGER.debug(
-            "%s: %s; keeping the cached lists", hide_email(self.email), message
-        )
-        return self.data
+    def _keep_or_fail(self, message: str) -> NoReturn:
+        """Fail the update, keeping the cached lists for the next success.
+
+        Raising keeps the cached data in ``self.data`` while marking the
+        update unsuccessful, so a failed read is not reported as a success.
+        """
+        if self.data is not None:
+            _LOGGER.debug(
+                "%s: %s; keeping the cached lists", hide_email(self.email), message
+            )
+        raise UpdateFailed(message)
 
     async def _reconcile_order(
         self, list_id: str, items: dict[str, dict[str, Any]]
@@ -443,9 +480,21 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         login = None
         try:
             login = self.login
-            result = await self._read_item_pages(login, list_id)
+            try:
+                result = await self._read_item_pages(login, list_id)
+            except AlexapyLoginError:
+                # A renewed token is retried at once; a refusal that could
+                # not be renewed, or a second refusal, keeps the cache.
+                if not await self.async_report_login_error(login):
+                    raise
+                try:
+                    result = await self._read_item_pages(login, list_id)
+                except AlexapyLoginError:
+                    # Report the refusal of the renewed token, as on a
+                    # first refusal, instead of silently deferring it.
+                    await self.async_report_login_error(login)
+                    raise
         except AlexapyLoginError as err:
-            await self.async_report_login_error(login)
             _LOGGER.debug(
                 "%s: Unable to read the items of Alexa list %s: %s",
                 hide_email(self.email),
@@ -503,7 +552,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 return items, True
             seen.add(token)
 
-    async def async_report_login_error(self, login) -> None:
+    async def async_report_login_error(self, login) -> bool:
         """Report an authentication failure of the list API once per episode.
 
         The episode ends with the next successful read of the lists.
@@ -514,12 +563,13 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         test_loggedin() is satisfied by valid cookies alone and then leaves the
         access token as it is, so the refused token is renewed as well. No
         relogin is reported only when the login works and holds a usable token
-        other than the refused one: the next read uses it. A renewed token that
-        the list API refuses again within the same episode is not renewed again
-        while it has not run out; that ends in a relogin.
+        other than the refused one: the read is retried with it at once. A
+        renewed token that the list API refuses again within the same episode
+        is not renewed again while it has not run out; that ends in a relogin.
+        Returns whether the read should be retried with a renewed token.
         """
         if self._relogin_reported:
-            return
+            return False
         if login is not None:
             rejected = getattr(login, "access_token", None)
             replaced = False
@@ -556,7 +606,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 logged_in = False
             if self._relogin_reported:
                 # Another read reported it while this one was testing the login.
-                return
+                return False
             if logged_in and replaced:
                 self._renewed_token = getattr(login, "access_token", None)
                 _LOGGER.debug(
@@ -564,7 +614,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     "with a renewed one",
                     hide_email(self.email),
                 )
-                return
+                return True
         if login is not None and not self._is_current_login(login):
             # A reauthentication replaced this login while it was being tested;
             # reporting its failure would reset the replacement.
@@ -572,9 +622,10 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 "%s: Ignoring a login failure of a replaced login",
                 hide_email(self.email),
             )
-            return
+            return False
         if report_relogin_required(self.hass, login, self.email, require_status=False):
             self._relogin_reported = True
+        return False
 
     def _is_current_login(self, login) -> bool:
         """Return whether ``login`` is still the account's current login."""
@@ -778,13 +829,13 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
 
     @property
     def available(self) -> bool:
-        """Return whether the list exists and its items are known."""
+        """Return whether the list exists and its items are known.
+
+        A failed read keeps the cached items, so availability follows the
+        cache, not ``last_update_success``.
+        """
         alexa_list = self._list
-        return (
-            super().available
-            and alexa_list is not None
-            and alexa_list.items is not None
-        )
+        return alexa_list is not None and alexa_list.items is not None
 
     @property
     def todo_items(self) -> list[TodoItem] | None:
@@ -1007,8 +1058,12 @@ class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity
 
     @property
     def available(self) -> bool:
-        """Return whether the list exists."""
-        return super().available and self._list is not None
+        """Return whether the list exists.
+
+        A failed read keeps the cached list, so availability follows the
+        cache, not ``last_update_success``.
+        """
+        return self._list is not None
 
     @property
     def native_value(self) -> datetime | None:

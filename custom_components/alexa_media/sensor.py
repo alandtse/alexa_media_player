@@ -76,6 +76,10 @@ LOCAL_TIMEZONE = datetime.datetime.now(datetime.timezone.utc).astimezone().tzinf
 
 _ABSOLUTE_ZERO = {"CELSIUS": -273.15, "FAHRENHEIT": -459.67, "KELVIN": 0}
 
+# Fired timer runs are remembered after Amazon stops reporting the timer, so
+# keep only the most recent ones.
+_MAX_FIRED_TIMER_RUNS = 50
+
 
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
     # pylint: disable=too-many-locals
@@ -747,7 +751,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._timestamp: Optional[datetime.datetime] = None
         self._tracker: Optional[Callable] = None
         self._expired_trackers: dict[str, Callable] = {}
-        self._fired_timer_runs: set[tuple[Optional[str], Optional[str]]] = set()
+        # Version of the last run that fired, by timer id.
+        self._fired_timer_runs: dict[str, str] = {}
         self._dismissed: Optional[datetime.datetime] = None
         self._status: Optional[str] = None
         self._amz_id: Optional[str] = None
@@ -921,12 +926,15 @@ class AlexaMediaNotificationSensor(SensorEntity):
 
     def _trigger_timer_event(self, time_date, event) -> None:
         """Fire the event of a notification once for the run it ended."""
-        # A timer without an id cannot be told apart from another one.
-        if self._type == "Timer" and event[1].get("id") is not None:
-            run = (event[1].get("id"), event[1].get("version"))
-            if run in self._fired_timer_runs:
+        timer_id, version = event[1].get("id"), event[1].get("version")
+        # Without an id or a version one run cannot be told apart from another.
+        if self._type == "Timer" and timer_id is not None and version is not None:
+            if self._fired_timer_runs.get(timer_id) == version:
                 return
-            self._fired_timer_runs.add(run)
+            self._fired_timer_runs.pop(timer_id, None)
+            self._fired_timer_runs[timer_id] = version
+            if len(self._fired_timer_runs) > _MAX_FIRED_TIMER_RUNS:
+                del self._fired_timer_runs[next(iter(self._fired_timer_runs))]
         self._trigger_event(time_date, event=event)
 
     def _fire_timers_that_ran_out_unselected(self, previous_active) -> None:
@@ -939,19 +947,17 @@ class AlexaMediaNotificationSensor(SensorEntity):
             if item[1] is not self._prior_value
             and (item[1].get(self._sensor_property) or 0) > 0
         }
-        active_ids = {item[1].get("id") for item in self._active}
-        self._fired_timer_runs = {
-            run for run in self._fired_timer_runs if run[0] in active_ids
-        }
+        # A refresh without the timer says nothing about a later stale reading,
+        # so a fired run is only forgotten once the timer shows another version.
+        for item in self._all:
+            timer_id, version = item[1].get("id"), item[1].get("version")
+            fired = self._fired_timer_runs.get(timer_id)
+            if fired is not None and version is not None and fired != version:
+                del self._fired_timer_runs[timer_id]
         for item in self._active:
             # A stale reading keeps the version of the run that already fired;
             # restarting the timer changes it.
-            if (
-                item[1].get("id") in was_running
-                and self._timer_ran_out(item[1])
-                and (item[1].get("id"), item[1].get("version"))
-                not in self._fired_timer_runs
-            ):
+            if item[1].get("id") in was_running and self._timer_ran_out(item[1]):
                 self._trigger_timer_event(dt.utcnow(), item)
 
     def _process_raw_notifications(self):

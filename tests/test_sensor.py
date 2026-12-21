@@ -437,9 +437,9 @@ class _FakeScheduler:
             action(when)
 
 
-def _refresh_timers(sensor, timers, scheduler=None, status="ON", version="1"):
-    """Process a notifications refresh holding the given timers."""
-    sensor._n_dict = {
+def _timer_notifications(timers, status="ON", version="1"):
+    """Return the notifications of a refresh holding the given timers."""
+    return {
         timer_id: {
             "id": timer_id,
             "type": "Timer",
@@ -449,6 +449,18 @@ def _refresh_timers(sensor, timers, scheduler=None, status="ON", version="1"):
         }
         for timer_id, remaining in timers.items()
     }
+
+
+def _refresh_timers(sensor, timers, scheduler=None, status="ON", version="1"):
+    """Process a notifications refresh holding the given timers."""
+    _refresh_notifications(
+        sensor, _timer_notifications(timers, status, version), scheduler
+    )
+
+
+def _refresh_notifications(sensor, notifications, scheduler=None):
+    """Process a notifications refresh holding the given records."""
+    sensor._n_dict = notifications
     with (
         patch(
             "custom_components.alexa_media.sensor.async_track_point_in_utc_time",
@@ -758,6 +770,48 @@ def test_rescheduled_timer_event_fires_once_per_run(version, events) -> None:
     scheduler.run_pending()
 
     assert _fired_timer_ids(sensor) == events
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        # tea is still reported, but no longer ON.
+        _timer_notifications({"tea": 0}, status="OFF"),
+        # tea is left out of the refresh.
+        _timer_notifications({"pasta": 60000}),
+        # The refresh holds no notifications at all.
+        None,
+    ],
+)
+def test_fired_timer_event_survives_refresh_without_the_timer(snapshot) -> None:
+    """A stale reading after a refresh without the timer must not fire it again."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": 44000}, scheduler)
+    scheduler.run_pending()
+
+    sensor._timestamp += datetime.timedelta(seconds=20)
+    _refresh_notifications(sensor, snapshot, scheduler)
+    scheduler.pending.clear()
+    _refresh_timers(sensor, {"tea": 30000}, scheduler)
+    scheduler.run_pending()
+    _refresh_timers(sensor, {"tea": 0}, scheduler)
+
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
+def test_timer_without_version_fires_every_run() -> None:
+    """Without a version a restart cannot be told from a stale reading."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_timers(sensor, {"tea": 44000}, scheduler, version=None)
+    scheduler.run_pending()
+
+    sensor._timestamp += datetime.timedelta(seconds=20)
+    _refresh_timers(sensor, {"tea": 0}, scheduler, version=None)
+    _refresh_timers(sensor, {"tea": 30000}, scheduler, version=None)
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == ["tea", "tea"]
 
 
 def test_timer_events_without_id_all_fire() -> None:

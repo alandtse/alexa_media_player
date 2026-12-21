@@ -1434,10 +1434,8 @@ class TimerSensor(AlexaMediaNotificationSensor):
     def _process_state(self, value) -> Optional[datetime.datetime]:
         return (
             dt.as_local(
-                super()._round_time(
-                    self._timestamp
-                    + datetime.timedelta(milliseconds=value[self._sensor_property])
-                )
+                self._timestamp
+                + datetime.timedelta(milliseconds=value[self._sensor_property])
             )
             if value and self._timestamp
             else None

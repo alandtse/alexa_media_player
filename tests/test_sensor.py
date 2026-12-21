@@ -633,13 +633,26 @@ async def test_removing_sensor_cancels_every_pending_timer_event() -> None:
 
 
 def test_timer_under_half_a_second_is_still_scheduled() -> None:
-    """A timer about to end must not be rounded to zero and lose its event."""
+    """A timer about to end keeps its sub-second deadline and event."""
     scheduler = _FakeScheduler()
     sensor = _timer_sensor({"tea": 400}, scheduler)
 
     assert sensor._next["id"] == "tea"
+    deadline = sensor._timestamp + datetime.timedelta(milliseconds=400)
+    assert sensor.native_value == deadline
+    assert scheduler.pending[0][1] == deadline
     scheduler.run_pending()
     assert _fired_timer_ids(sensor) == ["tea"]
+
+
+def test_timer_keeps_millisecond_precision() -> None:
+    """A timer duration is not rounded to the nearest whole second."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": 1440}, scheduler)
+
+    deadline = sensor._timestamp + datetime.timedelta(milliseconds=1440)
+    assert sensor.native_value == deadline
+    assert scheduler.pending[0][1] == deadline
 
 
 def test_kept_event_keeps_its_registered_deadline() -> None:

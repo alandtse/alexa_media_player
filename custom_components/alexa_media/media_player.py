@@ -847,6 +847,16 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         json_payload["volume"] = None
         return json_payload
 
+    def _preserve_shuffle_repeat_features(
+        self,
+        feature: MediaPlayerEntityFeature,
+        previous_features: MediaPlayerEntityFeature,
+    ) -> None:
+        """Keep a push-derived shuffle/repeat feature bit on API polls."""
+        self._attr_supported_features = (self._attr_supported_features & ~feature) | (
+            previous_features & feature
+        )
+
     def _clear_media_details(self):
         """Set all Media Items to None."""
         # General
@@ -1025,9 +1035,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                             #     self if device is None else self._device_name,
                             # )
                             return
-        # Polled transport flags for shuffle/repeat are unreliable (see below), so a
-        # poll keeps the last push-derived shuffle/repeat feature bits. Capture them
-        # before _clear_media_details() resets supported_features.
+        # Preserve push-derived shuffle/repeat support across _clear_media_details().
         previous_features = self._attr_supported_features
         self._clear_media_details()
         # update the session if it exists
@@ -1078,14 +1086,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self._attr_supported_features = SUPPORT_ALEXA
                 for transport_key, feature in TRANSPORT_FEATURES.items():
                     if api_call and transport_key in ("shuffle", "repeat"):
-                        # API calls do not return correct values for "shuffle" and
-                        # "repeat": keep the last known bit instead of re-advertising
-                        # it. Re-adding it here and dropping it on the next push made
-                        # supported_features flap every poll, and HA rewrites the
-                        # whole entity registry on each change.
-                        self._attr_supported_features = (
-                            self._attr_supported_features & ~feature
-                        ) | (previous_features & feature)
+                        self._preserve_shuffle_repeat_features(
+                            feature, previous_features
+                        )
                         continue
                     if _transport.get(transport_key) in (
                         "DISABLED",
@@ -1095,6 +1098,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         self._attr_supported_features | feature
                     ):
                         self._attr_supported_features ^= feature
+            else:
+                # Without transport data, keep all push-derived feature bits.
+                self._attr_supported_features = previous_features
 
             if self._session.get("state"):
                 self._set_attrs(self._session)

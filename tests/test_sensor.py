@@ -660,13 +660,28 @@ def test_kept_event_keeps_its_registered_deadline() -> None:
     scheduler = _FakeScheduler()
     sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
     registered = scheduler.pending[0][1]
+    displayed = sensor.native_value
     assert registered == sensor._timestamp + TEA_DURATION
 
     sensor._timestamp += BEFORE_DEADLINE
     _refresh_timers(sensor, {"tea": TEA_MS}, scheduler)
+    assert sensor.native_value == displayed
     _refresh_timers(sensor, {"tea": 0}, scheduler)
 
     assert [when for _, when in scheduler.pending] == [registered]
+
+
+def test_timer_removed_after_deadline_still_fires_once() -> None:
+    """A refresh omitting a due timer must not cancel its pending event."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+
+    sensor._timestamp += AFTER_DEADLINE
+    _refresh_timers(sensor, {}, scheduler)
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == ["tea"]
+    assert not sensor._expired_trackers
 
 
 def test_fired_timer_event_is_not_rearmed() -> None:

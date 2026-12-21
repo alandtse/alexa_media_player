@@ -1021,15 +1021,31 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if alarm_just_dismissed(alarm, self._status, self._version):
             self._dismissed = dt.now().isoformat()
 
-        self._attr_native_value = self._process_state(self._next)
+        previous_value = self._attr_native_value
+        if (
+            self._type == "Timer"
+            and self._tracker
+            and self._next == self._prior_value
+            and previous_value is not None
+        ):
+            self._attr_native_value = previous_value
+        else:
+            self._attr_native_value = self._process_state(self._next)
         self._status = self._next.get("status", "OFF") if self._next else "OFF"
         self._version = self._next.get("version", "0") if self._next else None
         self._amz_id = self._next.get("id") if self._next else None
 
         if self._attr_native_value is None or self._next != self._prior_value:
-            if self._tracker and self._timer_ran_out(self._prior_value):
-                # Amazon can report the timer at zero before its callback runs;
-                # its event still has to fire once, at the time already set.
+            prior_expired = (
+                self._type == "Timer"
+                and previous_value is not None
+                and dt.as_utc(previous_value) <= dt.utcnow()
+            )
+            if self._tracker and (
+                self._timer_ran_out(self._prior_value) or prior_expired
+            ):
+                # Amazon can report the timer at zero before its callback runs,
+                # or omit it after its deadline; its event still fires once.
                 self._keep_expired_timer_event(self._prior_value["id"])
             # cancel any event triggers
             if self._tracker:

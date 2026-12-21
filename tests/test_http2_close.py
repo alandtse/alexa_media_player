@@ -45,7 +45,7 @@ async def push(hass):
         "http2error": 0,
         "http2_lastattempt": 0,
     }
-    install_account(hass, EMAIL, account)
+    account = install_account(hass, EMAIL, account)
 
     entry = MagicMock()
     entry.data = {CONF_EMAIL: EMAIL}

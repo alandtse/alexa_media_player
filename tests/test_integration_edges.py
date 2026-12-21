@@ -11,6 +11,7 @@ from alexapy import AlexapyConnectionError, AlexapyLoginError
 from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_URL
+from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from integration_test_helpers import (
     ECHO,
@@ -1180,9 +1181,12 @@ async def test_notifications_refresh_schedule_and_worker_paths(hass):
         ECHO: {"Alarm": {"1": {"status": "SNOOZED", "version": "1"}}}
     }
     events = []
-    hass.bus.async_listen(
-        "alexa_media_alarm_dismissal_event", lambda event: events.append(event)
-    )
+
+    @callback
+    def _record_dismissal(event):
+        events.append(event)
+
+    hass.bus.async_listen("alexa_media_alarm_dismissal_event", _record_dismissal)
 
     # No account: scheduling and running the worker are no-ops.
     with patch.object(alexa_media, "get_account_or_none", return_value=None):
@@ -1219,6 +1223,7 @@ async def test_notifications_refresh_schedule_and_worker_paths(hass):
     assert account["notifications_refresh_task"] is None
     alarm = account["notifications"][ECHO]["Alarm"]["1"]
     assert alarm["date_time"] == "2026-01-02 07:30"
+    await hass.async_block_till_done()
     assert events and events[0].data["device"]["id"] == ECHO
 
     # Exceptions and retries: data None until max retries, leaving pending set.

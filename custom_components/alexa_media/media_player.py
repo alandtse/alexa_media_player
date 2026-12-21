@@ -1188,8 +1188,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             name = device["friendlyName"]
             name_counts[name] = name_counts.get(name, 0) + 1
         seen = {}
-        used = set()
-        entries = []
+        base_counts = {}
+        candidates = []
         for device in paired:
             name = device["friendlyName"]
             seen[name] = seen.get(name, 0) + 1
@@ -1197,10 +1197,19 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             if name_counts[name] > 1:
                 address = device.get("address")
                 base = f"{name} ({address})" if address else f"{name} #{seen[name]}"
+            base_counts[base] = base_counts.get(base, 0) + 1
+            candidates.append((base, device, seen[name]))
+        used = {LOCAL_SPEAKER}
+        entries = []
+        for base, device, occurrence in candidates:
             label = base
+            if base_counts[base] > 1:
+                address = device.get("address")
+                label = f"{base} [{address}]" if address else f"{base} #{occurrence}"
+            identity = label
             suffix = 2
             while label in used:
-                label = f"{base} {suffix}"
+                label = f"{identity} {suffix}"
                 suffix += 1
             used.add(label)
             entries.append((label, device))
@@ -1211,6 +1220,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         entries = self._bluetooth_source_entries()
         for label, device in entries:
             if label == source and "A2DP-SOURCE" in (device.get("profiles") or []):
+                return label, device
+        for label, device in entries:
+            address = device.get("address")
+            if address and source == f"{device['friendlyName']} ({address})":
                 return label, device
         matches = [
             (label, device)

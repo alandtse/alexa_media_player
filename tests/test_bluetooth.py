@@ -68,6 +68,13 @@ def _client(
 
     client.async_select_source = AsyncMock(side_effect=_select)
 
+    def _find_bluetooth_source(source):
+        if source in client.source_list and source != LOCAL_SPEAKER:
+            return source, object()
+        return None, None
+
+    client._find_bluetooth_source = _find_bluetooth_source
+
     def _get_source():
         if client._has_connected_bluetooth_source and client._connected_bluetooth:
             return client._connected_bluetooth
@@ -395,6 +402,21 @@ async def test_select_option_connects_the_chosen_source():
     assert client.source == "Tablet"
     assert entity.current_option == "Tablet"
     entity.async_write_ha_state.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_select_accepts_retained_address_qualified_label():
+    client = _client(source="Phone", connected=True)
+    client.source_list = [LOCAL_SPEAKER, "Phone"]
+    client._find_bluetooth_source = MagicMock(
+        return_value=("Phone", SimpleNamespace(address="AA:BB"))
+    )
+    entity = _select(client)
+
+    await entity.async_select_option("Phone (AA:BB)")
+
+    client._find_bluetooth_source.assert_called_once_with("Phone (AA:BB)")
+    client.async_select_source.assert_awaited_once_with("Phone (AA:BB)")
 
 
 @pytest.mark.asyncio

@@ -2958,7 +2958,16 @@ def test_bluetooth_source_labels_are_unique_for_collisions_and_missing_addresses
     }
     labels = client._get_source_list()[1:]
     assert len(set(labels)) == 3
-    assert labels == ["Phone (AA:BB)", "Phone (CC:DD)", "Phone (AA:BB) 2"]
+    expected = [
+        "Phone (AA:BB) [AA:BB]",
+        "Phone (CC:DD)",
+        "Phone (AA:BB) [EE:FF]",
+    ]
+    assert labels == expected
+    paired = client._bluetooth_state["pairedDeviceList"]
+    client._bluetooth_state["pairedDeviceList"] = list(reversed(paired))
+    assert client._get_source_list()[1:] == list(reversed(expected))
+    client._bluetooth_state["pairedDeviceList"] = paired
 
 
 @pytest.mark.asyncio
@@ -2993,7 +3002,48 @@ async def test_bluetooth_source_labels_select_collisions_and_child_indexes():
         ]
     }
     with patch.object(mp, "is_http2_enabled", return_value=True):
-        await client.async_select_source("Phone (AA:BB) 2")
+        await client.async_select_source("Phone (AA:BB) [EE:FF]")
     await asyncio.gather(*tasks)
     client.alexa_api.set_bluetooth.assert_awaited_once_with("EE:FF")
-    assert client.source == "Phone (AA:BB) 2"
+    assert client.source == "Phone (AA:BB) [EE:FF]"
+
+
+def test_bluetooth_peer_named_local_speaker_gets_distinct_label():
+    client = _client()
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {
+                "friendlyName": LOCAL_SPEAKER,
+                "address": "AA:BB",
+                "profiles": ["A2DP-SOURCE"],
+                "connected": True,
+            }
+        ]
+    }
+    client._source_list = client._get_source_list()
+    assert client.source_list == [LOCAL_SPEAKER, f"{LOCAL_SPEAKER} 2"]
+    assert client._get_source() == f"{LOCAL_SPEAKER} 2"
+    assert client._get_connected_bluetooth() == f"{LOCAL_SPEAKER} 2"
+
+
+@pytest.mark.asyncio
+async def test_select_source_accepts_address_label_after_duplicate_removed():
+    hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {"friendlyName": "Phone", "address": "AA:BB", "profiles": ["A2DP-SOURCE"]},
+            {"friendlyName": "Phone", "address": "CC:DD", "profiles": ["A2DP-SOURCE"]},
+        ]
+    }
+    client._bluetooth_state["pairedDeviceList"].pop()
+    client._source_list = client._get_source_list()
+    assert client.source_list == [LOCAL_SPEAKER, "Phone"]
+
+    with patch.object(mp, "is_http2_enabled", return_value=True):
+        await client.async_select_source("Phone (AA:BB)")
+    await asyncio.gather(*tasks)
+    client.alexa_api.set_bluetooth.assert_awaited_once_with("AA:BB")
+    assert client.source == "Phone"

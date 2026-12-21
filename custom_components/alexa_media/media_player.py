@@ -1188,32 +1188,69 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             name = device["friendlyName"]
             name_counts[name] = name_counts.get(name, 0) + 1
         seen = {}
-        base_counts = {}
         candidates = []
-        for device in paired:
+        for index, device in enumerate(paired):
             name = device["friendlyName"]
             seen[name] = seen.get(name, 0) + 1
             base = name
             if name_counts[name] > 1:
                 address = device.get("address")
                 base = f"{name} ({address})" if address else f"{name} #{seen[name]}"
-            base_counts[base] = base_counts.get(base, 0) + 1
-            candidates.append((base, device, seen[name]))
-        used = {LOCAL_SPEAKER}
-        entries = []
-        for base, device, occurrence in candidates:
-            label = base
+            candidates.append(
+                {
+                    "device": device,
+                    "base": base,
+                    "occurrence": seen[name],
+                    "index": index,
+                }
+            )
+        base_counts = {}
+        for item in candidates:
+            base_counts[item["base"]] = base_counts.get(item["base"], 0) + 1
+        preferred_counts = {}
+        for item in candidates:
+            base = item["base"]
+            device = item["device"]
             if base_counts[base] > 1:
                 address = device.get("address")
-                label = f"{base} [{address}]" if address else f"{base} #{occurrence}"
-            identity = label
+                preferred = (
+                    f"{base} [{address}]"
+                    if address
+                    else f"{base} #{item['occurrence']}"
+                )
+            else:
+                preferred = base
+            item["preferred"] = preferred
+            preferred_counts[preferred] = preferred_counts.get(preferred, 0) + 1
+        protected = set(preferred_counts) | {LOCAL_SPEAKER}
+        assignments = {}
+        used = {LOCAL_SPEAKER}
+        conflicts = []
+        for item in candidates:
+            preferred = item["preferred"]
+            if preferred == LOCAL_SPEAKER or preferred_counts[preferred] > 1:
+                conflicts.append(item)
+                continue
+            assignments[item["index"]] = preferred
+            used.add(preferred)
+        for item in sorted(
+            conflicts,
+            key=lambda entry: (
+                entry["device"].get("address") or "",
+                entry["device"]["friendlyName"],
+                entry["occurrence"],
+            ),
+        ):
+            preferred = item["preferred"]
             suffix = 2
-            while label in used:
-                label = f"{identity} {suffix}"
+            while True:
+                label = f"{preferred} {suffix}"
+                if label not in protected and label not in used:
+                    break
                 suffix += 1
+            assignments[item["index"]] = label
             used.add(label)
-            entries.append((label, device))
-        return entries
+        return [(assignments[item["index"]], item["device"]) for item in candidates]
 
     def _find_bluetooth_source(self, source):
         """Return the label and device selected by a source option or name."""
@@ -1221,25 +1258,32 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         for label, device in entries:
             if label == source and "A2DP-SOURCE" in (device.get("profiles") or []):
                 return label, device
-        for label, device in entries:
-            address = device.get("address")
-            if address and source == f"{device['friendlyName']} ({address})":
-                return label, device
         matches = [
             (label, device)
             for label, device in entries
             if device["friendlyName"] == source
         ]
-        if not matches:
-            return None, None
-        return next(
-            (
-                pair
-                for pair in matches
-                if "A2DP-SOURCE" in (pair[1].get("profiles") or [])
-            ),
-            matches[0],
-        )
+        if matches:
+            return next(
+                (
+                    pair
+                    for pair in matches
+                    if "A2DP-SOURCE" in (pair[1].get("profiles") or [])
+                ),
+                matches[0],
+            )
+        for label, device in entries:
+            address = device.get("address")
+            if address and source == f"{device['friendlyName']} ({address})":
+                return label, device
+        if source.endswith("]"):
+            bracket = source.rfind("[")
+            if bracket != -1:
+                address = source[bracket + 1 : -1]
+                for label, device in entries:
+                    if device.get("address") == address:
+                        return label, device
+        return None, None
 
     def _get_source(self):
         for label, device in self._bluetooth_source_entries():

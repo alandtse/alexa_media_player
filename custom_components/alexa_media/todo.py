@@ -963,15 +963,10 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
 
 
 class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity):
-    """When the items of one Alexa list were last read completely.
-
-    A failed read keeps the cached items of the list, so its to-do entity
-    cannot tell old items from fresh ones; this sensor can. It changes with
-    every poll, so it is a separate, diagnostic sensor that is disabled by
-    default, and the to-do entity stays unchanged while its items do.
-    """
+    """When the items of one Alexa list were last read completely."""
 
     _attr_has_entity_name = True
+    _attr_translation_key = "last_read"
     _attr_device_class = SensorDeviceClass.TIMESTAMP
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_entity_registry_enabled_default = False
@@ -990,15 +985,39 @@ class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity
         )
         description = LIST_DESCRIPTIONS.get(alexa_list.list_type)
         self._custom = description is None
-        list_name = description.name if description else alexa_list.name
-        self._attr_name = f"{list_name or 'List'} last read"
+        self._list_translation_key = (
+            description.translation_key if description else None
+        )
+        self._list_name = description.name if description else alexa_list.name
+        self._set_list_placeholder()
+
+    def _set_list_placeholder(self) -> None:
+        """Set the list name in the name translation and clear its cache."""
+        list_name = self._list_name
+        if (
+            not self._custom
+            and self.platform is not None
+            and self._list_translation_key is not None
+        ):
+            key = (
+                f"component.{self.platform.platform_name}.entity.todo."
+                f"{self._list_translation_key}.name"
+            )
+            list_name = self.platform.platform_translations.get(key, list_name)
+        self._attr_translation_placeholders = {"list": list_name or "List"}
+        self.__dict__.pop("name", None)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._set_list_placeholder()
 
     @callback
     def _handle_coordinator_update(self) -> None:
         """Follow a new name of a custom list from Alexa."""
         alexa_list = self._list
         if self._custom and alexa_list is not None and alexa_list.name:
-            self._attr_name = f"{alexa_list.name} last read"
+            self._list_name = alexa_list.name
+            self._set_list_placeholder()
         super()._handle_coordinator_update()
 
     @property

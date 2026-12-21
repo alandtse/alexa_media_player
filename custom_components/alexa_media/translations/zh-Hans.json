@@ -140,6 +140,9 @@
       },
       "temperature": {
         "name": "Temperature"
+      },
+      "last_read": {
+        "name": "{list} last read"
       }
     },
     "switch": {

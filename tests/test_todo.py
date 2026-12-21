@@ -176,8 +176,10 @@ async def entry(hass, account):
             await hass.async_block_till_done()
 
 
-# Set on the account by the read_sensors fixture.
 WITH_SENSORS = "_test_with_sensors"
+LAST_READ_CLOCK_START = "2026-01-05 08:00:00+00:00"
+LIST_POLL_INTERVAL = timedelta(minutes=15)
+SERVICE_READ_INTERVAL = timedelta(minutes=1)
 
 
 @pytest.fixture
@@ -2144,7 +2146,7 @@ async def test_last_read_sensors_follow_complete_reads(
     hass, api, entry, account, read_sensors, freezer
 ):
     """A good read sets the read time and count; a failed read keeps both."""
-    freezer.move_to("2026-01-05 08:00:00+00:00")
+    freezer.move_to(LAST_READ_CLOCK_START)
     first = dt_util.utcnow()
     await _load(hass, entry)
     coordinator = account[ACCOUNT_KEY]
@@ -2158,7 +2160,7 @@ async def test_last_read_sensors_follow_complete_reads(
 
     # The items of one list cannot be read: its read time and count stay,
     # while the other list moves on.
-    freezer.tick(timedelta(minutes=15))
+    freezer.tick(LIST_POLL_INTERVAL)
     second = dt_util.utcnow()
     api.items["custom-1"].append(
         {"itemId": "nails", "itemName": "nails", "itemStatus": "ACTIVE", "version": 1}
@@ -2173,14 +2175,14 @@ async def test_last_read_sensors_follow_complete_reads(
     assert hass.states.get(custom).attributes[ATTR_LAST_READ_ITEMS] == 2
 
     # The whole read fails: every list keeps its read time.
-    freezer.tick(timedelta(minutes=15))
+    freezer.tick(LIST_POLL_INTERVAL)
     api.get_lists.side_effect = AlexapyConnectionError("down")
     await coordinator.async_refresh()
     assert _read_at(hass, shop) == first
     assert _read_at(hass, custom) == second
 
     # Recovery moves the read time on.
-    freezer.tick(timedelta(minutes=15))
+    freezer.tick(LIST_POLL_INTERVAL)
     third = dt_util.utcnow()
     api.get_lists.side_effect = lambda login, **kwargs: deepcopy(LISTS)
     api.read_items.side_effect = lambda login, list_id, **kwargs: deepcopy(
@@ -2190,17 +2192,72 @@ async def test_last_read_sensors_follow_complete_reads(
     assert _read_at(hass, shop) == third
 
 
+async def test_last_read_sensor_name_uses_translations(
+    hass, api, entry, account, read_sensors, monkeypatch
+):
+    """The sensor uses the translated name and the custom list name."""
+    from homeassistant.helpers.entity_platform import EntityPlatform
+
+    real_get_translations = EntityPlatform._async_get_translations
+    sentinel = "{list} · translated"
+
+    async def _sentinel_translations(platform, language, category, integration):
+        translations = await real_get_translations(
+            platform, language, category, integration
+        )
+        if category == "entity" and integration == "alexa_media":
+            translations = {
+                **translations,
+                "component.alexa_media.entity.sensor.last_read.name": sentinel,
+                "component.alexa_media.entity.todo.shopping_list.name": "Compra",
+                "component.alexa_media.entity.todo.to_do_list.name": "Tarefas",
+            }
+        return translations
+
+    monkeypatch.setattr(
+        EntityPlatform, "_async_get_translations", _sentinel_translations
+    )
+    await _load(hass, entry)
+    registry = er.async_get(hass)
+    shop = _sensor_id(hass, entry, "shop-1")
+    custom = _sensor_id(hass, entry, "custom-1")
+
+    assert registry.async_get(shop).translation_key == "last_read"
+    assert registry.async_get(custom).translation_key == "last_read"
+    assert (
+        hass.states.get(shop)
+        .attributes["friendly_name"]
+        .endswith(sentinel.format(list="Compra"))
+    )
+    assert (
+        hass.states.get(custom)
+        .attributes["friendly_name"]
+        .endswith(sentinel.format(list="Hardware store"))
+    )
+
+    renamed = deepcopy(LISTS)
+    renamed[2]["listName"] = "Supplies"
+    api.get_lists.side_effect = lambda login, **kwargs: deepcopy(renamed)
+    await account[ACCOUNT_KEY].async_refresh()
+    await hass.async_block_till_done()
+    assert (
+        hass.states.get(custom)
+        .attributes["friendly_name"]
+        .endswith(sentinel.format(list="Supplies"))
+    )
+
+
 async def test_a_poll_with_the_same_items_leaves_the_list_entity_unchanged(
     hass, api, entry, account, read_sensors, freezer
 ):
     """Only the read sensor moves; the to-do entity's state and attributes stay."""
-    freezer.move_to("2026-01-05 08:00:00+00:00")
+    freezer.move_to(LAST_READ_CLOCK_START)
     await _load(hass, entry)
     coordinator = account[ACCOUNT_KEY]
     shop = _entity_id(hass, entry, "shop-1")
     before = hass.states.get(shop)
 
-    freezer.tick(timedelta(minutes=15))
+    freezer.tick(LIST_POLL_INTERVAL)
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 
@@ -2216,12 +2273,12 @@ async def test_a_readback_after_a_write_sets_the_read_time(
     hass, api, entry, read_sensors, freezer
 ):
     """The read after a change counts as a complete read."""
-    freezer.move_to("2026-01-05 08:00:00+00:00")
+    freezer.move_to(LAST_READ_CLOCK_START)
     await _load(hass, entry)
     shop = _entity_id(hass, entry, "shop-1")
     sensor = _sensor_id(hass, entry, "shop-1")
 
-    freezer.tick(timedelta(minutes=1))
+    freezer.tick(SERVICE_READ_INTERVAL)
     api.items["shop-1"].append(
         {"itemId": "bread", "itemName": "bread", "itemStatus": "ACTIVE", "version": 1}
     )
@@ -2237,7 +2294,7 @@ async def test_a_readback_after_a_write_sets_the_read_time(
 
     # A readback that fails keeps the time of the read before it.
     before = dt_util.utcnow()
-    freezer.tick(timedelta(minutes=1))
+    freezer.tick(SERVICE_READ_INTERVAL)
     api.read_items.side_effect = AlexapyConnectionError("down")
     await hass.services.async_call(
         TODO_DOMAIN,

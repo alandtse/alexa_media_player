@@ -600,6 +600,9 @@
       },
       "next_reminder": {
         "name": "Next reminder"
+      },
+      "last_read": {
+        "name": "{list} last read"
       }
     },
     "todo": {

@@ -3102,16 +3102,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     )
                     data = None
 
+                if data is not None:
+                    # A later read may no longer contain this dismissal.
+                    await process_notifications(login, raw_notifications=data)
+
                 if revision != refresh_revision:
-                    # An in-flight read cannot satisfy a later request.
+                    # Publish usable data but keep the newer request pending.
                     retries = 0
                     continue
                 if data is not None:
-                    # Success: update through the normal processing path
-                    await process_notifications(login, raw_notifications=data)
-                    if revision != refresh_revision:
-                        retries = 0
-                        continue
                     account["notifications_retry_count"] = 0
                     account["notifications_pending"].clear()
 

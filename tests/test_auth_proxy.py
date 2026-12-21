@@ -170,6 +170,13 @@ def test_empty_form_action_submits_back_to_new_otp_not_proxy_root():
             '<form data-msg="a > b" action="">',
             'action="http://ha:8123/p/ap/mfa/new-otp?ie=UTF8&amp;arb=1"',
         ),
+        (
+            '<form data-note=\' action="" \' action="">',
+            (
+                '<form data-note=\' action="" \' action="http://ha:8123/p/ap/mfa/'
+                'new-otp?ie=UTF8&amp;arb=1">'
+            ),
+        ),
         ('<form data-action="">', '<form data-action="">'),
         ('<form method="post">', '<form method="post">'),
         ('<form action="/ap/signin">', '<form action="/ap/signin">'),
@@ -202,6 +209,17 @@ def test_rewrite_empty_form_actions_preserves_encoding_trailing_slash_and_fragme
         '<form action="http://ha:8123/proxy/id/ap/mfa/new%20otp'
         '?arb=a%2Bb%3D1&amp;x=1&amp;x=2#frag"></form>'
     )
+
+
+def test_rewrite_empty_form_actions_keeps_raw_query_bytes():
+    """Invalid percent-escapes in the query are passed through unchanged."""
+    auth_proxy = _load_auth_proxy()
+    result = auth_proxy.rewrite_empty_form_actions(
+        '<form action="">',
+        URL("http://ha:8123/p"),
+        URL("https://www.amazon.de/ap/mfa/new-otp?x=%FF&arb=1"),
+    )
+    assert result == ('<form action="http://ha:8123/p/ap/mfa/new-otp?x=%FF&amp;arb=1">')
 
 
 def test_interceptor_noop_when_text_or_response_missing():

@@ -13,9 +13,10 @@ from yarl import URL
 _LOGGER = logging.getLogger(__name__)
 
 _FORM_TAG_RE = re.compile(r"""<form\b(?:[^>"']|"[^"]*"|'[^']*')*>""", re.IGNORECASE)
-_EMPTY_ACTION_RE = re.compile(
-    r'(\s+action\s*=\s*)(["\'])([ \t\r\n]*)\2',
-    re.IGNORECASE,
+# One attribute per match; quoted values are consumed whole so text inside
+# another attribute's value is never mistaken for an action attribute.
+_ATTR_RE = re.compile(
+    r"""(\s+)([^\s=>"'/]+)(?:(\s*=\s*)("[^"]*"|'[^']*'|[^\s"'>]*))?"""
 )
 
 
@@ -27,11 +28,13 @@ def _proxied_page_url(access_url: URL, resp_url: URL) -> str:
         if resp_url.raw_path.startswith("/")
         else f"/{resp_url.raw_path}"
     )
-    return str(
-        access_url.with_path(f"{proxy_base}{resp_path}", encoded=True)
-        .with_query(resp_url.query)
-        .with_fragment(resp_url.fragment)
-    )
+    # Raw query/fragment strings keep the upstream bytes exactly (no re-encoding).
+    url = str(access_url.with_path(f"{proxy_base}{resp_path}", encoded=True))
+    if resp_url.raw_query_string:
+        url += f"?{resp_url.raw_query_string}"
+    if resp_url.raw_fragment:
+        url += f"#{resp_url.raw_fragment}"
+    return url
 
 
 def rewrite_empty_form_actions(html_text: str, access_url: URL, resp_url: URL) -> str:
@@ -41,20 +44,30 @@ def rewrite_empty_form_actions(html_text: str, access_url: URL, resp_url: URL) -
 
     def _replace_form(form_match: re.Match[str]) -> str:
         form_tag = form_match.group(0)
-        new_tag, count = _EMPTY_ACTION_RE.subn(
-            lambda action_match: (
-                f"{action_match.group(1)}{action_match.group(2)}"
-                f"{escaped_url}{action_match.group(2)}"
-            ),
-            form_tag,
-            count=1,
-        )
-        if count:
-            _LOGGER.debug(
-                "Resolved empty form action -> '%s' (page: %s)",
-                proxied_url,
-                resp_url.path,
+        done = False
+
+        def _replace_attr(attr_match: re.Match[str]) -> str:
+            nonlocal done
+            value = attr_match.group(4) or ""
+            if (
+                done
+                or attr_match.group(2).lower() != "action"
+                or len(value) < 2
+                or value[0] not in "\"'"
+                or value[1:-1].strip(" \t\r\n")
+            ):
+                return attr_match.group(0)
+            done = True
+            quote = value[0]
+            return (
+                f"{attr_match.group(1)}{attr_match.group(2)}{attr_match.group(3)}"
+                f"{quote}{escaped_url}{quote}"
             )
+
+        new_tag = form_tag[:5] + _ATTR_RE.sub(_replace_attr, form_tag[5:])
+        if done:
+            # The URL carries the flow id and upstream query values; do not log it.
+            _LOGGER.debug("Resolved empty form action (page: %s)", resp_url.path)
         return new_tag
 
     return _FORM_TAG_RE.sub(_replace_form, html_text)

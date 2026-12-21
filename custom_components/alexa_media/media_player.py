@@ -1276,13 +1276,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             address = device.get("address")
             if address and source == f"{device['friendlyName']} ({address})":
                 return label, device
-        if source.endswith("]"):
-            bracket = source.rfind("[")
-            if bracket != -1:
-                address = source[bracket + 1 : -1]
-                for label, device in entries:
-                    if device.get("address") == address:
-                        return label, device
+        bracket = re.search(r"\[([^\]]+)\](?: \d+)?$", source)
+        if bracket is not None:
+            address = bracket.group(1)
+            for label, device in entries:
+                if device.get("address") == address:
+                    return label, device
         return None, None
 
     def _get_source(self):

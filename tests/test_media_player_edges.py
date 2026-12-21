@@ -3120,3 +3120,10 @@ async def test_raw_name_preferred_over_retained_alias_and_stale_bracket_alias():
         await client.async_select_source("Phone (AA:BB) [AA:BB]")
     await asyncio.gather(*tasks)
     client.alexa_api.set_bluetooth.assert_awaited_once_with("AA:BB")
+
+    client.alexa_api.set_bluetooth.reset_mock()
+    tasks.clear()
+    with patch.object(mp, "is_http2_enabled", return_value=True):
+        await client.async_select_source("Phone (AA:BB) [AA:BB] 2")
+    await asyncio.gather(*tasks)
+    client.alexa_api.set_bluetooth.assert_awaited_once_with("AA:BB")

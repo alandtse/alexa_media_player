@@ -2383,11 +2383,7 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
         ) as process,
         patch.object(mp.os.path, "exists", return_value=False),
         patch.object(mp.urllib.request, "urlretrieve") as urlretrieve,
-        patch.object(
-            mp.subprocess,
-            "run",
-            MagicMock(return_value=SimpleNamespace(returncode=0)),
-        ) as run,
+        patch.object(mp.subprocess, "run") as run,
         patch.object(hass, "async_add_executor_job", AsyncMock()) as executor,
     ):
         await client.async_play_tts_cloud_say(
@@ -2400,17 +2396,12 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
     process.assert_called_once_with(hass, "http://src/abc.mp3")
     input_path = str(tmp_path / f"{UPLOAD_PATH}/abc_input.mp3")
     output_path = str(tmp_path / f"{UPLOAD_PATH}/abc_output.mp3")
-    executor.assert_awaited_once_with(
-        urlretrieve,
-        "http://processed/abc.mp3",
-        input_path,
-    )
-    run.assert_called_once()
-    command = run.call_args.args[0]
-    assert command[0] == "ffmpeg"
-    assert command[command.index("-i") + 1] == input_path
-    assert command[-1] == output_path
-    assert run.call_args.kwargs == {"check": True}
+    # Both blocking steps go to the executor; ffmpeg never runs on the event loop.
+    assert [awaited.args for awaited in executor.await_args_list] == [
+        (urlretrieve, "http://processed/abc.mp3", input_path),
+        (mp._convert_tts_audio, input_path, output_path),
+    ]
+    run.assert_not_called()
     client.async_send_tts.assert_awaited_once_with(
         "<audio src='https://ha.example/local/alexa_tts/abc_output.mp3' />"
     )
@@ -2453,7 +2444,11 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
         patch.object(mp.os.path, "exists", return_value=False),
         patch.object(mp.urllib.request, "urlretrieve"),
         patch.object(mp.subprocess, "run", side_effect=failure),
-        patch.object(hass, "async_add_executor_job", AsyncMock()),
+        patch.object(
+            hass,
+            "async_add_executor_job",
+            AsyncMock(side_effect=lambda target, *args: target(*args)),
+        ),
     ):
         with pytest.raises(mp.subprocess.CalledProcessError):
             await client.async_play_tts_cloud_say(
@@ -2470,6 +2465,49 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
         await client.async_play_tts_cloud_say("https://ha.example/", "x.mp3")
     client.async_send_tts.assert_awaited_once_with(STREAMING_ERROR_MESSAGE)
     warning.assert_called_once_with(STREAMING_ERROR_MESSAGE)
+
+
+def test_convert_tts_audio_publishes_only_a_complete_file(tmp_path):
+    source = tmp_path / "abc_input.mp3"
+    output = tmp_path / "abc_output.mp3"
+    source.write_bytes(b"input")
+
+    def fake_ffmpeg(command, check):
+        assert check is True
+        assert command[0] == "ffmpeg"
+        assert command[command.index("-i") + 1] == str(source)
+        # ffmpeg picks the container from the extension
+        assert command[-1].endswith(".mp3")
+        with open(command[-1], "wb") as file:
+            file.write(b"converted")
+        # Still converting: another player must not find a cached file yet
+        assert not output.exists()
+
+    with patch.object(mp.subprocess, "run", side_effect=fake_ffmpeg):
+        mp._convert_tts_audio(str(source), str(output))
+
+    assert output.read_bytes() == b"converted"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [
+        "abc_input.mp3",
+        "abc_output.mp3",
+    ]
+
+
+def test_convert_tts_audio_leaves_no_file_when_ffmpeg_fails(tmp_path):
+    output = tmp_path / "abc_output.mp3"
+
+    def failing_ffmpeg(command, check):
+        with open(command[-1], "wb") as file:
+            file.write(b"half")
+        raise mp.subprocess.CalledProcessError(1, command)
+
+    with (
+        patch.object(mp.subprocess, "run", side_effect=failing_ffmpeg),
+        pytest.raises(mp.subprocess.CalledProcessError),
+    ):
+        mp._convert_tts_audio("abc_input.mp3", str(output))
+
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.asyncio

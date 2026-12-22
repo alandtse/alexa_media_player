@@ -8,12 +8,14 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 """
 
 import asyncio
+import contextlib
 import logging
 import os
 import re
 import subprocess
 from typing import Any, Optional
 import urllib.request
+import uuid
 
 from alexapy import AlexapyLoginError
 from homeassistant import util
@@ -132,6 +134,35 @@ async def create_www_directory(hass: HomeAssistant):
                 os.makedirs(path, exist_ok=True)
 
     await hass.async_add_executor_job(mkdir)
+
+
+def _convert_tts_audio(input_file_path: str, output_file_path: str) -> None:
+    """Convert TTS audio to an Alexa-compatible MP3. Blocks; run in the executor."""
+    # Another player may look for output_file_path while ffmpeg is still running,
+    # so the file must not appear there before it is complete.
+    partial_file_path = f"{output_file_path}.{uuid.uuid4().hex}.mp3"
+    command = [
+        "ffmpeg",
+        "-i",
+        input_file_path,
+        "-ac",
+        "2",
+        "-codec:a",
+        "libmp3lame",
+        "-b:a",
+        "48k",
+        "-ar",
+        "24000",
+        "-write_xing",
+        "0",
+        partial_file_path,
+    ]
+    try:
+        subprocess.run(command, check=True)
+        os.replace(partial_file_path, output_file_path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(partial_file_path)
 
 
 # @retry_async(limit=5, delay=2, catch_exceptions=True)
@@ -2100,30 +2131,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 await self.hass.async_add_executor_job(
                     urllib.request.urlretrieve, media_id, input_file_path
                 )
-                command = [
-                    "ffmpeg",
-                    "-i",
-                    input_file_path,
-                    "-ac",
-                    "2",
-                    "-codec:a",
-                    "libmp3lame",
-                    "-b:a",
-                    "48k",
-                    "-ar",
-                    "24000",
-                    "-write_xing",
-                    "0",
-                    output_file_path,
-                ]
-                if subprocess.run(command, check=True).returncode != 0:
-                    _LOGGER.error(
-                        "%s: %s:ffmpeg command FAILED converting %s to %s",
-                        hide_email(self._login.email),
-                        self,
-                        input_file_path,
-                        output_file_path,
-                    )
+                await self.hass.async_add_executor_job(
+                    _convert_tts_audio, input_file_path, output_file_path
+                )
 
             _LOGGER.debug(
                 "%s: %s:Playing %slocal/alexa_tts%s",

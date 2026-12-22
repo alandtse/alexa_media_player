@@ -1161,7 +1161,8 @@ async def test_dnd_throttle_logs_when_deferred_task_already_scheduled(hass):
 
 
 @pytest.mark.asyncio
-async def test_notifications_refresh_schedule_and_worker_paths(hass):
+@pytest.mark.parametrize("follow_up", ["repeat", "edit", "throttled"])
+async def test_notifications_refresh_schedule_and_worker_paths(hass, follow_up):
     captured = await capture_setup(hass)
     account = captured.account
     login = captured.login
@@ -1175,6 +1176,9 @@ async def test_notifications_refresh_schedule_and_worker_paths(hass):
             "deviceSerialNumber": ECHO,
             "type": "MusicAlarm",
             "notificationIndex": "1",
+            "id": f"alarm-{ECHO}-1",
+            "musicEntity": "Radio Bielefeld",
+            "musicAlarmId": "00000000-0000-4000-8000-000000000001",
             "originalDate": "2026-01-02",
             "originalTime": "07:30",
             "status": "OFF",
@@ -1182,7 +1186,9 @@ async def test_notifications_refresh_schedule_and_worker_paths(hass):
         },
     ]
     account["notifications"] = {
-        ECHO: {"Alarm": {"1": {"status": "SNOOZED", "version": "1"}}}
+        ECHO: {
+            "Alarm": {"1": {**notifications[-1], "status": "SNOOZED", "version": "1"}}
+        }
     }
     events = []
 
@@ -1203,25 +1209,37 @@ async def test_notifications_refresh_schedule_and_worker_paths(hass):
     release = asyncio.Event()
 
     async def _blocking_notifications(_login):
+        if get_notifications.await_count == 2:
+            if follow_up == "repeat":
+                return notifications
+            if follow_up == "throttled":
+                return None
+            # Only the first response contains the dismissal. The next
+            # read already reflects an edit, two versions later.
+            return [{**notifications[-1], "version": "4", "originalTime": "08:00"}]
         started.set()
         await release.wait()
         return notifications
 
-    with patch.object(
-        alexa_media.AlexaAPI,
-        "get_notifications",
-        AsyncMock(side_effect=_blocking_notifications),
-    ) as get_notifications:
+    with (
+        patch.object(
+            alexa_media.AlexaAPI,
+            "get_notifications",
+            AsyncMock(side_effect=_blocking_notifications),
+        ) as get_notifications,
+        patch.object(alexa_media, "NOTIFY_REFRESH_MAX_RETRIES", 0),
+    ):
         schedule(hass, EMAIL, device_serial=ECHO, reason="push")
         first_task = account["notifications_refresh_task"]
         try:
             await asyncio.wait_for(started.wait(), timeout=1)
-            # A second schedule while the task is running only updates pending.
+            # A request during the read needs a fresh result from the same worker.
             schedule(hass, EMAIL, device_serial=None, reason="second")
             assert account["notifications_pending"] == {ECHO, "*"}
             release.set()
             await first_task
-            get_notifications.assert_awaited_once_with(login)
+            assert get_notifications.await_count == 2
+            get_notifications.assert_awaited_with(login)
         finally:
             release.set()
             if first_task is not None and not first_task.done():
@@ -1230,14 +1248,21 @@ async def test_notifications_refresh_schedule_and_worker_paths(hass):
                     await first_task
 
     assert account["notifications_pending"] == set()
-    assert account["notifications_retry_count"] == 0
+    assert account["notifications_retry_count"] == (
+        1 if follow_up == "throttled" else 0
+    )
     assert account["notifications_refresh_task"] is None
     alarm = account["notifications"][ECHO]["Alarm"]["1"]
-    assert alarm["date_time"] == "2026-01-02 07:30"
+    expected_time = "08:00" if follow_up == "edit" else "07:30"
+    assert alarm["date_time"] == f"2026-01-02 {expected_time}"
+    assert alarm["version"] == ("4" if follow_up == "edit" else "2")
     await hass.async_block_till_done()
-    assert events and events[0].data["device"]["id"] == ECHO
+    assert len(events) == 1
+    assert events[0].data["device"]["id"] == ECHO
+    assert events[0].data["event"]["notificationIndex"] == "1"
+    assert events[0].data["event"]["version"] == "2"
 
-    # Exceptions and retries: data None until max retries, leaving pending set.
+    # Exhaustion releases the edit guard without dropping the cached alarm.
     account["notifications_pending"] = {ECHO}
     with (
         patch.object(
@@ -1250,9 +1275,33 @@ async def test_notifications_refresh_schedule_and_worker_paths(hass):
     ):
         await run_refresh(hass, EMAIL)
     assert get_notifications.await_count == 2
-    assert account["notifications_pending"] == {ECHO}
+    assert account["notifications_pending"] == set()
+    assert account["notifications"][ECHO]["Alarm"]["1"] is alarm
     assert account["notifications_retry_count"] == 2
     assert account["notifications_refresh_task"] is None
+
+    # A new request during the last read must still get its own attempt.
+    async def reschedule(login):
+        if read.await_count == 1:
+            # Let HA register the eagerly started worker before the next request.
+            await asyncio.sleep(0)
+            schedule(hass, EMAIL, device_serial=ECHO, reason="update_alarm")
+            return None
+        return [{**alarm, "version": "6", "originalTime": "08:15"}]
+
+    with (
+        patch.object(
+            alexa_media.AlexaAPI, "get_notifications", side_effect=reschedule
+        ) as read,
+        patch.object(alexa_media, "NOTIFY_REFRESH_MAX_RETRIES", 0),
+        patch.object(alexa_media, "NOTIFY_REFRESH_BACKOFF", 0),
+    ):
+        schedule(hass, EMAIL, device_serial=ECHO, reason="push")
+        await account["notifications_refresh_task"]
+    assert read.await_count == 2
+    assert account["notifications_refresh_task"] is None
+    assert not account["notifications_pending"]
+    assert account["notifications"][ECHO]["Alarm"]["1"]["originalTime"] == "08:15"
 
     # Missing login returns early without clearing pending.
     account["notifications_pending"] = {ECHO}

@@ -287,27 +287,6 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         entry = registry.async_get(entity_id)
         return entry is None or entry.disabled_by is None
 
-    def _any_list_wanted(self, lists: dict[str, AlexaList] | None = None) -> bool:
-        """Return whether any known list should be read.
-
-        Lists read before are checked one by one; before the first read,
-        the registered entities decide, so a disabled list is not polled
-        for after a reload either.
-        """
-        known = self.data if lists is None else lists
-        if known:
-            return any(self._wanted(list_id) for list_id in known)
-        prefix = f"{self.config_entry.entry_id}_list_"
-        entries = [
-            entry
-            for entry in er.async_entries_for_config_entry(
-                er.async_get(self.hass), self.config_entry.entry_id
-            )
-            if entry.entity_id.startswith("todo.")
-            and entry.unique_id.startswith(prefix)
-        ]
-        return not entries or any(entry.disabled_by is None for entry in entries)
-
     async def _async_update_data(self) -> dict[str, AlexaList]:
         """Read all lists, keeping the last good items of a list on failure."""
         async with self._fetch_lock:
@@ -634,8 +613,8 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             return False
 
     def _set_interval(self, lists: dict[str, AlexaList] | None = None) -> None:
-        """Poll less often while the HTTP2 push connection is up or all lists are disabled."""
-        if not self._any_list_wanted(lists):
+        """Poll less often with HTTP2 push or when all lists are disabled."""
+        if lists and not any(self._wanted(list_id) for list_id in lists):
             self.update_interval = LISTS_SCAN_INTERVAL_DISABLED
             return
         self.update_interval = (

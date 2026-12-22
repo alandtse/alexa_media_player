@@ -52,6 +52,7 @@ from custom_components.alexa_media.todo import (
     LISTS_DISCOVERY_RETRY_DELAYS,
     LISTS_REFRESH_COOLDOWN,
     LISTS_SCAN_INTERVAL,
+    LISTS_SCAN_INTERVAL_DISABLED,
     LISTS_SCAN_INTERVAL_WITHOUT_PUSH,
     AlexaListReadSensor,
     AlexaListsCoordinator,
@@ -780,8 +781,10 @@ async def test_disabled_lists_are_not_read(hass, api, entry, account):
     assert read == {"shop-1", "todo-1"}
 
 
-async def test_all_lists_disabled_stops_the_poll(hass, api, entry, account):
-    """With every list entity disabled the List API is not polled at all."""
+async def test_all_lists_disabled_skips_item_reads_and_slows_polling(
+    hass, api, entry, account
+):
+    """With every list entity disabled, get_lists still runs so new lists appear."""
     await _load(hass, entry)
     coordinator = account[ACCOUNT_KEY]
     registry = er.async_get(hass)
@@ -792,29 +795,43 @@ async def test_all_lists_disabled_stops_the_poll(hass, api, entry, account):
         )
     api.get_lists.reset_mock()
     api.read_items.reset_mock()
+    api.get_list_items_page.reset_mock()
 
     await coordinator.async_refresh()
 
-    api.get_lists.assert_not_awaited()
+    api.get_lists.assert_awaited_once()
     api.read_items.assert_not_awaited()
+    api.get_list_items_page.assert_not_awaited()
     assert coordinator.last_update_success
     assert coordinator.data
+    assert coordinator.update_interval == LISTS_SCAN_INTERVAL_DISABLED
 
-    # Re-enabling a list resumes the poll.
-    registry.async_update_entity(_entity_id(hass, entry, "shop-1"), disabled_by=None)
+    # A new list created in Alexa (or via create_list) is discovered on refresh
+    # and restores the normal polling interval.
+    api.get_lists.side_effect = None
+    api.get_lists.return_value = [
+        *deepcopy(LISTS),
+        {"listId": "new-1", "listType": "CUSTOM", "listName": "New", "version": 1},
+    ]
+    api.items["new-1"] = [
+        {"itemId": "n1", "itemName": "item", "itemStatus": "ACTIVE", "version": 1}
+    ]
+    api.get_lists.reset_mock()
+    api.get_list_items_page.reset_mock()
     await coordinator.async_refresh()
+    await hass.async_block_till_done()
+
     api.get_lists.assert_awaited_once()
+    read = [call.args[1] for call in api.get_list_items_page.await_args_list]
+    assert read == ["new-1"]
+    assert hass.states.get(_entity_id(hass, entry, "new-1")).state == "1"
+    assert coordinator.update_interval == LISTS_SCAN_INTERVAL_WITHOUT_PUSH
 
 
-async def test_all_lists_disabled_before_first_load_stops_the_poll(
+async def test_all_lists_disabled_before_first_load_skips_item_reads(
     hass, api, entry, account
 ):
-    """Lists disabled before the first read are not polled at startup.
-
-    With every list entity already disabled in the registry, the
-    coordinator has no cached lists yet, so only the registry can tell
-    it that nothing is wanted.
-    """
+    """Lists disabled before the first read skip item reads but still check get_lists."""
     registry = er.async_get(hass)
     for list_id in ("shop-1", "todo-1", "custom-1"):
         registered = registry.async_get_or_create(
@@ -832,13 +849,13 @@ async def test_all_lists_disabled_before_first_load_stops_the_poll(
 
     await _load(hass, entry)
 
-    api.get_lists.assert_not_awaited()
+    api.get_lists.assert_awaited_once()
     api.read_items.assert_not_awaited()
     api.get_list_items_page.assert_not_awaited()
-    assert not account[ACCOUNT_KEY].data
+    assert account[ACCOUNT_KEY].update_interval == LISTS_SCAN_INTERVAL_DISABLED
     assert hass.states.get(_entity_id(hass, entry, "shop-1")) is None
 
-    # Enabling one list and reloading reads the lists again.
+    # Enabling one list and reloading reads its items and restores the interval.
     registry.async_update_entity(_entity_id(hass, entry, "shop-1"), disabled_by=None)
     api.get_lists.reset_mock()
     api.get_list_items_page.reset_mock()
@@ -849,6 +866,64 @@ async def test_all_lists_disabled_before_first_load_stops_the_poll(
     read = [call.args[1] for call in api.get_list_items_page.await_args_list]
     assert read == ["shop-1"]
     assert hass.states.get(_entity_id(hass, entry, "shop-1")).state == "1"
+    assert account[ACCOUNT_KEY].update_interval == LISTS_SCAN_INTERVAL_WITHOUT_PUSH
+
+
+async def test_item_read_401_while_get_lists_succeeds_reports_relogin_once(
+    hass, api, entry, account
+):
+    """A persistent 401 on one list's items does not report a relogin on every poll."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = account["login_obj"]
+    login.test_loggedin = AsyncMock(return_value=True)
+    login.access_token = "refused"  # nosec B105
+    login.expires_in = time.time() + 3600
+    login.refresh_token = "refresh"  # nosec B105
+
+    token_counter = 0
+
+    async def _refresh():
+        nonlocal token_counter
+        token_counter += 1
+        login.access_token = f"renewed-{token_counter}"  # nosec B105
+        login.expires_in = time.time() + 3600
+        return True
+
+    login.refresh_access_token = AsyncMock(side_effect=_refresh)
+    fail_shop = True
+
+    async def _page(login_obj, list_id, *, limit=100, next_token=None):
+        if list_id == "shop-1" and fail_shop:
+            raise AlexapyLoginError("401")
+        return {"itemInfoList": deepcopy(api.items[list_id])}
+
+    api.get_list_items_page.side_effect = _page
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        # Poll 1: get_lists succeeds, shop-1 items fail 401 -> renews, retries,
+        # fails 401 again -> reports relogin once.
+        await coordinator.async_refresh()
+        assert report.call_count == 1
+        assert login.refresh_access_token.await_count == 1
+
+        # Poll 2: get_lists still succeeds, shop-1 items still fail 401 ->
+        # episode has not ended, so no second relogin or renewal.
+        await coordinator.async_refresh()
+        assert report.call_count == 1
+        assert login.refresh_access_token.await_count == 1
+
+        # Poll 3: shop-1 items succeed -> episode ends.
+        fail_shop = False
+        await coordinator.async_refresh()
+        assert report.call_count == 1
+
+        # Poll 4: a later 401 starts a new episode.
+        fail_shop = True
+        await coordinator.async_refresh()
+        assert report.call_count == 2
 
 
 async def test_a_refused_token_is_retried_with_the_renewed_token(

@@ -62,6 +62,7 @@ PARALLEL_UPDATES = 1
 # Alexa pushes list changes over HTTP2; polling only catches missed events.
 LISTS_SCAN_INTERVAL = timedelta(minutes=15)
 LISTS_SCAN_INTERVAL_WITHOUT_PUSH = timedelta(minutes=5)
+LISTS_SCAN_INTERVAL_DISABLED = timedelta(hours=1)
 # Coalesce the burst of push events that one spoken request can cause.
 LISTS_REFRESH_COOLDOWN = 3.0
 # Seconds a renewal of the OAuth access token may take (it holds the OAuth lock)
@@ -286,15 +287,16 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         entry = registry.async_get(entity_id)
         return entry is None or entry.disabled_by is None
 
-    def _any_list_wanted(self) -> bool:
+    def _any_list_wanted(self, lists: dict[str, AlexaList] | None = None) -> bool:
         """Return whether any known list should be read.
 
         Lists read before are checked one by one; before the first read,
         the registered entities decide, so a disabled list is not polled
         for after a reload either.
         """
-        if self.data:
-            return any(self._wanted(list_id) for list_id in self.data)
+        known = self.data if lists is None else lists
+        if known:
+            return any(self._wanted(list_id) for list_id in known)
         prefix = f"{self.config_entry.entry_id}_list_"
         entries = [
             entry
@@ -321,13 +323,6 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 )
                 self.unsupported = True
                 return {}
-            if not self._any_list_wanted():
-                self._set_interval()
-                _LOGGER.debug(
-                    "%s: All list entities are disabled; skipping the lists read",
-                    hide_email(self.email),
-                )
-                return self.data or {}
             if self.data is None:
                 await self._async_renew_expired_token(login)
             records: Any = None
@@ -347,9 +342,8 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     return self._keep_or_fail(f"Unable to read the Alexa lists: {err}")
             if not isinstance(records, list):
                 return self._keep_or_fail("Alexa returned no list data")
-            self._relogin_reported = False
-            self._renewed_token = None
 
+            all_items_confirmed = True
             previous = self.data or {}
             lists: dict[str, AlexaList] = {}
             for record in records:
@@ -369,6 +363,8 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     )
                     if confirmed:
                         read_at = dt_util.utcnow()
+                    else:
+                        all_items_confirmed = False
                     if confirmed and items is not None:
                         await self._reconcile_order(list_id, items)
                 lists[list_id] = AlexaList(
@@ -380,7 +376,10 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     confirmed=confirmed,
                     read_at=read_at,
                 )
-        self._set_interval()
+            if all_items_confirmed:
+                self._relogin_reported = False
+                self._renewed_token = None
+        self._set_interval(lists)
         return lists
 
     async def _async_renew_expired_token(self, login) -> None:
@@ -555,7 +554,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
     async def async_report_login_error(self, login) -> bool:
         """Report an authentication failure of the list API once per episode.
 
-        The episode ends with the next successful read of the lists.
+        The episode ends with the next successful read of the lists and their items.
 
         The list API needs a valid OAuth access token, which runs out while
         Home Assistant is stopped, and it can also refuse a token that has not
@@ -634,8 +633,11 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         except HomeAssistantError:
             return False
 
-    def _set_interval(self) -> None:
-        """Poll less often while the HTTP2 push connection is up."""
+    def _set_interval(self, lists: dict[str, AlexaList] | None = None) -> None:
+        """Poll less often while the HTTP2 push connection is up or all lists are disabled."""
+        if not self._any_list_wanted(lists):
+            self.update_interval = LISTS_SCAN_INTERVAL_DISABLED
+            return
         self.update_interval = (
             LISTS_SCAN_INTERVAL
             if is_http2_enabled(

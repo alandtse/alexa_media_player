@@ -76,6 +76,10 @@ LOCAL_TIMEZONE = datetime.datetime.now(datetime.timezone.utc).astimezone().tzinf
 
 _ABSOLUTE_ZERO = {"CELSIUS": -273.15, "FAHRENHEIT": -459.67, "KELVIN": 0}
 
+# Fired timer runs are remembered after Amazon stops reporting the timer, so
+# keep only the most recent ones.
+_MAX_FIRED_TIMER_RUNS = 50
+
 
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
     # pylint: disable=too-many-locals
@@ -748,6 +752,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._tracker: Optional[Callable] = None
         self._expired_trackers: dict[str, Callable] = {}
         self._deadline_retained_timers: set[str] = set()
+        # Version of the last run that fired, by timer id.
+        self._fired_timer_runs: dict[str, str] = {}
         self._dismissed: Optional[datetime.datetime] = None
         self._status: Optional[str] = None
         self._amz_id: Optional[str] = None
@@ -881,7 +887,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
 
     def _timer_ran_out(self, timer) -> bool:
         """Return whether the given timer is still ON with no time left."""
-        if self._type != "Timer" or not timer:
+        # Without an id the record cannot be matched to the same timer.
+        if self._type != "Timer" or not timer or timer.get("id") is None:
             return False
         return any(
             item[1].get("id") == timer.get("id")
@@ -912,7 +919,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             else:
                 self._expired_trackers.pop(timer_id, None)
                 self._deadline_retained_timers.discard(timer_id)
-            self._trigger_event(time_date, event=event)
+            self._trigger_timer_event(time_date, event)
 
         cancel = async_track_point_in_utc_time(self.hass, _fire, when)
         self._tracker = cancel
@@ -921,6 +928,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         """Cancel kept events whose timer was removed, stopped or restarted."""
         for timer_id in list(self._expired_trackers):
             if self._timer_ran_out({"id": timer_id}):
+                self._deadline_retained_timers.discard(timer_id)
                 continue
             still_omitted = timer_id in self._deadline_retained_timers and not any(
                 item[1].get("id") == timer_id for item in self._all
@@ -929,6 +937,42 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 continue
             self._deadline_retained_timers.discard(timer_id)
             self._expired_trackers.pop(timer_id)()
+
+    def _trigger_timer_event(self, time_date, event) -> None:
+        """Fire the event of a notification once for the run it ended."""
+        timer_id, version = event[1].get("id"), event[1].get("version")
+        # Without an id or a version one run cannot be told apart from another.
+        if self._type == "Timer" and timer_id is not None and version is not None:
+            if self._fired_timer_runs.get(timer_id) == version:
+                return
+            self._fired_timer_runs.pop(timer_id, None)
+            self._fired_timer_runs[timer_id] = version
+            if len(self._fired_timer_runs) > _MAX_FIRED_TIMER_RUNS:
+                del self._fired_timer_runs[next(iter(self._fired_timer_runs))]
+        self._trigger_event(time_date, event=event)
+
+    def _fire_timers_that_ran_out_unselected(self, previous_active) -> None:
+        """Fire the event of a timer that reached zero while it was not next."""
+        # Only the next timer has an event scheduled, so another timer that was
+        # still running at the last refresh and is now at zero never got one.
+        was_running = {
+            item[1].get("id")
+            for item in previous_active
+            if item[1] is not self._prior_value
+            and (item[1].get(self._sensor_property) or 0) > 0
+        }
+        # A refresh without the timer says nothing about a later stale reading,
+        # so a fired run is only forgotten once the timer shows another version.
+        for item in self._all:
+            timer_id, version = item[1].get("id"), item[1].get("version")
+            fired = self._fired_timer_runs.get(timer_id)
+            if fired is not None and version is not None and fired != version:
+                del self._fired_timer_runs[timer_id]
+        for item in self._active:
+            # A stale reading keeps the version of the run that already fired;
+            # restarting the timer changes it.
+            if item[1].get("id") in was_running and self._timer_ran_out(item[1]):
+                self._trigger_timer_event(dt.utcnow(), item)
 
     def _process_raw_notifications(self):
         # Build full list for this device/type
@@ -978,6 +1022,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
 
         now = dt.now()
 
+        previous_active = self._active
         # Filter ACTIVE (ON / SNOOZED, excluding expired snoozes)
         self._active = list(
             filter(lambda item: self._is_active_notification(item, now), self._all)
@@ -988,6 +1033,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if self._type == "Alarm":
             self._next = self._select_next_alarm(now)
         elif self._type == "Timer":
+            self._fire_timers_that_ran_out_unselected(previous_active)
             self._next = self._select_next_timer()
         else:
             self._next = self._active[0][1] if self._active else None
@@ -1058,7 +1104,15 @@ class AlexaMediaNotificationSensor(SensorEntity):
                     # Amazon can report the timer at zero before its callback
                     # runs; its event still has to fire once, as already set.
                     self._keep_expired_timer_event(self._prior_value["id"])
-                elif prior_expired:
+                elif (
+                    prior_expired
+                    and self._prior_value is not None
+                    and self._prior_value.get("id") is not None
+                    and not any(
+                        item[1].get("id") == self._prior_value["id"]
+                        for item in self._all
+                    )
+                ):
                     self._keep_expired_timer_event(
                         self._prior_value["id"], deadline_retained=True
                     )

@@ -73,6 +73,7 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.amazon_kids_disable`           | Release an Echo from Amazon Kids.                       |
 | `alexa_media.repeat_last_message`           | Repeat the last message sent to a media player.         |
 | `alexa_media.create_alarm`                  | Create an alarm on an Echo.                             |
+| `alexa_media.update_alarm`                  | Edit an active Echo alarm's schedule.                   |
 | `alexa_media.list_alarms`                   | Return cached alarm metadata for one Echo.              |
 | `alexa_media.enable_alarm`                  | Turn on an Echo alarm.                                  |
 | `alexa_media.disable_alarm`                 | Turn off an Echo alarm without deleting it.             |
@@ -99,6 +100,39 @@ may still return the previous voice interaction because the latest record is
 not yet available in Alexa Voice History. Home Assistant can deliver state and
 event updates after the action returns. An unchanged result emits no Last Called
 change event.
+
+## Editing an active alarm
+
+Use the alarm's ID or notification index from the next-alarm sensor's
+`sorted_all` attribute. The service checks control permission on the selected
+Echo and preserves the alarm's tone or music asset, including radio stations.
+
+```yaml
+action: alexa_media.update_alarm
+data:
+  entity_id: media_player.kitchen_echo
+  alarm_id: "<id from sorted_all>"
+  time: "08:30:00"
+```
+
+Omitting `days` or setting `days: null` keeps the existing recurrence and a future one-off date.
+If the requested time has passed on the original date, Alexa uses the next
+occurrence of that time, which can move the alarm to a later date.
+Setting `days: []` schedules the next one-off occurrence of the requested time.
+This can move a future alarm to today.
+Converting a repeating alarm to a one-off this way also removes its Home
+Assistant alarm switch, so automations that use that switch stop working.
+Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
+`everyday` presets work as for `create_alarm`. Use each preset alone.
+
+Amazon turns alarms on when it changes their schedule. This action only
+edits active alarms. It requires the Echo's timezone and a stable alarm ID.
+Monthly alarms are unsupported. The action checks the alarm with Alexa
+before writing. An overlapping action on the same alarm is rejected while a
+change is in progress. Wait for it to finish before retrying. Alexa can
+return cached data, so wait for the alarm list to
+refresh after changes. If a request times out, check the alarm in Alexa
+before retrying.
 
 ## Smart-home groups and devices
 

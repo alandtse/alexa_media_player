@@ -854,8 +854,6 @@ def retain_entity_samples(
         has_usable_current = any(not _is_polling_error(s) for s in current_states)
         retained = {}
         for state in previous.get(entity_id, []):
-            if has_usable_current and _is_polling_error(state):
-                continue
             key = _sample_key(state)
             seen = previously_seen.get((entity_id, key))
             if seen is None:
@@ -864,10 +862,26 @@ def retain_entity_samples(
                 seen = previous_seen
             elif ttl is not None and seen_now[0] - seen[0] > ttl.total_seconds():
                 continue
+            # A later poll's error outlives the reply of an older, slower one.
+            if (
+                has_usable_current
+                and _is_polling_error(state)
+                and seen[1] <= poll_sequence
+            ):
+                continue
             retained[key] = state
             observed[(entity_id, key)] = seen
 
-        for state in current.get(entity_id, []):
+        # A later poll already read this endpoint, so an error from this older
+        # reply is out of date.
+        superseded = any(
+            not _is_polling_error(state)
+            and observed[(entity_id, key)][1] > poll_sequence
+            for key, state in retained.items()
+        )
+        for state in current_states:
+            if superseded and _is_polling_error(state):
+                continue
             key = _sample_key(state)
             existing = key if key in retained else _sample_rival(retained, key)
             if (

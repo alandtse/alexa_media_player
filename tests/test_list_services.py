@@ -788,3 +788,44 @@ async def test_several_accounts_need_email_for_list_ids(hass, call, amazon, acco
     with pytest.raises(ServiceValidationError, match="set email"):
         await call("delete_list", {"list_id": "custom-1"})
     amazon.delete_list.assert_not_awaited()
+
+
+@pytest.mark.parametrize("service", SERVICES)
+async def test_lists_turned_off_send_no_request(hass, call, amazon, accounts, service):
+    """With the lists option off, no list action reaches Alexa."""
+    entry = accounts[EMAIL].config_entry
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, "include_alexa_lists": False}
+    )
+
+    with pytest.raises(ServiceValidationError, match="turned off"):
+        await call(service, DATA[service])
+    assert amazon.mock_calls == []
+
+
+async def test_delete_follows_an_entity_renamed_during_the_request(
+    hass, call, amazon, accounts
+):
+    """The entity is removed under its new ID, and the entity that took the old
+    one is left alone."""
+    entity_id = _register_list_entity(hass, accounts, "custom-1")
+    registry = er.async_get(hass)
+    taken = {}
+
+    def _rename(*args):
+        registry.async_update_entity(entity_id, new_entity_id="todo.renamed")
+        taken["id"] = registry.async_get_or_create(
+            "todo",
+            "other",
+            "unrelated",
+            suggested_object_id=entity_id.split(".", 1)[1],
+        ).entity_id
+        return True
+
+    amazon.delete_list.side_effect = _rename
+
+    await call("delete_list", {"list_id": "custom-1"})
+
+    assert taken["id"] == entity_id
+    assert registry.async_get("todo.renamed") is None
+    assert registry.async_get(entity_id) is not None

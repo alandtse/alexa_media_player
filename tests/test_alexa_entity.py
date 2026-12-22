@@ -644,6 +644,47 @@ class TestParseAvailabilityFromCoordinator:
             is True
         )
 
+    @pytest.mark.parametrize("newer_has_error", [True, False])
+    def test_retain_entity_samples_ignores_status_of_an_older_poll(
+        self, newer_has_error
+    ):
+        """An older poll that answers late does not undo a newer status."""
+        power_on = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+        }
+        offline_error = {
+            "namespace": "__alexa_media_polling_error__",
+            "error": "DEVICE_OFFLINE",
+        }
+        newer, older = (
+            (offline_error, power_on) if newer_has_error else (power_on, offline_error)
+        )
+        merged, seen = retain_entity_samples(
+            ["dev1"],
+            None,
+            None,
+            {"dev1": [newer]},
+            poll_sequence=2,
+            now=100.0,
+            ttl=timedelta(minutes=5),
+        )
+        merged, _ = retain_entity_samples(
+            ["dev1"],
+            merged,
+            seen,
+            {"dev1": [older]},
+            poll_sequence=1,
+            now=99.0,
+            ttl=timedelta(minutes=5),
+        )
+
+        available = parse_availability_from_coordinator(
+            self.MockCoordinator(merged), "dev1"
+        )
+        assert available is not newer_has_error
+
     def test_retain_entity_samples_keeps_hard_error_over_transient_error(self):
         """A non-hard polling error must not clear a retained hard offline error."""
         offline_error = {

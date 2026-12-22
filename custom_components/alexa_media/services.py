@@ -135,9 +135,13 @@ SMART_ALARM_WINDOW_STEP = 5
 
 
 def _smart_alarm_window(value: Any) -> int:
-    minutes = vol.All(
-        vol.Coerce(int), vol.Range(SMART_ALARM_WINDOW_MIN, SMART_ALARM_WINDOW_MAX)
+    # Coerce through float so 45.5 is rejected instead of truncated to 45.
+    number = vol.All(
+        vol.Coerce(float), vol.Range(SMART_ALARM_WINDOW_MIN, SMART_ALARM_WINDOW_MAX)
     )(value)
+    if not number.is_integer():
+        raise vol.Invalid("smart_alarm_window must be a whole number of minutes")
+    minutes = int(number)
     if minutes % SMART_ALARM_WINDOW_STEP:
         raise vol.Invalid(
             f"smart_alarm_window must be a multiple of {SMART_ALARM_WINDOW_STEP}"

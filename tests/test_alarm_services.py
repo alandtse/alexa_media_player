@@ -858,8 +858,15 @@ def test_create_schema_smart_alarm_fields():
     )
     assert data["smart_alarm_window"] == 35
     assert data["wake_up_lights"] is True
-    # The Alexa app offers 10 to 60 minutes in 5 minute steps.
-    for bad in (5, 65, 32):
+    # A number selector may send a float; whole values are accepted as int.
+    data = CREATE_ALARM_SCHEMA(
+        {"entity_id": ENTITY_ID, "time": "06:30", "smart_alarm_window": 45.0}
+    )
+    assert data["smart_alarm_window"] == 45
+    assert isinstance(data["smart_alarm_window"], int)
+    # The Alexa app offers 10 to 60 minutes in 5 minute steps. Fractions are
+    # rejected, not truncated (45.5 must not become 45).
+    for bad in (5, 65, 32, 45.5, 35.9, "abc", True):
         with pytest.raises(vol.Invalid):
             CREATE_ALARM_SCHEMA(
                 {"entity_id": ENTITY_ID, "time": "06:30", "smart_alarm_window": bad}

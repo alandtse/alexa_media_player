@@ -1310,3 +1310,139 @@ async def test_notifications_refresh_schedule_and_worker_paths(hass, follow_up):
     account["login_obj"] = login
     assert account["notifications_pending"] == {ECHO}
     await captured.close()
+
+
+async def _overlap_notification_reads(hass, captured, late, responses, reads_after=0):
+    """Let the first read answer last, after all but the final reads_after ones."""
+    account = captured.account
+    run_refresh = _closure_value(
+        account["schedule_notifications_refresh"], "_run_notifications_refresh"
+    )
+    process_notifications = _closure_value(run_refresh, "process_notifications")
+    started = asyncio.Event()
+    release = asyncio.Event()
+    late_response, *others = responses
+    queued = iter(others)
+
+    async def _read(_login):
+        if not started.is_set():
+            started.set()
+            await release.wait()
+            return late_response
+        return next(queued)
+
+    async def _poll():
+        account["last_notif_poll"] = 0.0
+        await process_notifications(captured.login)
+
+    async def _push():
+        account["notifications_pending"].add(ECHO)
+        await run_refresh(hass, EMAIL)
+
+    first, second = (_poll, _push) if late == "poll" else (_push, _poll)
+    with (
+        patch.object(
+            alexa_media.AlexaAPI, "get_notifications", AsyncMock(side_effect=_read)
+        ) as get_notifications,
+        patch.object(alexa_media.asyncio, "sleep", AsyncMock()),
+    ):
+        late_read = hass.async_create_task(first())
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            for _ in range(len(others) - reads_after):
+                await second()
+        finally:
+            release.set()
+            await late_read
+        for _ in range(reads_after):
+            await second()
+    await hass.async_block_till_done()
+    assert get_notifications.await_count == len(responses)
+    assert not account["notifications_pending"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", ["poll", "push"])
+async def test_late_notifications_response_does_not_replace_a_newer_one(hass, late):
+    """The poll and the push refresh can overlap; the newest request wins."""
+    captured = await capture_setup(hass)
+
+    def _timer(version, remaining):
+        return {
+            "deviceSerialNumber": ECHO,
+            "type": "Timer",
+            "notificationIndex": "tea",
+            "status": "ON",
+            "version": version,
+            "remainingTime": remaining,
+        }
+
+    await _overlap_notification_reads(
+        hass, captured, late, [[_timer("2", 0)], [_timer("5", 60000)]]
+    )
+
+    timer = captured.account["notifications"][ECHO]["Timer"]["tea"]
+    assert (timer["version"], timer["remainingTime"]) == ("5", 60000)
+    await captured.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", ["poll", "push"])
+@pytest.mark.parametrize(
+    ("overlapping", "late_alarm", "after", "expected"),
+    [
+        pytest.param([("3", "OFF")], ("2", "ON"), ("3", "OFF"), ["3"], id="stale"),
+        pytest.param([("2", "ON")], ("3", "OFF"), None, ["3"], id="then-deleted"),
+        pytest.param([None], ("3", "OFF"), None, ["3"], id="already-deleted"),
+        pytest.param(
+            [("4", "OFF")], ("3", "SNOOZED"), ("4", "OFF"), ["4"], id="missed-snooze"
+        ),
+        pytest.param(
+            [("3", "OFF"), ("5", "OFF")],
+            ("3", "OFF"),
+            ("5", "OFF"),
+            ["3"],
+            id="already-reported",
+        ),
+    ],
+)
+async def test_overlapping_notification_reads_report_each_dismissal_once(
+    hass, late, overlapping, late_alarm, after, expected
+):
+    """Dropping a late response neither loses nor repeats a dismissal."""
+    captured = await capture_setup(hass)
+    captured.account["notifications"] = {
+        ECHO: {"Alarm": {"wake": {"status": "ON", "version": "2"}}}
+    }
+    dismissals = []
+
+    @callback
+    def _record_dismissal(event):
+        dismissals.append(event.data["event"]["version"])
+
+    hass.bus.async_listen("alexa_media_alarm_dismissal_event", _record_dismissal)
+
+    def _response(alarm):
+        if alarm is None:
+            return []
+        version, status = alarm
+        return [
+            {
+                "deviceSerialNumber": ECHO,
+                "type": "Alarm",
+                "notificationIndex": "wake",
+                "status": status,
+                "version": version,
+            }
+        ]
+
+    await _overlap_notification_reads(
+        hass,
+        captured,
+        late,
+        [_response(alarm) for alarm in (late_alarm, *overlapping, after)],
+        reads_after=1,
+    )
+
+    assert dismissals == expected
+    await captured.close()

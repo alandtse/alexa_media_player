@@ -100,6 +100,7 @@ class AlexaRuntimeData:
     notifications_refresh_task: asyncio.Task | None = None
     notifications_retry_count: int = 0
     last_notif_poll: float = 0.0
+    notifications_read_started: float = 0.0
 
     # Last called tracking
     last_called: dict[str, Any] | None = None

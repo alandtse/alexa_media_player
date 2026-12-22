@@ -1047,6 +1047,17 @@ class AlexaMediaServices:
         finally:
             self._alarm_writes.remove(key)
 
+    def _alarm_login_current(self, login) -> bool:
+        """Reauthentication can replace the login on the same account."""
+        account = get_account_or_none(self.hass, login.email, login.url)
+        return account is not None and account.get("login_obj") is login
+
+    async def _report_alarm_login_error(self, login) -> None:
+        """Do not probe or reset a superseded session."""
+        if self._alarm_login_current(login) and not await login.test_loggedin():
+            if self._alarm_login_current(login):
+                report_relogin_required(self.hass, login, login.email)
+
     async def _change_alarm(
         self, request, login_obj, serial, entity_id, service
     ) -> bool:
@@ -1057,8 +1068,7 @@ class AlexaMediaServices:
             success = await request
         except AlexapyLoginError as err:
             refresh_on_failure = False
-            if not await login_obj.test_loggedin():
-                report_relogin_required(self.hass, login_obj, login_obj.email)
+            await self._report_alarm_login_error(login_obj)
             raise HomeAssistantError(
                 f"Alexa login failed during {service} for {entity_id}"
             ) from err
@@ -1295,10 +1305,13 @@ class AlexaMediaServices:
             rows = await AlexaAPI.get_notifications(login)
             if rows is None:
                 await asyncio.sleep(ALEXAPY_NOTIFICATION_COOLDOWN)
+                if not self._alarm_login_current(login):
+                    raise HomeAssistantError(
+                        "Alexa login changed. Retry the alarm edit."
+                    )
                 rows = await AlexaAPI.get_notifications(login)
         except AlexapyLoginError as err:
-            if not await login.test_loggedin():
-                report_relogin_required(self.hass, login, login.email)
+            await self._report_alarm_login_error(login)
             raise HomeAssistantError(
                 "Alexa login failed while checking the alarm"
             ) from err
@@ -1320,6 +1333,7 @@ class AlexaMediaServices:
         if (
             current is not account
             or current is None
+            or current.get("login_obj") is not login
             or {serial, "*"}.intersection(current.get("notifications_pending", set()))
             or safe_get(current, ["notifications", serial, "Alarm", index]) is not alarm
             or device_zone != str(zone)

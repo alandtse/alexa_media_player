@@ -829,3 +829,21 @@ async def test_delete_follows_an_entity_renamed_during_the_request(
     assert taken["id"] == entity_id
     assert registry.async_get("todo.renamed") is None
     assert registry.async_get(entity_id) is not None
+
+
+async def test_a_slower_delete_retry_succeeds_after_the_entity_is_removed(
+    hass, call, amazon, accounts
+):
+    """A retry whose read ends after another one removed the entity still
+    confirms that the list is gone."""
+    entity_id = _register_list_entity(hass, accounts, "gone")
+    registry = er.async_get(hass)
+
+    def _removed_meanwhile(login, list_id):
+        registry.async_remove(entity_id)
+
+    amazon.get_list.side_effect = _removed_meanwhile
+
+    await call("delete_list", {"list_id": "gone"})
+
+    amazon.get_lists.assert_awaited_once()

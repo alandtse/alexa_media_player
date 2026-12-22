@@ -469,9 +469,5 @@ class BluetoothSourceSelect(SelectEntity, AlexaMedia):
     @_catch_login_errors
     async def async_select_option(self, option: str) -> None:
         """Connect the Echo to the chosen Bluetooth source."""
-        if option not in self.options:
-            _label, device = self._client._find_bluetooth_source(option)
-            if device is None:
-                raise HomeAssistantError(f"Unknown Bluetooth source: {option}")
         await self._client.async_select_source(option)
         self.async_write_ha_state()

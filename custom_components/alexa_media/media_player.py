@@ -1183,30 +1183,77 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     def _bluetooth_source_entries(self):
         """Return paired devices with stable, distinct source labels."""
         paired = (self._bluetooth_state or {}).get("pairedDeviceList") or []
+        source_indices = [
+            index
+            for index, device in enumerate(paired)
+            if "A2DP-SOURCE" in (device.get("profiles") or [])
+        ]
+        labels = {}
+        if source_indices:
+            source_labels = self._allocate_bluetooth_labels(
+                [paired[index] for index in source_indices],
+                reserved={LOCAL_SPEAKER},
+            )
+            labels.update(zip(source_indices, source_labels))
+        other_indices = [index for index in range(len(paired)) if index not in labels]
+        if other_indices:
+            other_labels = self._allocate_bluetooth_labels(
+                [paired[index] for index in other_indices],
+                reserved={LOCAL_SPEAKER, *labels.values()},
+                qualify_reserved=True,
+            )
+            labels.update(zip(other_indices, other_labels))
+        return [(labels[index], device) for index, device in enumerate(paired)]
+
+    def _allocate_bluetooth_labels(self, devices, *, reserved, qualify_reserved=False):
+        """Return stable, distinct labels for the given paired devices."""
         name_counts = {}
-        for device in paired:
+        for device in devices:
             name = device["friendlyName"]
             name_counts[name] = name_counts.get(name, 0) + 1
-        seen = {}
         candidates = []
-        for index, device in enumerate(paired):
+        numeric_names = {}
+        for index, device in enumerate(devices):
             name = device["friendlyName"]
-            seen[name] = seen.get(name, 0) + 1
+            qualified = name_counts[name] > 1 or (qualify_reserved and name in reserved)
             base = name
-            if name_counts[name] > 1:
-                address = device.get("address")
-                base = f"{name} ({address})" if address else f"{name} #{seen[name]}"
-            candidates.append(
-                {
-                    "device": device,
-                    "base": base,
-                    "occurrence": seen[name],
-                    "index": index,
-                }
+            if qualified and not device.get("address"):
+                numeric_names.setdefault(name, []).append(index)
+            candidates.append({"device": device, "base": base, "index": index})
+        for name, indices in numeric_names.items():
+            ordered = sorted(
+                indices,
+                key=lambda idx: tuple(
+                    sorted(candidates[idx]["device"].get("profiles") or [])
+                ),
             )
+            for number, index in enumerate(ordered, start=1):
+                candidates[index]["base"] = f"{name} #{number}"
+        for item in candidates:
+            device = item["device"]
+            name = device["friendlyName"]
+            if item["base"] == name and (
+                name_counts[name] > 1 or (qualify_reserved and name in reserved)
+            ):
+                item["base"] = f"{name} ({device['address']})"
         base_counts = {}
         for item in candidates:
             base_counts[item["base"]] = base_counts.get(item["base"], 0) + 1
+        numeric_bases = {}
+        for item in candidates:
+            base = item["base"]
+            if base_counts[base] > 1 and not item["device"].get("address"):
+                numeric_bases.setdefault(base, []).append(item)
+        for base, items in numeric_bases.items():
+            ordered = sorted(
+                items,
+                key=lambda item: (
+                    item["device"]["friendlyName"],
+                    tuple(sorted(item["device"].get("profiles") or [])),
+                ),
+            )
+            for number, item in enumerate(ordered, start=1):
+                item["numeric_preferred"] = number
         preferred_counts = {}
         for item in candidates:
             base = item["base"]
@@ -1216,19 +1263,19 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 preferred = (
                     f"{base} [{address}]"
                     if address
-                    else f"{base} #{item['occurrence']}"
+                    else f"{base} #{item['numeric_preferred']}"
                 )
             else:
                 preferred = base
             item["preferred"] = preferred
             preferred_counts[preferred] = preferred_counts.get(preferred, 0) + 1
-        protected = set(preferred_counts) | {LOCAL_SPEAKER}
+        protected = set(preferred_counts) | set(reserved)
         assignments = {}
-        used = {LOCAL_SPEAKER}
+        used = set(reserved)
         conflicts = []
         for item in candidates:
             preferred = item["preferred"]
-            if preferred == LOCAL_SPEAKER or preferred_counts[preferred] > 1:
+            if preferred in used or preferred_counts[preferred] > 1:
                 conflicts.append(item)
                 continue
             assignments[item["index"]] = preferred
@@ -1238,7 +1285,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             key=lambda entry: (
                 entry["device"].get("address") or "",
                 entry["device"]["friendlyName"],
-                entry["occurrence"],
+                tuple(sorted(entry["device"].get("profiles") or [])),
             ),
         ):
             preferred = item["preferred"]
@@ -1250,7 +1297,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 suffix += 1
             assignments[item["index"]] = label
             used.add(label)
-        return [(assignments[item["index"]], item["device"]) for item in candidates]
+        return [assignments[index] for index in range(len(devices))]
 
     def _find_bluetooth_source(self, source):
         """Return the label and device selected by a source option or name."""
@@ -1286,7 +1333,11 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
     def _get_source(self):
         for label, device in self._bluetooth_source_entries():
-            if device.get("connected") is True and label in self.source_list:
+            if (
+                device.get("connected") is True
+                and "A2DP-SOURCE" in (device.get("profiles") or [])
+                and label in self.source_list
+            ):
                 return label
         return LOCAL_SPEAKER
 

@@ -2904,7 +2904,7 @@ async def test_select_source_uses_distinct_labels_for_duplicate_bluetooth_names(
         "Phone (EE:FF)",
     ]
     assert client._get_bluetooth_list() == [
-        "Phone (AA:BB)",
+        "Phone",
         "Phone (CC:DD)",
         "Phone (EE:FF)",
     ]
@@ -3127,3 +3127,87 @@ async def test_raw_name_preferred_over_retained_alias_and_stale_bracket_alias():
         await client.async_select_source("Phone (AA:BB) [AA:BB] 2")
     await asyncio.gather(*tasks)
     client.alexa_api.set_bluetooth.assert_awaited_once_with("AA:BB")
+
+
+@pytest.mark.parametrize("sink_first", [False, True])
+def test_bluetooth_sink_twin_keeps_source_label_and_never_becomes_source(sink_first):
+    client = _client()
+    source = {
+        "friendlyName": "Phone",
+        "address": "AA:BB",
+        "profiles": ["A2DP-SOURCE"],
+        "connected": False,
+    }
+    sink = {
+        "friendlyName": "Phone",
+        "address": "CC:DD",
+        "profiles": ["A2DP-SINK"],
+        "connected": True,
+    }
+    devices = [sink, source] if sink_first else [source, sink]
+    client._bluetooth_state = {"pairedDeviceList": devices}
+    client._source_list = client._get_source_list()
+
+    assert client.source_list == [LOCAL_SPEAKER, "Phone"]
+    entries = {
+        device["address"]: label for label, device in client._bluetooth_source_entries()
+    }
+    assert entries["AA:BB"] == "Phone"
+    assert entries["CC:DD"] != "Phone"
+    assert entries["CC:DD"] not in client.source_list
+    assert client._get_bluetooth_list() == [
+        entries[device["address"]] for device in devices
+    ]
+    assert client._get_source() == LOCAL_SPEAKER
+    assert client._get_connected_bluetooth() == entries["CC:DD"]
+
+    source["connected"] = True
+    sink["connected"] = False
+    assert client._get_source() == "Phone"
+    assert client._get_connected_bluetooth() == "Phone"
+
+
+def test_bluetooth_mixed_address_duplicate_labels_are_order_independent():
+    client = _client()
+    addressed = {
+        "friendlyName": "Phone",
+        "address": "AA:BB",
+        "profiles": ["A2DP-SOURCE"],
+    }
+    addressless = {"friendlyName": "Phone", "profiles": ["A2DP-SOURCE"]}
+    expected = {"AA:BB": "Phone (AA:BB)", None: "Phone #1"}
+    for devices in ([addressed, addressless], [addressless, addressed]):
+        client._bluetooth_state = {"pairedDeviceList": devices}
+        labels = {
+            device.get("address"): label
+            for label, device in client._bluetooth_source_entries()
+        }
+        assert labels == expected
+
+
+def test_bluetooth_generated_number_collision_is_order_independent():
+    client = _client()
+    literal = {"friendlyName": "Phone #1", "profiles": ["A2DP-SOURCE"]}
+    phone_a = {
+        "friendlyName": "Phone",
+        "profiles": ["A2DP-SOURCE", "A2DP-SINK"],
+    }
+    phone_b = {"friendlyName": "Phone", "profiles": ["A2DP-SOURCE"]}
+    expected = {
+        "literal": "Phone #1 #2",
+        "A2DP-SINK,A2DP-SOURCE": "Phone #1 #1",
+        "A2DP-SOURCE": "Phone #2",
+    }
+
+    def identifier(device):
+        if device is literal:
+            return "literal"
+        return ",".join(sorted(device["profiles"]))
+
+    for devices in ([phone_a, phone_b, literal], [literal, phone_b, phone_a]):
+        client._bluetooth_state = {"pairedDeviceList": devices}
+        labels = {
+            identifier(device): label
+            for label, device in client._bluetooth_source_entries()
+        }
+        assert labels == expected

@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 import pytest
 from runtime_test_helpers import install_account
 
@@ -405,27 +405,12 @@ async def test_select_option_connects_the_chosen_source():
 
 
 @pytest.mark.asyncio
-async def test_select_accepts_retained_address_qualified_label():
-    client = _client(source="Phone", connected=True)
-    client.source_list = [LOCAL_SPEAKER, "Phone"]
-    client._find_bluetooth_source = MagicMock(
-        return_value=("Phone", SimpleNamespace(address="AA:BB"))
-    )
-    entity = _select(client)
-
-    await entity.async_select_option("Phone (AA:BB)")
-
-    client._find_bluetooth_source.assert_called_once_with("Phone (AA:BB)")
-    client.async_select_source.assert_awaited_once_with("Phone (AA:BB)")
-
-
-@pytest.mark.asyncio
-async def test_select_unknown_option_raises():
+async def test_select_service_rejects_a_renamed_option():
     client = _client(source="Phone", connected=True)
     entity = _select(client)
 
-    with pytest.raises(HomeAssistantError, match="Unknown Bluetooth source"):
-        await entity.async_select_option("Missing")
+    with pytest.raises(ServiceValidationError):
+        await entity.async_handle_select_option("Phone (AA:BB)")
 
     client.async_select_source.assert_not_awaited()
     entity.async_write_ha_state.assert_not_called()
@@ -506,6 +491,39 @@ def test_real_client_entities_wait_for_confirmed_source():
     client._source = client._get_source()
     assert select.current_option == "Tablet"
     assert switch.extra_state_attributes["connected_device"] == "Tablet"
+
+
+@pytest.mark.parametrize("sink_first", [False, True])
+def test_real_client_connected_sink_is_not_a_source_option(sink_first):
+    login = _login()
+    client = AlexaClient(None, login)
+    client._available = True
+    source = {
+        "friendlyName": "Phone",
+        "address": "AA:BB",
+        "profiles": ["A2DP-SOURCE"],
+        "connected": False,
+    }
+    sink = {
+        "friendlyName": "Phone",
+        "address": "CC:DD",
+        "profiles": ["A2DP-SINK"],
+        "connected": True,
+    }
+    client._bluetooth_state = {
+        "pairedDeviceList": [sink, source] if sink_first else [source, sink]
+    }
+    client._source_list = client._get_source_list()
+    client._source = client._get_source()
+    select = _select(client)
+    switch = _switch(client)
+
+    assert select.options == ["Phone"]
+    assert select.current_option is None
+    assert select.extra_state_attributes["connected_device"] is None
+    assert switch.extra_state_attributes["connected_device"] is None
+    assert client._get_connected_bluetooth() == "Phone (CC:DD)"
+    assert sorted(client._get_bluetooth_list()) == ["Phone", "Phone (CC:DD)"]
 
 
 def test_duplicate_names_from_real_client_reach_select_and_switch():

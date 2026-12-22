@@ -180,23 +180,42 @@ async def test_poll_keeps_push_derived_features(client, pushed):
 
 
 @pytest.mark.parametrize("state", ["PLAYING", "IDLE"])
-@pytest.mark.parametrize("pushed", ["DISABLED", "HIDDEN"])
+@pytest.mark.parametrize("pushed", ["DISABLED", "HIDDEN", "ENABLED"])
 async def test_without_transport_keeps_push_derived_features(client, state, pushed):
-    """Polls and pushes without transport flags keep push-derived features."""
+    """Polls and pushes without transport restore transport features.
+
+    Shuffle and repeat remain as derived from the last push.
+    """
     client._player_info = {
         "state": state,
         "transport": {"repeat": pushed, "shuffle": pushed},
     }
     await client.refresh(no_throttle=True)
     after_push = client.supported_features
-    assert not (after_push & MediaPlayerEntityFeature.REPEAT_SET)
-    assert not (after_push & MediaPlayerEntityFeature.SHUFFLE_SET)
+    shuffle_repeat = (
+        MediaPlayerEntityFeature.REPEAT_SET | MediaPlayerEntityFeature.SHUFFLE_SET
+    )
+    restored = (
+        MediaPlayerEntityFeature.NEXT_TRACK
+        | MediaPlayerEntityFeature.PREVIOUS_TRACK
+        | MediaPlayerEntityFeature.SEEK
+    )
+    enabled = pushed not in ("DISABLED", "HIDDEN")
+    assert bool(after_push & MediaPlayerEntityFeature.REPEAT_SET) is enabled
+    assert bool(after_push & MediaPlayerEntityFeature.SHUFFLE_SET) is enabled
+    assert not (after_push & restored)
+
+    def _assert_preserved():
+        assert (client.supported_features & shuffle_repeat) == (
+            after_push & shuffle_repeat
+        )
+        assert client.supported_features & restored == restored
 
     client._player_info = None
     client._api_get_state = AsyncMock(return_value={"playerInfo": {"state": state}})
     await client.refresh(no_throttle=True)
-    assert client.supported_features == after_push
+    _assert_preserved()
 
     client._player_info = {"state": state}
     await client.refresh(no_throttle=True)
-    assert client.supported_features == after_push
+    _assert_preserved()

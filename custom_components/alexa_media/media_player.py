@@ -852,7 +852,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         feature: MediaPlayerEntityFeature,
         previous_features: MediaPlayerEntityFeature,
     ) -> None:
-        """Keep a push-derived shuffle/repeat feature bit on API polls."""
+        """Keep a push-derived shuffle/repeat bit on API polls and empty pushes."""
         self._attr_supported_features = (self._attr_supported_features & ~feature) | (
             previous_features & feature
         )
@@ -1099,8 +1099,13 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     ):
                         self._attr_supported_features ^= feature
             else:
-                # Without transport data, keep all push-derived feature bits.
-                self._attr_supported_features = previous_features
+                # Without transport data, still preserve only the push-derived
+                # shuffle/repeat bits while other features reset to SUPPORT_ALEXA.
+                for feature in (
+                    MediaPlayerEntityFeature.SHUFFLE_SET,
+                    MediaPlayerEntityFeature.REPEAT_SET,
+                ):
+                    self._preserve_shuffle_repeat_features(feature, previous_features)
 
             if self._session.get("state"):
                 self._set_attrs(self._session)

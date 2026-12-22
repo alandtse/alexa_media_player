@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1141,18 +1142,21 @@ async def test_dnd_throttle_logs_when_deferred_task_already_scheduled(hass):
             AsyncMock(return_value={"doNotDisturbDeviceStatusList": []}),
         ),
     ):
-        await hook(login, payload)
-        second = asyncio.create_task(hook(login, payload))
-        await second
-        # A third call sees the scheduled deferred task and returns.
-        await hook(login, payload)
-        deferred = list(account.get("deferred_dnd_tasks") or ())
-        assert len(deferred) == 1
-        for task in deferred:
-            task.cancel()
-        for task in deferred:
-            with pytest.raises(asyncio.CancelledError):
-                await task
+        try:
+            await hook(login, payload)
+            second = asyncio.create_task(hook(login, payload))
+            await second
+            # A third call sees the scheduled deferred task and returns.
+            await hook(login, payload)
+            deferred = list(account.get("deferred_dnd_tasks") or ())
+            assert len(deferred) == 1
+        finally:
+            deferred = list(account.get("deferred_dnd_tasks") or ())
+            for task in deferred:
+                task.cancel()
+            for task in deferred:
+                with suppress(asyncio.CancelledError):
+                    await task
     await captured.close()
 
 
@@ -1227,14 +1231,21 @@ async def test_notifications_refresh_schedule_and_worker_paths(hass, follow_up):
     ):
         schedule(hass, EMAIL, device_serial=ECHO, reason="push")
         first_task = account["notifications_refresh_task"]
-        await asyncio.wait_for(started.wait(), timeout=1)
-        # A request during the read needs a fresh result from the same worker.
-        schedule(hass, EMAIL, device_serial=None, reason="second")
-        assert account["notifications_pending"] == {ECHO, "*"}
-        release.set()
-        await first_task
-        assert get_notifications.await_count == 2
-        get_notifications.assert_awaited_with(login)
+        try:
+            await asyncio.wait_for(started.wait(), timeout=1)
+            # A request during the read needs a fresh result from the same worker.
+            schedule(hass, EMAIL, device_serial=None, reason="second")
+            assert account["notifications_pending"] == {ECHO, "*"}
+            release.set()
+            await first_task
+            assert get_notifications.await_count == 2
+            get_notifications.assert_awaited_with(login)
+        finally:
+            release.set()
+            if first_task is not None and not first_task.done():
+                first_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await first_task
 
     assert account["notifications_pending"] == set()
     assert account["notifications_retry_count"] == (

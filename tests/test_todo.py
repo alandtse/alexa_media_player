@@ -2224,14 +2224,21 @@ async def test_last_read_sensor_name_uses_translations(
     await _load(hass, entry)
     registry = er.async_get(hass)
     shop = _sensor_id(hass, entry, "shop-1")
+    todo = _sensor_id(hass, entry, "todo-1")
     custom = _sensor_id(hass, entry, "custom-1")
 
     assert registry.async_get(shop).translation_key == "last_read"
+    assert registry.async_get(todo).translation_key == "last_read"
     assert registry.async_get(custom).translation_key == "last_read"
     assert (
         hass.states.get(shop)
         .attributes["friendly_name"]
         .endswith(sentinel.format(list="Compra"))
+    )
+    assert (
+        hass.states.get(todo)
+        .attributes["friendly_name"]
+        .endswith(sentinel.format(list="Tarefas"))
     )
     assert (
         hass.states.get(custom)

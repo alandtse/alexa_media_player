@@ -636,8 +636,11 @@ class BluetoothSwitch(SwitchDevice, AlexaMedia):
 
     @property
     def available(self):
-        """Return whether the Echo is available."""
-        return self._client.available
+        """Return whether the Echo is available with a paired Bluetooth source."""
+        return bool(
+            self._client.available
+            and any(source != LOCAL_SPEAKER for source in self._client.source_list)
+        )
 
     @property
     def is_on(self):

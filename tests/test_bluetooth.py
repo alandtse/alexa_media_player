@@ -178,6 +178,19 @@ def test_switch_unavailable_with_the_echo():
     assert entity.available is False
 
 
+def test_switch_available_only_with_a_paired_bluetooth_source():
+    client = _client()
+    entity = _switch(client)
+
+    assert entity.available is True
+    client.source_list = [LOCAL_SPEAKER]
+    assert entity.available is False
+    client.source_list = [LOCAL_SPEAKER, "Phone"]
+    assert entity.available is True
+    client.available = False
+    assert entity.available is False
+
+
 def test_switch_assumed_state_follows_the_player():
     client = _client()
     entity = _switch(client)
@@ -304,6 +317,7 @@ async def test_switch_without_paired_sources_raises():
     client.source_list = [LOCAL_SPEAKER]
     entity = _switch(client)
 
+    assert entity.available is False
     with pytest.raises(HomeAssistantError, match="No paired Bluetooth"):
         await entity.async_turn_on()
 
@@ -591,6 +605,10 @@ def test_select_event_filter_schedules_only_media_events():
     entity._handle_event(
         {"player_state": {"dopplerId": {"deviceSerialNumber": SERIAL}}}
     )
+    entity.schedule_update_ha_state.assert_called_once()
+
+    entity.schedule_update_ha_state.reset_mock()
+    entity._handle_event({"bluetooth_change": {"deviceSerialNumber": SERIAL}})
     entity.schedule_update_ha_state.assert_called_once()
 
 

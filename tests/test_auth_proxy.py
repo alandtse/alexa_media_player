@@ -1,6 +1,5 @@
 """Tests for auth capture proxy interceptors."""
 
-import asyncio
 import importlib.util
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -44,7 +43,7 @@ def _make_proxy(base_url: str) -> AlexaProxy:
     return AlexaProxy(login, base_url)
 
 
-def test_empty_form_action_on_new_otp_rewrites_to_proxied_current_page():
+async def test_empty_form_action_on_new_otp_rewrites_to_proxied_current_page():
     """Empty action on /ap/mfa/new-otp resolves to the proxied page URL with query."""
     auth_proxy = _load_auth_proxy()
     proxy_base = "http://192.168.1.105:8123/auth/alexamedia/proxy/flow123"
@@ -92,7 +91,7 @@ def test_empty_form_action_on_new_otp_rewrites_to_proxied_current_page():
         )
         return await proxy.all_handler(req2)
 
-    resp = asyncio.run(run())
+    resp = await run()
     soup = BeautifulSoup(resp.text, "html.parser")
     mfa_form = soup.find("form", id="auth-mfa-form")
     other_form = soup.find("form", id="other-form")
@@ -105,7 +104,7 @@ def test_empty_form_action_on_new_otp_rewrites_to_proxied_current_page():
     assert other_form["action"] == f"{proxy_base}/ap/mfa/get"
 
 
-def test_empty_form_action_submits_back_to_new_otp_not_proxy_root():
+async def test_empty_form_action_submits_back_to_new_otp_not_proxy_root():
     """Submitting the rewritten /ap/mfa/new-otp form hits new-otp upstream."""
     auth_proxy = _load_auth_proxy()
     proxy_base = "http://192.168.1.105:8123/auth/alexamedia/proxy/flow123"
@@ -147,7 +146,7 @@ def test_empty_form_action_submits_back_to_new_otp_not_proxy_root():
         )
         await proxy.all_handler(submit_req)
 
-    asyncio.run(run())
+    await run()
     assert requested_urls[1] == new_otp_url
 
 
@@ -222,7 +221,7 @@ def test_rewrite_empty_form_actions_keeps_raw_query_bytes():
     assert result == ('<form action="http://ha:8123/p/ap/mfa/new-otp?x=%FF&amp;arb=1">')
 
 
-def test_interceptor_noop_when_text_or_response_missing():
+async def test_interceptor_noop_when_text_or_response_missing():
     """Interceptor leaves context untouched when text or response URL is absent."""
     auth_proxy = _load_auth_proxy()
     interceptor = auth_proxy.EmptyFormActionInterceptor()
@@ -239,7 +238,7 @@ def test_interceptor_noop_when_text_or_response_missing():
             200, request=httpx.Request("GET", "https://www.amazon.de/ap/mfa/new-otp")
         ),
     )
-    asyncio.run(interceptor.on_page_html(ctx_no_text))
+    await interceptor.on_page_html(ctx_no_text)
     assert ctx_no_text.text == ""
 
     ctx_no_resp = InterceptContext(
@@ -251,11 +250,11 @@ def test_interceptor_noop_when_text_or_response_missing():
         text='<form action=""></form>',
         response=None,
     )
-    asyncio.run(interceptor.on_page_html(ctx_no_resp))
+    await interceptor.on_page_html(ctx_no_resp)
     assert ctx_no_resp.text == '<form action=""></form>'
 
 
-def test_ajax_html_response_not_modified():
+async def test_ajax_html_response_not_modified():
     """AJAX HTML responses bypass on_page_html and remain unmodified."""
     auth_proxy = _load_auth_proxy()
     proxy_base = "http://192.168.1.105:8123/auth/alexamedia/proxy/flow123"
@@ -283,5 +282,5 @@ def test_ajax_html_response_not_modified():
         )
         return await proxy.all_handler(req)
 
-    resp = asyncio.run(run())
+    resp = await run()
     assert resp.body == body.encode("utf-8")

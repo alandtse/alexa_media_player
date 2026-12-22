@@ -4,6 +4,7 @@ from copy import deepcopy
 from unittest.mock import MagicMock
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
+from homeassistant.const import CONCENTRATION_MICROGRAMS_PER_CUBIC_METER
 import pytest
 
 from custom_components.alexa_media.alexa_entity import parse_alexa_entities
@@ -87,7 +88,7 @@ async def test_pm10_discovery_and_state(appliance, instance):
     sensors = await create_air_quality_sensors(account, [details])
     pm10 = next(s for s in sensors if s.device_class == SensorDeviceClass.PM10)
     assert pm10.native_value == 12.5
-    assert pm10.native_unit_of_measurement == "\u00b5g/m\u00b3"
+    assert pm10.native_unit_of_measurement == CONCENTRATION_MICROGRAMS_PER_CUBIC_METER
     assert pm10.state_class == SensorStateClass.MEASUREMENT
     assert pm10.name == "PM10"
     assert pm10.unique_id == "aqm-entity_pm10"

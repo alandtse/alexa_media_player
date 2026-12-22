@@ -795,7 +795,55 @@ def test_timer_without_id_after_deadline_does_not_raise() -> None:
     assert sensor._next is None
     assert not sensor._expired_trackers
     assert not sensor._deadline_retained_timers
+    assert not sensor._expired_timer_versions
     sensor.hass.bus.fire.assert_not_called()
+
+
+def test_due_timer_reported_zero_with_new_version_cancels_old_callback() -> None:
+    """A zero report for a newer run must not let the old callback fire."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+
+    _refresh_timers(sensor, {"tea": 0}, scheduler, version="2")
+    scheduler.run_pending()
+
+    sensor.hass.bus.fire.assert_not_called()
+    assert not sensor._expired_trackers
+    assert not sensor._expired_timer_versions
+
+
+def test_retained_timer_replaced_at_zero_after_same_version_cancels_old_run() -> None:
+    """A superseded zero run cancels the callback after a same-version zero."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 60000}, scheduler)
+
+    sensor._timestamp += AFTER_DEADLINE
+    _refresh_timers(sensor, {"pasta": 60000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 60000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 60000}, scheduler, version="2")
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == ["pasta"]
+    assert not sensor._deadline_retained_timers
+    assert not sensor._expired_timer_versions
+    assert not sensor._expired_trackers
+
+
+def test_deadline_retained_timer_reappearing_at_same_zero_version_fires_once() -> None:
+    """A retained callback survives a same-version zero report and fires once."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 60000}, scheduler)
+
+    sensor._timestamp += AFTER_DEADLINE
+    _refresh_timers(sensor, {"pasta": 60000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 60000}, scheduler)
+    assert "tea" in sensor._expired_trackers
+
+    scheduler.run_pending()
+
+    assert sorted(_fired_timer_ids(sensor)) == ["pasta", "tea"]
+    assert not sensor._expired_trackers
+    assert not sensor._expired_timer_versions
 
 
 def test_deadline_retained_timer_replaced_by_new_zero_run_is_cancelled() -> None:
@@ -826,6 +874,7 @@ def test_retained_timer_reappearing_at_zero_cancels_on_removal() -> None:
 
     _refresh_timers(sensor, {"tea": 0, "pasta": 60000}, scheduler)
     assert not sensor._deadline_retained_timers
+    assert "tea" in sensor._expired_trackers
 
     _refresh_timers(sensor, {"pasta": 60000}, scheduler)
     scheduler.run_pending()
@@ -848,6 +897,7 @@ async def test_removing_sensor_clears_deadline_retained_event() -> None:
 
     assert not sensor._deadline_retained_timers
     assert not sensor._expired_trackers
+    assert not sensor._expired_timer_versions
     sensor.hass.bus.fire.assert_not_called()
 
 

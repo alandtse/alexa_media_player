@@ -751,7 +751,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._timestamp: Optional[datetime.datetime] = None
         self._tracker: Optional[Callable] = None
         self._expired_trackers: dict[str, Callable] = {}
-        self._deadline_retained_timers: set[str] = set()
+        self._deadline_retained_timers: dict[str, str | None] = {}
         # Version of the last run that fired, by timer id.
         self._fired_timer_runs: dict[str, str] = {}
         self._dismissed: Optional[datetime.datetime] = None
@@ -896,7 +896,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
             for item in self._active
         )
 
-    def _keep_expired_timer_event(self, timer_id, *, deadline_retained=False) -> None:
+    def _keep_expired_timer_event(
+        self, timer_id, *, deadline_retained=False, version=None
+    ) -> None:
         """Move the pending event of a timer that reached zero out of _tracker."""
         # Keep the original handle: it holds the deadline that was registered.
         tracker, self._tracker = self._tracker, None
@@ -904,9 +906,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
             cancel()
         self._expired_trackers[timer_id] = tracker
         if deadline_retained:
-            self._deadline_retained_timers.add(timer_id)
+            self._deadline_retained_timers[timer_id] = version
         else:
-            self._deadline_retained_timers.discard(timer_id)
+            self._deadline_retained_timers.pop(timer_id, None)
 
     def _schedule_event(self, event, when) -> None:
         """Fire the event of the given notification at its deadline."""
@@ -918,7 +920,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 self._tracker = None
             else:
                 self._expired_trackers.pop(timer_id, None)
-                self._deadline_retained_timers.discard(timer_id)
+                self._deadline_retained_timers.pop(timer_id, None)
             self._trigger_timer_event(time_date, event)
 
         cancel = async_track_point_in_utc_time(self.hass, _fire, when)
@@ -927,15 +929,29 @@ class AlexaMediaNotificationSensor(SensorEntity):
     def _drop_stale_expired_timer_events(self) -> None:
         """Cancel kept events whose timer was removed, stopped or restarted."""
         for timer_id in list(self._expired_trackers):
+            retained = timer_id in self._deadline_retained_timers
+            retained_version = self._deadline_retained_timers.get(timer_id)
             if self._timer_ran_out({"id": timer_id}):
-                self._deadline_retained_timers.discard(timer_id)
+                self._deadline_retained_timers.pop(timer_id, None)
+                if retained:
+                    current = next(
+                        (
+                            item[1]
+                            for item in self._active
+                            if item[1].get("id") == timer_id
+                            and (item[1].get(self._sensor_property) or 0) <= 0
+                        ),
+                        None,
+                    )
+                    if current is None or current.get("version") != retained_version:
+                        self._expired_trackers.pop(timer_id)()
                 continue
-            still_omitted = timer_id in self._deadline_retained_timers and not any(
+            still_omitted = retained and not any(
                 item[1].get("id") == timer_id for item in self._all
             )
             if still_omitted:
                 continue
-            self._deadline_retained_timers.discard(timer_id)
+            self._deadline_retained_timers.pop(timer_id, None)
             self._expired_trackers.pop(timer_id)()
 
     def _trigger_timer_event(self, time_date, event) -> None:
@@ -1114,7 +1130,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
                     )
                 ):
                     self._keep_expired_timer_event(
-                        self._prior_value["id"], deadline_retained=True
+                        self._prior_value["id"],
+                        deadline_retained=True,
+                        version=self._prior_value.get("version"),
                     )
             # cancel any event triggers
             if self._tracker:

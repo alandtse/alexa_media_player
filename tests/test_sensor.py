@@ -798,6 +798,23 @@ def test_timer_without_id_after_deadline_does_not_raise() -> None:
     sensor.hass.bus.fire.assert_not_called()
 
 
+def test_deadline_retained_timer_replaced_by_new_zero_run_is_cancelled() -> None:
+    """A new zero-time run must not let the retained old callback fire."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 60000}, scheduler)
+
+    sensor._timestamp += AFTER_DEADLINE
+    _refresh_timers(sensor, {"pasta": 60000}, scheduler)
+    assert sensor._deadline_retained_timers == {"tea": "1"}
+
+    _refresh_timers(sensor, {"tea": 0, "pasta": 60000}, scheduler, version="2")
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == ["pasta"]
+    assert not sensor._deadline_retained_timers
+    assert not sensor._expired_trackers
+
+
 def test_retained_timer_reappearing_at_zero_cancels_on_removal() -> None:
     """A retained timer reported at zero again must be cancelled if later removed."""
     scheduler = _FakeScheduler()
@@ -805,7 +822,7 @@ def test_retained_timer_reappearing_at_zero_cancels_on_removal() -> None:
 
     sensor._timestamp += AFTER_DEADLINE
     _refresh_timers(sensor, {"pasta": 60000}, scheduler)
-    assert sensor._deadline_retained_timers == {"tea"}
+    assert sensor._deadline_retained_timers == {"tea": "1"}
 
     _refresh_timers(sensor, {"tea": 0, "pasta": 60000}, scheduler)
     assert not sensor._deadline_retained_timers
@@ -823,7 +840,7 @@ async def test_removing_sensor_clears_deadline_retained_event() -> None:
     sensor = _timer_sensor({"tea": TEA_MS, "pasta": 60000}, scheduler)
     sensor._timestamp += AFTER_DEADLINE
     _refresh_timers(sensor, {"pasta": 60000}, scheduler)
-    assert sensor._deadline_retained_timers == {"tea"}
+    assert sensor._deadline_retained_timers == {"tea": "1"}
 
     sensor._listener = MagicMock()
     await sensor.async_will_remove_from_hass()

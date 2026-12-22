@@ -435,6 +435,28 @@
         }
       }
     },
+    "update_alarm": {
+      "name": "Update alarm",
+      "description": "Change an active Echo alarm's time or recurrence, keeping its tone, music or radio selection. Disabled alarms cannot be edited.",
+      "fields": {
+        "entity_id": {
+          "name": "Entity",
+          "description": "Alexa Media Player device the alarm belongs to."
+        },
+        "alarm_id": {
+          "name": "Alarm ID",
+          "description": "Alarm ID or notification index from sorted_all on the next alarm sensor."
+        },
+        "time": {
+          "name": "Time",
+          "description": "New alarm time in the Echo's timezone."
+        },
+        "days": {
+          "name": "Alarm days",
+          "description": "Omit or set to null to keep the current recurrence and a future one-off date. A time already past on the original date rolls forward to the next occurrence. An empty list selects the next one-off occurrence, which may move a future alarm to today. Presets must be used alone. Monthly alarms cannot be edited. All edits require the Echo's timezone."
+        }
+      }
+    },
     "get_lists": {
       "name": "Get lists",
       "description": "Returns the lists of the Alexa account, archived lists included, with their IDs and to-do list entities.",

@@ -22,7 +22,11 @@ from custom_components.alexa_media.aqm_led import resolve_endpoint_id
 from custom_components.alexa_media.binary_sensor import AlexaContact, AmazonKidsSensor
 from custom_components.alexa_media.button import AlexaRestartButton
 from custom_components.alexa_media.connectivity import EchoConnectivityState
-from custom_components.alexa_media.const import CONF_EXTENDED_ENTITY_DISCOVERY, DOMAIN
+from custom_components.alexa_media.const import (
+    CONF_EXTENDED_ENTITY_DISCOVERY,
+    CONF_INCLUDE_DEVICES,
+    DOMAIN,
+)
 from custom_components.alexa_media.coordinator import AlexaMediaCoordinator
 
 EMAIL = "test@example.com"  # noqa: S105
@@ -151,7 +155,10 @@ async def test_binary_sensor_setup_adds_kids_sensor_for_echo():
 async def test_binary_sensor_setup_entry_delegates_to_platform():
     """The config entry setup passes the merged config to platform setup."""
     hass = MagicMock()
-    entry = SimpleNamespace(data={"email": EMAIL}, options={})
+    entry = SimpleNamespace(
+        data={"email": EMAIL, CONF_INCLUDE_DEVICES: ["From data"]},
+        options={CONF_INCLUDE_DEVICES: ["From options"]},
+    )
     add = MagicMock()
 
     with patch.object(
@@ -159,7 +166,12 @@ async def test_binary_sensor_setup_entry_delegates_to_platform():
     ) as setup:
         assert await binary_platform.async_setup_entry(hass, entry, add)
 
-    setup.assert_awaited_once_with(hass, {"email": EMAIL}, add, discovery_info=None)
+    setup.assert_awaited_once_with(
+        hass,
+        {"email": EMAIL, CONF_INCLUDE_DEVICES: ["From options"]},
+        add,
+        discovery_info=None,
+    )
 
 
 def test_contact_sensor_properties_and_state():
@@ -336,6 +348,9 @@ async def test_number_probe_cancellation_skips_device_and_adds_other():
         },
     )
     display_state = _stateful_display("brightness")
+    brightness_entity = SimpleNamespace(
+        unique_id="B_display_brightness", name="Brightness"
+    )
 
     async def probe(_hass, _account, _login, device, _client):
         if device["serialNumber"] == "A":
@@ -349,9 +364,7 @@ async def test_number_probe_cancellation_skips_device_and_adds_other():
         patch.object(
             number_platform,
             "AlexaDisplayBrightness",
-            side_effect=lambda _state: SimpleNamespace(
-                unique_id="brightness", name="Brightness"
-            ),
+            side_effect=lambda _state: brightness_entity,
         ),
     ):
         assert await number_platform.async_setup_platform(
@@ -359,9 +372,10 @@ async def test_number_probe_cancellation_skips_device_and_adds_other():
         )
         await account["display_registration_number"]
 
-    assert "B_display_brightness" in account["entities"]["number"]
+    registered = account["entities"]["number"]["B_display_brightness"]
+    assert registered is brightness_entity
     assert "A_display_brightness" not in account["entities"]["number"]
-    callback.assert_called_once()
+    callback.assert_called_once_with([registered], False)
 
 
 async def test_number_late_registration_dropped_after_account_removal():
@@ -588,7 +602,10 @@ def test_restart_button_available_and_client_state_update():
 async def test_button_setup_entry_delegates_to_platform():
     """The config entry setup passes the merged config to platform setup."""
     hass = MagicMock()
-    entry = SimpleNamespace(data={"email": EMAIL}, options={})
+    entry = SimpleNamespace(
+        data={"email": EMAIL, CONF_INCLUDE_DEVICES: ["From data"]},
+        options={CONF_INCLUDE_DEVICES: ["From options"]},
+    )
     add = MagicMock()
 
     with patch.object(
@@ -596,7 +613,12 @@ async def test_button_setup_entry_delegates_to_platform():
     ) as setup:
         assert await button_platform.async_setup_entry(hass, entry, add)
 
-    setup.assert_awaited_once_with(hass, {"email": EMAIL}, add, discovery_info=None)
+    setup.assert_awaited_once_with(
+        hass,
+        {"email": EMAIL, CONF_INCLUDE_DEVICES: ["From options"]},
+        add,
+        discovery_info=None,
+    )
 
 
 async def test_restart_button_connection_error_raises_home_assistant_error():
@@ -713,3 +735,60 @@ def test_connectivity_inventory_ignores_devices_without_serial():
     )
 
     assert state.values == {"A": True}
+
+
+def test_contact_sensor_available_follows_coordinator():
+    """AlexaContact.available reflects coordinator health and entity connectivity."""
+    coordinator = MagicMock()
+    coordinator.last_update_success = True
+    contact = AlexaContact(coordinator, {"id": "contact-1", "name": "Back Door"})
+
+    coordinator.data = {
+        "contact-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "OK"},
+            }
+        ]
+    }
+    assert contact.available is True
+
+    coordinator.data = {
+        "contact-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "UNREACHABLE"},
+            }
+        ]
+    }
+    assert contact.available is False
+
+    coordinator.data = {
+        "contact-1": [
+            {
+                "namespace": "__alexa_media_polling_error__",
+                "error": "DEVICE_OFFLINE",
+            }
+        ]
+    }
+    assert contact.available is False
+
+    coordinator.data = {"contact-1": []}
+    assert contact.available is False
+
+    coordinator.data = {"other": []}
+    assert contact.available is True
+
+    coordinator.data = {
+        "contact-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "OK"},
+            }
+        ]
+    }
+    coordinator.last_update_success = False
+    assert contact.available is False

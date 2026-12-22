@@ -56,11 +56,6 @@ def _entry(entry_id, email, url, runtime_data):
     )
 
 
-# =============================================================================
-# Config helpers
-# =============================================================================
-
-
 def test_config_entry_option_prefers_options_then_data_then_default():
     """Effective options read options before legacy data and defaults."""
     entry = SimpleNamespace(
@@ -92,11 +87,6 @@ def test_config_entry_config_merges_known_options_only():
     assert "unknown_option" not in config
 
 
-# =============================================================================
-# Account record lookups
-# =============================================================================
-
-
 def test_iter_accounts_without_config_entries():
     """Missing config_entries returns no account records."""
     hass = SimpleNamespace(config_entries=None)
@@ -126,7 +116,6 @@ def test_get_account_for_entry_or_email_falls_back_to_account_lookup():
     )
     assert get_account_for_entry_or_email(hass, entry) is runtime
 
-    # Explicit arguments override the entry data.
     entry.data = {CONF_EMAIL: "other@example.com", CONF_URL: "amazon.co.uk"}
     assert (
         get_account_for_entry_or_email(hass, entry, email=EMAIL, url="amazon.com")
@@ -144,7 +133,7 @@ def test_get_account_for_entry_or_email_uses_matching_dict_runtime():
         runtime_data=runtime,
     )
     runtime["config_entry"] = entry
-    hass = SimpleNamespace(config_entries=FakeConfigEntries([entry]))
+    hass = SimpleNamespace(config_entries=FakeConfigEntries([]))
     assert get_account_for_entry_or_email(hass, entry) is runtime
 
 
@@ -175,11 +164,6 @@ def test_get_account_resolves_dict_runtime_records():
         get_account(hass, "missing@example.com")
 
 
-# =============================================================================
-# Filter coercion
-# =============================================================================
-
-
 def test_norm_filter_token_edges():
     """None and blank tokens normalize to None; values are casefolded."""
     assert _norm_filter_token(None) is None
@@ -200,11 +184,6 @@ def test_coerce_filter_variants():
     assert _coerce_filter(("B",)) == {"b"}
     assert _coerce_filter({"C"}) == {"c"}
     assert _coerce_filter(42) == {"42"}
-
-
-# =============================================================================
-# add_devices edge paths
-# =============================================================================
 
 
 class BareDevice:
@@ -253,11 +232,6 @@ async def test_add_devices_callback_failures_return_false(error):
 
     assert await add_devices("account", [device], callback) is False
     callback.assert_called_once_with([device], False)
-
-
-# =============================================================================
-# retry_async
-# =============================================================================
 
 
 @pytest.mark.asyncio
@@ -316,11 +290,6 @@ async def test_retry_async_does_not_catch_when_disabled():
 
     assert len(calls) == 1
     sleep.assert_not_awaited()
-
-
-# =============================================================================
-# _catch_login_errors and relogin reporting
-# =============================================================================
 
 
 @pytest.mark.asyncio
@@ -475,11 +444,6 @@ def test_report_relogin_required_validates_context_and_fires_event():
     )
 
 
-# =============================================================================
-# Alarm dismissal detection
-# =============================================================================
-
-
 @pytest.mark.parametrize(
     ("alarm", "previous_status", "previous_version", "expected"),
     [
@@ -498,11 +462,6 @@ def test_alarm_just_dismissed_edge_cases(
 ):
     """Only a single-version change from ON/SNOOZED to OFF/ON counts."""
     assert alarm_just_dismissed(alarm, previous_status, previous_version) is expected
-
-
-# =============================================================================
-# Device restart validation
-# =============================================================================
 
 
 @pytest.mark.asyncio

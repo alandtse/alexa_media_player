@@ -465,3 +465,60 @@ def test_color_helpers():
 
     assert hsb_to_alexa_color(None) == (None, None)
     assert hsb_to_alexa_color((0, 0, 1)) == ((0.0, 0.0), "white")
+
+
+def test_light_available_follows_coordinator():
+    """AlexaLight.available reflects coordinator health and entity connectivity."""
+    coordinator = _coordinator()
+    coordinator.last_update_success = True
+    light = AlexaLight(coordinator, MagicMock(), _details())
+
+    coordinator.data = {
+        "light-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "OK"},
+            }
+        ]
+    }
+    assert light.available is True
+
+    coordinator.data = {
+        "light-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "UNREACHABLE"},
+            }
+        ]
+    }
+    assert light.available is False
+
+    coordinator.data = {
+        "light-1": [
+            {
+                "namespace": "__alexa_media_polling_error__",
+                "error": "DEVICE_OFFLINE",
+            }
+        ]
+    }
+    assert light.available is False
+
+    coordinator.data = {"light-1": []}
+    assert light.available is False
+
+    coordinator.data = {"other": []}
+    assert light.available is True
+
+    coordinator.data = {
+        "light-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "OK"},
+            }
+        ]
+    }
+    coordinator.last_update_success = False
+    assert light.available is False

@@ -1,6 +1,7 @@
 """Test the alexa_entity module utility functions."""
 
 import asyncio
+from datetime import timedelta
 import json
 import logging
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from custom_components.alexa_media.alexa_entity import (
     is_known_ha_bridge,
     is_local,
     is_skill,
+    parse_availability_from_coordinator,
     retain_entity_samples,
     sensor_polling_endpoints,
 )
@@ -309,6 +311,495 @@ class TestIsLocal:
         appliance = {"applianceId": "invalid_pattern"}
         result = is_local(appliance)
         assert result is False
+
+    def test_is_local_third_party_smartlife_skill(self):
+        """Test is_local returns True for SmartLife skill-connected device."""
+        appliance = {
+            "manufacturerName": "SmartLife",
+            "driverIdentity": {"namespace": "SKILL"},
+        }
+        assert is_local(appliance)
+
+    def test_is_local_third_party_smartthings_skill(self):
+        """Test is_local returns True for SmartThings skill-connected device."""
+        appliance = {
+            "manufacturerName": "SmartThings",
+            "driverIdentity": {"namespace": "SKILL"},
+        }
+        assert is_local(appliance)
+
+    def test_is_local_third_party_tuya_skill(self):
+        """Test is_local returns True for Tuya skill-connected device."""
+        appliance = {
+            "manufacturerName": "Tuya",
+            "driverIdentity": {"namespace": "SKILL"},
+        }
+        assert is_local(appliance)
+
+    def test_is_local_loopback_home_assistant(self):
+        """Test is_local returns False for Home Assistant bridge loopback."""
+        appliance = {
+            "manufacturerName": "Home Assistant",
+            "driverIdentity": {"namespace": "SKILL"},
+        }
+        assert not is_local(appliance)
+        # Verify loopback exclusion takes precedence even when combined with an allowed brand
+        appliance["manufacturerName"] = "Home Assistant Tuya"
+        assert not is_local(appliance)
+
+    def test_is_local_loopback_nodered(self):
+        """Test is_local returns False for Node-RED bridge loopback."""
+        appliance = {
+            "manufacturerName": "Node-RED",
+            "driverIdentity": {"namespace": "SKILL"},
+        }
+        assert not is_local(appliance)
+        appliance["manufacturerName"] = "Node-RED SmartLife"
+        assert not is_local(appliance)
+
+    def test_is_local_loopback_matterbridge(self):
+        """Test is_local returns False for Matterbridge loopback."""
+        appliance = {
+            "manufacturerName": "Matterbridge",
+            "driverIdentity": {"namespace": "SKILL"},
+        }
+        assert not is_local(appliance)
+        appliance["manufacturerName"] = "Matterbridge SmartThings"
+        assert not is_local(appliance)
+
+
+class TestParseAvailabilityFromCoordinator:
+    """Test the parse_availability_from_coordinator function."""
+
+    class MockCoordinator:
+        """Mock DataUpdateCoordinator for availability tests."""
+
+        def __init__(self, data=None, last_update_success=True):
+            self.data = data
+            self.last_update_success = last_update_success
+
+    def test_coordinator_failed_update(self):
+        """Test returns False when coordinator last_update_success is False."""
+        coord = self.MockCoordinator(data={"dev1": []}, last_update_success=False)
+        assert parse_availability_from_coordinator(coord, "dev1") is False
+
+    def test_coordinator_missing_entity_assumed_available(self):
+        """Test returns True (assumed available) when entity is not in coordinator data."""
+        coord = self.MockCoordinator(data={"dev1": []})
+        assert parse_availability_from_coordinator(coord, "dev2") is True
+
+    def test_coordinator_empty_data(self):
+        """Test returns False when coordinator data is None."""
+        coord = self.MockCoordinator(data=None)
+        assert parse_availability_from_coordinator(coord, "dev1") is False
+
+    def test_entity_with_empty_states(self):
+        """Test returns False when entity states list is empty."""
+        coord = self.MockCoordinator(data={"dev1": []})
+        assert parse_availability_from_coordinator(coord, "dev1") is False
+
+    def test_entity_online_ok(self):
+        """Test returns True when EndpointHealth connectivity is OK."""
+        coord = self.MockCoordinator(
+            data={
+                "dev1": [
+                    {
+                        "namespace": "Alexa.EndpointHealth",
+                        "name": "connectivity",
+                        "value": {"value": "OK"},
+                    },
+                    {
+                        "namespace": "Alexa.PowerController",
+                        "name": "powerState",
+                        "value": "ON",
+                    },
+                ]
+            }
+        )
+        assert parse_availability_from_coordinator(coord, "dev1") is True
+
+    def test_entity_unreachable_endpoint_health(self):
+        """Test returns False when EndpointHealth connectivity is UNREACHABLE."""
+        coord = self.MockCoordinator(
+            data={
+                "dev1": [
+                    {
+                        "namespace": "Alexa.EndpointHealth",
+                        "name": "connectivity",
+                        "value": {"value": "UNREACHABLE"},
+                    }
+                ]
+            }
+        )
+        assert parse_availability_from_coordinator(coord, "dev1") is False
+
+    def test_entity_with_hard_error_codes(self):
+        """Test returns False when hard unrecoverable error code is present."""
+        for error_code in (
+            "ENDPOINT_UNREACHABLE",
+            "NO_SUCH_ENDPOINT",
+            "DEVICE_DELETED",
+            "DEVICE_OFFLINE",
+            "UNREACHABLE",
+        ):
+            coord = self.MockCoordinator(
+                data={
+                    "dev1": [
+                        {
+                            "namespace": "Alexa.EndpointHealth",
+                            "name": "connectivity",
+                            "value": {"value": "OK"},
+                            "error": error_code,
+                        }
+                    ]
+                }
+            )
+            assert parse_availability_from_coordinator(coord, "dev1") is False
+
+    @pytest.mark.asyncio
+    async def test_recovery_after_device_offline_without_endpoint_health(
+        self, monkeypatch
+    ):
+        """A device that recovers with power state becomes available without EndpointHealth."""
+        login = object()
+        power_on = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+        }
+        offline_resp = {
+            "deviceStates": [],
+            "errors": [{"entity": {"entityId": "dev1"}, "code": "DEVICE_OFFLINE"}],
+        }
+        recovered_resp = {
+            "deviceStates": [
+                {
+                    "entity": {"entityId": "dev1"},
+                    "capabilityStates": [json.dumps(power_on)],
+                }
+            ],
+            "errors": [],
+        }
+        monkeypatch.setattr(
+            AlexaAPI,
+            "get_entity_state",
+            AsyncMock(side_effect=[offline_resp, recovered_resp]),
+        )
+
+        data1 = await get_entity_data(login, ["dev1"])
+        assert (
+            parse_availability_from_coordinator(self.MockCoordinator(data1), "dev1")
+            is False
+        )
+
+        data2 = await get_entity_data(login, ["dev1"], previous=data1)
+        assert data2 == {"dev1": [power_on]}
+        assert (
+            parse_availability_from_coordinator(self.MockCoordinator(data2), "dev1")
+            is True
+        )
+
+    @pytest.mark.asyncio
+    async def test_null_response_fields_do_not_fail_poll(self, monkeypatch):
+        """Null deviceStates, errors, and capabilityStates fields are tolerated."""
+        login = object()
+        monkeypatch.setattr(
+            AlexaAPI,
+            "get_entity_state",
+            AsyncMock(
+                side_effect=[
+                    {"deviceStates": None, "errors": None},
+                    {
+                        "deviceStates": [
+                            {
+                                "entity": {"entityId": "dev1"},
+                                "capabilityStates": None,
+                            }
+                        ],
+                        "errors": None,
+                    },
+                ]
+            ),
+        )
+
+        data1 = await get_entity_data(login, ["dev1"])
+        assert data1 == {}
+
+        power_on = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+        }
+        data2 = await get_entity_data(login, ["dev1"], previous={"dev1": [power_on]})
+        assert data2 == {"dev1": [power_on]}
+
+    @pytest.mark.asyncio
+    async def test_duplicate_id_valid_capabilities_suppresses_error(self, monkeypatch):
+        """Valid capability data takes precedence over a duplicate-ID error."""
+        login = object()
+        power_on = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+        }
+        monkeypatch.setattr(
+            AlexaAPI,
+            "get_entity_state",
+            AsyncMock(
+                return_value={
+                    "deviceStates": [
+                        {
+                            "entity": {"entityId": "dev1"},
+                            "capabilityStates": [json.dumps(power_on)],
+                        }
+                    ],
+                    "errors": [
+                        {"entity": {"entityId": "dev1"}, "code": "DEVICE_OFFLINE"}
+                    ],
+                }
+            ),
+        )
+
+        data = await get_entity_data(login, ["dev1"])
+        assert data == {"dev1": [power_on]}
+        assert (
+            parse_availability_from_coordinator(self.MockCoordinator(data), "dev1")
+            is True
+        )
+
+    @pytest.mark.asyncio
+    async def test_duplicate_id_empty_capabilities_keeps_offline_error(
+        self, monkeypatch
+    ):
+        """An empty state row does not suppress an explicit offline error."""
+        login = object()
+        cached_power = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+        }
+        monkeypatch.setattr(
+            AlexaAPI,
+            "get_entity_state",
+            AsyncMock(
+                return_value={
+                    "deviceStates": [
+                        {
+                            "entity": {"entityId": "dev1"},
+                            "capabilityStates": [],
+                        }
+                    ],
+                    "errors": [
+                        {"entity": {"entityId": "dev1"}, "code": "DEVICE_OFFLINE"}
+                    ],
+                }
+            ),
+        )
+
+        data = await get_entity_data(login, ["dev1"], previous={"dev1": [cached_power]})
+        assert (
+            parse_availability_from_coordinator(self.MockCoordinator(data), "dev1")
+            is False
+        )
+
+    def test_retain_entity_samples_clears_polling_error_on_recovery(self):
+        """Retained polling errors clear immediately when usable capability data arrives."""
+        power_on = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+        }
+        offline_error = {
+            "namespace": "__alexa_media_polling_error__",
+            "error": "DEVICE_OFFLINE",
+        }
+        merged1, seen1 = retain_entity_samples(
+            ["dev1"],
+            None,
+            None,
+            {"dev1": [offline_error]},
+            poll_sequence=1,
+            now=100.0,
+            ttl=timedelta(minutes=5),
+        )
+        assert (
+            parse_availability_from_coordinator(self.MockCoordinator(merged1), "dev1")
+            is False
+        )
+
+        # Within the retention TTL, returning usable capability state clears the error.
+        merged2, seen2 = retain_entity_samples(
+            ["dev1"],
+            merged1,
+            seen1,
+            {"dev1": [power_on]},
+            poll_sequence=2,
+            now=130.0,
+            ttl=timedelta(minutes=5),
+        )
+        assert merged2 == {"dev1": [power_on]}
+        assert ("dev1", ("__alexa_media_polling_error__", None, None)) not in seen2
+        assert (
+            parse_availability_from_coordinator(self.MockCoordinator(merged2), "dev1")
+            is True
+        )
+
+    @pytest.mark.parametrize("newer_has_error", [True, False])
+    def test_retain_entity_samples_ignores_status_of_an_older_poll(
+        self, newer_has_error
+    ):
+        """An older poll that answers late does not undo a newer status."""
+        power_on = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+        }
+        offline_error = {
+            "namespace": "__alexa_media_polling_error__",
+            "error": "DEVICE_OFFLINE",
+        }
+        newer, older = (
+            (offline_error, power_on) if newer_has_error else (power_on, offline_error)
+        )
+        merged, seen = retain_entity_samples(
+            ["dev1"],
+            None,
+            None,
+            {"dev1": [newer]},
+            poll_sequence=2,
+            now=100.0,
+            ttl=timedelta(minutes=5),
+        )
+        merged, _ = retain_entity_samples(
+            ["dev1"],
+            merged,
+            seen,
+            {"dev1": [older]},
+            poll_sequence=1,
+            now=99.0,
+            ttl=timedelta(minutes=5),
+        )
+
+        available = parse_availability_from_coordinator(
+            self.MockCoordinator(merged), "dev1"
+        )
+        assert available is not newer_has_error
+
+    @pytest.mark.parametrize(
+        ("latest_time", "latest_now"),
+        [
+            pytest.param("2026-12-22T03:00:05+00:00", 100.0, id="older_timestamp"),
+            pytest.param(None, 500.0, id="sample_expired"),
+        ],
+    )
+    def test_retain_entity_samples_remembers_the_latest_poll(
+        self, latest_time, latest_now
+    ):
+        """A late error is out of date even if no sample has the newer sequence."""
+        power = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+            "timeOfSample": "2026-12-22T03:00:10+00:00",
+        }
+        offline_error = {
+            "namespace": "__alexa_media_polling_error__",
+            "error": "DEVICE_OFFLINE",
+        }
+        # The latest poll returns an older timestamp, or nothing after expiry.
+        latest = [{**power, "timeOfSample": latest_time}] if latest_time else []
+        merged, seen = None, None
+        for sequence, now, current in (
+            (1, 90.0, [power]),
+            (3, 95.0, [power] if latest_time is None else latest),
+            (4, latest_now, latest),
+            (2, 92.0, [offline_error]),
+        ):
+            merged, seen = retain_entity_samples(
+                ["dev1", "dev2"],
+                merged,
+                seen,
+                # The second device keeps the result from being empty.
+                {"dev1": current, "dev2": [power]},
+                poll_sequence=sequence,
+                now=now,
+                ttl=timedelta(minutes=5),
+            )
+
+        assert parse_availability_from_coordinator(self.MockCoordinator(merged), "dev1")
+        # The sample is kept while fresh and gone once expired.
+        assert merged.get("dev1") == ([power] if latest_time else None)
+
+    def test_retain_entity_samples_keeps_hard_error_over_transient_error(self):
+        """A non-hard polling error must not clear a retained hard offline error."""
+        offline_error = {
+            "namespace": "__alexa_media_polling_error__",
+            "error": "DEVICE_OFFLINE",
+        }
+        transient_error = {
+            "namespace": "__alexa_media_polling_error__",
+            "error": "TEMPORARY_THROTTLE",
+        }
+        merged1, seen1 = retain_entity_samples(
+            ["dev1"],
+            None,
+            None,
+            {"dev1": [offline_error]},
+            poll_sequence=1,
+            now=100.0,
+            ttl=timedelta(minutes=5),
+        )
+        merged2, _seen2 = retain_entity_samples(
+            ["dev1"],
+            merged1,
+            seen1,
+            {"dev1": [transient_error]},
+            poll_sequence=2,
+            now=130.0,
+            ttl=timedelta(minutes=5),
+        )
+        assert merged2 == {"dev1": [offline_error]}
+        assert (
+            parse_availability_from_coordinator(self.MockCoordinator(merged2), "dev1")
+            is False
+        )
+
+    @pytest.mark.asyncio
+    async def test_get_entity_data_logs_invalid_capability_state(
+        self, monkeypatch, caplog
+    ):
+        """Malformed or non-dict capabilityStates emit debug logs without failing."""
+        valid_power = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+        }
+        monkeypatch.setattr(
+            AlexaAPI,
+            "get_entity_state",
+            AsyncMock(
+                return_value={
+                    "deviceStates": [
+                        {
+                            "entity": {"entityId": "dev1"},
+                            "capabilityStates": [
+                                "{not-json",
+                                "null",
+                                json.dumps(valid_power),
+                            ],
+                        }
+                    ]
+                }
+            ),
+        )
+        logger = "custom_components.alexa_media.alexa_entity"
+        with caplog.at_level(logging.DEBUG, logger=logger):
+            data = await get_entity_data(object(), ["dev1"])
+
+        assert data == {"dev1": [valid_power]}
+        assert "Failed to parse capability state for dev1" in caplog.text
+        assert "Ignoring non-dict capability state for dev1" in caplog.text
+        assert "{not-json" not in caplog.text
 
 
 @pytest.mark.asyncio

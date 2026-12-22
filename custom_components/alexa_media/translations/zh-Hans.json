@@ -21,6 +21,9 @@
         "data": {
           "use_reported_domain": "Change configuration to the Amazon-reported region"
         },
+        "data_description": {
+          "use_reported_domain": "Change the configured Amazon region to the one Amazon reported for this account."
+        },
         "description": "Amazon reports that this account belongs to **{reported_domain}**, but Alexa Media Player was configured to use **{configured_domain}**.\n\nYou can change to the reported region and authenticate again, or deselect and attempt to continue with your currently configured region.",
         "title": "Alexa Media Player - Amazon Region Mismatch"
       },
@@ -28,12 +31,18 @@
         "data": {
           "proxy_warning": "忽略并继续 - 我了解不提供对登录问题的支持来绕过此警告。"
         },
+        "data_description": {
+          "proxy_warning": "Continue even though Home Assistant cannot reach the configured URL. Login issues are then unsupported."
+        },
         "description": "HA 服务器无法连接到提供的 URL：{hass_url}。\n> {error}\n\n要解决此问题，请确认您的浏览器可以访问 {hass_url}。此字段位于“设置”>“系统”>“网络”>“Home Assistant URL”中。\n\n如果您**确定**您的浏览器可以访问此 URL，则可以绕过此警告。",
         "title": "Alexa 媒体播放器 - 无法连接到 HA URL"
       },
       "totp_register": {
         "data": {
           "registered": "是的，OTP验证码已验证"
+        },
+        "data_description": {
+          "registered": "Confirm that the OTP code was verified in Amazon two-step verification."
         },
         "description": "**{email} - alexa.{url}**  \n您是否已在亚马逊 2SV 中验证过 OTP 代码？\n >OTP Code {message}",
         "title": "Alexa 媒体播放器 - OTP 确认"
@@ -45,19 +54,33 @@
           "exclude_devices": "或者将这些设备从所有列表中排除（以逗号分隔）",
           "extended_entity_discovery": "增加额外的传感器、开关和灯",
           "hass_url": "用于访问 Home Assistant 的本地网络 URL",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "仅包含以下设备（以逗号分隔）",
           "otp_secret": "亚马逊双重验证的 52 字符身份验证器应用密钥",
           "password": "密码",
           "public_url": "与外部托管服务共享的公共 URL",
           "queue_delay": "将多个命令排队的延迟时间（秒）",
-          "scan_interval": "计划轮询间隔（秒）",
+          "remove_otp_secret": "Remove stored authenticator key",
           "securitycode": "一次性密码（OTP）",
           "should_get_network": "发现 Alexa 网络",
           "url": "亚马逊区域域名（例如 amazon.co.uk）"
         },
         "data_description": {
           "debug": "Enables very verbose, trace-level logging for advanced troubleshooting.\nNot recommended for normal operation due to increased log volume.\nEnsure logger levels are set to DEBUG for full output.",
-          "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA"
+          "email": "Amazon account email address.",
+          "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
+          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "hass_url": "Local URL Home Assistant uses to reach the Alexa login proxy. Leave empty to detect it automatically.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
+          "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
+          "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
+          "password": "Amazon account password.",
+          "public_url": "External URL shared with external services. Leave the detected value, or clear it to keep the URL unset.",
+          "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
+          "remove_otp_secret": "Clear the saved two-step verification key and its generator. Leave unchecked to keep the current key.",
+          "securitycode": "One-time password from the authenticator app, if Amazon asks for it.",
+          "should_get_network": "Run Alexa network discovery during setup to find devices on the local network.",
+          "url": "Amazon region domain, for example amazon.com or amazon.co.uk."
         }
       }
     }
@@ -79,6 +102,9 @@
     "select": {
       "alarm_sound": {
         "name": "Alarm sound"
+      },
+      "bluetooth_source": {
+        "name": "Bluetooth source"
       }
     },
     "sensor": {
@@ -123,6 +149,9 @@
       "ascending_alarm": {
         "name": "Ascending alarm"
       },
+      "bluetooth": {
+        "name": "Bluetooth"
+      },
       "display_power": {
         "name": "Display"
       },
@@ -158,16 +187,23 @@
           "debug": "高级调试",
           "exclude_devices": "或者将这些设备从所有列表中排除（以逗号分隔）",
           "extended_entity_discovery": "增加额外的传感器、开关和灯",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "仅包含以下设备（以逗号分隔）",
           "otp_secret": "52-character Authenticator App Key for Amazon 2SV",
           "public_url": "与外部托管服务共享的公共 URL",
           "queue_delay": "将多个命令排队的延迟时间（秒）",
-          "scan_interval": "计划轮询频率（秒）",
           "should_get_network": "发现 Alexa 网络"
         },
         "data_description": {
           "debug": "Enables very verbose, trace-level logging for advanced troubleshooting.\nNot recommended for normal operation due to increased log volume.\nEnsure logger levels are set to DEBUG for full output.",
-          "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA"
+          "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
+          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
+          "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
+          "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
+          "public_url": "External URL shared with external services. Leave empty to keep it unset.",
+          "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
+          "should_get_network": "Run Alexa network discovery during setup to find devices on the local network."
         },
         "description": "* 必填项",
         "title": "Alexa 媒体播放器 - 重新配置"

@@ -140,7 +140,7 @@ async def test_discovery_disabled_player_cleanup_zero_requests(family):
     """Inventory discovery honors filtered devices without needing a player."""
     data = account()
     hass = MagicMock()
-    install_account(hass, "one@example.com", data)
+    data = install_account(hass, "one@example.com", data)
     data["devices"]["media_player"]["A"]["deviceFamily"] = family
     added = MagicMock()
     with (
@@ -264,7 +264,7 @@ async def test_account_unload_removes_discovery_before_platform_reset(registered
     if registered:
         data["connectivity_discovery_unsub"] = state.add_listener(listener)
     hass = MagicMock()
-    install_account(hass, "one@example.com", data)
+    data = install_account(hass, "one@example.com", data)
 
     async def unload_platform(entry, component):
         # Forwarded unload resets the platform without calling its unload hook.
@@ -321,7 +321,7 @@ async def test_unload_removes_all_added_connectivity_sensors():
     data = account()
     data["devices"]["media_player"]["B"] = {"deviceFamily": "ECHO"}
     hass = MagicMock()
-    install_account(hass, "one@example.com", data)
+    data = install_account(hass, "one@example.com", data)
     sensors = []
     for serial in ("A", "B"):
         sensor = EchoConnectivitySensor(

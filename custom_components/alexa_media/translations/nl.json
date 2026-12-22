@@ -21,6 +21,9 @@
         "data": {
           "use_reported_domain": "Wijzig de configuratie naar de door Amazon gerapporteerde regio."
         },
+        "data_description": {
+          "use_reported_domain": "Change the configured Amazon region to the one Amazon reported for this account."
+        },
         "description": "Amazon meldt dat dit account toebehoort aan **{reported_domain} **, maar Alexa Media Player was geconfigureerd om ** te gebruiken{configured_domain} **.\n\nU kunt overschakelen naar de gerapporteerde regio en opnieuw authenticeren, of de selectie ongedaan maken en proberen verder te gaan met uw huidige geconfigureerde regio.",
         "title": "Alexa Media Player - Regio-inconsistentie bij Amazon"
       },
@@ -28,12 +31,18 @@
         "data": {
           "proxy_warning": "Negeren en doorgaan - Ik begrijp dat er geen ondersteuning wordt geboden bij inlogproblemen wanneer ik deze waarschuwing omzeil."
         },
+        "data_description": {
+          "proxy_warning": "Continue even though Home Assistant cannot reach the configured URL. Login issues are then unsupported."
+        },
         "description": "De HA server kan geen verbinding maken met de opgegeven URL: {hass_url}.\n> {error}\n\nOm dit op te lossen, controleer of uw browser {hass_url} kan bereiken. Dit veld vindt u in Instellingen > Systeem > Netwerk > Home Assistant-URL.\n\nAls u er **zeker van bent** dat uw browser deze URL kan bereiken, kunt u deze waarschuwing negeren.",
         "title": "Alexa Mediaspeler - Kan geen verbinding maken met HA URL"
       },
       "totp_register": {
         "data": {
           "registered": "Ja, de OTP-code is geverifieerd."
+        },
+        "data_description": {
+          "registered": "Confirm that the OTP code was verified in Amazon two-step verification."
         },
         "description": "**{email} - alexa.{url}**\nHeb je met succes een OTP van de ingebouwde 2FA App Key met Amazon bevestigd?  \n >OTP-code {message}",
         "title": "Alexa Mediaspeler - OTP Bevestiging"
@@ -45,19 +54,33 @@
           "exclude_devices": "of Sluit deze apparaten uit van alles (gescheiden door komma's)",
           "extended_entity_discovery": "Voeg extra sensoren, schakelaars en lampen toe.",
           "hass_url": "Lokale netwerk-URL om toegang te krijgen tot Home Assistant",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "Vermeld alleen deze apparaten (gescheiden door komma's)",
           "otp_secret": "52-karakter Authenticator-appsleutel voor Amazon 2SV",
           "password": "Wachtwoord",
           "public_url": "Openbare URL gedeeld met externe hostingdiensten",
           "queue_delay": "Vertraging om meerdere opdrachten tegelijk in de wachtrij te plaatsen (seconden)",
-          "scan_interval": "Gepland pollinginterval (seconden)",
+          "remove_otp_secret": "Remove stored authenticator key",
           "securitycode": "Eenmalig wachtwoord (OTP)",
           "should_get_network": "Ontdek het Alexa-netwerk",
           "url": "Domeinnaam van Amazon regio (bijv: amazon.nl)"
         },
         "data_description": {
           "debug": "Schakelt zeer gedetailleerde logboekregistratie op traceniveau in voor geavanceerde probleemoplossing. \n Niet aanbevolen voor normaal gebruik vanwege het toegenomen logvolume. \n Zorg ervoor dat de logniveaus zijn ingesteld op DEBUG voor volledige uitvoer.",
-          "otp_secret": "Voorbeeld: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA"
+          "email": "Amazon account email address.",
+          "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
+          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "hass_url": "Local URL Home Assistant uses to reach the Alexa login proxy. Leave empty to detect it automatically.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
+          "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
+          "otp_secret": "Voorbeeld: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
+          "password": "Amazon account password.",
+          "public_url": "External URL shared with external services. Leave the detected value, or clear it to keep the URL unset.",
+          "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
+          "remove_otp_secret": "Clear the saved two-step verification key and its generator. Leave unchecked to keep the current key.",
+          "securitycode": "One-time password from the authenticator app, if Amazon asks for it.",
+          "should_get_network": "Run Alexa network discovery during setup to find devices on the local network.",
+          "url": "Amazon region domain, for example amazon.com or amazon.co.uk."
         }
       }
     }
@@ -79,6 +102,9 @@
     "select": {
       "alarm_sound": {
         "name": "Alarm sound"
+      },
+      "bluetooth_source": {
+        "name": "Bluetooth source"
       }
     },
     "sensor": {
@@ -123,6 +149,9 @@
       "ascending_alarm": {
         "name": "Ascending alarm"
       },
+      "bluetooth": {
+        "name": "Bluetooth"
+      },
       "display_power": {
         "name": "Weergave"
       },
@@ -158,16 +187,23 @@
           "debug": "Geavanceerde foutopsporing",
           "exclude_devices": "of Sluit deze apparaten uit van alles (gescheiden door komma's)",
           "extended_entity_discovery": "Voeg extra sensoren, schakelaars en lampen toe",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "Vermeld alleen deze apparaten (gescheiden door komma's)",
           "otp_secret": "52-karakter Authenticator-appsleutel voor Amazon 2SV",
           "public_url": "Openbare URL gedeeld met externe hostingdiensten",
           "queue_delay": "Vertraging om meerdere opdrachten tegelijk in de wachtrij te plaatsen (seconden)",
-          "scan_interval": "Geplande pollingfrequentie (seconden)",
           "should_get_network": "Ontdek het Alexa-netwerk"
         },
         "data_description": {
           "debug": "Schakelt zeer gedetailleerde logboekregistratie op traceniveau in voor geavanceerde probleemoplossing. \n Niet aanbevolen voor normaal gebruik vanwege het toegenomen logvolume. \n Zorg ervoor dat de logniveaus zijn ingesteld op DEBUG voor volledige uitvoer.",
-          "otp_secret": "Voorbeeld: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA"
+          "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
+          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
+          "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
+          "otp_secret": "Voorbeeld: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
+          "public_url": "External URL shared with external services. Leave empty to keep it unset.",
+          "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
+          "should_get_network": "Run Alexa network discovery during setup to find devices on the local network."
         },
         "description": "* Vereiste invoer",
         "title": "Alexa Mediaspeler - Herconfiguratie"

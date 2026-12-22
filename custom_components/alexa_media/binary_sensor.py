@@ -26,7 +26,10 @@ from . import (
     _network_allowed,
     hide_email,
 )
-from .alexa_entity import parse_detection_state_from_coordinator
+from .alexa_entity import (
+    parse_availability_from_coordinator,
+    parse_detection_state_from_coordinator,
+)
 from .amazon_kids import KIDS_CAPABLE_FAMILIES, async_get_state
 from .connectivity import connectivity_state
 from .const import CONF_EXTENDED_ENTITY_DISCOVERY, DATA_ALEXAMEDIA
@@ -66,7 +69,10 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account = safe_get(discovery_info, ["config", CONF_EMAIL])
     if account is None:
         raise ConfigEntryNotReady
-    account_dict = get_account(hass, account, (config or {}).get(CONF_URL))
+    account_url = (config or {}).get(CONF_URL)
+    if not account_url and discovery_info:
+        account_url = safe_get(discovery_info, ["config", CONF_URL])
+    account_dict = get_account(hass, account, account_url)
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
     coordinator = account_dict["coordinator"]
@@ -189,6 +195,13 @@ class AlexaContact(CoordinatorEntity, BinarySensorEntity):
     def unique_id(self):
         """Return unique id."""
         return self.alexa_entity_id
+
+    @property
+    def available(self) -> bool:
+        """Return whether contact sensor is available."""
+        return super().available and parse_availability_from_coordinator(
+            self.coordinator, self.alexa_entity_id
+        )
 
     @property
     def device_info(self):

@@ -14,6 +14,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.alexa_media.const import (
     CONF_EXCLUDE_DEVICES,
+    CONF_INCLUDE_ALEXA_LISTS,
     CONF_INCLUDE_DEVICES,
     CONF_SCAN_INTERVAL,
     DATA_ALEXAMEDIA,
@@ -633,12 +634,17 @@ async def test_overlapping_polls_publish_current_membership(
             assert coordinator.data == {first_id: fresh[first_id]}
 
 
-async def test_setup_forwards_the_lists_once(hass, amazon_api):
-    """The account's to-do platform is forwarded with the account sensor."""
+@pytest.mark.parametrize("include_lists", [None, True, False])
+async def test_setup_forwards_the_lists_once(hass, amazon_api, include_lists):
+    """Only enabled accounts forward the list platform."""
     devices, network_details = amazon_api
     entry, _ = _entry_with_registered_device(hass)
     devices.return_value = [_sample_echo_device()]
     network_details.return_value = []
+    if include_lists is not None:
+        hass.config_entries.async_update_entry(
+            entry, options={CONF_INCLUDE_ALEXA_LISTS: include_lists}
+        )
 
     with patch(
         "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
@@ -648,8 +654,13 @@ async def test_setup_forwards_the_lists_once(hass, amazon_api):
         await hass.async_block_till_done()
 
     assert entry.state is ConfigEntryState.LOADED
-    assert [call.args[1] for call in forward.await_args_list].count(["todo"]) == 1
-    assert entry.runtime_data["todo_forwarded"] is True
+    enabled = include_lists is not False
+    assert [call.args[1] for call in forward.await_args_list].count(["todo"]) == int(
+        enabled
+    )
+    assert entry.runtime_data.get("todo_forwarded", False) is enabled
+    assert entry.runtime_data["options"][CONF_INCLUDE_ALEXA_LISTS] is enabled
+    assert "alexa_lists" not in entry.runtime_data or enabled
 
 
 async def test_failed_notifications_fetch_keeps_snapshot(hass, amazon_api):

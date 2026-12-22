@@ -21,6 +21,9 @@
         "data": {
           "use_reported_domain": "Modifier la configuration pour la région signalée par Amazon"
         },
+        "data_description": {
+          "use_reported_domain": "Change the configured Amazon region to the one Amazon reported for this account."
+        },
         "description": "Amazon indique que ce compte appartient à **{reported_domain} **, mais Alexa Media Player a été configuré pour utiliser **{configured_domain} **.\n\nVous pouvez changer pour la région indiquée et vous authentifier à nouveau, ou désélectionner et tenter de continuer avec votre région actuellement configurée.",
         "title": "Lecteur multimédia Alexa - Incompatibilité régionale Amazon"
       },
@@ -28,12 +31,18 @@
         "data": {
           "proxy_warning": "Ignorer et continuer - Je comprends qu'aucune assistance pour les problèmes de connexion ne sera fournie si je contourne cet avertissement."
         },
+        "data_description": {
+          "proxy_warning": "Continue even though Home Assistant cannot reach the configured URL. Login issues are then unsupported."
+        },
         "description": "Le serveur Home Assistant ne peut pas se connecter à l'URL fournie : {hass_url}.\n> {error}\n\nPour résoudre ce problème, veuillez confirmer que votre navigateur peut atteindre {hass_url}. Ce champ provient de Paramètres > Système > Réseau > URL de Home Assistant.\n\nSi vous êtes **certain** que votre navigateur peut accéder à cette URL, vous pouvez ignorer cet avertissement.",
         "title": "Alexa Media Player - Impossible de se connecter à l'URL de HA"
       },
       "totp_register": {
         "data": {
           "registered": "Oui, le code OTP a été vérifié"
+        },
+        "data_description": {
+          "registered": "Confirm that the OTP code was verified in Amazon two-step verification."
         },
         "description": "**{email} - alexa.{url}**\nAvez-vous vérifié le code OTP dans la validation en deux étapes Amazon ?\n> Code OTP : {message}",
         "title": "Alexa Media Player - Confirmation OTP"
@@ -45,19 +54,33 @@
           "exclude_devices": "ou Exclure ces appareils (séparés par des virgules)",
           "extended_entity_discovery": "Inclure les capteurs, interrupteurs et lumières additionnels",
           "hass_url": "URL du réseau local pour accéder à Home Assistant",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "Inclure uniquement ces appareils (séparés par des virgules)",
           "otp_secret": "Clé d'authentification à 52 caractères pour Amazon 2SV",
           "password": "Mot de passe",
           "public_url": "URL publique partagée avec les services externes hébergés",
           "queue_delay": "Délai pour regrouper plusieurs commandes (secondes)",
-          "scan_interval": "Intervalle d'interrogation programmé (secondes)",
+          "remove_otp_secret": "Remove stored authenticator key",
           "securitycode": "Mot de passe à usage unique (OTP)",
           "should_get_network": "Découvrir le réseau Alexa",
           "url": "Domaine de la région Amazon (ex : amazon.fr)"
         },
         "data_description": {
           "debug": "Active une journalisation très détaillée, au niveau de la trace, pour un dépannage avancé.\nNon recommandé en fonctionnement normal en raison de l'augmentation du volume des journaux.\nAssurez-vous que le niveau de journalisation est défini sur DEBUG pour obtenir une sortie complète.",
-          "otp_secret": "Exemple : 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA"
+          "email": "Amazon account email address.",
+          "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
+          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "hass_url": "Local URL Home Assistant uses to reach the Alexa login proxy. Leave empty to detect it automatically.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
+          "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
+          "otp_secret": "Exemple : 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
+          "password": "Amazon account password.",
+          "public_url": "External URL shared with external services. Leave the detected value, or clear it to keep the URL unset.",
+          "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
+          "remove_otp_secret": "Clear the saved two-step verification key and its generator. Leave unchecked to keep the current key.",
+          "securitycode": "One-time password from the authenticator app, if Amazon asks for it.",
+          "should_get_network": "Run Alexa network discovery during setup to find devices on the local network.",
+          "url": "Amazon region domain, for example amazon.com or amazon.co.uk."
         }
       }
     }
@@ -79,6 +102,9 @@
     "select": {
       "alarm_sound": {
         "name": "Alarm sound"
+      },
+      "bluetooth_source": {
+        "name": "Bluetooth source"
       }
     },
     "sensor": {
@@ -123,6 +149,9 @@
       "ascending_alarm": {
         "name": "Ascending alarm"
       },
+      "bluetooth": {
+        "name": "Bluetooth"
+      },
       "display_power": {
         "name": "Affichage"
       },
@@ -158,16 +187,23 @@
           "debug": "Débogage avancé",
           "exclude_devices": "ou Exclure ces appareils (séparés par des virgules)",
           "extended_entity_discovery": "Inclure les capteurs, interrupteurs et lumières additionnels",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "Inclure uniquement ces appareils (séparés par des virgules)",
           "otp_secret": "Clé d'authentification à 52 caractères pour Amazon 2SV",
           "public_url": "URL publique partagée avec les services externes hébergés",
           "queue_delay": "Délai pour regrouper plusieurs commandes (secondes)",
-          "scan_interval": "Intervalle d'interrogation programmé (secondes)",
           "should_get_network": "Découvrir le réseau Alexa"
         },
         "data_description": {
           "debug": "Active une journalisation très détaillée, au niveau de la trace, pour un dépannage avancé.\nNon recommandé en fonctionnement normal en raison de l'augmentation du volume des journaux.\nAssurez-vous que le niveau de journalisation est défini sur DEBUG pour obtenir une sortie complète.",
-          "otp_secret": "Exemple : 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA"
+          "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
+          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
+          "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
+          "otp_secret": "Exemple : 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
+          "public_url": "External URL shared with external services. Leave empty to keep it unset.",
+          "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
+          "should_get_network": "Run Alexa network discovery during setup to find devices on the local network."
         },
         "description": "* Champs obligatoires",
         "title": "Alexa Media Player - Reconfiguration"

@@ -185,6 +185,9 @@ The entity of an archived list is unavailable until the list is restored.
 `delete_list` deletes the list and its items and removes its entity; it cannot
 be undone.
 
+The list actions are refused for an account that has **Include Alexa shopping
+and to-do lists** turned off.
+
 ```yaml
 action: alexa_media.create_list
 data:

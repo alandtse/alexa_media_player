@@ -51,6 +51,8 @@ from .const import (
     ATTR_NAME,
     ATTR_NUM_ENTRIES,
     ATTR_TIME,
+    CONF_INCLUDE_ALEXA_LISTS,
+    DEFAULT_INCLUDE_ALEXA_LISTS,
     DOMAIN,
     RECURRING_PATTERN_ISO_SET,
     SERVICE_AMAZON_KIDS_DISABLE,
@@ -83,6 +85,7 @@ from .const import (
 )
 from .helpers import (
     _catch_login_errors,
+    config_entry_option,
     get_account_or_none,
     iter_account_runtime_data,
     iter_accounts,
@@ -1892,6 +1895,13 @@ class AlexaMediaServices:
             email, account, list_id = self._list_of_entity(
                 entity_id, call.data.get(ATTR_EMAIL)
             )
+        config_entry = account.get("config_entry")
+        if config_entry is not None and not config_entry_option(
+            config_entry, CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
+        ):
+            raise ServiceValidationError(
+                "Alexa lists are turned off in the options of this account"
+            )
         # The list helpers live in todo.py, which imports this package's
         # __init__ (and so this module); they are imported where they are used.
         from .todo import _has_list_api  # pylint: disable=import-outside-toplevel
@@ -1948,8 +1958,8 @@ class AlexaMediaServices:
 
         The list API needs the OAuth access token of the login. A refused
         token is renewed when it can be, and a relogin is asked for only when
-        it cannot: by the list coordinator of the account, or here when Alexa
-        lists are turned off. Without a coordinator, a token that has run out
+        it cannot: by the list coordinator of the account, or here when the
+        account has none. Without a coordinator, a token that has run out
         is renewed before the request, since AlexaPy refuses it without
         sending anything. A request the list API refused is not repeated: a
         create or delete whose answer was lost would run twice.
@@ -2160,28 +2170,29 @@ class AlexaMediaServices:
         action = f"delete the list {list_id}"
         config_entry = account.get("config_entry")
         registry = er.async_get(self.hass)
-        entity_id = (
-            registry.async_get_entity_id(
-                "todo", DOMAIN, _unique_id(config_entry, list_id)
-            )
-            if config_entry is not None
-            else None
-        )
-        # The list's "last read" sensor goes with it.
-        sensor_id = (
-            registry.async_get_entity_id(
-                "sensor", DOMAIN, f"{_unique_id(config_entry, list_id)}_last_read"
-            )
-            if config_entry is not None
-            else None
-        )
+
+        unique_ids = []
+        if config_entry is not None:
+            unique_id = _unique_id(config_entry, list_id)
+            # The list's "last read" sensor goes with it.
+            unique_ids = [("todo", unique_id), ("sensor", f"{unique_id}_last_read")]
+
+        def _entity_id(platform: str, unique_id: str) -> str | None:
+            return registry.async_get_entity_id(platform, DOMAIN, unique_id)
+
+        def _has_entities() -> bool:
+            return any(_entity_id(*target) is not None for target in unique_ids)
 
         def _remove_entities() -> None:
-            # Checked again with no await before each removal: an overlapping
-            # retry may have removed it in the meantime.
-            for removed in (entity_id, sensor_id):
-                if removed is not None and registry.async_get(removed) is not None:
-                    registry.async_remove(removed)
+            # Looked up one at a time, with no await before the removal: during
+            # a request an entity may be renamed, its old ID taken by another
+            # one, or removed by an overlapping retry.
+            for target in unique_ids:
+                if (entity_id := _entity_id(*target)) is not None:
+                    registry.async_remove(entity_id)
+
+        # An overlapping retry may remove them before this one reads the list.
+        had_entities = _has_entities()
 
         try:
             record = await self._custom_list(email, account, list_id, action)
@@ -2191,9 +2202,9 @@ class AlexaMediaServices:
             # A retry after a delete whose answer was lost: the list is gone
             # but its entity is left. Remove the entity only when a complete
             # read of the lists confirms the list is gone.
-            if (
-                entity_id is None and sensor_id is None
-            ) or not await self._list_is_gone(email, account, list_id):
+            if not (had_entities or _has_entities()) or not await self._list_is_gone(
+                email, account, list_id
+            ):
                 raise
             _remove_entities()
             await self._refresh_lists(account)

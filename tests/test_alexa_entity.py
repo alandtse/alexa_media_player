@@ -644,6 +644,92 @@ class TestParseAvailabilityFromCoordinator:
             is True
         )
 
+    @pytest.mark.parametrize("newer_has_error", [True, False])
+    def test_retain_entity_samples_ignores_status_of_an_older_poll(
+        self, newer_has_error
+    ):
+        """An older poll that answers late does not undo a newer status."""
+        power_on = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+        }
+        offline_error = {
+            "namespace": "__alexa_media_polling_error__",
+            "error": "DEVICE_OFFLINE",
+        }
+        newer, older = (
+            (offline_error, power_on) if newer_has_error else (power_on, offline_error)
+        )
+        merged, seen = retain_entity_samples(
+            ["dev1"],
+            None,
+            None,
+            {"dev1": [newer]},
+            poll_sequence=2,
+            now=100.0,
+            ttl=timedelta(minutes=5),
+        )
+        merged, _ = retain_entity_samples(
+            ["dev1"],
+            merged,
+            seen,
+            {"dev1": [older]},
+            poll_sequence=1,
+            now=99.0,
+            ttl=timedelta(minutes=5),
+        )
+
+        available = parse_availability_from_coordinator(
+            self.MockCoordinator(merged), "dev1"
+        )
+        assert available is not newer_has_error
+
+    @pytest.mark.parametrize(
+        ("latest_time", "latest_now"),
+        [
+            pytest.param("2026-12-22T03:00:05+00:00", 100.0, id="older_timestamp"),
+            pytest.param(None, 500.0, id="sample_expired"),
+        ],
+    )
+    def test_retain_entity_samples_remembers_the_latest_poll(
+        self, latest_time, latest_now
+    ):
+        """A late error is out of date even if no sample has the newer sequence."""
+        power = {
+            "namespace": "Alexa.PowerController",
+            "name": "powerState",
+            "value": "ON",
+            "timeOfSample": "2026-12-22T03:00:10+00:00",
+        }
+        offline_error = {
+            "namespace": "__alexa_media_polling_error__",
+            "error": "DEVICE_OFFLINE",
+        }
+        # The latest poll returns an older timestamp, or nothing after expiry.
+        latest = [{**power, "timeOfSample": latest_time}] if latest_time else []
+        merged, seen = None, None
+        for sequence, now, current in (
+            (1, 90.0, [power]),
+            (3, 95.0, [power] if latest_time is None else latest),
+            (4, latest_now, latest),
+            (2, 92.0, [offline_error]),
+        ):
+            merged, seen = retain_entity_samples(
+                ["dev1", "dev2"],
+                merged,
+                seen,
+                # The second device keeps the result from being empty.
+                {"dev1": current, "dev2": [power]},
+                poll_sequence=sequence,
+                now=now,
+                ttl=timedelta(minutes=5),
+            )
+
+        assert parse_availability_from_coordinator(self.MockCoordinator(merged), "dev1")
+        # The sample is kept while fresh and gone once expired.
+        assert merged.get("dev1") == ([power] if latest_time else None)
+
     def test_retain_entity_samples_keeps_hard_error_over_transient_error(self):
         """A non-hard polling error must not clear a retained hard offline error."""
         offline_error = {

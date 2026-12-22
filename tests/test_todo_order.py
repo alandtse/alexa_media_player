@@ -4,6 +4,8 @@ import asyncio
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.storage import Store
+from homeassistant.util.file import WriteError
 import pytest
 
 from custom_components.alexa_media.todo_order import TodoOrder, async_remove_order
@@ -95,6 +97,18 @@ async def test_failed_save_does_not_change_order(hass):
         with pytest.raises(HomeAssistantError, match="Unable to save"):
             await order.async_move("list", ["a", "b"], "b", None)
     assert not order.customized("list")
+
+
+async def test_write_error_only_logged_by_home_assistant_fails_the_move(hass):
+    """``Store.async_save`` swallows a write error; the move must not."""
+    order = TodoOrder(hass, "entry")
+    with patch.object(Store, "_async_write_data", side_effect=WriteError("disk")):
+        with pytest.raises(HomeAssistantError, match="Unable to save"):
+            await order.async_move("list", ["a", "b"], "b", None)
+    assert not order.customized("list")
+
+    assert await order.async_move("list", ["a", "b"], "b", None)
+    assert order.ordered("list", ["a", "b"]) == ["b", "a"]
 
 
 async def test_remove_and_entry_isolation(hass):

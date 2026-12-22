@@ -70,11 +70,6 @@ def make_service_with_player(player=None, options=None):
     return AlexaNotificationService(hass), hass
 
 
-# =============================================================================
-# Service setup and unload
-# =============================================================================
-
-
 @pytest.mark.asyncio
 async def test_async_get_service_waits_for_unloaded_media_players():
     """Setup retries until every known media player entity is loaded."""
@@ -145,11 +140,6 @@ async def test_unload_entry_without_accounts_or_notify_service():
     hass.services.async_remove.assert_called_once_with(SERVICE_NOTIFY, DOMAIN)
 
 
-# =============================================================================
-# Convert
-# =============================================================================
-
-
 def test_convert_matches_identifiers_and_output_types():
     """Targets match entity, name, unique id, entity id and serial number."""
     player = FakeEntity()
@@ -178,16 +168,11 @@ def test_convert_matches_identifiers_and_output_types():
     assert service.convert(["uid-kitchen"], type_="entities") == [player]
     assert service.convert(["media_player.kitchen"], type_="entities") == [player]
     assert service.convert(["SERIAL1"], type_="entities") == [player]
-    assert service.convert(["Kitchen Echo"], type_="names") == ["Kitchen Echo"]
+    assert service.convert(["media_player.kitchen"], type_="names") == ["Kitchen Echo"]
     assert service.convert(["uid-kitchen"], type_="serialnumbers") == ["SERIAL1"]
     assert service.convert(["SERIAL1"], type_="entity_ids") == ["media_player.kitchen"]
     assert service.convert(["unknown"]) == ["unknown"]
     assert service.convert(["unknown"], filter_matches=True) == []
-
-
-# =============================================================================
-# Targets
-# =============================================================================
 
 
 def test_targets_skips_missing_entities_and_handles_bad_timestamps():
@@ -269,11 +254,6 @@ def test_targets_best_timestamp_with_invalid_best_value():
     assert targets["last_called"] == "uid2"
 
 
-# =============================================================================
-# Announcement memory
-# =============================================================================
-
-
 def test_remember_announcement_updates_targets_and_group_members():
     """Only available devices targeted or in a targeted group are updated."""
     target = FakeEntity(serial="S1", cluster_members=["S2", "S3"])
@@ -305,11 +285,6 @@ def test_remember_announcement_updates_targets_and_group_members():
     unrelated.async_set_last_message.assert_not_called()
 
 
-# =============================================================================
-# Target normalization
-# =============================================================================
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "target",
@@ -338,11 +313,6 @@ async def test_send_message_defaults_missing_target_and_none_data():
     service.convert.assert_called_once()
     assert service.convert.call_args.args[0] == []
     assert service.convert.call_args.kwargs["type_"] == "entities"
-
-
-# =============================================================================
-# Message dispatch
-# =============================================================================
 
 
 @pytest.mark.asyncio

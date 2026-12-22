@@ -320,7 +320,7 @@ async def test_unload_removes_amazon_kids_switches():
 
 
 async def test_media_switch_added_to_hass_registers_only_when_enabled():
-    """Disabled switches do not subscribe, while missing enabled continues."""
+    """Disabled switches do not subscribe; enabled switches register their handler."""
     client = _client()
     switch = ShuffleSwitch(client)
     switch.hass = MagicMock()

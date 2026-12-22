@@ -18,7 +18,6 @@ from integration_test_helpers import (
     _FakeHTTP2,
     _make_login,
     _StopSetup,
-    _timed_out,
     capture_setup,
     intercept_last_called_setup,
 )
@@ -504,7 +503,9 @@ async def test_http2_push_notifications_and_dnd(hass):
         ),
     ):
         dispatch.reset_mock()
-        with patch.object(AlexaAPI, "get_notifications", AsyncMock(return_value=[])):
+        with patch.object(
+            AlexaAPI, "get_notifications", AsyncMock(return_value=[])
+        ) as get_notifications:
             await msg(
                 _message(
                     "PUSH_NOTIFICATION_CHANGE",
@@ -512,8 +513,9 @@ async def test_http2_push_notifications_and_dnd(hass):
                 )
             )
             task = account["notifications_refresh_task"]
-            if task is not None:
-                await task
+            assert task is not None
+            await task
+        get_notifications.assert_awaited_once_with(captured.login)
         notification_payloads = [
             call.args[2]["notification_update"]
             for call in dispatch.call_args_list
@@ -811,10 +813,13 @@ async def test_update_data_cached_devices_enrichment_and_timeout_fallback(hass):
     account["devices"]["media_player"][ECHO] = {"ascending_alarm": True}
     account["auth_info"] = {"authenticated": True}
 
+    async def _blocking_bluetooth(*_args, **_kwargs):
+        await asyncio.Event().wait()
+
     devices_mock = AsyncMock(return_value=[])
     patches = _api_patches(
         get_devices=devices_mock,
-        get_bluetooth=AsyncMock(side_effect=_timed_out),
+        get_bluetooth=AsyncMock(side_effect=_blocking_bluetooth),
         get_device_preferences=AsyncMock(
             return_value={
                 "devicePreferences": [
@@ -849,7 +854,9 @@ async def test_update_data_cached_devices_enrichment_and_timeout_fallback(hass):
         for item in patches:
             stack.enter_context(item)
         stack.enter_context(patch.object(alexa_media.asyncio, "sleep", AsyncMock()))
-        result = await captured.update_method()
+        stack.enter_context(patch.object(alexa_media, "PER_TASK_API_TIMEOUT", 0.01))
+        async with asyncio.timeout(1):
+            result = await captured.update_method()
         await _finish_update(captured)
 
     assert result == {}
@@ -986,27 +993,31 @@ async def test_update_data_network_discovery_discards_initial_entity_poll(hass):
         entity_data_calls += 1
         if entity_data_calls == 1:
             return {"sensor.temp": []}
-        await _timed_out()
+        await asyncio.Event().wait()
 
     entity_data = AsyncMock(side_effect=_entity_state)
-    with patch.object(hass.config_entries, "async_forward_entry_setups", AsyncMock()):
-        result = await _run_update(
-            captured,
-            hass,
-            extra=[
-                patch.object(
-                    AlexaAPI,
-                    "get_devices",
-                    AsyncMock(return_value=[_device(ECHO, "Kitchen")]),
-                ),
-                patch.object(
-                    AlexaAPI,
-                    "get_network_details",
-                    AsyncMock(return_value=network_details),
-                ),
-                patch.object(alexa_media, "get_entity_data", entity_data),
-            ],
-        )
+    with (
+        patch.object(hass.config_entries, "async_forward_entry_setups", AsyncMock()),
+        patch.object(alexa_media, "ENTITY_POLL_TIMEOUT", 0.01),
+    ):
+        async with asyncio.timeout(1):
+            result = await _run_update(
+                captured,
+                hass,
+                extra=[
+                    patch.object(
+                        AlexaAPI,
+                        "get_devices",
+                        AsyncMock(return_value=[_device(ECHO, "Kitchen")]),
+                    ),
+                    patch.object(
+                        AlexaAPI,
+                        "get_network_details",
+                        AsyncMock(return_value=network_details),
+                    ),
+                    patch.object(alexa_media, "get_entity_data", entity_data),
+                ],
+            )
 
     assert result == {}
     assert account["should_get_network"] is False

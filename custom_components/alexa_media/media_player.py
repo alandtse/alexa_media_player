@@ -1206,7 +1206,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         return [(labels[index], device) for index, device in enumerate(paired)]
 
     def _allocate_bluetooth_labels(self, devices, *, reserved, qualify_reserved=False):
-        """Return stable, distinct labels for the given paired devices."""
+        """Return stable, distinct labels for the given paired devices.
+
+        Addressless duplicates are numbered by profile when distinguishable;
+        identical addressless records have no stable key and follow snapshot
+        order.
+        """
         name_counts = {}
         for device in devices:
             name = device["friendlyName"]

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 from alexapy import AlexaAPI
 import pytest
 
+from custom_components.alexa_media import alexa_entity
 from custom_components.alexa_media.alexa_entity import (
     _sample_time,
     control_refused,
@@ -51,6 +52,17 @@ def _cap(interface, prop=None, *, retrievable=True, proactively=False, **extra):
 
 def _coordinator(states):
     return SimpleNamespace(data={"entity": states})
+
+
+def _freeze_entity_clock(monkeypatch, now):
+    """Freeze the datetime.now used by alexa_entity freshness checks."""
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(alexa_entity, "datetime", FixedDatetime)
 
 
 # ---------------------------------------------------------------------------
@@ -309,6 +321,111 @@ def test_friendliest_name_serial_and_bridge_helpers():
 # ---------------------------------------------------------------------------
 
 
+def _aqm_appliance():
+    """Return the indoor air quality monitor discovery entry."""
+    return {
+        "entityId": "aqm-entity",
+        "applianceId": "aqm-appliance",
+        "friendlyName": "AQM",
+        "modelName": "AQM",
+        "friendlyDescription": "Amazon Indoor Air Quality Monitor",
+        "applianceTypes": ["AIR_QUALITY_MONITOR"],
+        "capabilities": [
+            _cap("Alexa.PowerController", "powerState"),
+            {
+                "interfaceName": "Alexa.RangeController",
+                "properties": {
+                    "supported": [{"name": "rangeValue"}],
+                    "retrievable": True,
+                },
+            },
+            {
+                "interfaceName": "Alexa.RangeController",
+                "properties": {"supported": "bad"},
+            },
+            {
+                "interfaceName": "Alexa.RangeController",
+                "properties": {
+                    "supported": [{"name": "other"}],
+                    "retrievable": True,
+                },
+            },
+            {
+                "interfaceName": "Alexa.RangeController",
+                "properties": {
+                    "supported": [{"name": "rangeValue"}],
+                    "retrievable": True,
+                },
+                "instance": None,
+            },
+            {
+                "interfaceName": "Alexa.RangeController",
+                "properties": {
+                    "supported": [{"name": "rangeValue"}],
+                    "retrievable": True,
+                },
+                "instance": "",
+            },
+            {
+                "interfaceName": "Alexa.RangeController",
+                "properties": {
+                    "supported": [{"name": "rangeValue"}],
+                    "retrievable": True,
+                },
+                "instance": {"unexpected": True},
+            },
+            {
+                "interfaceName": "Alexa.RangeController",
+                "properties": {
+                    "supported": [{"name": "rangeValue"}],
+                    "retrievable": True,
+                },
+                "instance": 11.5,
+                "resources": {"friendlyNames": "not-a-list"},
+            },
+            {
+                "interfaceName": "Alexa.RangeController",
+                "properties": {
+                    "supported": [{"name": "rangeValue"}],
+                    "retrievable": True,
+                },
+                "instance": "1",
+                "configuration": {"unitOfMeasure": "Alexa.Unit.Percent"},
+                "resources": {
+                    "friendlyNames": [
+                        "not-a-dict",
+                        {"value": "not-a-dict"},
+                        {"assetId": "Alexa.AirQuality.Humidity"},
+                    ]
+                },
+            },
+            {
+                "interfaceName": "Alexa.RangeController",
+                "properties": {
+                    "supported": [{"name": "rangeValue"}],
+                    "retrievable": True,
+                },
+                "instance": "2",
+                "resources": {
+                    "friendlyNames": [{"value": {"text": "Particulate matter PM10"}}]
+                },
+            },
+            {
+                "interfaceName": "Alexa.RangeController",
+                "properties": {
+                    "supported": [{"name": "rangeValue"}],
+                    "retrievable": True,
+                    "readOnly": True,
+                },
+                "instance": "3",
+                "resources": {
+                    "friendlyNames": [{"value": {"text": "Particulate matter PM10"}}]
+                },
+            },
+        ],
+    }
+
+
 def _discovery_appliances():
     return [
         {
@@ -346,111 +463,7 @@ def _discovery_appliances():
             "friendlyDescription": "Temperature Sensor",
             "capabilities": [_cap("Alexa.TemperatureSensor", "temperature")],
         },
-        {
-            "entityId": "aqm-entity",
-            "applianceId": "aqm-appliance",
-            "friendlyName": "AQM",
-            "modelName": "AQM",
-            "friendlyDescription": "Amazon Indoor Air Quality Monitor",
-            "applianceTypes": ["AIR_QUALITY_MONITOR"],
-            "capabilities": [
-                _cap("Alexa.PowerController", "powerState"),
-                {
-                    "interfaceName": "Alexa.RangeController",
-                    "properties": {
-                        "supported": [{"name": "rangeValue"}],
-                        "retrievable": True,
-                    },
-                },
-                {
-                    "interfaceName": "Alexa.RangeController",
-                    "properties": {"supported": "bad"},
-                },
-                {
-                    "interfaceName": "Alexa.RangeController",
-                    "properties": {
-                        "supported": [{"name": "other"}],
-                        "retrievable": True,
-                    },
-                },
-                {
-                    "interfaceName": "Alexa.RangeController",
-                    "properties": {
-                        "supported": [{"name": "rangeValue"}],
-                        "retrievable": True,
-                    },
-                    "instance": None,
-                },
-                {
-                    "interfaceName": "Alexa.RangeController",
-                    "properties": {
-                        "supported": [{"name": "rangeValue"}],
-                        "retrievable": True,
-                    },
-                    "instance": "",
-                },
-                {
-                    "interfaceName": "Alexa.RangeController",
-                    "properties": {
-                        "supported": [{"name": "rangeValue"}],
-                        "retrievable": True,
-                    },
-                    "instance": {"unexpected": True},
-                },
-                {
-                    "interfaceName": "Alexa.RangeController",
-                    "properties": {
-                        "supported": [{"name": "rangeValue"}],
-                        "retrievable": True,
-                    },
-                    "instance": 11.5,
-                    "resources": {"friendlyNames": "not-a-list"},
-                },
-                {
-                    "interfaceName": "Alexa.RangeController",
-                    "properties": {
-                        "supported": [{"name": "rangeValue"}],
-                        "retrievable": True,
-                    },
-                    "instance": "1",
-                    "configuration": {"unitOfMeasure": "Alexa.Unit.Percent"},
-                    "resources": {
-                        "friendlyNames": [
-                            "not-a-dict",
-                            {"value": "not-a-dict"},
-                            {"assetId": "Alexa.AirQuality.Humidity"},
-                        ]
-                    },
-                },
-                {
-                    "interfaceName": "Alexa.RangeController",
-                    "properties": {
-                        "supported": [{"name": "rangeValue"}],
-                        "retrievable": True,
-                    },
-                    "instance": "2",
-                    "resources": {
-                        "friendlyNames": [
-                            {"value": {"text": "Particulate matter PM10"}}
-                        ]
-                    },
-                },
-                {
-                    "interfaceName": "Alexa.RangeController",
-                    "properties": {
-                        "supported": [{"name": "rangeValue"}],
-                        "retrievable": True,
-                        "readOnly": True,
-                    },
-                    "instance": "3",
-                    "resources": {
-                        "friendlyNames": [
-                            {"value": {"text": "Particulate matter PM10"}}
-                        ]
-                    },
-                },
-            ],
-        },
+        _aqm_appliance(),
         {
             "entityId": "switch-entity",
             "applianceId": "switch-appliance",
@@ -658,7 +671,7 @@ async def test_get_entity_data_legacy_fallback_when_graphql_unavailable(monkeypa
     result = await get_entity_data(
         login,
         ["temperature"],
-        endpoints=[],
+        endpoints=[{"legacyAppliance": {"entityId": "temperature"}}],
         previous=None,
     )
 
@@ -836,8 +849,9 @@ def test_parse_color_defaults_and_missing():
     )
 
 
-def test_parse_value_from_coordinator_debug_and_multiple_matches():
-    since = datetime.now(timezone.utc)
+def test_parse_value_from_coordinator_debug_and_multiple_matches(monkeypatch):
+    since = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    _freeze_entity_clock(monkeypatch, since)
     old_time = (since - timedelta(seconds=5)).isoformat()
     new_time = (since + timedelta(seconds=5)).isoformat()
     coordinator = _coordinator(
@@ -940,8 +954,9 @@ def test_parse_value_from_coordinator_debug_and_multiple_matches():
     )
 
 
-def test_is_cap_state_still_acceptable_branches():
-    now = datetime.now(timezone.utc)
+def test_is_cap_state_still_acceptable_branches(monkeypatch):
+    now = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+    _freeze_entity_clock(monkeypatch, now)
     assert is_cap_state_still_acceptable({}, None) is True
     # Older than the requested-state TTL: accept even without a timestamp.
     old_since = now - timedelta(seconds=30)

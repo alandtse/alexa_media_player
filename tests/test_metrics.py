@@ -115,7 +115,6 @@ def test_alexa_metrics_boot_api_and_full_report():
     assert collector.get_api_stats() == {}
     assert collector.get_full_report()["boot"] is None
 
-    # Stage recording before boot tracking is a no-op.
     collector.record_boot_stage("ignored")
     assert collector.boot_metrics is None
 

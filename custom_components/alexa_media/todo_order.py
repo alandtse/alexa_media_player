@@ -9,6 +9,8 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store
+from homeassistant.util.file import WriteError
+from homeassistant.util.json import SerializationError
 
 from .const import DOMAIN
 
@@ -17,9 +19,27 @@ STORAGE_VERSION = 1
 _LOGGER = logging.getLogger(__name__)
 
 
-def _store(hass: HomeAssistant, entry_id: str) -> Store:
+class _OrderStore(Store):
+    """A store that remembers a failed write.
+
+    ``Store.async_save`` logs a write error and returns, so without this a move
+    that was never written would be reported as saved.
+    """
+
+    write_error: Exception | None = None
+
+    async def _async_write_data(self, *args: Any) -> None:
+        """Write the data, keeping the error Home Assistant only logs."""
+        try:
+            await super()._async_write_data(*args)
+        except (SerializationError, WriteError) as err:
+            self.write_error = err
+            raise
+
+
+def _store(hass: HomeAssistant, entry_id: str) -> _OrderStore:
     """Create the entry-specific store without including account credentials."""
-    return Store(
+    return _OrderStore(
         hass,
         STORAGE_VERSION,
         f"{DOMAIN}.todo_order.{entry_id}",
@@ -89,10 +109,15 @@ class TodoOrder:
             raise HomeAssistantError(
                 "Unable to save the Alexa list order: stored data could not be loaded"
             )
+        self._store.write_error = None
         try:
             await self._store.async_save({"lists": orders})
         except OSError as err:
             raise HomeAssistantError("Unable to save the Alexa list order") from err
+        if self._store.write_error is not None:
+            raise HomeAssistantError(
+                "Unable to save the Alexa list order"
+            ) from self._store.write_error
         self._orders = orders
 
     async def async_reconcile(self, list_id: str, active: list[str]) -> None:

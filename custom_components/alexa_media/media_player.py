@@ -857,6 +857,16 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             previous_features & feature
         )
 
+    def _preserve_shuffle_repeat_features_from(
+        self, previous_features: MediaPlayerEntityFeature
+    ) -> None:
+        """Keep only the prior shuffle/repeat bits, leaving other features reset."""
+        for feature in (
+            MediaPlayerEntityFeature.SHUFFLE_SET,
+            MediaPlayerEntityFeature.REPEAT_SET,
+        ):
+            self._preserve_shuffle_repeat_features(feature, previous_features)
+
     def _clear_media_details(self):
         """Set all Media Items to None."""
         # General
@@ -1101,11 +1111,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             else:
                 # Without transport data, still preserve only the push-derived
                 # shuffle/repeat bits while other features reset to SUPPORT_ALEXA.
-                for feature in (
-                    MediaPlayerEntityFeature.SHUFFLE_SET,
-                    MediaPlayerEntityFeature.REPEAT_SET,
-                ):
-                    self._preserve_shuffle_repeat_features(feature, previous_features)
+                self._preserve_shuffle_repeat_features_from(previous_features)
 
             if self._session.get("state"):
                 self._set_attrs(self._session)
@@ -1144,6 +1150,11 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                             ),
                         )
                     )
+        else:
+            # An offline refresh resets supported_features; keep only the
+            # push-derived shuffle/repeat bits.
+            self._preserve_shuffle_repeat_features_from(previous_features)
+
         if self.hass:
             self.schedule_update_ha_state()
 

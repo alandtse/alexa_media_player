@@ -219,3 +219,40 @@ async def test_without_transport_keeps_push_derived_features(client, state, push
     client._player_info = {"state": state}
     await client.refresh(no_throttle=True)
     _assert_preserved()
+
+
+@pytest.mark.parametrize("pushed", ["DISABLED", "HIDDEN"])
+async def test_offline_refresh_keeps_shuffle_repeat_until_recovery(client, pushed):
+    """An offline refresh and recovery must not re-advertise push-disabled bits."""
+    transport = {
+        "repeat": pushed,
+        "shuffle": pushed,
+        "next": "ENABLED",
+        "previous": "ENABLED",
+        "seekForward": "ENABLED",
+        "seekBackward": "ENABLED",
+    }
+    client._player_info = {"state": "PLAYING", "transport": transport}
+    await client.refresh(no_throttle=True)
+    after_push = client.supported_features
+    shuffle_repeat = (
+        MediaPlayerEntityFeature.REPEAT_SET | MediaPlayerEntityFeature.SHUFFLE_SET
+    )
+    assert not (after_push & shuffle_repeat)
+
+    client._available = False
+    await client.refresh(no_throttle=True)
+    assert client.supported_features == after_push
+
+    client._available = True
+    client._player_info = None
+    client._api_get_state = AsyncMock(
+        return_value={
+            "playerInfo": {
+                "state": "PLAYING",
+                "transport": {**transport, "repeat": "ENABLED", "shuffle": "ENABLED"},
+            }
+        }
+    )
+    await client.refresh(no_throttle=True)
+    assert client.supported_features == after_push

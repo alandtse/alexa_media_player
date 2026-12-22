@@ -799,6 +799,14 @@ def test_timer_without_id_after_deadline_does_not_raise() -> None:
     sensor.hass.bus.fire.assert_not_called()
 
 
+def test_timer_at_zero_handles_missing_id_and_non_timer() -> None:
+    """The zero-time helper rejects missing ids and non-timer sensors."""
+    sensor = _timer_sensor({"tea": TEA_MS})
+    assert sensor._timer_at_zero(None) is None
+    sensor._type = "Alarm"
+    assert sensor._timer_at_zero("tea") is None
+
+
 def test_due_timer_reported_zero_with_new_version_cancels_old_callback() -> None:
     """A zero report for a newer run must not let the old callback fire."""
     scheduler = _FakeScheduler()

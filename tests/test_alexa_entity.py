@@ -716,16 +716,17 @@ class TestParseAvailabilityFromCoordinator:
             (2, 92.0, [offline_error]),
         ):
             merged, seen = retain_entity_samples(
-                ["dev1"],
+                ["dev1", "dev2"],
                 merged,
                 seen,
-                {"dev1": current},
+                # The second device keeps the result from being empty.
+                {"dev1": current, "dev2": [power]},
                 poll_sequence=sequence,
                 now=now,
                 ttl=timedelta(minutes=5),
             )
 
-        assert offline_error not in merged.get("dev1", [])
+        assert parse_availability_from_coordinator(self.MockCoordinator(merged), "dev1")
 
     def test_retain_entity_samples_keeps_hard_error_over_transient_error(self):
         """A non-hard polling error must not clear a retained hard offline error."""

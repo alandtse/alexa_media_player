@@ -727,6 +727,8 @@ class TestParseAvailabilityFromCoordinator:
             )
 
         assert parse_availability_from_coordinator(self.MockCoordinator(merged), "dev1")
+        # The sample is kept while fresh and gone once expired.
+        assert merged.get("dev1") == ([power] if latest_time else None)
 
     def test_retain_entity_samples_keeps_hard_error_over_transient_error(self):
         """A non-hard polling error must not clear a retained hard offline error."""

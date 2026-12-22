@@ -963,7 +963,13 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
 
 
 class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity):
-    """When the items of one Alexa list were last read completely."""
+    """When the items of one Alexa list were last read completely.
+
+    A failed read keeps the cached items of the list, so its to-do entity
+    cannot tell old items from fresh ones; this sensor can. It changes with
+    every poll, so it is a separate, diagnostic sensor that is disabled by
+    default, and the to-do entity stays unchanged while its items do.
+    """
 
     _attr_has_entity_name = True
     _attr_translation_key = "last_read"
@@ -994,16 +1000,19 @@ class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity
     def _set_list_placeholder(self) -> None:
         """Set the list name in the name translation and clear its cache."""
         list_name = self._list_name
+        platform = getattr(self, "platform_data", None) or getattr(
+            self, "platform", None
+        )
         if (
             not self._custom
-            and self.platform is not None
+            and platform is not None
             and self._list_translation_key is not None
         ):
             key = (
-                f"component.{self.platform.platform_name}.entity.todo."
+                f"component.{platform.platform_name}.entity.todo."
                 f"{self._list_translation_key}.name"
             )
-            list_name = self.platform.platform_translations.get(key, list_name)
+            list_name = platform.platform_translations.get(key, list_name)
         self._attr_translation_placeholders = {"list": list_name or "List"}
         self.__dict__.pop("name", None)
 

@@ -176,6 +176,7 @@ async def entry(hass, account):
             await hass.async_block_till_done()
 
 
+# Set on the account by the read_sensors fixture.
 WITH_SENSORS = "_test_with_sensors"
 LAST_READ_CLOCK_START = "2026-01-05 08:00:00+00:00"
 LIST_POLL_INTERVAL = timedelta(minutes=15)
@@ -2196,9 +2197,12 @@ async def test_last_read_sensor_name_uses_translations(
     hass, api, entry, account, read_sensors, monkeypatch
 ):
     """The sensor uses the translated name and the custom list name."""
-    from homeassistant.helpers.entity_platform import EntityPlatform
+    from homeassistant.helpers import entity_platform
 
-    real_get_translations = EntityPlatform._async_get_translations
+    translation_owner = getattr(entity_platform, "PlatformData", None) or (
+        entity_platform.EntityPlatform
+    )
+    real_get_translations = translation_owner._async_get_translations
     sentinel = "{list} · translated"
 
     async def _sentinel_translations(platform, language, category, integration):
@@ -2215,7 +2219,7 @@ async def test_last_read_sensor_name_uses_translations(
         return translations
 
     monkeypatch.setattr(
-        EntityPlatform, "_async_get_translations", _sentinel_translations
+        translation_owner, "_async_get_translations", _sentinel_translations
     )
     await _load(hass, entry)
     registry = er.async_get(hass)

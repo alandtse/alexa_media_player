@@ -14,6 +14,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_URL
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+import integration_test_helpers
 from integration_test_helpers import (
     ECHO,
     EMAIL,
@@ -1312,13 +1313,15 @@ async def test_notifications_refresh_schedule_and_worker_paths(hass, follow_up):
     await captured.close()
 
 
-async def _overlap_notification_reads(hass, captured, late, responses, reads_after=0):
+async def _overlap_notification_reads(
+    hass, captured, late, responses, reads_after=0, poll=None
+):
     """Let the first read answer last, after all but the final reads_after ones."""
     account = captured.account
     run_refresh = _closure_value(
         account["schedule_notifications_refresh"], "_run_notifications_refresh"
     )
-    process_notifications = _closure_value(run_refresh, "process_notifications")
+    process_notifications = poll or _closure_value(run_refresh, "process_notifications")
     started = asyncio.Event()
     release = asyncio.Event()
     late_response, *others = responses
@@ -1446,3 +1449,47 @@ async def test_overlapping_notification_reads_report_each_dismissal_once(
 
     assert dismissals == expected
     await captured.close()
+
+
+@pytest.mark.asyncio
+async def test_dismissal_is_reported_once_across_a_relogin(hass):
+    """A poll from before the relogin can overlap a push refresh from after it."""
+    first = await capture_setup(hass)
+    account = first.account
+    old_poll = _closure_value(
+        _closure_value(
+            account["schedule_notifications_refresh"], "_run_notifications_refresh"
+        ),
+        "process_notifications",
+    )
+    # Without it, the second setup creates and captures its own coordinator.
+    account["coordinator"] = None
+    with patch.object(
+        integration_test_helpers, "install_account", return_value=account
+    ):
+        second = await capture_setup(hass, login=first.login)
+    account["notifications"] = {
+        ECHO: {"Alarm": {"wake": {"status": "ON", "version": "2"}}}
+    }
+    dismissals = []
+
+    @callback
+    def _record_dismissal(event):
+        dismissals.append(event.data["event"]["version"])
+
+    hass.bus.async_listen("alexa_media_alarm_dismissal_event", _record_dismissal)
+    dismissed = {
+        "deviceSerialNumber": ECHO,
+        "type": "Alarm",
+        "notificationIndex": "wake",
+        "status": "OFF",
+        "version": "3",
+    }
+
+    await _overlap_notification_reads(
+        hass, second, "poll", [[dict(dismissed)], [dict(dismissed)]], poll=old_poll
+    )
+
+    assert dismissals == ["3"]
+    await second.close()
+    await first.close()

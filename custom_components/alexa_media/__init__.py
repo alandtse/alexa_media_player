@@ -2214,8 +2214,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         )
         return last_good_entity_state
 
-    reported_dismissals: set[tuple[str, str, int]] = set()
-
     def _report_dismissal(before: dict, after: dict, superseded: bool) -> None:
         """Fire the dismissal between two versions of an alarm, once."""
         if not before or not alarm_just_dismissed(
@@ -2225,6 +2223,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         version = int(after.get("version", "0"))
         if superseded and version < int(before["version"]):
             return
+        reported_dismissals = account_data["reported_dismissals"]
         key = (after["deviceSerialNumber"], after["notificationIndex"], version)
         if key in reported_dismissals:
             return

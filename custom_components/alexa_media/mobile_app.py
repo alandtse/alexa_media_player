@@ -80,7 +80,12 @@ def expand_mobile_apps(devices, uuid, notification_states, ascending_states, pre
             # Reminders are confirmed via legacy notifications; alarms use a
             # separate source. Timers use individual push-triggered reads.
             name = app.get("accountName")
-            if not isinstance(name, str) or not name:
+            if not isinstance(name, str) or name.strip().casefold() in (
+                "",
+                "this device",
+                "this mobile device",
+                "alexa on this phone",
+            ):
                 name = f"Alexa Mobile (Android) {serial[-4:]}"
             software = volume.get("softwareVersion")
             if not isinstance(software, str) or not software:

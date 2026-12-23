@@ -62,6 +62,31 @@ class DiscoveryTests(unittest.TestCase):
         self.assertNotIn("TIMERS_AND_ALARMS", phone["capabilities"])
         self.assertIn("REMINDERS", phone["capabilities"])
 
+    def test_generic_mobile_names_are_distinguished(self):
+        data = parent()
+        data["appDeviceList"][0]["accountName"] = "This mobile device"
+        data["appDeviceList"] += [
+            {
+                "serialNumber": "phone5678",
+                "deviceType": mobile.ANDROID_TYPE,
+                "accountName": "  THIS DEVICE  ",
+            },
+            {
+                "serialNumber": "phone9012",
+                "deviceType": mobile.ANDROID_TYPE,
+                "accountName": "Daniel's phone",
+            },
+        ]
+        result = mobile.expand_mobile_apps([data], UUID, [], [], {})
+        self.assertEqual(
+            [item["accountName"] for item in result[1:]],
+            [
+                "Alexa Mobile (Android) 1234",
+                "Alexa Mobile (Android) 5678",
+                "Daniel's phone",
+            ],
+        )
+
     def test_other_registration_unchanged(self):
         data = [parent()]
         self.assertEqual(mobile.expand_mobile_apps(data, "else", [], [], {}), data)

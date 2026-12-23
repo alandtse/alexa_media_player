@@ -162,13 +162,7 @@ class AlexaNotificationService(BaseNotificationService):
                 continue
             last_called_entity = None
             for _, entity in account_dict["entities"]["media_player"].items():
-                if (
-                    entity is None
-                    or entity.entity_id is None
-                    or isinstance(
-                        getattr(entity, "_mobile_playback", None), MobilePlayback
-                    )
-                ):
+                if entity is None or entity.entity_id is None:
                     continue
                 entity_name = (entity.entity_id).split(".")[1]
                 devices[entity_name] = entity.unique_id
@@ -209,13 +203,7 @@ class AlexaNotificationService(BaseNotificationService):
         """Return a list of Alexa devices."""
         devices = []
         for _, account_dict in iter_accounts(self.hass):
-            devices.extend(
-                entity
-                for entity in account_dict["entities"]["media_player"].values()
-                if not isinstance(
-                    getattr(entity, "_mobile_playback", None), MobilePlayback
-                )
-            )
+            devices.extend(account_dict["entities"]["media_player"].values())
         return devices
 
     @staticmethod
@@ -317,8 +305,17 @@ class AlexaNotificationService(BaseNotificationService):
         for account, account_dict in iter_accounts(self.hass):
             data_type = data.get("type", "tts")
             for alexa in account_dict["entities"]["media_player"].values():
-                # Android notification delivery has not been independently verified.
-                if isinstance(getattr(alexa, "_mobile_playback", None), MobilePlayback):
+                # TTS and account-scoped push were observed on Android.
+                # Announcement targeting and drop-in delivery remain unverified.
+                if isinstance(
+                    getattr(alexa, "_mobile_playback", None), MobilePlayback
+                ) and data_type not in ("tts", "push"):
+                    if alexa in entities:
+                        _LOGGER.debug(
+                            "Android destination %s does not have verified %s delivery",
+                            hide_serial(alexa.device_serial_number),
+                            data_type,
+                        )
                     continue
                 if data_type == "tts":
                     targets = self.convert(
@@ -341,7 +338,14 @@ class AlexaNotificationService(BaseNotificationService):
                     # have the same one, so filter to this account first.
                     members = list(account_dict["entities"]["media_player"].values())
                     targets = self.convert(
-                        [item for item in entities if item in members],
+                        [
+                            item
+                            for item in entities
+                            if item in members
+                            and not isinstance(
+                                getattr(item, "_mobile_playback", None), MobilePlayback
+                            )
+                        ],
                         type_="serialnumbers",
                         filter_matches=True,
                     )
@@ -393,6 +397,7 @@ class AlexaNotificationService(BaseNotificationService):
                                 ),
                             )
                         )
+                        break
                 elif data_type == "dropin_notification":
                     targets = self.convert(
                         entities, type_="entities", filter_matches=True

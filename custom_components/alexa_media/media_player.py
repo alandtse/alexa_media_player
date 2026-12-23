@@ -720,7 +720,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     if player_state["audioPlayerState"] == "PLAYING":
                         self._media_player_state = "PLAYING"
                     elif player_state["audioPlayerState"] == "INTERRUPTED":
+                        previous_features = self._attr_supported_features
                         self._clear_media_details()
+                        self._preserve_shuffle_repeat_features_from(previous_features)
                     media_id = player_state.get("mediaReferenceId")
                     if media_id:
                         self._waiting_media_id = media_id

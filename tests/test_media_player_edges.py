@@ -785,6 +785,12 @@ async def test_handle_event_player_state_audio_play_and_interrupt():
     runtime["login_obj"] = client._login
     client._media_title = "Old title"
     client._media_player_state = "PLAYING"
+    shuffle_repeat = (
+        MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
+    )
+    client._attr_supported_features = (
+        mp.SUPPORT_ALEXA & ~shuffle_repeat & ~MediaPlayerEntityFeature.NEXT_TRACK
+    )
 
     with patch.object(mp.asyncio, "sleep", AsyncMock()) as sleep:
         await client._handle_event(
@@ -797,6 +803,7 @@ async def test_handle_event_player_state_audio_play_and_interrupt():
         )
     assert client._media_title is None
     assert client._media_player_state == "IDLE"
+    assert client._attr_supported_features == mp.SUPPORT_ALEXA & ~shuffle_repeat
     sleep.assert_awaited_once_with(2)
     client.async_update.assert_awaited_once()
 

@@ -2394,13 +2394,12 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
 
     resolve.assert_awaited_once_with(hass, "media-source://tts/abc", client.entity_id)
     process.assert_called_once_with(hass, "http://src/abc.mp3")
-    input_path = str(tmp_path / f"{UPLOAD_PATH}/abc_input.mp3")
     output_path = str(tmp_path / f"{UPLOAD_PATH}/abc_output.mp3")
-    # Both blocking steps go to the executor; ffmpeg never runs on the event loop.
-    assert [awaited.args for awaited in executor.await_args_list] == [
-        (urlretrieve, "http://processed/abc.mp3", input_path),
-        (mp._convert_tts_audio, input_path, output_path),
-    ]
+    # The download and ffmpeg go to the executor, never on the event loop.
+    executor.assert_awaited_once_with(
+        mp._fetch_tts_audio, "http://processed/abc.mp3", output_path
+    )
+    urlretrieve.assert_not_called()
     run.assert_not_called()
     client.async_send_tts.assert_awaited_once_with(
         "<audio src='https://ha.example/local/alexa_tts/abc_output.mp3' />"
@@ -2467,15 +2466,19 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
     warning.assert_called_once_with(STREAMING_ERROR_MESSAGE)
 
 
-def test_convert_tts_audio_publishes_only_a_complete_file(tmp_path):
-    source = tmp_path / "abc_input.mp3"
+def _fake_download(url, path):
+    with open(path, "wb") as file:
+        file.write(url.encode())
+
+
+def test_fetch_tts_audio_publishes_only_a_complete_file(tmp_path):
     output = tmp_path / "abc_output.mp3"
-    source.write_bytes(b"input")
 
     def fake_ffmpeg(command, check):
         assert check is True
         assert command[0] == "ffmpeg"
-        assert command[command.index("-i") + 1] == str(source)
+        with open(command[command.index("-i") + 1], "rb") as file:
+            assert file.read() == b"http://src/abc.mp3"
         # ffmpeg picks the container from the extension
         assert command[-1].endswith(".mp3")
         with open(command[-1], "wb") as file:
@@ -2483,29 +2486,54 @@ def test_convert_tts_audio_publishes_only_a_complete_file(tmp_path):
         # Still converting: another player must not find a cached file yet
         assert not output.exists()
 
-    with patch.object(mp.subprocess, "run", side_effect=fake_ffmpeg):
-        mp._convert_tts_audio(str(source), str(output))
+    with (
+        patch.object(mp.urllib.request, "urlretrieve", side_effect=_fake_download),
+        patch.object(mp.subprocess, "run", side_effect=fake_ffmpeg),
+    ):
+        mp._fetch_tts_audio("http://src/abc.mp3", str(output))
 
     assert output.read_bytes() == b"converted"
-    assert sorted(path.name for path in tmp_path.iterdir()) == [
-        "abc_input.mp3",
-        "abc_output.mp3",
-    ]
+    assert list(tmp_path.iterdir()) == [output]
 
 
-def test_convert_tts_audio_leaves_no_file_when_ffmpeg_fails(tmp_path):
+def test_fetch_tts_audio_is_not_disturbed_by_a_second_player(tmp_path):
+    """A second player can fetch the same audio while the first one converts it."""
     output = tmp_path / "abc_output.mp3"
+    inputs = []
 
+    def fake_ffmpeg(command, check):
+        source = command[command.index("-i") + 1]
+        inputs.append(source)
+        if len(inputs) == 1:
+            mp._fetch_tts_audio("http://src/second.mp3", str(output))
+        with open(source, "rb") as file:
+            audio = file.read()
+        with open(command[-1], "wb") as file:
+            file.write(audio)
+
+    with (
+        patch.object(mp.urllib.request, "urlretrieve", side_effect=_fake_download),
+        patch.object(mp.subprocess, "run", side_effect=fake_ffmpeg),
+    ):
+        mp._fetch_tts_audio("http://src/first.mp3", str(output))
+
+    assert len(set(inputs)) == 2
+    assert output.read_bytes() == b"http://src/first.mp3"
+    assert list(tmp_path.iterdir()) == [output]
+
+
+def test_fetch_tts_audio_leaves_no_file_when_ffmpeg_fails(tmp_path):
     def failing_ffmpeg(command, check):
         with open(command[-1], "wb") as file:
             file.write(b"half")
         raise mp.subprocess.CalledProcessError(1, command)
 
     with (
+        patch.object(mp.urllib.request, "urlretrieve", side_effect=_fake_download),
         patch.object(mp.subprocess, "run", side_effect=failing_ffmpeg),
         pytest.raises(mp.subprocess.CalledProcessError),
     ):
-        mp._convert_tts_audio("abc_input.mp3", str(output))
+        mp._fetch_tts_audio("http://src/abc.mp3", str(tmp_path / "abc_output.mp3"))
 
     assert not list(tmp_path.iterdir())
 

@@ -136,11 +136,13 @@ async def create_www_directory(hass: HomeAssistant):
     await hass.async_add_executor_job(mkdir)
 
 
-def _convert_tts_audio(input_file_path: str, output_file_path: str) -> None:
-    """Convert TTS audio to an Alexa-compatible MP3. Blocks; run in the executor."""
-    # Another player may look for output_file_path while ffmpeg is still running,
-    # so the file must not appear there before it is complete.
-    partial_file_path = f"{output_file_path}.{uuid.uuid4().hex}.mp3"
+def _fetch_tts_audio(media_url: str, output_file_path: str) -> None:
+    """Download TTS audio as an Alexa-compatible MP3. Blocks; run in the executor."""
+    # Players can fetch the same announcement at the same time, so each call works
+    # on its own files, and output_file_path only appears once it is complete.
+    work_path = f"{output_file_path}.{uuid.uuid4().hex}"
+    input_file_path = f"{work_path}_input.mp3"
+    partial_file_path = f"{work_path}_partial.mp3"
     command = [
         "ffmpeg",
         "-i",
@@ -158,11 +160,13 @@ def _convert_tts_audio(input_file_path: str, output_file_path: str) -> None:
         partial_file_path,
     ]
     try:
+        urllib.request.urlretrieve(media_url, input_file_path)
         subprocess.run(command, check=True)
         os.replace(partial_file_path, output_file_path)
     finally:
-        with contextlib.suppress(FileNotFoundError):
-            os.remove(partial_file_path)
+        for path in (input_file_path, partial_file_path):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
 
 
 # @retry_async(limit=5, delay=2, catch_exceptions=True)
@@ -2120,19 +2124,13 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             media_id = async_process_play_media_url(self.hass, media.url)
 
         if kwargs.get(ATTR_MEDIA_ANNOUNCE):
-            input_file_path = self.hass.config.path(
-                f"{UPLOAD_PATH}{file_name}_input.mp3"
-            )
             output_file_name = f"{file_name}_output.mp3"
             output_file_path = self.hass.config.path(f"{UPLOAD_PATH}{output_file_name}")
 
             # file might already exist -> the same tts is cached from previous calls
             if not os.path.exists(output_file_path):
                 await self.hass.async_add_executor_job(
-                    urllib.request.urlretrieve, media_id, input_file_path
-                )
-                await self.hass.async_add_executor_job(
-                    _convert_tts_audio, input_file_path, output_file_path
+                    _fetch_tts_audio, media_id, output_file_path
                 )
 
             _LOGGER.debug(

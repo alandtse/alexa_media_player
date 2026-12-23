@@ -699,7 +699,9 @@ async def test_get_history_records_empty_history_and_missing_state():
     ],
 )
 async def test_get_history_records_handles_account_errors(error):
-    services, login, _ = _history_services()
+    services, login, hass = _history_services()
+    previous = [{"timestamp": 1, "summary": "Previous"}]
+    hass.states.get.return_value.attributes = {"history_records": previous}
     call = _call({"entity_id": ENTITY_ID, "entries": 5})
     with (
         patch("custom_components.alexa_media.services.er.async_get") as registry,
@@ -718,11 +720,60 @@ async def test_get_history_records_handles_account_errors(error):
             with pytest.raises(asyncio.CancelledError):
                 await services.get_history_records(call)
         else:
-            assert await services.get_history_records(call) is True
+            assert await services.get_history_records(call) is False
         if error is AlexapyLoginError:
             report.assert_called_once_with(services.hass, login, EMAIL)
         else:
             report.assert_not_called()
+    hass.states.async_set.assert_not_called()
+    assert hass.states.get.return_value.attributes["history_records"] == previous
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_first", [False, True])
+async def test_get_history_records_partial_failure_preserves_state_and_recovers(
+    failure_first,
+):
+    services, _, hass = _history_services()
+    install_account(hass, OTHER_EMAIL, _runtime(login=_login(OTHER_EMAIL)))
+    previous = [{"timestamp": 1, "summary": "Previous"}]
+    hass.states.get.return_value.attributes = {
+        "history_records": previous,
+        "unrelated": "preserved",
+    }
+    records = [
+        {
+            "deviceSerialNumber": SERIAL,
+            "creationTimestamp": 2,
+            "description": {"summary": "New"},
+        }
+    ]
+    results = [RuntimeError("read failed"), records]
+    if not failure_first:
+        results.reverse()
+    call = _call({"entity_id": ENTITY_ID, "entries": 5})
+    with (
+        patch("custom_components.alexa_media.services.er.async_get") as registry,
+        patch(
+            "custom_components.alexa_media.services.AlexaAPI.get_customer_history_records",
+            AsyncMock(side_effect=results + [records, []]),
+        ) as history,
+    ):
+        registry.return_value.async_get.return_value = SimpleNamespace(
+            platform=DOMAIN, unique_id=SERIAL
+        )
+        assert await services.get_history_records(call) is False
+        assert history.await_count == 2
+        hass.states.async_set.assert_not_called()
+        assert hass.states.get.return_value.attributes["history_records"] == previous
+
+        assert await services.get_history_records(call) is True
+
+    attributes = hass.states.async_set.call_args.args[2]
+    assert attributes["history_records"] == [
+        {"timestamp": 2, "summary": "New", "response": ""}
+    ]
+    assert attributes["unrelated"] == "preserved"
 
 
 @pytest.mark.asyncio

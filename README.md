@@ -97,6 +97,11 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.archive_list`                  | Archive a custom Alexa list, or restore it.             |
 | `alexa_media.delete_list`                   | Delete a custom Alexa list.                             |
 
+`alexa_media.get_history_records` updates the selected player's `history_records`
+only after all account reads complete without an exception. If any account read
+fails, existing records are preserved rather than replaced by empty or partial
+history. A successful empty read still clears the records.
+
 `alexa_media.update_last_called` waits for a direct history refresh attempt for
 each selected account. An active rate-limit cooldown skips the attempt. Amazon
 may still return the previous voice interaction because the latest record is

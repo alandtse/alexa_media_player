@@ -1800,18 +1800,21 @@ class AlexaMediaServices:
                 }
                 history_data_total.append(entry)
 
-        # Iterate accounts and collect history
+        # Publish only a complete read, never an empty or partial failed refresh.
+        history_fetch_failed = False
         for account_key, account_dict in self._get_accounts().items():
             email = getattr(account_dict, "email", "")
             login_obj = account_dict["login_obj"]
             try:
                 await _collect_history_for_account(login_obj)
             except AlexapyConnectionError:
+                history_fetch_failed = True
                 _LOGGER.exception(
                     "Error retrieving history for %s",
                     hide_email(email),
                 )
             except AlexapyLoginError:
+                history_fetch_failed = True
                 _LOGGER.exception(
                     "Login error retrieving history for %s",
                     hide_email(email),
@@ -1822,11 +1825,15 @@ class AlexaMediaServices:
                 # Let HA cancellation propagate
                 raise
             except Exception:
+                history_fetch_failed = True
                 # Fallback for truly unexpected errors
                 _LOGGER.exception(
                     "Unexpected error retrieving history for %s",
                     hide_email(email),
                 )
+
+        if history_fetch_failed:
+            return False
 
         # Sort and limit entries
         history_data_total.sort(key=lambda x: x["timestamp"], reverse=True)

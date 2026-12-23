@@ -109,6 +109,9 @@ TRANSPORT_FEATURES: dict[str, MediaPlayerEntityFeature] = {
     "seekForward": MediaPlayerEntityFeature.SEEK,
     "seekBackward": MediaPlayerEntityFeature.SEEK,
 }
+SHUFFLE_REPEAT_FEATURES = (
+    MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -343,6 +346,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._state_call_later_cancel = None
 
         self._attr_supported_features = SUPPORT_ALEXA
+        # Last native push-derived shuffle/repeat capability bits. Bluetooth
+        # restrictions clear supported features without changing this state.
+        self._push_shuffle_repeat_features = SHUFFLE_REPEAT_FEATURES
 
     async def init(self, device):
         """Initialize."""
@@ -720,9 +726,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     if player_state["audioPlayerState"] == "PLAYING":
                         self._media_player_state = "PLAYING"
                     elif player_state["audioPlayerState"] == "INTERRUPTED":
-                        previous_features = self._attr_supported_features
                         self._clear_media_details()
-                        self._preserve_shuffle_repeat_features_from(previous_features)
+                        self._preserve_shuffle_repeat_features_from(
+                            self._push_shuffle_repeat_features
+                        )
                     media_id = player_state.get("mediaReferenceId")
                     if media_id:
                         self._waiting_media_id = media_id
@@ -810,6 +817,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     and "loopMode" in queue_state
                 ):
                     self._attr_supported_features |= MediaPlayerEntityFeature.REPEAT_SET
+                    self._push_shuffle_repeat_features |= (
+                        MediaPlayerEntityFeature.REPEAT_SET
+                    )
                     self._repeat = queue_state["loopMode"] == "LOOP_QUEUE"
                     self._attr_repeat = (
                         RepeatMode.ALL if self._repeat else RepeatMode.OFF
@@ -823,6 +833,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     )
                 elif "playBackOrder" in queue_state:
                     self._attr_supported_features |= (
+                        MediaPlayerEntityFeature.SHUFFLE_SET
+                    )
+                    self._push_shuffle_repeat_features |= (
                         MediaPlayerEntityFeature.SHUFFLE_SET
                     )
                     self._shuffle = queue_state["playBackOrder"] == "SHUFFLE_ALL"
@@ -852,22 +865,22 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     def _preserve_shuffle_repeat_features(
         self,
         feature: MediaPlayerEntityFeature,
-        previous_features: MediaPlayerEntityFeature,
+        push_features: MediaPlayerEntityFeature,
     ) -> None:
         """Keep a push-derived shuffle/repeat bit on API polls and empty pushes."""
         self._attr_supported_features = (self._attr_supported_features & ~feature) | (
-            previous_features & feature
+            push_features & feature
         )
 
     def _preserve_shuffle_repeat_features_from(
-        self, previous_features: MediaPlayerEntityFeature
+        self, push_features: MediaPlayerEntityFeature
     ) -> None:
-        """Keep only the prior shuffle/repeat bits, leaving other features reset."""
+        """Keep only the push-derived shuffle/repeat bits, resetting the rest."""
         for feature in (
             MediaPlayerEntityFeature.SHUFFLE_SET,
             MediaPlayerEntityFeature.REPEAT_SET,
         ):
-            self._preserve_shuffle_repeat_features(feature, previous_features)
+            self._preserve_shuffle_repeat_features(feature, push_features)
 
     def _clear_media_details(self):
         """Set all Media Items to None."""
@@ -1047,8 +1060,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                             #     self if device is None else self._device_name,
                             # )
                             return
-        # Preserve push-derived shuffle/repeat support across _clear_media_details().
-        previous_features = self._attr_supported_features
+        # Reset details; native push-derived shuffle/repeat bits are restored
+        # from their own snapshot where this refresh has no transport data.
         self._clear_media_details()
         # update the session if it exists
         self._session = session.get("playerInfo") if session else None
@@ -1099,7 +1112,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 for transport_key, feature in TRANSPORT_FEATURES.items():
                     if api_call and transport_key in ("shuffle", "repeat"):
                         self._preserve_shuffle_repeat_features(
-                            feature, previous_features
+                            feature, self._push_shuffle_repeat_features
                         )
                         continue
                     if _transport.get(transport_key) in (
@@ -1110,10 +1123,16 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         self._attr_supported_features | feature
                     ):
                         self._attr_supported_features ^= feature
+                if not api_call:
+                    self._push_shuffle_repeat_features = (
+                        self._attr_supported_features & SHUFFLE_REPEAT_FEATURES
+                    )
             else:
                 # Without transport data, still preserve only the push-derived
                 # shuffle/repeat bits while other features reset to SUPPORT_ALEXA.
-                self._preserve_shuffle_repeat_features_from(previous_features)
+                self._preserve_shuffle_repeat_features_from(
+                    self._push_shuffle_repeat_features
+                )
 
             if self._session.get("state"):
                 self._set_attrs(self._session)
@@ -1155,7 +1174,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         else:
             # An offline refresh resets supported_features; keep only the
             # push-derived shuffle/repeat bits.
-            self._preserve_shuffle_repeat_features_from(previous_features)
+            self._preserve_shuffle_repeat_features_from(
+                self._push_shuffle_repeat_features
+            )
 
         if self.hass:
             self.schedule_update_ha_state()

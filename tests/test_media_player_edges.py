@@ -791,6 +791,7 @@ async def test_handle_event_player_state_audio_play_and_interrupt():
     client._attr_supported_features = (
         mp.SUPPORT_ALEXA & ~shuffle_repeat & ~MediaPlayerEntityFeature.NEXT_TRACK
     )
+    client._push_shuffle_repeat_features = MediaPlayerEntityFeature(0)
 
     with patch.object(mp.asyncio, "sleep", AsyncMock()) as sleep:
         await client._handle_event(
@@ -820,6 +821,21 @@ async def test_handle_event_player_state_audio_play_and_interrupt():
     assert client._media_player_state == "PLAYING"
     sleep.assert_awaited_once_with(2)
     client.async_update.assert_awaited_once()
+
+    client._attr_supported_features = (
+        mp.SUPPORT_ALEXA & ~shuffle_repeat & ~MediaPlayerEntityFeature.SEEK
+    )
+    client._push_shuffle_repeat_features = shuffle_repeat
+    with patch.object(mp.asyncio, "sleep", AsyncMock()):
+        await client._handle_event(
+            {
+                "player_state": {
+                    "dopplerId": {"deviceSerialNumber": SERIAL},
+                    "audioPlayerState": "INTERRUPTED",
+                }
+            }
+        )
+    assert client._attr_supported_features == mp.SUPPORT_ALEXA
 
 
 @pytest.mark.asyncio
@@ -981,6 +997,9 @@ async def test_handle_event_queue_state_repeat_and_shuffle():
     await _send({"playBackOrder": "SHUFFLE_ALL"})
     assert client.shuffle is True
     assert client.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET
+    assert client._push_shuffle_repeat_features == (
+        MediaPlayerEntityFeature.REPEAT_SET | MediaPlayerEntityFeature.SHUFFLE_SET
+    )
 
     await _send({"playBackOrder": "NORMAL"})
     assert client.shuffle is False

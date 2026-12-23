@@ -12,7 +12,7 @@ from homeassistant.components.media_player.const import (
 )
 import pytest
 
-from custom_components.alexa_media.media_player import AlexaClient
+from custom_components.alexa_media.media_player import SUPPORT_ALEXA, AlexaClient
 from custom_components.alexa_media.switch import RepeatSwitch, ShuffleSwitch
 
 
@@ -304,3 +304,44 @@ async def test_offline_refresh_keeps_shuffle_repeat_until_recovery(
     )
     await client.refresh(no_throttle=True)
     _assert_recovered()
+
+
+async def test_bluetooth_feature_restriction_does_not_become_push_state(client):
+    """Transportless polls restore native bits hidden only by Bluetooth."""
+    shuffle = MediaPlayerEntityFeature.SHUFFLE_SET
+    repeat = MediaPlayerEntityFeature.REPEAT_SET
+    client._attr_supported_features = (
+        SUPPORT_ALEXA & ~shuffle & ~repeat & ~MediaPlayerEntityFeature.SEEK
+    )
+    client._push_shuffle_repeat_features = shuffle
+    client._player_info = {"state": "IDLE"}
+    client._api_get_state = AsyncMock(return_value={"playerInfo": {"state": "IDLE"}})
+
+    await client.refresh(no_throttle=True)
+
+    assert client.supported_features & shuffle
+    assert not client.supported_features & repeat
+
+
+async def test_native_push_enabled_recovers_previously_disabled_bits(client):
+    """A native push can re-enable bits previously removed by a push."""
+    shuffle_repeat = (
+        MediaPlayerEntityFeature.REPEAT_SET | MediaPlayerEntityFeature.SHUFFLE_SET
+    )
+    client._player_info = {
+        "state": "PLAYING",
+        "transport": {"repeat": "DISABLED", "shuffle": "DISABLED"},
+    }
+    await client.refresh(no_throttle=True)
+    assert not client.supported_features & shuffle_repeat
+
+    client._player_info = {
+        "state": "PLAYING",
+        "transport": {"repeat": "ENABLED", "shuffle": "ENABLED"},
+    }
+    await client.refresh(no_throttle=True)
+    assert client.supported_features & shuffle_repeat == shuffle_repeat
+
+    client._player_info = {"state": "PLAYING"}
+    await client.refresh(no_throttle=True)
+    assert client.supported_features & shuffle_repeat == shuffle_repeat

@@ -260,6 +260,10 @@
     "create_alarm": {
       "description": "Creates an alarm on an Echo.",
       "fields": {
+        "sound_id": {
+          "name": "Alarm sound ID",
+          "description": "Tone ID from the Echo sound catalog or MUSIC- asset ID from its cached alarms."
+        },
         "alarm_type": {
           "description": "Use a music selection currently present in cached Alexa alarms, matched by provider and name. IDs are not persisted.",
           "name": "Alarm type (experimental)"
@@ -609,6 +613,10 @@
     "update_alarm": {
       "description": "Change an active Echo alarm's time or recurrence, keeping its tone, music or radio selection. Disabled alarms cannot be edited.",
       "fields": {
+        "sound_id": {
+          "name": "Alarm sound ID",
+          "description": "Tone ID from the Echo sound catalog or MUSIC- asset ID from its cached alarms."
+        },
         "alarm_id": {
           "description": "Alarm ID or notification index from sorted_all on the next alarm sensor.",
           "name": "Alarm ID"

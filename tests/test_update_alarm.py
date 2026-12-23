@@ -482,3 +482,58 @@ async def test_update_login_error_skips_refresh(logged_in):
     login.test_loggedin.assert_awaited_once()
     assert relogin.called is not logged_in
     refresh.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["create_alarm", "update_alarm"])
+@pytest.mark.parametrize(
+    "asset", ["tone-new", "MUSIC-00000000-0000-4000-8000-000000000001"]
+)
+async def test_explicit_alarm_asset(operation, asset):
+    alarm = {**RECURRING_ALARM, "version": "3613"}
+    services, login, refresh = services_with_timezone(alarm)
+    login.url = "amazon.com"
+    account = get_account(services.hass, login.email)
+    account["login_obj"] = login
+    account["notifications"][SERIAL]["Alarm"]["music"] = {
+        **alarm,
+        "id": "music",
+        "notificationIndex": "music",
+        "type": "MusicAlarm",
+        "musicEntity": "Radio Bielefeld",
+        "musicAlarmId": "00000000-0000-4000-8000-000000000001",
+    }
+    data = (
+        edit(sound_id=asset)
+        if operation == "update_alarm"
+        else call(time=datetime.time(8, 30), days=[], sound_id=asset)
+    )
+    with (
+        patch.object(AlexaAPI, "get_notifications", return_value=[alarm]),
+        patch.object(
+            AlexaAPI,
+            "get_notification_sounds",
+            return_value=[{"id": "tone-new", "displayName": "New tone"}],
+        ),
+        patch.object(
+            AlexaAPI,
+            "_alarm_request",
+            new=AsyncMock(return_value=MagicMock(status=204)),
+        ) as request,
+    ):
+        assert await getattr(services, operation)(data)
+    assert request.await_args.args[3]["assets"] == [{"type": "TONE", "assetId": asset}]
+    refresh.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_unknown_asset_refuses_write():
+    services, login, refresh = services_with_timezone(RECURRING_ALARM)
+    with (
+        patch.object(AlexaAPI, "get_notification_sounds", return_value=[]),
+        patch.object(AlexaAPI, "_alarm_request") as write,
+        pytest.raises(ServiceValidationError, match="Unknown alarm sound"),
+    ):
+        await services.update_alarm(edit(sound_id="unknown"))
+    write.assert_not_awaited()
+    refresh.assert_not_called()

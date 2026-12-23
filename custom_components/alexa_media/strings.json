@@ -198,6 +198,10 @@
       "name": "Create alarm",
       "description": "Creates an alarm on an Echo.",
       "fields": {
+        "sound_id": {
+          "name": "Alarm sound ID",
+          "description": "Tone ID from the Echo sound catalog or MUSIC- asset ID from its cached alarms."
+        },
         "entity_id": {
           "name": "Select media player:",
           "description": "Echo device to set the alarm on"
@@ -439,6 +443,10 @@
       "name": "Update alarm",
       "description": "Change an active Echo alarm's time or recurrence, keeping its tone, music or radio selection. Disabled alarms cannot be edited.",
       "fields": {
+        "sound_id": {
+          "name": "Alarm sound ID",
+          "description": "Tone ID from the Echo sound catalog or MUSIC- asset ID from its cached alarms."
+        },
         "entity_id": {
           "name": "Entity",
           "description": "Alexa Media Player device the alarm belongs to."

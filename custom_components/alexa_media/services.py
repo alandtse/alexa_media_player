@@ -158,6 +158,7 @@ def local_alarm_time(value):
 
 UPDATE_ALARM_SCHEMA = vol.Schema(
     {
+        vol.Optional("sound_id"): vol.All(cv.string, vol.Strip, vol.Length(min=1)),
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
         vol.Required(ATTR_ALARM_ID): cv.string,
         vol.Required(ATTR_TIME): local_alarm_time,
@@ -168,6 +169,7 @@ UPDATE_ALARM_SCHEMA = vol.Schema(
 )
 CREATE_ALARM_SCHEMA = vol.Schema(
     {
+        vol.Optional("sound_id"): vol.All(cv.string, vol.Strip, vol.Length(min=1)),
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
         vol.Required(ATTR_TIME): cv.time,
         vol.Optional(ATTR_DAYS, default=[]): vol.All(
@@ -1124,6 +1126,48 @@ class AlexaMediaServices:
                 result[self._music_key(provider, entity)] = asset_id
         return result
 
+    async def _selected_alarm_asset(self, login, serial, asset):
+        """Validate an explicit sound selection against the target Echo."""
+        account = get_account_or_none(
+            self.hass, login.email, getattr(login, "url", None)
+        )
+        device = safe_get(account, ["devices", "media_player", serial], {})
+        if asset.startswith("MUSIC-"):
+            import uuid
+
+            try:
+                uuid.UUID(asset.removeprefix("MUSIC-"))
+            except ValueError as err:
+                raise ServiceValidationError("Invalid music asset ID") from err
+            alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
+            if not any(
+                alarm_sound(row) == asset
+                for row in alarms.values()
+                if isinstance(row, dict)
+            ):
+                raise ServiceValidationError("Music asset is not cached for this Echo")
+        else:
+            sounds = await AlexaAPI.get_notification_sounds(
+                login,
+                serial,
+                device.get("deviceType"),
+                device.get("softwareVersion", ""),
+            )
+            if not isinstance(sounds, list) or not any(
+                isinstance(row, dict) and row.get("id") == asset for row in sounds
+            ):
+                raise ServiceValidationError("Unknown alarm sound for this Echo")
+        current = get_account_or_none(
+            self.hass, login.email, getattr(login, "url", None)
+        )
+        if (
+            current is not account
+            or not current
+            or current.get("login_obj") is not login
+        ):
+            raise HomeAssistantError("Alexa login changed. Retry the alarm action.")
+        return asset
+
     async def create_alarm(self, call: ServiceCall) -> bool:
         """Create an alarm on a device.
 
@@ -1139,6 +1183,9 @@ class AlexaMediaServices:
         alarm_type = call.data.get("alarm_type", "default")
         music_provider = call.data.get("music_provider")
         music_entity = call.data.get("music_entity")
+        selected = call.data.get("sound_id")
+        if selected and (alarm_type == "music" or music_provider or music_entity):
+            raise ServiceValidationError("Choose sound_id or music parameters")
         if alarm_type == "music":
             if not music_provider or not music_entity:
                 raise ServiceValidationError(
@@ -1170,6 +1217,8 @@ class AlexaMediaServices:
                 raise ServiceValidationError(
                     "Cached music alarm ID is invalid"
                 ) from err
+        if selected:
+            selected = await self._selected_alarm_asset(login_obj, serial, selected)
         return await self._change_alarm(
             AlexaAPI.create_alarm(
                 login_obj,
@@ -1177,7 +1226,7 @@ class AlexaMediaServices:
                 device_type,
                 alarm_when,
                 alarm_repeat,
-                f"MUSIC-{music_alarm_id}" if alarm_type == "music" else None,
+                f"MUSIC-{music_alarm_id}" if alarm_type == "music" else selected,
             ),
             login_obj,
             serial,
@@ -1221,6 +1270,8 @@ class AlexaMediaServices:
             raise ServiceValidationError("Monthly alarms cannot be edited")
 
         with self._alarm_write(serial, index):
+            if selected := call.data.get("sound_id"):
+                sound = await self._selected_alarm_asset(login, serial, selected)
             await self._verify_active_alarm(login, serial, alarm, zone)
             clock = call.data[ATTR_TIME]
             if call.data.get(ATTR_DAYS) is not None:

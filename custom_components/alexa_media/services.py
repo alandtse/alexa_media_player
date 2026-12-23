@@ -1147,12 +1147,39 @@ class AlexaMediaServices:
             ):
                 raise ServiceValidationError("Music asset is not cached for this Echo")
         else:
-            sounds = await AlexaAPI.get_notification_sounds(
-                login,
-                serial,
-                device.get("deviceType"),
-                device.get("softwareVersion", ""),
-            )
+            try:
+                sounds = await AlexaAPI.get_notification_sounds(
+                    login,
+                    serial,
+                    device.get("deviceType"),
+                    device.get("softwareVersion", ""),
+                )
+            except AlexapyLoginError as err:
+                current = get_account_or_none(
+                    self.hass, login.email, getattr(login, "url", None)
+                )
+                if (
+                    current is account
+                    and current is not None
+                    and current.get("login_obj") is login
+                ):
+                    if not await login.test_loggedin():
+                        current = get_account_or_none(
+                            self.hass, login.email, getattr(login, "url", None)
+                        )
+                        if (
+                            current is account
+                            and current is not None
+                            and current.get("login_obj") is login
+                        ):
+                            report_relogin_required(self.hass, login, login.email)
+                raise HomeAssistantError(
+                    "Alexa login failed while reading the sound catalog"
+                ) from err
+            except (AlexapyError, TimeoutError, ClientError) as err:
+                raise HomeAssistantError(
+                    "Could not read the sound catalog. Retry shortly."
+                ) from err
             valid_ids = {
                 row["id"]
                 for row in (sounds if isinstance(sounds, list) else [])
@@ -1205,9 +1232,6 @@ class AlexaMediaServices:
         login_obj, serial, device_type, time_zone = self._resolve_alarm_device(
             entity_id
         )
-        alarm_when, alarm_repeat = resolve_alarm_schedule(
-            call.data.get(ATTR_TIME), days, time_zone
-        )
         if alarm_type == "music":
             import uuid
 
@@ -1228,6 +1252,9 @@ class AlexaMediaServices:
                 ) from err
         if selected:
             selected = await self._selected_alarm_asset(login_obj, serial, selected)
+        alarm_when, alarm_repeat = resolve_alarm_schedule(
+            call.data.get(ATTR_TIME), days, time_zone
+        )
         return await self._change_alarm(
             AlexaAPI.create_alarm(
                 login_obj,
@@ -1332,7 +1359,7 @@ class AlexaMediaServices:
         return next_alarm_time(clock, [], start, zone), None
 
     async def _verify_active_alarm(self, login, serial, alarm, zone):
-        """Refuse a stale selection, especially an alarm turned off in the app."""
+        """Refuse a stale alarm selection before writing its schedule or asset."""
         url = getattr(login, "url", None)
         account = get_account_or_none(self.hass, login.email, url)
         index = alarm["notificationIndex"]
@@ -1380,9 +1407,10 @@ class AlexaMediaServices:
         if (
             current is not account
             or current is None
+            or current.get("login_obj") is not login
             or {serial, "*"}.intersection(current.get("notifications_pending", set()))
             or safe_get(current, ["notifications", serial, "Alarm", index]) is not alarm
-            or device_zone != str(zone)
+            or (device_zone or None) != (str(zone) if zone is not None else None)
             or alarm.get("notificationIndex") != index
             or len(matches) != 1
             or any(
@@ -1447,8 +1475,9 @@ class AlexaMediaServices:
             raise ServiceValidationError(
                 f"Can't tell when alarm {alarm.get('id')} on {entity_id} repeats"
             )
-        when = next_alarm_time(alarm_time, days, start, time_zone)
         with self._alarm_write(serial, alarm.get("notificationIndex")):
+            await self._verify_active_alarm(login_obj, serial, alarm, time_zone)
+            when = next_alarm_time(alarm_time, days, start, time_zone)
             return await self._change_alarm(
                 AlexaAPI.enable_alarm(
                     login_obj, alarm["notificationIndex"], when, alarm_sound(alarm)

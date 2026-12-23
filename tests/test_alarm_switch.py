@@ -26,6 +26,7 @@ SIGNAL = f"{DOMAIN}_{hide_email(EMAIL)}"[0:32]
 WEEKDAYS = {
     "id": "idx-1",
     "notificationIndex": "idx-1",
+    "deviceSerialNumber": SERIAL,
     "originalTime": "07:00:00.000",
     "originalDate": "2026-11-02",
     "recurringPattern": "XXXX-WD",
@@ -255,6 +256,11 @@ async def test_turn_alarm_off_and_on(hass, entry, account_dict, alarm_services):
     with (
         patch.object(AlexaAPI, "disable_alarm", AsyncMock(return_value=True)) as off,
         patch.object(AlexaAPI, "enable_alarm", AsyncMock(return_value=True)) as on,
+        patch.object(
+            AlexaAPI,
+            "get_notifications",
+            return_value=[{**WEEKDAYS, "deviceSerialNumber": SERIAL}],
+        ),
     ):
         await alarm_switch.async_turn_off()
         off.assert_awaited_once_with(account_dict["login_obj"], "idx-1")

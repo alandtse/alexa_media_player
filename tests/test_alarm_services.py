@@ -32,6 +32,7 @@ NOW = datetime.datetime(2026, 10, 20, 7, 0)
 ALARM = {
     "id": f"{DEVICE_TYPE}-{SERIAL}-idx-1",
     "notificationIndex": "idx-1",
+    "deviceSerialNumber": SERIAL,
     "type": "Alarm",
     "originalTime": "06:30:00.000",
     "originalDate": "2026-10-01",
@@ -49,10 +50,12 @@ def frozen_now():
 
 
 def make_services(alarm=ALARM):
-    login = MagicMock(email=EMAIL)
+    login = MagicMock(email=EMAIL, url="amazon.com")
     hass = MagicMock()
     install_account(
-        hass, EMAIL, {"notifications": {SERIAL: {"Alarm": {"idx-1": alarm}}}}
+        hass,
+        EMAIL,
+        {"login_obj": login, "notifications": {SERIAL: {"Alarm": {"idx-1": alarm}}}},
     )
     schedule = MagicMock()
     services = AlexaMediaServices(
@@ -257,10 +260,14 @@ async def test_create_alarm_failed():
     ],
 )
 async def test_enable_alarm(changes, when, sound_id):
-    services, login, schedule = make_services({**ALARM, **changes})
-    with patch.object(
-        AlexaAPI, "enable_alarm", autospec=True, return_value=True
-    ) as enable:
+    alarm = {**ALARM, **changes}
+    services, login, schedule = make_services(alarm)
+    with (
+        patch.object(AlexaAPI, "get_notifications", return_value=[alarm]),
+        patch.object(
+            AlexaAPI, "enable_alarm", autospec=True, return_value=True
+        ) as enable,
+    ):
         assert await services.enable_alarm(call(alarm_id="idx-1"))
 
     enable.assert_awaited_once_with(login, "idx-1", when, sound_id)

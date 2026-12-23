@@ -10,8 +10,8 @@ import pytest
 from custom_components import alexa_media as amp
 from custom_components.alexa_media import mobile_app as mobile
 
-TOKEN = "12345678-1234-1234-1234-123456789abc_TIMER"
-KEY = ("phone", TOKEN)
+TIMER_ID = "12345678-1234-1234-1234-123456789abc_TIMER"
+KEY = ("phone", TIMER_ID)
 
 
 def account():
@@ -80,7 +80,7 @@ async def test_timer_recovery_backoff_and_removal(monkeypatch):
             (
                 200,
                 {
-                    "id": TOKEN,
+                    "id": TIMER_ID,
                     "status": "ON",
                     "triggerTime": deadline,
                     "duration": "PT10M",

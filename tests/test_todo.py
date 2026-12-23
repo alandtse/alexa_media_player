@@ -2193,10 +2193,7 @@ async def test_last_read_sensors_follow_complete_reads(
     assert _read_at(hass, shop) == third
 
 
-async def test_last_read_sensor_name_uses_translations(
-    hass, api, entry, account, read_sensors, monkeypatch
-):
-    """The sensor uses the translated name and the custom list name."""
+def _use_translation_sentinels(monkeypatch):
     from homeassistant.helpers import entity_platform
 
     translation_owner = getattr(entity_platform, "PlatformData", None) or (
@@ -2221,6 +2218,14 @@ async def test_last_read_sensor_name_uses_translations(
     monkeypatch.setattr(
         translation_owner, "_async_get_translations", _sentinel_translations
     )
+    return sentinel
+
+
+async def test_last_read_sensor_name_uses_translations(
+    hass, api, entry, account, read_sensors, monkeypatch
+):
+    """The sensor uses the translated name and the custom list name."""
+    sentinel = _use_translation_sentinels(monkeypatch)
     await _load(hass, entry)
     registry = er.async_get(hass)
     shop = _sensor_id(hass, entry, "shop-1")
@@ -2256,6 +2261,28 @@ async def test_last_read_sensor_name_uses_translations(
         .attributes["friendly_name"]
         .endswith(sentinel.format(list="Supplies"))
     )
+
+
+async def test_disabled_last_read_sensors_store_translated_registry_name(
+    hass, api, entry, account, read_sensors, monkeypatch
+):
+    """Default-disabled sensors store the translated built-in list name."""
+    sentinel = _use_translation_sentinels(monkeypatch)
+    monkeypatch.setattr(
+        AlexaListReadSensor, "_attr_entity_registry_enabled_default", False
+    )
+    await _load(hass, entry)
+    registry = er.async_get(hass)
+
+    for list_id, list_name in (("shop-1", "Compra"), ("todo-1", "Tarefas")):
+        entity_id = _sensor_id(hass, entry, list_id)
+        registry_entry = registry.async_get(entity_id)
+        assert registry_entry.disabled is True
+        assert registry_entry.translation_key == "last_read"
+        assert registry_entry.original_name == sentinel.format(list=list_name)
+        assert registry_entry.unique_id == (
+            f"{entry.entry_id}_list_{list_id}_last_read"
+        )
 
 
 async def test_a_poll_with_the_same_items_leaves_the_list_entity_unchanged(

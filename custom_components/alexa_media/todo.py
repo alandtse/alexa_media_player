@@ -997,6 +997,11 @@ class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity
         self._list_name = description.name if description else alexa_list.name
         self._set_list_placeholder()
 
+    def add_to_platform_start(self, hass, platform, parallel_updates) -> None:
+        """Refresh the placeholder once platform translations are loaded."""
+        super().add_to_platform_start(hass, platform, parallel_updates)
+        self._set_list_placeholder()
+
     def _set_list_placeholder(self) -> None:
         """Set the list name in the name translation and clear its cache."""
         list_name = self._list_name

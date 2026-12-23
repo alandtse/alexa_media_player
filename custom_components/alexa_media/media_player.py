@@ -8,6 +8,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 """
 
 import asyncio
+from copy import deepcopy
 import logging
 import os
 import re
@@ -83,6 +84,7 @@ from .helpers import (
     report_relogin_required,
     safe_get,
 )
+from .mobile_app import MOBILE_APP, MobilePlayback, media_id_from_reference
 
 SUPPORT_ALEXA = (
     MediaPlayerEntityFeature.PAUSE
@@ -343,6 +345,11 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._state_call_later_cancel = None
 
         self._attr_supported_features = SUPPORT_ALEXA
+        self._mobile_playback = MobilePlayback() if device.get(MOBILE_APP) else None
+        if self._mobile_playback is not None:
+            # Remote transport and volume commands have not been validated.
+            self._attr_supported_features = MediaPlayerEntityFeature(0)
+            self._should_poll = False
 
     async def init(self, device):
         """Initialize."""
@@ -460,6 +467,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 return
         except AttributeError:
             pass
+        if self._mobile_playback is not None and any(
+            key in event
+            for key in ("player_state", "now_playing", "queue_state", "parent_state")
+        ):
+            self._handle_mobile_media(event)
+            return
         already_refreshed = False
         event_serial = None
         info_changed = False
@@ -495,7 +508,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 event, ["now_playing", "update", "update", "nowPlayingData"], {}
             )
             media_id = player_info.get("mediaId")
-            if self._waiting_media_id and media_id in self._waiting_media_id:
+            if self._waiting_media_id and media_id and media_id in self._waiting_media_id:
+                # Each subscriber owns its transformed copy of account-wide
+                # metadata (progress is converted from milliseconds).
+                player_info = deepcopy(player_info)
                 if player_info.get("playerState"):
                     player_info["state"] = player_info["playerState"]
                 media_length = safe_get(player_info, ["progress", "mediaLength"])
@@ -847,6 +863,76 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         json_payload["volume"] = None
         return json_payload
 
+    def _handle_mobile_media(self, event):
+        """Use device-addressed audio push and cautiously correlated metadata."""
+        playback = self._mobile_playback
+        if playback is None:
+            return
+        if "player_state" in event:
+            payload = event["player_state"]
+            if not isinstance(payload, dict):
+                return
+            identity = payload.get("dopplerId")
+            if (
+                isinstance(identity, dict)
+                and identity.get("deviceSerialNumber") == self.device_serial_number
+                and identity.get("deviceType") == self._device_type
+                and payload.get("dopplerConnectionState") in ("ONLINE", "OFFLINE")
+            ):
+                self._available = payload["dopplerConnectionState"] == "ONLINE"
+                self.schedule_update_ha_state()
+                return
+            if not playback.observe_audio(payload, self.device_serial_number):
+                return
+            self._available = True
+        elif "now_playing" in event:
+            media_id = media_id_from_reference(playback.reference)
+            if not media_id:
+                return
+            account = self._account_record()
+            if account is None:
+                return
+            players = account["entities"]["media_player"].values()
+            ambiguous = any(
+                other is not self
+                and (
+                    media_id_from_reference(getattr(other, "_waiting_media_id", None))
+                    == media_id
+                    or media_id_from_reference(
+                        getattr(
+                            getattr(other, "_mobile_playback", None), "reference", None
+                        )
+                    )
+                    == media_id
+                    or (getattr(other, "_session", None) or {}).get("mediaId") == media_id
+                )
+                for other in players
+            )
+            if not playback.observe_metadata(
+                event["now_playing"], ambiguous=ambiguous
+            ):
+                return
+        else:
+            return
+        if playback.metadata is None:
+            self._clear_media_details()
+            self._session = None
+        else:
+            self._session = {**playback.metadata, "state": playback.state}
+            self._player_info = {**self._session, "last_update": util.utcnow()}
+            self._set_attrs(self._session)
+        self._media_player_state = playback.state
+        self._media_vol_level = None
+        self._media_is_muted = None
+        self._attr_supported_features = MediaPlayerEntityFeature(0)
+        _LOGGER.debug(
+            "Android media %s: state=%s, metadata=%s",
+            hide_serial(self.device_serial_number),
+            playback.state,
+            playback.metadata is not None,
+        )
+        self.schedule_update_ha_state()
+
     def _clear_media_details(self):
         """Set all Media Items to None."""
         # General
@@ -900,7 +986,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._app_device_list = device["appDeviceList"]
             self._device_owner_customer_id = device["deviceOwnerCustomerId"]
             self._software_version = device["softwareVersion"]
-            self._available = device["online"]
+            if self._mobile_playback is None:
+                self._available = device["online"]
+            elif self._available is None:
+                # Registered and queryable through the account; physical phone
+                # connectivity is unknown until a device-addressed push arrives.
+                self._available = True
             self._capabilities = device["capabilities"]
             self._cluster_members = device["clusterMembers"]
             self._parent_clusters = device["parentClusters"]
@@ -928,6 +1019,20 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         self.account,
                         ex,
                     )
+        if self._mobile_playback is not None:
+            # The legacy player endpoint returns HTTP 200 with null state and
+            # volume for Android. Never overwrite push state with this payload.
+            if self.hass:
+                new_last_called = self._get_last_called()
+                if new_last_called and self._last_called != new_last_called:
+                    self._last_called = new_last_called
+                    last_called = self._account_record()["last_called"]
+                    self._last_called_timestamp = last_called["timestamp"]
+                    self._last_called_summary = last_called.get("summary")
+                    self._last_called_response = last_called.get("response")
+                    await self._update_notify_targets()
+                self.schedule_update_ha_state()
+            return
         session = None
         api_call = False
         if self.available:
@@ -1397,6 +1502,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         """Return the state of the device."""
         if not self.available:
             return STATE_UNAVAILABLE
+        if self._mobile_playback is not None and self._media_player_state is None:
+            return None
 
         # Fix: Intercept and explicitly return standard Home Assistant player states
         # based on Amazon's streaming state string profile
@@ -1473,6 +1580,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         )
 
         await self.refresh(device, no_throttle=True)
+        if self._mobile_playback is not None:
+            return
 
         # Safely access 'http2' setting
         push_enabled = is_http2_enabled(

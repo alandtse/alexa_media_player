@@ -73,6 +73,7 @@ from .helpers import (
     get_account_or_none,
     safe_get,
 )
+from .mobile_app import MOBILE_APP
 from .services import alarm_days
 
 try:
@@ -170,8 +171,18 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
                 DNDSwitch,
                 safe_get(account_dict, ["devices", "switch", key, "dnd"]),
             ),
-            ("shuffle", ShuffleSwitch, "MUSIC_SKILL" in device.get("capabilities", {})),
-            ("repeat", RepeatSwitch, "MUSIC_SKILL" in device.get("capabilities", {})),
+            (
+                "shuffle",
+                ShuffleSwitch,
+                not device.get(MOBILE_APP)
+                and "MUSIC_SKILL" in device.get("capabilities", {}),
+            ),
+            (
+                "repeat",
+                RepeatSwitch,
+                not device.get(MOBILE_APP)
+                and "MUSIC_SKILL" in device.get("capabilities", {}),
+            ),
             (
                 "ascending_alarm",
                 AscendingAlarmSwitch,

@@ -607,7 +607,7 @@
       "name": "Skip next alarm"
     },
     "update_alarm": {
-      "description": "Change an active Echo alarm's time or recurrence, keeping its tone, music or radio selection. Disabled alarms cannot be edited.",
+      "description": "Change an Echo alarm's time or recurrence, keeping its tone or music. Disabled alarms require more than five minutes of lead time and are temporarily enabled. Check Alexa if restoration fails.",
       "fields": {
         "alarm_id": {
           "description": "Alarm ID or notification index from sorted_all on the next alarm sensor.",

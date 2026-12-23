@@ -345,7 +345,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._state_call_later_cancel = None
 
         self._attr_supported_features = SUPPORT_ALEXA
-        self._mobile_playback = MobilePlayback() if device.get(MOBILE_APP) else None
+        self._mobile_playback = (
+            MobilePlayback() if device and device.get(MOBILE_APP) else None
+        )
         if self._mobile_playback is not None:
             # Remote transport and volume commands have not been validated.
             self._attr_supported_features = MediaPlayerEntityFeature(0)
@@ -508,7 +510,11 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 event, ["now_playing", "update", "update", "nowPlayingData"], {}
             )
             media_id = player_info.get("mediaId")
-            if self._waiting_media_id and media_id and media_id in self._waiting_media_id:
+            if (
+                self._waiting_media_id
+                and media_id
+                and media_id in self._waiting_media_id
+            ):
                 # Each subscriber owns its transformed copy of account-wide
                 # metadata (progress is converted from milliseconds).
                 player_info = deepcopy(player_info)
@@ -904,13 +910,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         )
                     )
                     == media_id
-                    or (getattr(other, "_session", None) or {}).get("mediaId") == media_id
+                    or (getattr(other, "_session", None) or {}).get("mediaId")
+                    == media_id
                 )
                 for other in players
             )
-            if not playback.observe_metadata(
-                event["now_playing"], ambiguous=ambiguous
-            ):
+            if not playback.observe_metadata(event["now_playing"], ambiguous=ambiguous):
                 return
         else:
             return

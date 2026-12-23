@@ -1,9 +1,12 @@
 """Regression tests for independently addressable Android Alexa endpoints."""
 
 from copy import deepcopy
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 from custom_components.alexa_media import mobile_app as mobile
+from custom_components.alexa_media.media_player import AlexaClient
 
 SERIAL = "phone1234"
 UUID = "registration1234"
@@ -18,7 +21,11 @@ def parent():
         "capabilities": ["TIMERS_AND_ALARMS", "REMINDERS"],
         "online": True,
         "appDeviceList": [
-            {"serialNumber": SERIAL, "deviceType": mobile.ANDROID_TYPE, "deviceAccountId": "child"},
+            {
+                "serialNumber": SERIAL,
+                "deviceType": mobile.ANDROID_TYPE,
+                "deviceAccountId": "child",
+            },
             {"serialNumber": "other", "deviceType": "other"},
         ],
     }
@@ -33,8 +40,11 @@ class DiscoveryTests(unittest.TestCase):
         original = [parent()]
         before = deepcopy(original)
         result = mobile.expand_mobile_apps(
-            original, UUID, [row(softwareVersion="130050002")],
-            [row(ascendingAlarmEnabled=False)], {},
+            original,
+            UUID,
+            [row(softwareVersion="130050002")],
+            [row(ascendingAlarmEnabled=False)],
+            {},
         )
         self.assertEqual(original, before)
         registration, phone = result
@@ -44,7 +54,10 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(phone["accountName"], "Alexa Mobile (Android) 1234")
         self.assertIsNone(phone["online"])
         self.assertFalse(phone["ascending_alarm"])
-        self.assertEqual(set(phone["capabilities"]), {"MUSIC_SKILL", "CUSTOM_ALARM_TONE", "ASCENDING_ALARM_VOLUME", "REMINDERS"})
+        self.assertEqual(
+            set(phone["capabilities"]),
+            {"MUSIC_SKILL", "CUSTOM_ALARM_TONE", "ASCENDING_ALARM_VOLUME", "REMINDERS"},
+        )
         self.assertEqual(phone["softwareVersion"], "130050002")
         self.assertNotIn("TIMERS_AND_ALARMS", phone["capabilities"])
         self.assertIn("REMINDERS", phone["capabilities"])
@@ -68,25 +81,51 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_wrong_type_and_malformed_children(self):
         data = parent()
-        data["appDeviceList"] += [None, {}, {"serialNumber": SERIAL, "deviceType": mobile.ANDROID_TYPE}]
+        data["appDeviceList"] += [
+            None,
+            {},
+            {"serialNumber": SERIAL, "deviceType": mobile.ANDROID_TYPE},
+        ]
         result = mobile.expand_mobile_apps(
-            [data], UUID, [], [{"deviceSerialNumber": SERIAL, "deviceType": "wrong", "ascendingAlarmEnabled": True}], {},
+            [data],
+            UUID,
+            [],
+            [
+                {
+                    "deviceSerialNumber": SERIAL,
+                    "deviceType": "wrong",
+                    "ascendingAlarmEnabled": True,
+                }
+            ],
+            {},
         )
         self.assertEqual(len(result), 2)
         self.assertNotIn("ascending_alarm", result[-1])
 
 
 def audio(state="PLAYING", serial=SERIAL, device_type=mobile.ANDROID_TYPE):
-    return {"dopplerId": {"deviceSerialNumber": serial, "deviceType": device_type},
-            "audioPlayerState": state, "mediaReferenceId": "EMP_ALEXA-session:" + TRACK}
+    return {
+        "dopplerId": {"deviceSerialNumber": serial, "deviceType": device_type},
+        "audioPlayerState": state,
+        "mediaReferenceId": "EMP_ALEXA-session:" + TRACK,
+    }
 
 
 def metadata(track=TRACK, session="one"):
-    return {"update": {"taskSessionId": session, "update": {"nowPlayingData": {
-        "mediaId": track, "infoText": {"title": "Track"},
-        "progress": {"mediaLength": 180000, "mediaProgress": 30000},
-        "mainArt": {"fullUrl": "content://phone/art"}, "volume": {"volume": 65},
-    }}}}
+    return {
+        "update": {
+            "taskSessionId": session,
+            "update": {
+                "nowPlayingData": {
+                    "mediaId": track,
+                    "infoText": {"title": "Track"},
+                    "progress": {"mediaLength": 180000, "mediaProgress": 30000},
+                    "mainArt": {"fullUrl": "content://phone/art"},
+                    "volume": {"volume": 65},
+                }
+            },
+        }
+    }
 
 
 class PlaybackTests(unittest.TestCase):
@@ -116,7 +155,13 @@ class PlaybackTests(unittest.TestCase):
         self.assertEqual(self.player.metadata["infoText"]["title"], "Track")
 
     def test_reference_without_media_id_or_session(self):
-        for reference in ("EMP_abc:", "EMP_:" + TRACK, "OTHER_abc:" + TRACK, TRACK, None):
+        for reference in (
+            "EMP_abc:",
+            "EMP_:" + TRACK,
+            "OTHER_abc:" + TRACK,
+            TRACK,
+            None,
+        ):
             with self.subTest(reference=reference):
                 self.assertIsNone(mobile.media_id_from_reference(reference))
 
@@ -146,7 +191,9 @@ class PlaybackTests(unittest.TestCase):
             with self.subTest(url=url):
                 self.assertIsNone(mobile.artwork_url({"fullUrl": url}))
         self.assertEqual(
-            mobile.artwork_url({"url": "content://phone/art", "fullUrl": "https://example.com/art"}),
+            mobile.artwork_url(
+                {"url": "content://phone/art", "fullUrl": "https://example.com/art"}
+            ),
             "https://example.com/art",
         )
 
@@ -174,11 +221,56 @@ class PlaybackTests(unittest.TestCase):
         self.player.observe_audio(audio(), SERIAL)
         self.assertFalse(self.player.observe_metadata({"update": []}))
         data = metadata()
-        data["update"]["update"]["nowPlayingData"]["progress"]["mediaProgress"] = float("inf")
+        data["update"]["update"]["nowPlayingData"]["progress"]["mediaProgress"] = float(
+            "inf"
+        )
         self.assertTrue(self.player.observe_metadata(data))
         self.assertIsNone(self.player.metadata["progress"]["mediaProgress"])
 
 
+def test_entity_mobile_playback():
+    """Apply real mobile push handling without advertising unverified controls."""
+    player = SimpleNamespace(
+        _mobile_playback=mobile.MobilePlayback(),
+        device_serial_number=SERIAL,
+        _device_type=mobile.ANDROID_TYPE,
+        _account_record=Mock(return_value={"entities": {"media_player": {}}}),
+        _clear_media_details=Mock(),
+        _set_attrs=Mock(),
+        schedule_update_ha_state=Mock(),
+    )
+
+    def handle(event):
+        AlexaClient._handle_mobile_media(player, event)
+
+    handle({"player_state": None})
+    handle({"now_playing": metadata()})
+    player.schedule_update_ha_state.assert_not_called()
+    handle(
+        {
+            "player_state": {
+                "dopplerId": audio()["dopplerId"],
+                "dopplerConnectionState": "OFFLINE",
+            }
+        }
+    )
+    assert not player._available
+    handle({"player_state": audio()})
+    assert player._available
+    assert player._media_player_state == "PLAYING"
+    assert player._media_vol_level is None
+    assert not player._attr_supported_features
+    other = SimpleNamespace(_session={"mediaId": TRACK})
+    player._account_record.return_value["entities"]["media_player"]["else"] = other
+    handle({"now_playing": metadata()})
+    player._set_attrs.assert_not_called()
+    player._account_record.return_value["entities"]["media_player"].clear()
+    handle({"now_playing": metadata()})
+    assert player._session["infoText"]["title"] == "Track"
+    handle({"player_state": audio("FINISHED")})
+    assert player._media_player_state == "IDLE"
+    assert player._session is None
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-

@@ -3,11 +3,11 @@
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
-from uuid import UUID
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from math import isfinite
 import re
 from urllib.parse import unquote, urlsplit
+from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 ANDROID_TYPE = "A2TF17PFR55MTB"
 REGISTRATION_TYPE = "A2IVLV5VM2W81"
@@ -184,9 +184,14 @@ class MobilePlayback:
 
     def observe_metadata(self, payload, *, ambiguous=False):
         """Correlate account-wide metadata conservatively to a current track."""
-        if ambiguous or not isinstance(payload, dict) or self.state not in (
-            "PLAYING",
-            "PAUSED",
+        if (
+            ambiguous
+            or not isinstance(payload, dict)
+            or self.state
+            not in (
+                "PLAYING",
+                "PAUSED",
+            )
         ):
             return False
         outer = payload.get("update")
@@ -261,8 +266,10 @@ def mobile_alarm_rows(alarms, devices):
         status = alarm.get("status")
         trigger = alarm.get("trigger")
         if (
-            not isinstance(token, str) or not token
-            or not isinstance(status, str) or not status
+            not isinstance(token, str)
+            or not token
+            or not isinstance(status, str)
+            or not status
             or not isinstance(trigger, dict)
         ):
             return None
@@ -271,7 +278,8 @@ def mobile_alarm_rows(alarms, devices):
             zone = ZoneInfo(trigger["timeZoneId"])
             scheduled = (
                 scheduled.replace(tzinfo=zone)
-                if scheduled.tzinfo is None else scheduled.astimezone(zone)
+                if scheduled.tzinfo is None
+                else scheduled.astimezone(zone)
             )
         except (KeyError, ValueError, TypeError, ZoneInfoNotFoundError):
             return None
@@ -304,7 +312,8 @@ def mobile_alarm_rows(alarms, devices):
             if identity in result:
                 return None
             result[identity] = {
-                **row, "deviceSerialNumber": serial,
+                **row,
+                "deviceSerialNumber": serial,
                 "id": f"{ANDROID_TYPE}-{serial}-{token}",
             }
     return list(result.values())
@@ -313,15 +322,22 @@ def mobile_alarm_rows(alarms, devices):
 def merge_mobile_alarm_rows(legacy, mobile):
     """Keep legacy rows, adding only missing mobile alarm identities."""
     keys = {
-        (row.get("deviceSerialNumber"), row.get("deviceType"), row.get("notificationIndex"))
+        (
+            row.get("deviceSerialNumber"),
+            row.get("deviceType"),
+            row.get("notificationIndex"),
+        )
         for row in legacy
         if row.get("type") in ("Alarm", "MusicAlarm")
     }
     return [
         *legacy,
-        *(row for row in mobile if (
-            row["deviceSerialNumber"], row["deviceType"], row["notificationIndex"]
-        ) not in keys),
+        *(
+            row
+            for row in mobile
+            if (row["deviceSerialNumber"], row["deviceType"], row["notificationIndex"])
+            not in keys
+        ),
     ]
 
 
@@ -339,8 +355,10 @@ def mobile_timer_identity(payload, devices):
     device_type = identity.get("deviceType")
     timer_id = payload.get("notificationId")
     if (
-        not isinstance(serial, str) or device_type != ANDROID_TYPE
-        or not isinstance(timer_id, str) or not timer_id.endswith("_TIMER")
+        not isinstance(serial, str)
+        or device_type != ANDROID_TYPE
+        or not isinstance(timer_id, str)
+        or not timer_id.endswith("_TIMER")
         or not devices.get(serial, {}).get(MOBILE_APP)
         or devices[serial].get("deviceType") != device_type
     ):
@@ -384,16 +402,33 @@ def mobile_timer_row(serial, timer_id, payload):
 
 def merge_mobile_timer_rows(legacy, cached, now):
     """Only publish currently active, unexpired verified timers."""
-    keys = {(r.get("deviceSerialNumber"), r.get("notificationIndex"))
-            for r in legacy if r.get("type") == "Timer"}
+    keys = {
+        (r.get("deviceSerialNumber"), r.get("notificationIndex"))
+        for r in legacy
+        if r.get("type") == "Timer"
+    }
     return [
         *legacy,
-        *({**row, "remainingTime": max(0, int(
-            (datetime.fromisoformat(row["triggerTime"]) - now).total_seconds() * 1000
-        ))} for key, row in cached.items()
-          if key not in keys and row["status"] == "ON"
-          and datetime.fromisoformat(row["triggerTime"]) > now),
+        *(
+            {
+                **row,
+                "remainingTime": max(
+                    0,
+                    int(
+                        (
+                            datetime.fromisoformat(row["triggerTime"]) - now
+                        ).total_seconds()
+                        * 1000
+                    ),
+                ),
+            }
+            for key, row in cached.items()
+            if key not in keys
+            and row["status"] == "ON"
+            and datetime.fromisoformat(row["triggerTime"]) > now
+        ),
     ]
+
 
 def restore_mobile_timer_ids(data, now):
     """Read only unexpired, well-formed saved identities, never saved state."""

@@ -1006,7 +1006,7 @@ class AlexaMediaServices:
                 raise ServiceValidationError(message)
             raise HomeAssistantError(message)
 
-    def _resolve_alarm_device(self, entity_id):
+    def _resolve_alarm_device(self, entity_id, *, require_valid_zone=False):
         """Resolve a media_player entity_id to (login_obj, serial, device_type, time_zone)."""
         login_obj, serial, device_type = self._resolve_device(entity_id)
         if not login_obj:
@@ -1023,12 +1023,16 @@ class AlexaMediaServices:
             try:
                 time_zone = dt_util.get_time_zone(time_zone_id)
             except ValueError:
-                pass
+                _LOGGER.debug("Invalid alarm timezone for %s", entity_id)
+        if require_valid_zone and time_zone_id not in (None, "") and time_zone is None:
+            raise ServiceValidationError("The Echo's timezone is invalid")
         return login_obj, serial, device_type, time_zone
 
-    def _resolve_alarm(self, entity_id, alarm_id):
+    def _resolve_alarm(self, entity_id, alarm_id, *, require_valid_zone=False):
         """Resolve a media_player entity_id and alarm id to (login_obj, serial, alarm, time_zone)."""
-        login_obj, serial, _, time_zone = self._resolve_alarm_device(entity_id)
+        login_obj, serial, _, time_zone = self._resolve_alarm_device(
+            entity_id, require_valid_zone=require_valid_zone
+        )
         account = get_account_or_none(
             self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
@@ -1152,7 +1156,7 @@ class AlexaMediaServices:
         elif music_provider or music_entity:
             raise ServiceValidationError("Music parameters require alarm_type: music")
         login_obj, serial, device_type, time_zone = self._resolve_alarm_device(
-            entity_id
+            entity_id, require_valid_zone=True
         )
         alarm_when, alarm_repeat = resolve_alarm_schedule(
             call.data.get(ATTR_TIME), days, time_zone
@@ -1378,7 +1382,7 @@ class AlexaMediaServices:
         entity_id = call.data.get(ATTR_ENTITY_ID)
         await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
         login_obj, serial, alarm, time_zone = self._resolve_alarm(
-            entity_id, call.data.get(ATTR_ALARM_ID)
+            entity_id, call.data.get(ATTR_ALARM_ID), require_valid_zone=True
         )
         try:
             alarm_time = datetime.time.fromisoformat(alarm["originalTime"][:8])

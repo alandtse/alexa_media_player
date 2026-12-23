@@ -912,6 +912,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             return False
         return any(
             item[1].get("id") == timer.get("id")
+            and not item[1].get(MOBILE_TIMER_SOURCE)
             and (item[1].get(self._sensor_property) or 0) <= 0
             for item in self._active
         )
@@ -1511,6 +1512,8 @@ class TimerSensor(AlexaMediaNotificationSensor):
     ):
         """Initialize the Alexa sensor."""
         self._mobile_timer = mobile_timer
+        self._mobile_timer_events: dict[tuple[str, datetime.datetime], Callable] = {}
+        self._mobile_timer_fired: dict[str, datetime.datetime] = {}
         # Class info
         self._type = "Timer"
         super().__init__(
@@ -1550,6 +1553,82 @@ class TimerSensor(AlexaMediaNotificationSensor):
                 key[0] == serial for key in account.get("mobile_timer_hints", {})
             )
         )
+
+    def _schedule_event(self, event, when) -> None:
+        """Leave direct-read mobile runs to the per-timer scheduler."""
+        if not (self._mobile_timer and event[1].get(MOBILE_TIMER_SOURCE)):
+            super()._schedule_event(event, when)
+
+    def _process_raw_notifications(self):
+        super()._process_raw_notifications()
+        if self._mobile_timer:
+            self._sync_mobile_timer_events()
+
+    def _sync_mobile_timer_events(self) -> None:
+        """Track every observed running mobile timer, not just the next one."""
+        now = dt.utcnow()
+        rows = {item[1].get("id"): item[1] for item in self._all}
+        running = {
+            (item[1]["id"], dt.as_utc(dt.parse_datetime(item[1]["triggerTime"]))): item
+            for item in self._active
+            if item[1].get(MOBILE_TIMER_SOURCE)
+        }
+        for key, cancel in list(self._mobile_timer_events.items()):
+            timer_id, deadline = key
+            if key in running:
+                continue
+            row = rows.get(timer_id)
+            # An absent row before its deadline means the run was removed.
+            # At/after the deadline the projection also omits naturally
+            # expired rows: retain their already registered due callbacks.
+            if deadline > now or (
+                row is not None
+                and (
+                    row.get("status") != "ON"
+                    or not row.get(MOBILE_TIMER_SOURCE)
+                    or dt.parse_datetime(row.get("triggerTime", "")) != deadline
+                )
+            ):
+                del self._mobile_timer_events[key]
+                cancel()
+
+        for key, event in running.items():
+            timer_id, deadline = key
+            if (
+                key not in self._mobile_timer_events
+                and self._mobile_timer_fired.get(timer_id) != deadline
+            ):
+                self._schedule_mobile_timer_event(key, event)
+
+    def _schedule_mobile_timer_event(self, key, event) -> None:
+        """Emit the observed run at its absolute deadline exactly once."""
+        timer_id, deadline = key
+
+        @callback
+        def _fire(time_date) -> None:
+            if self._mobile_timer_events.get(key) is not cancel:
+                return
+            del self._mobile_timer_events[key]
+            self._mobile_timer_fired.pop(timer_id, None)
+            self._mobile_timer_fired[timer_id] = deadline
+            if len(self._mobile_timer_fired) > _MAX_FIRED_TIMER_RUNS:
+                del self._mobile_timer_fired[next(iter(self._mobile_timer_fired))]
+            self._trigger_event(time_date, event)
+
+        cancel = async_track_point_in_utc_time(self.hass, _fire, deadline)
+        self._mobile_timer_events[key] = cancel
+
+    def _cancel_mobile_timer_events(self) -> None:
+        """Discard pending callbacks when the entity unloads."""
+        events = list(self._mobile_timer_events.values())
+        self._mobile_timer_events.clear()
+        for cancel in events:
+            cancel()
+
+    async def async_will_remove_from_hass(self):
+        """Cancel per-timer callbacks in addition to the legacy trackers."""
+        self._cancel_mobile_timer_events()
+        await super().async_will_remove_from_hass()
 
     def _trigger_event(self, time_date, event=None) -> None:
         super()._trigger_event(time_date, event)

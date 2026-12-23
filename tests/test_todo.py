@@ -176,7 +176,6 @@ async def entry(hass, account):
             await hass.async_block_till_done()
 
 
-# Set on the account by the read_sensors fixture.
 WITH_SENSORS = "_test_with_sensors"
 LAST_READ_CLOCK_START = "2026-01-05 08:00:00+00:00"
 LIST_POLL_INTERVAL = timedelta(minutes=15)

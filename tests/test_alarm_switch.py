@@ -167,6 +167,7 @@ async def test_switch_survives_recurrence_edit(hass, entry, account_dict):
         await hass.async_block_till_done()
         assert alarm_entity(hass, "idx-1") == original
         assert registry.async_get(original).name == "Morning radio"
+        assert hass.states.get(original).state != "unavailable"
 
 
 async def test_switch_follows_echo_connection(hass, entry, account_dict):
@@ -399,8 +400,11 @@ async def test_retained_switch_after_reload(hass, entry, account_dict, matching)
             "id": "original" if matching else "new",
         }
     )
-    await setup_switches(hass, entry)
-    assert bool(alarm_entity(hass, "idx-1")) is matching
+    platform = await setup_switches(hass, entry)
+    entity_id = alarm_entity(hass, "idx-1")
+    assert bool(entity_id) is matching
+    if matching:
+        assert platform.entities[entity_id].available
 
 
 async def test_disabled_alarm_identity(hass, entry, account_dict):
@@ -463,3 +467,14 @@ async def test_legacy_switch_learns_identity(hass, entry, account_dict):
     assert (
         er.async_get(hass).async_get(uid).options[DOMAIN]["alarm_id"] == WEEKDAYS["id"]
     )
+
+
+async def test_index_only_switch_matches_missing_ids(hass, entry, account_dict):
+    account_dict["notifications"] = snapshot({**WEEKDAYS, "id": None})
+    platform = await setup_switches(hass, entry)
+    entity = platform.entities[alarm_entity(hass, "idx-1")]
+    for identity in ("", " ", False, [], None):
+        account_dict["notifications"] = snapshot({**WEEKDAYS, "id": identity})
+        async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+        await hass.async_block_till_done()
+        assert entity.available

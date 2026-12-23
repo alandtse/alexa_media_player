@@ -1162,7 +1162,12 @@ class AlarmSwitch(SwitchDevice):
     @property
     def _matches_alarm(self) -> bool:
         """A slot may have been reused for a different alarm."""
-        return bool(self._alarm) and self._alarm.get("id") == self.alarm_identity
+        identity = self._alarm.get("id")
+        return bool(self._alarm) and (
+            identity == self.alarm_identity
+            or not _valid_alarm_id(identity)
+            and not _valid_alarm_id(self.alarm_identity)
+        )
 
     @property
     def available(self):
@@ -1218,7 +1223,14 @@ class AlarmSwitch(SwitchDevice):
         await self.hass.services.async_call(
             ALEXA_DOMAIN,
             service,
-            {ATTR_ENTITY_ID: self._client.entity_id, ATTR_ALARM_ID: self._index},
+            {
+                ATTR_ENTITY_ID: self._client.entity_id,
+                ATTR_ALARM_ID: (
+                    self.alarm_identity
+                    if _valid_alarm_id(self.alarm_identity)
+                    else self._index
+                ),
+            },
             blocking=True,
             context=self._context,
         )

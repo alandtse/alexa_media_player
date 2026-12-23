@@ -1546,6 +1546,9 @@ class TimerSensor(AlexaMediaNotificationSensor):
             and not any(
                 key[0] == serial for key in account.get("mobile_timer_recovery", set())
             )
+            and not any(
+                key[0] == serial for key in account.get("mobile_timer_hints", {})
+            )
         )
 
     def _trigger_event(self, time_date, event=None) -> None:

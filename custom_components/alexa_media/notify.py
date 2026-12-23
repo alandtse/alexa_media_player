@@ -36,6 +36,7 @@ from .helpers import (
     last_called_target_key,
     retry_async,
 )
+from .mobile_app import MobilePlayback
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -161,7 +162,13 @@ class AlexaNotificationService(BaseNotificationService):
                 continue
             last_called_entity = None
             for _, entity in account_dict["entities"]["media_player"].items():
-                if entity is None or entity.entity_id is None:
+                if (
+                    entity is None
+                    or entity.entity_id is None
+                    or isinstance(
+                        getattr(entity, "_mobile_playback", None), MobilePlayback
+                    )
+                ):
                     continue
                 entity_name = (entity.entity_id).split(".")[1]
                 devices[entity_name] = entity.unique_id
@@ -202,7 +209,13 @@ class AlexaNotificationService(BaseNotificationService):
         """Return a list of Alexa devices."""
         devices = []
         for _, account_dict in iter_accounts(self.hass):
-            devices = devices + list(account_dict["entities"]["media_player"].values())
+            devices.extend(
+                entity
+                for entity in account_dict["entities"]["media_player"].values()
+                if not isinstance(
+                    getattr(entity, "_mobile_playback", None), MobilePlayback
+                )
+            )
         return devices
 
     @staticmethod
@@ -304,6 +317,9 @@ class AlexaNotificationService(BaseNotificationService):
         for account, account_dict in iter_accounts(self.hass):
             data_type = data.get("type", "tts")
             for alexa in account_dict["entities"]["media_player"].values():
+                # Android notification delivery has not been independently verified.
+                if isinstance(getattr(alexa, "_mobile_playback", None), MobilePlayback):
+                    continue
                 if data_type == "tts":
                     targets = self.convert(
                         entities, type_="entities", filter_matches=True

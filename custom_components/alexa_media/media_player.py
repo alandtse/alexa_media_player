@@ -888,7 +888,13 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self._available = payload["dopplerConnectionState"] == "ONLINE"
                 self.schedule_update_ha_state()
                 return
-            if not playback.observe_audio(payload, self.device_serial_number):
+            changed = playback.observe_audio(payload, self.device_serial_number)
+            if changed is None:
+                return
+            if not changed:
+                if not self._available:
+                    self._available = True
+                    self.schedule_update_ha_state()
                 return
             self._available = True
         elif "now_playing" in event:
@@ -897,6 +903,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 return
             account = self._account_record()
             if account is None:
+                return
+            entry = account.get("config_entry")
+            if entry is None or event.get("source_entry_id") != entry.entry_id:
                 return
             players = account["entities"]["media_player"].values()
             ambiguous = any(
@@ -924,7 +933,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._session = None
         else:
             self._session = {**playback.metadata, "state": playback.state}
-            self._player_info = {**self._session, "last_update": util.utcnow()}
+            observed_at = (
+                util.utcnow()
+                if "now_playing" in event
+                else (self._player_info or {}).get("last_update")
+            )
+            self._player_info = {**self._session, "last_update": observed_at}
             self._set_attrs(self._session)
         self._media_player_state = playback.state
         self._media_vol_level = None

@@ -144,3 +144,71 @@ async def test_timer_storage_failure_and_retry(monkeypatch):
     failed = {}
     await amp.async_load_mobile_timer_ids(None, failed, "other")
     assert "mobile_timer_store" not in failed
+    assert not failed.get("mobile_timer_store_loaded")
+    storage.async_load.side_effect = None
+    await amp.async_load_mobile_timer_ids(None, failed, "other")
+    assert failed["mobile_timer_recovery"] == {KEY}
+
+
+@pytest.mark.asyncio
+async def test_live_hint_retries_and_callback_uses_owner(monkeypatch):
+    state = account()
+    login = SimpleNamespace(email="test@example.com")
+    state["mobile_timer_hints"] = {KEY: (time.monotonic(), "CREATE")}
+    state["schedule_notifications_refresh"] = Mock()
+    monkeypatch.setattr(
+        amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
+    )
+    timer = AsyncMock(
+        side_effect=[
+            (429, None),
+            (
+                200,
+                {
+                    "id": TIMER_ID,
+                    "status": "ON",
+                    "triggerTime": (
+                        amp.dt.utcnow() + timedelta(minutes=10)
+                    ).isoformat(),
+                },
+            ),
+        ]
+    )
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", timer, raising=False)
+    schedule = Mock(return_value=Mock())
+    monkeypatch.setattr(amp, "async_call_later", schedule)
+
+    async def refresh():
+        return await amp.async_merge_mobile_notifications(
+            None, state, login, [], lambda: True
+        )
+
+    assert await refresh() == []
+    assert KEY in state["mobile_timer_hints"]
+    schedule.call_args.args[2](None)
+    state["schedule_notifications_refresh"].assert_called_once_with(
+        None, login.email, reason="mobile_timer_recovery"
+    )
+    state["mobile_timer_retry_at"] = 0
+    assert (await refresh())[0]["deviceSerialNumber"] == "phone"
+    assert state["mobile_timer_hints"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["get_alarms", "get_timer"])
+async def test_mobile_authentication_error_propagates(monkeypatch, method):
+    state = account()
+    state["mobile_timer_hints"] = {KEY: (time.monotonic(), "CREATE")}
+    monkeypatch.setattr(
+        amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
+    )
+    monkeypatch.setattr(
+        amp.AlexaAPI,
+        method,
+        AsyncMock(side_effect=amp.AlexapyLoginError("login")),
+        raising=False,
+    )
+    with pytest.raises(amp.AlexapyLoginError):
+        await amp.async_merge_mobile_notifications(
+            None, state, SimpleNamespace(email="test@example.com"), [], lambda: True
+        )

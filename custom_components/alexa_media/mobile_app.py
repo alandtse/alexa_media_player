@@ -155,15 +155,15 @@ class MobilePlayback:
     metadata: dict | None = None
 
     def observe_audio(self, payload, serial):
-        """Accept only a state event addressed to this exact Android endpoint."""
+        """Return None for rejected events, otherwise whether playback changed."""
         if not isinstance(payload, dict) or payload.get("error") is True:
-            return False
+            return None
         identity = payload.get("dopplerId")
         if not isinstance(identity, dict) or (
             identity.get("deviceSerialNumber") != serial
             or identity.get("deviceType") != ANDROID_TYPE
         ):
-            return False
+            return None
         state = payload.get("audioPlayerState")
         if state in ("FINISHED", "INTERRUPTED", "STOPPED", "IDLE"):
             state = "IDLE"
@@ -173,7 +173,7 @@ class MobilePlayback:
             if not isinstance(reference, str):
                 reference = self.reference
         else:
-            return False
+            return None
         if reference != self.reference or state == "IDLE":
             self.metadata = None
             self.session_id = None

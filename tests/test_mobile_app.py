@@ -234,14 +234,19 @@ def test_entity_mobile_playback():
         _mobile_playback=mobile.MobilePlayback(),
         device_serial_number=SERIAL,
         _device_type=mobile.ANDROID_TYPE,
-        _account_record=Mock(return_value={"entities": {"media_player": {}}}),
+        _account_record=Mock(
+            return_value={
+                "entities": {"media_player": {}},
+                "config_entry": SimpleNamespace(entry_id="entry"),
+            }
+        ),
         _clear_media_details=Mock(),
         _set_attrs=Mock(),
         schedule_update_ha_state=Mock(),
     )
 
     def handle(event):
-        AlexaClient._handle_mobile_media(player, event)
+        AlexaClient._handle_mobile_media(player, {"source_entry_id": "entry", **event})
 
     handle({"player_state": None})
     handle({"now_playing": metadata()})
@@ -265,8 +270,27 @@ def test_entity_mobile_playback():
     handle({"now_playing": metadata()})
     player._set_attrs.assert_not_called()
     player._account_record.return_value["entities"]["media_player"].clear()
+    handle({"now_playing": metadata(), "source_entry_id": "other"})
+    player._set_attrs.assert_not_called()
     handle({"now_playing": metadata()})
     assert player._session["infoText"]["title"] == "Track"
+    observed_at = player._player_info["last_update"]
+    handle({"player_state": audio("PAUSED")})
+    assert player._player_info["last_update"] == observed_at
+    handle(
+        {
+            "player_state": {
+                "dopplerId": audio()["dopplerId"],
+                "dopplerConnectionState": "OFFLINE",
+            }
+        }
+    )
+    assert not player._available
+    handle({"player_state": audio("PAUSED", serial="wrong")})
+    assert not player._available
+    handle({"player_state": audio("PAUSED")})
+    assert player._available
+    assert player._player_info["last_update"] == observed_at
     handle({"player_state": audio("FINISHED")})
     assert player._media_player_state == "IDLE"
     assert player._session is None

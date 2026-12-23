@@ -152,6 +152,23 @@ async def test_switch_per_repeating_alarm(hass, entry, account_dict):
     assert hass.states.get(weekends).attributes["time"] == "10:30"
 
 
+async def test_switch_survives_recurrence_edit(hass, entry, account_dict):
+    """Keep the original entity and registry settings through a one-off edit."""
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    await setup_switches(hass, entry)
+    original = alarm_entity(hass, "idx-1")
+    registry = er.async_get(hass)
+    registry.async_update_entity(original, name="Morning radio")
+    for pattern in (None, "XXXX-WD"):
+        account_dict["notifications"] = snapshot(
+            {**WEEKDAYS, "recurringPattern": pattern}
+        )
+        async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+        await hass.async_block_till_done()
+        assert alarm_entity(hass, "idx-1") == original
+        assert registry.async_get(original).name == "Morning radio"
+
+
 async def test_switch_follows_echo_connection(hass, entry, account_dict):
     """The switch goes unavailable with its Echo and comes back with it."""
     account_dict["notifications"] = snapshot(WEEKDAYS)
@@ -349,3 +366,100 @@ async def test_toggle_before_media_player_added(hass, entry, account_dict):
 
     with pytest.raises(HomeAssistantError, match="not loaded yet"):
         await alarm.async_turn_off()
+
+
+async def test_reused_index_does_not_retarget_switch(hass, entry, account_dict):
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    platform = await setup_switches(hass, entry)
+    entity = platform.entities[alarm_entity(hass, "idx-1")]
+    account_dict["notifications"] = snapshot(
+        {**ONE_OFF, "notificationIndex": "idx-1", "id": "other"}
+    )
+    assert not entity.available
+    with pytest.raises(HomeAssistantError):
+        await entity.async_turn_on()
+    async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+    await hass.async_block_till_done()
+    assert alarm_entity(hass, "idx-1") is None
+
+
+@pytest.mark.parametrize("matching", [True, False])
+async def test_retained_switch_after_reload(hass, entry, account_dict, matching):
+    registry = er.async_get(hass)
+    saved = registry.async_get_or_create(
+        "switch", DOMAIN, f"{SERIAL}_alarm_idx-1", config_entry=entry
+    )
+    registry.async_update_entity_options(
+        saved.entity_id, DOMAIN, {"alarm_id": "original"}
+    )
+    account_dict["notifications"] = snapshot(
+        {
+            **ONE_OFF,
+            "notificationIndex": "idx-1",
+            "id": "original" if matching else "new",
+        }
+    )
+    await setup_switches(hass, entry)
+    assert bool(alarm_entity(hass, "idx-1")) is matching
+
+
+async def test_disabled_alarm_identity(hass, entry, account_dict):
+    """Discovery stores identity without the entity being added to HA."""
+    registry = er.async_get(hass)
+    saved = registry.async_get_or_create(
+        "switch",
+        DOMAIN,
+        f"{SERIAL}_alarm_idx-1",
+        config_entry=entry,
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    registry.async_update_entity(saved.entity_id, name="Morning radio")
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    await setup_switches(hass, entry)
+    tracked = registry.async_get(saved.entity_id)
+    assert tracked.options[DOMAIN]["alarm_id"] == WEEKDAYS["id"]
+    assert tracked.disabled_by == er.RegistryEntryDisabler.USER
+    assert tracked.name == "Morning radio"
+
+
+@pytest.mark.parametrize("identity", [None, "", " ", False, []])
+async def test_incomplete_alarm_identity(hass, entry, account_dict, identity):
+    """An incomplete snapshot must not erase a customized, disabled switch."""
+    registry = er.async_get(hass)
+    saved = registry.async_get_or_create(
+        "switch",
+        DOMAIN,
+        f"{SERIAL}_alarm_idx-1",
+        config_entry=entry,
+        disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    registry.async_update_entity(saved.entity_id, name="Morning radio")
+    options = {"alarm_id": WEEKDAYS["id"], "other": 1}
+    registry.async_update_entity_options(saved.entity_id, DOMAIN, options)
+    account_dict["notifications"] = snapshot({**WEEKDAYS, "id": identity})
+    await setup_switches(hass, entry)
+    for record in (WEEKDAYS, {**WEEKDAYS, "id": identity}):
+        tracked = registry.async_get(saved.entity_id)
+        assert tracked is not None
+        assert tracked.options[DOMAIN] == options
+        assert tracked.disabled_by == er.RegistryEntryDisabler.USER
+        assert tracked.name == "Morning radio"
+        account_dict["notifications"] = snapshot(record)
+        async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+        await hass.async_block_till_done()
+    assert registry.async_get(saved.entity_id).options[DOMAIN] == options
+
+
+async def test_legacy_switch_learns_identity(hass, entry, account_dict):
+    account_dict["notifications"] = snapshot({**WEEKDAYS, "id": None})
+    platform = await setup_switches(hass, entry)
+    uid = alarm_entity(hass, "idx-1")
+    entity = platform.entities[uid]
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+    await hass.async_block_till_done()
+    assert entity.available
+    assert entity.alarm_identity == WEEKDAYS["id"]
+    assert (
+        er.async_get(hass).async_get(uid).options[DOMAIN]["alarm_id"] == WEEKDAYS["id"]
+    )

@@ -1018,7 +1018,12 @@ class AlexaMediaServices:
             account,
             ["devices", "media_player", serial, "timeZoneId"],
         )
-        time_zone = dt_util.get_time_zone(time_zone_id) if time_zone_id else None
+        time_zone = None
+        if isinstance(time_zone_id, str) and time_zone_id:
+            try:
+                time_zone = dt_util.get_time_zone(time_zone_id)
+            except ValueError:
+                pass
         return login_obj, serial, device_type, time_zone
 
     def _resolve_alarm(self, entity_id, alarm_id):

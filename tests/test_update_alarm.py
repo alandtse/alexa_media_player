@@ -482,3 +482,24 @@ async def test_update_login_error_skips_refresh(logged_in):
     login.test_loggedin.assert_awaited_once()
     assert relogin.called is not logged_in
     refresh.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "zone", [None, "", "Unknown/Zone", 42, ["UTC"], "../UTC", "/UTC"]
+)
+async def test_invalid_echo_timezone_refuses_edit(zone):
+    alarm = {**RECURRING_ALARM, "version": "3613"}
+    services, login, refresh = services_with_timezone(alarm)
+    get_account(services.hass, login.email)["devices"]["media_player"][SERIAL][
+        "timeZoneId"
+    ] = zone
+    with (
+        patch.object(AlexaAPI, "get_notifications") as read,
+        patch.object(AlexaAPI, "_alarm_request") as write,
+        pytest.raises(ServiceValidationError, match="timezone"),
+    ):
+        await services.update_alarm(edit())
+    read.assert_not_awaited()
+    write.assert_not_awaited()
+    refresh.assert_not_called()

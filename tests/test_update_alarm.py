@@ -527,12 +527,20 @@ async def test_explicit_alarm_asset(operation, asset):
 
 
 @pytest.mark.asyncio
-async def test_unknown_asset_refuses_write():
+@pytest.mark.parametrize(
+    "catalog, error, message",
+    [
+        ([], HomeAssistantError, "Could not read the sound catalog"),
+        (None, HomeAssistantError, "Could not read the sound catalog"),
+        ([{"id": "other"}], ServiceValidationError, "Unknown alarm sound"),
+    ],
+)
+async def test_unknown_asset_refuses_write(catalog, error, message):
     services, login, refresh = services_with_timezone(RECURRING_ALARM)
     with (
-        patch.object(AlexaAPI, "get_notification_sounds", return_value=[]),
+        patch.object(AlexaAPI, "get_notification_sounds", return_value=catalog),
         patch.object(AlexaAPI, "_alarm_request") as write,
-        pytest.raises(ServiceValidationError, match="Unknown alarm sound"),
+        pytest.raises(error, match=message),
     ):
         await services.update_alarm(edit(sound_id="unknown"))
     write.assert_not_awaited()

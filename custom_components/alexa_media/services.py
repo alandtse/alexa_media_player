@@ -1153,9 +1153,18 @@ class AlexaMediaServices:
                 device.get("deviceType"),
                 device.get("softwareVersion", ""),
             )
-            if not isinstance(sounds, list) or not any(
-                isinstance(row, dict) and row.get("id") == asset for row in sounds
-            ):
+            valid_ids = {
+                row["id"]
+                for row in (sounds if isinstance(sounds, list) else [])
+                if isinstance(row, dict)
+                and isinstance(row.get("id"), str)
+                and row["id"]
+            }
+            if not valid_ids:
+                raise HomeAssistantError(
+                    "Could not read the sound catalog. Retry shortly."
+                )
+            if asset not in valid_ids:
                 raise ServiceValidationError("Unknown alarm sound for this Echo")
         current = get_account_or_none(
             self.hass, login.email, getattr(login, "url", None)

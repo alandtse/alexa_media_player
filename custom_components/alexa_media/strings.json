@@ -441,7 +441,7 @@
     },
     "update_alarm": {
       "name": "Update alarm",
-      "description": "Change an active Echo alarm's time or recurrence, keeping its tone, music or radio selection. Disabled alarms cannot be edited.",
+      "description": "Change an active Echo alarm's time or recurrence, keeping its tone, music or radio selection unless sound_id is set. Disabled alarms cannot be edited.",
       "fields": {
         "sound_id": {
           "name": "Alarm sound ID",

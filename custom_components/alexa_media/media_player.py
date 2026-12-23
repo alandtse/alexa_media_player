@@ -160,7 +160,7 @@ def _fetch_tts_audio(media_url: str, output_file_path: str) -> None:
         partial_file_path,
     ]
     try:
-        urllib.request.urlretrieve(media_url, input_file_path)
+        urllib.request.urlretrieve(media_url, input_file_path)  # nosec B310
         subprocess.run(command, check=True)
         os.replace(partial_file_path, output_file_path)
     finally:

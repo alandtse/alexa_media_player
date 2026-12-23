@@ -720,7 +720,10 @@ async def test_get_history_records_handles_account_errors(error):
             with pytest.raises(asyncio.CancelledError):
                 await services.get_history_records(call)
         else:
-            assert await services.get_history_records(call) is False
+            with pytest.raises(
+                HomeAssistantError, match="existing records were preserved"
+            ):
+                await services.get_history_records(call)
         if error is AlexapyLoginError:
             report.assert_called_once_with(services.hass, login, EMAIL)
         else:
@@ -762,7 +765,8 @@ async def test_get_history_records_partial_failure_preserves_state_and_recovers(
         registry.return_value.async_get.return_value = SimpleNamespace(
             platform=DOMAIN, unique_id=SERIAL
         )
-        assert await services.get_history_records(call) is False
+        with pytest.raises(HomeAssistantError, match="existing records were preserved"):
+            await services.get_history_records(call)
         assert history.await_count == 2
         hass.states.async_set.assert_not_called()
         assert hass.states.get.return_value.attributes["history_records"] == previous
@@ -774,6 +778,39 @@ async def test_get_history_records_partial_failure_preserves_state_and_recovers(
         {"timestamp": 2, "summary": "New", "response": ""}
     ]
     assert attributes["unrelated"] == "preserved"
+
+
+@pytest.mark.asyncio
+async def test_registered_history_failure_preserves_records(hass):
+    login = _login()
+    install_account(hass, EMAIL, _runtime(login=login))
+    previous = [{"timestamp": 1, "summary": "Previous"}]
+    hass.states.async_set(
+        ENTITY_ID, "idle", {"history_records": previous, "unrelated": "preserved"}
+    )
+    await AlexaMediaServices(hass).register()
+    with (
+        patch("custom_components.alexa_media.services.er.async_get") as registry,
+        patch(
+            "custom_components.alexa_media.services.AlexaAPI.get_customer_history_records",
+            AsyncMock(side_effect=AlexapyConnectionError),
+        ),
+        pytest.raises(HomeAssistantError, match="existing records were preserved"),
+    ):
+        registry.return_value.async_get.return_value = SimpleNamespace(
+            platform=DOMAIN, unique_id=SERIAL
+        )
+        await hass.services.async_call(
+            DOMAIN,
+            "get_history_records",
+            {"entity_id": ENTITY_ID, "entries": 5},
+            blocking=True,
+        )
+
+    state = hass.states.get(ENTITY_ID)
+    assert state.state == "idle"
+    assert state.attributes["history_records"] == previous
+    assert state.attributes["unrelated"] == "preserved"
 
 
 @pytest.mark.asyncio

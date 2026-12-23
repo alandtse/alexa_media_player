@@ -1833,7 +1833,10 @@ class AlexaMediaServices:
                 )
 
         if history_fetch_failed:
-            return False
+            raise HomeAssistantError(
+                "Unable to retrieve Alexa history for all accounts; "
+                "existing records were preserved"
+            )
 
         # Sort and limit entries
         history_data_total.sort(key=lambda x: x["timestamp"], reverse=True)

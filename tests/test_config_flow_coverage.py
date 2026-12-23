@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from datetime import datetime, timedelta
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp import ClientConnectionError, InvalidURL, web
@@ -46,6 +47,18 @@ from custom_components.alexa_media.const import (
 EMAIL = "test@example.com"  # noqa: S105
 PASSWORD = "secret"  # noqa: S105  # nosec B105
 URL = "amazon.com"
+REGISTRATION_UUID = "1234567890abcdef1234567890ababcd"
+
+
+@pytest.fixture
+def registration_integration():
+    """Supply integration metadata for flows with a mocked Home Assistant."""
+    with patch(
+        "custom_components.alexa_media.registration.async_get_integration",
+        new_callable=AsyncMock,
+        return_value=SimpleNamespace(name="Test Integration"),
+    ) as loader:
+        yield loader
 
 
 def _flow() -> AlexaMediaFlowHandler:
@@ -313,7 +326,7 @@ def _login(status=None):
 
 
 @pytest.mark.asyncio
-async def test_legacy_step_without_input_and_duplicate():
+async def test_legacy_step_without_input_and_duplicate(registration_integration):
     """The legacy step shows a form and rejects an existing account."""
     flow = _flow()
     flow.async_show_form = MagicMock(
@@ -353,7 +366,7 @@ async def test_legacy_step_without_input_and_duplicate():
         patch(
             "custom_components.alexa_media.config_flow.calculate_uuid",
             new_callable=AsyncMock,
-            return_value={"uuid": "uuid"},
+            return_value={"uuid": REGISTRATION_UUID},
         ),
         patch(
             "custom_components.alexa_media.config_flow.AlexaLogin",
@@ -369,6 +382,7 @@ async def test_legacy_step_without_input_and_duplicate():
             }
         )
     assert result == {"type": "create_entry"}
+    registration_integration.assert_awaited_once_with(flow.hass, DOMAIN)
 
 
 @pytest.mark.asyncio
@@ -730,7 +744,7 @@ async def test_user_step_reuses_loaded_login_and_creates_proxy():
 
 
 @pytest.mark.asyncio
-async def test_user_step_creates_login_when_none_loaded():
+async def test_user_step_creates_login_when_none_loaded(registration_integration):
     """A new AlexaLogin is created when no loaded login exists."""
     flow = _flow()
     flow.login = None
@@ -755,7 +769,7 @@ async def test_user_step_creates_login_when_none_loaded():
         patch(
             "custom_components.alexa_media.config_flow.calculate_uuid",
             new_callable=AsyncMock,
-            return_value={"uuid": "uuid"},
+            return_value={"uuid": REGISTRATION_UUID},
         ),
         patch(
             "custom_components.alexa_media.config_flow.AlexaLogin",
@@ -766,6 +780,8 @@ async def test_user_step_creates_login_when_none_loaded():
 
     assert result == {"type": "external"}
     login_cls.assert_called_once()
+    assert login_cls.call_args.kwargs["app_name"] == "Test Integration 1234****abcd"
+    registration_integration.assert_awaited_once_with(flow.hass, DOMAIN)
     assert flow.login is new_login
 
 
@@ -991,7 +1007,7 @@ async def test_callback_view_success_and_bad_flow():
 
 
 @pytest.mark.asyncio
-async def test_user_step_invalid_otp_key():
+async def test_user_step_invalid_otp_key(registration_integration):
     """An invalid OTP key creating a login returns the user form error."""
     flow = _flow()
     flow.login = None
@@ -1007,7 +1023,7 @@ async def test_user_step_invalid_otp_key():
         patch(
             "custom_components.alexa_media.config_flow.calculate_uuid",
             new_callable=AsyncMock,
-            return_value={"uuid": "uuid"},
+            return_value={"uuid": REGISTRATION_UUID},
         ),
         patch(
             "custom_components.alexa_media.config_flow.ClientSession",
@@ -1028,10 +1044,11 @@ async def test_user_step_invalid_otp_key():
 
     assert result == {"type": "external"}
     assert login_cls.call_args.kwargs["otp_secret"] == ""
+    assert registration_integration.await_count == 2
 
 
 @pytest.mark.asyncio
-async def test_legacy_creates_login_when_no_loaded_account():
+async def test_legacy_creates_login_when_no_loaded_account(registration_integration):
     """The legacy step creates a login when the runtime account is absent."""
     flow = _flow()
     flow.login = None
@@ -1048,12 +1065,12 @@ async def test_legacy_creates_login_when_no_loaded_account():
         patch(
             "custom_components.alexa_media.config_flow.calculate_uuid",
             new_callable=AsyncMock,
-            return_value={"uuid": "uuid"},
+            return_value={"uuid": REGISTRATION_UUID},
         ),
         patch(
             "custom_components.alexa_media.config_flow.AlexaLogin",
             return_value=new_login,
-        ),
+        ) as login_cls,
     ):
         result = await flow.async_step_user_legacy(
             {CONF_EMAIL: EMAIL, CONF_URL: URL, CONF_PASSWORD: PASSWORD}
@@ -1061,6 +1078,8 @@ async def test_legacy_creates_login_when_no_loaded_account():
 
     assert result == {"type": "create_entry"}
     assert flow.login is new_login
+    assert login_cls.call_args.kwargs["app_name"] == "Test Integration 1234****abcd"
+    registration_integration.assert_awaited_once_with(flow.hass, DOMAIN)
 
 
 @pytest.mark.asyncio
@@ -1395,7 +1414,7 @@ async def test_reauth_rejects_a_runtime_account_owned_by_another_entry():
 
 
 @pytest.mark.asyncio
-async def test_reauth_submitted_email_replaces_selected_login():
+async def test_reauth_submitted_email_replaces_selected_login(registration_integration):
     """Submitting a new email must not reuse the previously selected login."""
     flow = _flow()
     flow.context = {"entry_id": "entry"}
@@ -1419,7 +1438,7 @@ async def test_reauth_submitted_email_replaces_selected_login():
         patch(
             "custom_components.alexa_media.config_flow.calculate_uuid",
             new_callable=AsyncMock,
-            return_value={"uuid": "uuid"},
+            return_value={"uuid": REGISTRATION_UUID},
         ),
         patch(
             "custom_components.alexa_media.config_flow.AlexaLogin",
@@ -1439,6 +1458,7 @@ async def test_reauth_submitted_email_replaces_selected_login():
     assert flow.login is new_login
     assert login_factory.call_args.kwargs["email"] == "new@example.com"
     assert old_login.email == EMAIL
+    registration_integration.assert_awaited_once_with(flow.hass, DOMAIN)
 
 
 async def test_reauth_uses_total_seconds_for_login_age():

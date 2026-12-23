@@ -965,10 +965,8 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
 class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity):
     """When the items of one Alexa list were last read completely.
 
-    A failed read keeps the cached items of the list, so its to-do entity
-    cannot tell old items from fresh ones; this sensor can. It changes with
-    every poll, so it is a separate, diagnostic sensor that is disabled by
-    default, and the to-do entity stays unchanged while its items do.
+    Kept separate and disabled by default because a failed read leaves the
+    to-do entity with cached items.
     """
 
     _attr_has_entity_name = True

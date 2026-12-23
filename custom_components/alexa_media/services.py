@@ -1330,7 +1330,13 @@ class AlexaMediaServices:
                 ):
                     raise HomeAssistantError("Alexa has not confirmed the new time")
                 expected_days = (
-                    set(recurrence.get("byDay", [])) if recurrence else set()
+                    (
+                        {day[:2].upper() for day in ALARM_DAYS}
+                        if recurrence.get("freq") == "DAILY"
+                        else set(recurrence.get("byDay", []))
+                    )
+                    if recurrence
+                    else set()
                 )
                 actual_days = {day[:2].upper() for day in alarm_days(restored)}
                 if actual_days != expected_days:

@@ -98,6 +98,7 @@ async def test_push_preserves_explicit_targets(endpoints):
     echo.async_send_mobilepush.assert_awaited_once()
     mobile.async_send_mobilepush.assert_awaited_once()
 
+
 async def test_mobile_hidden_in_group_is_rejected(endpoints):
     service, echo, mobile = endpoints
     service.hass.states.get.side_effect = lambda entity_id: (

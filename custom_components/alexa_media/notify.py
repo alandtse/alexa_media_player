@@ -308,8 +308,7 @@ class AlexaNotificationService(BaseNotificationService):
         # this check does not discover or promote that registration as a phone.
         # Use the device type, not the Android playback implementation.
         if data_type in ("tts", "announce", "dropin_notification") and any(
-            getattr(entity, "_device_type", None)
-            in (ANDROID_TYPE, REGISTRATION_TYPE)
+            getattr(entity, "_device_type", None) in (ANDROID_TYPE, REGISTRATION_TYPE)
             for entity in entities
         ):
             raise ServiceValidationError(

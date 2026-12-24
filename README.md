@@ -79,6 +79,23 @@ shares its target list across notification types; selecting a mobile app
 for an unsupported type raises an error, including in mixed-device calls.
 Mobile endpoints remain eligible for Last Called.
 
+Android alarm sensors and the cached alarm list are read-only: legacy alarm
+write actions are not supported for promoted mobile endpoints or projected
+alarm records. Use the Alexa app to change those alarms.
+
+Android playback state comes from device-addressed events. Account-scoped
+track metadata is correlated by matching media ID and a pinned metadata
+session; Amazon does not supply a verified endpoint/session mapping in the
+observed payloads. Delayed metadata for another run of the same track can
+therefore be misattributed.
+
+Mobile timer reads depend on notification push hints. New hints are retried
+within a bounded 120-second window; sustained throttling can prevent discovery
+until another push arrives. Persisted IDs are revalidated after restart, but
+timers created while AMP is offline cannot be enumerated. Expiry events are
+based on last verified runs; cancellation confirmed before expiry suppresses
+the event, but a delayed or failed confirmation can leave the result uncertain.
+
 # Services
 
 | Service                                     | Description                                             |

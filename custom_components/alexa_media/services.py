@@ -92,6 +92,7 @@ from .helpers import (
     report_relogin_required,
     safe_get,
 )
+from .mobile_app import MOBILE_ALARM_SOURCE, MOBILE_APP
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1006,7 +1007,7 @@ class AlexaMediaServices:
                 raise ServiceValidationError(message)
             raise HomeAssistantError(message)
 
-    def _resolve_alarm_device(self, entity_id):
+    def _resolve_alarm_device(self, entity_id, *, writable=False):
         """Resolve a media_player entity_id to (login_obj, serial, device_type, time_zone)."""
         login_obj, serial, device_type = self._resolve_device(entity_id)
         if not login_obj:
@@ -1014,22 +1015,30 @@ class AlexaMediaServices:
         account = get_account_or_none(
             self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
-        time_zone_id = safe_get(
-            account,
-            ["devices", "media_player", serial, "timeZoneId"],
-        )
+        device = safe_get(account, ["devices", "media_player", serial], {}) or {}
+        if writable and device.get(MOBILE_APP):
+            raise ServiceValidationError(
+                "Alarm writes are not supported on Alexa mobile endpoints"
+            )
+        time_zone_id = device.get("timeZoneId")
         time_zone = dt_util.get_time_zone(time_zone_id) if time_zone_id else None
         return login_obj, serial, device_type, time_zone
 
     def _resolve_alarm(self, entity_id, alarm_id):
         """Resolve a media_player entity_id and alarm id to (login_obj, serial, alarm, time_zone)."""
-        login_obj, serial, _, time_zone = self._resolve_alarm_device(entity_id)
+        login_obj, serial, _, time_zone = self._resolve_alarm_device(
+            entity_id, writable=True
+        )
         account = get_account_or_none(
             self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
         alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
         for index, alarm in alarms.items():
             if alarm_id in (index, alarm.get("id")):
+                if alarm.get(MOBILE_ALARM_SOURCE):
+                    raise ServiceValidationError(
+                        "Projected mobile alarms are read-only"
+                    )
                 return login_obj, serial, alarm, time_zone
         raise ServiceValidationError(f"Alarm {alarm_id} not found on {entity_id}")
 
@@ -1147,7 +1156,7 @@ class AlexaMediaServices:
         elif music_provider or music_entity:
             raise ServiceValidationError("Music parameters require alarm_type: music")
         login_obj, serial, device_type, time_zone = self._resolve_alarm_device(
-            entity_id
+            entity_id, writable=True
         )
         alarm_when, alarm_repeat = resolve_alarm_schedule(
             call.data.get(ATTR_TIME), days, time_zone

@@ -913,7 +913,7 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
             return
         if self._control_owner is not None and owner != self._control_owner:
             self._requested_power = None
-            self._requested_state_at = None
+            self._requested_state_at = datetime.datetime.now(datetime.timezone.utc)
             self._power_owner_changed = True
         self._control_owner = owner
 

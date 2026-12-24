@@ -400,6 +400,14 @@ def mobile_timer_identity(payload, devices):
     return serial, timer_id
 
 
+@dataclass
+class MobileTimerRun:
+    """Runtime guard shared by verification and an expiry callback."""
+
+    deadline: datetime
+    cancelled: bool = False
+
+
 def mobile_timer_row(serial, timer_id, payload):
     """Project a proven timer response, keeping its absolute UTC expiration."""
     if not isinstance(payload, dict) or payload.get("id") != timer_id:

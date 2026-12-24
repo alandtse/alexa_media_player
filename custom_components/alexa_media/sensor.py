@@ -1592,15 +1592,25 @@ class TimerSensor(AlexaMediaNotificationSensor):
                 del self._mobile_timer_events[key]
                 cancel()
 
+        account = get_account(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        )
+        runs = account.get("mobile_timer_runs", {}) if account else {}
         for key, event in running.items():
             timer_id, deadline = key
+            run = runs.get((self._client.device_serial_number, timer_id))
             if (
-                key not in self._mobile_timer_events
+                run is not None
+                and run.deadline == deadline
+                and not run.cancelled
+                and key not in self._mobile_timer_events
                 and self._mobile_timer_fired.get(timer_id) != deadline
             ):
-                self._schedule_mobile_timer_event(key, event)
+                self._schedule_mobile_timer_event(key, event, run)
 
-    def _schedule_mobile_timer_event(self, key, event) -> None:
+    def _schedule_mobile_timer_event(self, key, event, run) -> None:
         """Emit the observed run at its absolute deadline exactly once."""
         timer_id, deadline = key
 
@@ -1609,6 +1619,8 @@ class TimerSensor(AlexaMediaNotificationSensor):
             if self._mobile_timer_events.get(key) is not cancel:
                 return
             del self._mobile_timer_events[key]
+            if run.cancelled:
+                return
             self._mobile_timer_fired.pop(timer_id, None)
             self._mobile_timer_fired[timer_id] = deadline
             if len(self._mobile_timer_fired) > _MAX_FIRED_TIMER_RUNS:

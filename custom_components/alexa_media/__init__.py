@@ -1595,6 +1595,65 @@ async def async_save_mobile_timer_ids(account):
     account["mobile_timer_saved"] = data
 
 
+def merge_cached_mobile_notifications(account, raw_notifications):
+    """Project the latest confirmed mobile rows without awaiting I/O."""
+    mobile_devices = {
+        serial
+        for serial, device in account["devices"]["media_player"].items()
+        if device.get(MOBILE_APP)
+    }
+    if not mobile_devices:
+        return raw_notifications
+    alarms = [
+        row.copy()
+        for row in account.get("mobile_alarm_rows", [])
+        if row["deviceSerialNumber"] in mobile_devices
+    ]
+    timers = {
+        key: row
+        for key, row in account.get("mobile_timer_rows", {}).items()
+        if key[0] in mobile_devices
+    }
+    return merge_mobile_timer_rows(
+        merge_mobile_alarm_rows(raw_notifications, alarms), timers, dt.utcnow()
+    )
+
+
+async def async_publish_notification_snapshot(
+    hass, account, login, raw_notifications, owned_account, publish
+):
+    """Publish legacy data immediately and enrich the latest snapshot separately."""
+    if owned_account() is not account or account.get("last_called_service_unloading"):
+        return
+    account["legacy_notification_rows"] = raw_notifications
+    account["legacy_notification_timestamp"] = dt.utcnow()
+    publish(
+        merge_cached_mobile_notifications(account, raw_notifications),
+        account["legacy_notification_timestamp"],
+    )
+    if not any(
+        device.get(MOBILE_APP) for device in account["devices"]["media_player"].values()
+    ):
+        return
+    # Mobile reads remain ordered; they cannot hold back successful legacy
+    # reads or overwrite a newer legacy response after suspending.
+    async with account.setdefault("mobile_notification_lock", asyncio.Lock()):
+        if owned_account() is not account or account.get(
+            "last_called_service_unloading"
+        ):
+            return
+        await async_merge_mobile_notifications(hass, account, login, [], owned_account)
+        if owned_account() is account and not account.get(
+            "last_called_service_unloading"
+        ):
+            publish(
+                merge_cached_mobile_notifications(
+                    account, account["legacy_notification_rows"]
+                ),
+                account["legacy_notification_timestamp"],
+            )
+
+
 async def async_merge_mobile_notifications(
     hass, account_dict, login_obj, raw_notifications, owned_account
 ):
@@ -1673,7 +1732,10 @@ async def async_merge_mobile_notifications(
                     serial, timer_id = key
                     hint = hints.get(key)
                     try:
-                        status, payload = await AlexaAPI.get_timer(login_obj, timer_id)
+                        async with asyncio.timeout(10):
+                            status, payload = await AlexaAPI.get_timer(
+                                login_obj, timer_id
+                            )
                     except AlexapyLoginError:
                         raise
                     except Exception as exc:
@@ -2517,72 +2579,74 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 # Keep the last snapshot, or every alarm would look deleted.
                 return False
 
-        # Serialize enrichment in legacy snapshot receipt order. No await occurs
-        # between releasing this lock and publishing the enriched snapshot.
-        async with account_dict.setdefault("mobile_notification_lock", asyncio.Lock()):
-            raw_notifications = await async_merge_mobile_notifications(
-                hass, account_dict, login_obj, raw_notifications, _owned_account
+        def publish(raw_notifications, process_timestamp):
+            """Publish a snapshot without suspending."""
+            previous = account_dict.get("notifications", {})
+            notifications = {"process_timestamp": process_timestamp}
+
+            if raw_notifications is not None:
+                for notification in raw_notifications:
+                    n_dev_id = notification.get("deviceSerialNumber")
+                    if n_dev_id is None:
+                        # skip notifications untied to a device for now
+                        # https://github.com/alandtse/alexa_media_player/issues/633#issuecomment-610705651
+                        continue
+                    n_type = notification.get("type")
+                    if n_type is None:
+                        continue
+                    if n_type == "MusicAlarm":
+                        n_type = "Alarm"
+                    n_id = notification["notificationIndex"]
+                    if n_type == "Alarm":
+                        n_date = notification.get("originalDate")
+                        n_time = notification.get("originalTime")
+                        if not notification.get(MOBILE_ALARM_SOURCE):
+                            notification["date_time"] = (
+                                f"{n_date} {n_time}" if n_date and n_time else None
+                            )
+                        previous_alarm = safe_get(
+                            previous, [n_dev_id, "Alarm", n_id], {}
+                        )
+                        if (
+                            previous_alarm
+                            and not notification.get(MOBILE_ALARM_SOURCE)
+                            and alarm_just_dismissed(
+                                notification,
+                                previous_alarm.get("status"),
+                                previous_alarm.get("version"),
+                            )
+                        ):
+                            hass.bus.async_fire(
+                                "alexa_media_alarm_dismissal_event",
+                                event_data={
+                                    "device": {"id": n_dev_id},
+                                    "event": notification,
+                                },
+                            )
+
+                    if n_dev_id not in notifications:
+                        notifications[n_dev_id] = {}
+                    if n_type not in notifications[n_dev_id]:
+                        notifications[n_dev_id][n_type] = {}
+                    notifications[n_dev_id][n_type][n_id] = notification
+
+            account_dict["notifications"] = notifications
+            _LOGGER.debug(
+                "%s: Updated %s notifications for %s devices at %s",
+                hide_email(email),
+                len(raw_notifications) if raw_notifications is not None else 0,
+                len(notifications),
+                dt.as_local(account_dict["notifications"]["process_timestamp"]),
             )
-        previous = account_dict.get("notifications", {})
-        notifications = {"process_timestamp": dt.utcnow()}
+            # Notify sensors that the notifications snapshot has been refreshed
+            async_dispatcher_send(
+                hass,
+                f"{DOMAIN}_{hide_email(email)}"[0:32],
+                {"notifications_refreshed": True},
+            )
 
-        if raw_notifications is not None:
-            for notification in raw_notifications:
-                n_dev_id = notification.get("deviceSerialNumber")
-                if n_dev_id is None:
-                    # skip notifications untied to a device for now
-                    # https://github.com/alandtse/alexa_media_player/issues/633#issuecomment-610705651
-                    continue
-                n_type = notification.get("type")
-                if n_type is None:
-                    continue
-                if n_type == "MusicAlarm":
-                    n_type = "Alarm"
-                n_id = notification["notificationIndex"]
-                if n_type == "Alarm":
-                    n_date = notification.get("originalDate")
-                    n_time = notification.get("originalTime")
-                    if not notification.get(MOBILE_ALARM_SOURCE):
-                        notification["date_time"] = (
-                            f"{n_date} {n_time}" if n_date and n_time else None
-                        )
-                    previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
-                    if (
-                        previous_alarm
-                        and not notification.get(MOBILE_ALARM_SOURCE)
-                        and alarm_just_dismissed(
-                            notification,
-                            previous_alarm.get("status"),
-                            previous_alarm.get("version"),
-                        )
-                    ):
-                        hass.bus.async_fire(
-                            "alexa_media_alarm_dismissal_event",
-                            event_data={
-                                "device": {"id": n_dev_id},
-                                "event": notification,
-                            },
-                        )
-
-                if n_dev_id not in notifications:
-                    notifications[n_dev_id] = {}
-                if n_type not in notifications[n_dev_id]:
-                    notifications[n_dev_id][n_type] = {}
-                notifications[n_dev_id][n_type][n_id] = notification
-
-        account_dict["notifications"] = notifications
-        _LOGGER.debug(
-            "%s: Updated %s notifications for %s devices at %s",
-            hide_email(email),
-            len(raw_notifications) if raw_notifications is not None else 0,
-            len(notifications),
-            dt.as_local(account_dict["notifications"]["process_timestamp"]),
-        )
-        # Notify sensors that the notifications snapshot has been refreshed
-        async_dispatcher_send(
-            hass,
-            f"{DOMAIN}_{hide_email(email)}"[0:32],
-            {"notifications_refreshed": True},
+        await async_publish_notification_snapshot(
+            hass, account_dict, login_obj, raw_notifications, _owned_account, publish
         )
         return True
 

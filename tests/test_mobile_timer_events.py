@@ -110,11 +110,14 @@ def test_cancellation_and_reschedule(timer_sensor):
     entity._trigger_event.assert_called_once()
 
 
-def test_unload_cancels_pending_callbacks(timer_sensor):
+@pytest.mark.asyncio
+async def test_unload_cancels_pending_callbacks(timer_sensor):
     entity, clock, callbacks = timer_sensor
     deadline = clock.now + timedelta(minutes=1)
     publish(entity, clock, row("first", deadline), row("second", deadline))
-    entity._cancel_mobile_timer_events()
+    entity._listener = Mock()
+    await entity.async_will_remove_from_hass()
+    entity._listener.assert_called_once()
     for action, when, cancel in callbacks:
         cancel.assert_called_once()
         action(when)

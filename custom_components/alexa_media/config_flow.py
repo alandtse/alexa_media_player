@@ -50,6 +50,7 @@ import httpx
 import voluptuous as vol
 from yarl import URL
 
+from .auth_proxy import EmptyFormActionInterceptor
 from .const import (
     AMAZON_DOMAINS,
     AUTH_CALLBACK_NAME,
@@ -495,6 +496,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                         )
                     ),
                 )
+                self.proxy.interceptors.append(EmptyFormActionInterceptor())
                 self.proxy.session_factory = lambda: create_async_httpx_client(
                     self.hass,
                     verify_ssl=True,

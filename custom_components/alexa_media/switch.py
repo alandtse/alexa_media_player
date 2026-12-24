@@ -37,6 +37,7 @@ from . import (
 )
 from .alexa_entity import (
     control_refused,
+    parse_availability_from_coordinator,
     parse_power_from_coordinator,
     parse_value_from_coordinator,
 )
@@ -874,6 +875,13 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
     def unique_id(self):
         """Return unique id."""
         return self.alexa_entity_id
+
+    @property
+    def available(self) -> bool:
+        """Return whether switch is available."""
+        return super().available and parse_availability_from_coordinator(
+            self.coordinator, self.alexa_entity_id
+        )
 
     @property
     def is_on(self):

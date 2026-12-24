@@ -50,11 +50,6 @@ def _hass():
     return hass
 
 
-# ---------------------------------------------------------------------------
-# Registration and account selection
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio
 async def test_unregister_removes_every_service():
     hass = MagicMock()
@@ -84,14 +79,12 @@ def test_get_accounts_filters_ineligible_and_supports_recovery():
     third = _runtime(ConfigEntryState.LOADED, login=_login("third@example.com"))
     install_account(hass, "third@example.com", third, url="amazon.de")
 
-    # Make the no-login account actually have login_obj None on the record.
     no_login_runtime = next(
         entry.runtime_data
         for entry in hass.config_entries.async_entries(DOMAIN)
         if entry.data.get("email") == OTHER_EMAIL
     )
     no_login_runtime.login_obj = None
-    # The third account lacks relogin_unsubs for recovery mode.
     third_runtime = next(
         entry.runtime_data
         for entry in hass.config_entries.async_entries(DOMAIN)
@@ -115,11 +108,6 @@ def test_validate_requested_emails_empty_and_missing():
         match=f"No eligible Alexa Media account found for: {OTHER_EMAIL}",
     ):
         AlexaMediaServices._validate_requested_emails([OTHER_EMAIL], accounts)
-
-
-# ---------------------------------------------------------------------------
-# force_logout
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -155,7 +143,6 @@ async def test_force_logout_marks_recovery_accounts(monkeypatch):
         hide_email(OTHER_EMAIL),
     }
 
-    # Requesting one email skips the other account.
     hass.bus.async_fire.reset_mock()
     assert await services.force_logout(_call({"email": [EMAIL]})) is True
     assert len(hass.bus.async_fire.call_args_list) == 1
@@ -190,11 +177,6 @@ async def test_force_logout_warns_when_requested_target_not_reported(
 
     report.assert_called_once_with(hass, login, EMAIL, require_status=False)
     assert "no matching Alexa Media accounts" in caplog.text
-
-
-# ---------------------------------------------------------------------------
-# update_last_called service
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -255,7 +237,6 @@ async def test_last_call_handler_reuses_and_replaces_tasks():
     await asyncio.gather(existing, return_exceptions=True)
     update.assert_not_awaited()
 
-    # A task for a replaced login object is cancelled and replaced.
     stale = asyncio.create_task(asyncio.sleep(10))
     account["service_update_last_called_task"] = stale
     account["service_update_last_called_login"] = _login()
@@ -296,11 +277,6 @@ async def test_last_call_handler_handles_update_errors(monkeypatch, error):
     update.assert_awaited_once_with(login)
 
 
-# ---------------------------------------------------------------------------
-# restore_volume
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio
 async def test_restore_volume_missing_registry_state_and_volumes():
     hass = _hass()
@@ -318,19 +294,19 @@ async def test_restore_volume_missing_registry_state_and_volumes():
 
         hass.states.get.return_value = SimpleNamespace(attributes={"volume_level": 0.4})
         assert await services.restore_volume(call) is True
-        assert hass.services.async_call.await_args.kwargs["service_data"] == {
-            "volume_level": 0.4
-        }
+        hass.services.async_call.assert_awaited_once_with(
+            domain="media_player",
+            service="volume_set",
+            service_data={"volume_level": 0.4},
+            target={"entity_id": ENTITY_ID},
+            context=call.context,
+            blocking=True,
+        )
 
         hass.services.async_call.reset_mock()
         hass.states.get.return_value = SimpleNamespace(attributes={})
         assert await services.restore_volume(call) is False
         hass.services.async_call.assert_not_awaited()
-
-
-# ---------------------------------------------------------------------------
-# device / child resolution and Amazon Kids
-# ---------------------------------------------------------------------------
 
 
 def test_resolve_device_edge_cases():
@@ -455,11 +431,6 @@ async def test_amazon_kids_missing_device_and_refresh_branches():
     kids_state.async_refresh.assert_awaited_once()
 
 
-# ---------------------------------------------------------------------------
-# repeat_last_message
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio
 async def test_repeat_last_message_error_aggregation():
     hass = _hass()
@@ -537,11 +508,6 @@ async def test_repeat_last_message_error_aggregation():
         )
 
 
-# ---------------------------------------------------------------------------
-# Music cache and alarm validation
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio
 async def test_cached_music_assets_skips_non_mapping_notifications_and_invalid_id():
     hass = _hass()
@@ -568,7 +534,6 @@ async def test_cached_music_assets_skips_non_mapping_notifications_and_invalid_i
     services = AlexaMediaServices(hass, functions={})
     assert services._cached_music_assets(login) == {}
 
-    # The cache is expected to hold a UUID; if it is corrupted, reject it.
     with (
         patch.object(
             services,
@@ -592,11 +557,6 @@ async def test_cached_music_assets_skips_non_mapping_notifications_and_invalid_i
             )
         )
     api.create_alarm.assert_not_called()
-
-
-# ---------------------------------------------------------------------------
-# get_history_records
-# ---------------------------------------------------------------------------
 
 
 def _history_services():
@@ -681,6 +641,11 @@ async def test_get_history_records_filters_empty_and_sorts():
             "creationTimestamp": 20,
             "description": {"summary": "Newer"},
         },
+        {
+            "deviceSerialNumber": SERIAL,
+            "creationTimestamp": 5,
+            "description": {"summary": "Older still"},
+        },
     ]
     with (
         patch("custom_components.alexa_media.services.er.async_get") as registry,
@@ -760,11 +725,6 @@ async def test_get_history_records_handles_account_errors(error):
             report.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
-# enable_network_discovery and smart-home account matching
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.asyncio
 async def test_enable_network_discovery_sets_flags_and_handles_missing_key():
     hass = _hass()
@@ -785,17 +745,14 @@ async def test_enable_network_discovery_sets_flags_and_handles_missing_key():
     runtime_a, runtime_b = (
         entry.runtime_data for entry in hass.config_entries.async_entries(DOMAIN)
     )
-    runtime_b.pop("should_get_network")
-
     await services.enable_network_discovery(
         MagicMock(data={"email": [EMAIL]}, context=Context())
     )
     assert runtime_a.should_get_network is True
-    assert "should_get_network" not in runtime_b
+    assert runtime_b.should_get_network is False
 
-    # data=None is treated as an empty mapping; all accounts are visited.
-    # The account without the flag is skipped without error.
     runtime_a["should_get_network"] = False
+    runtime_b.pop("should_get_network")
     await services.enable_network_discovery(MagicMock(data=None, context=Context()))
     assert runtime_a.should_get_network is True
     assert "should_get_network" not in runtime_b

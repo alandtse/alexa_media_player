@@ -235,6 +235,28 @@
       },
       "name": "Включить Amazon Kids"
     },
+    "archive_list": {
+      "description": "Archives a custom Alexa list, or restores an archived one. The to-do list entity of an archived list is unavailable.",
+      "fields": {
+        "archived": {
+          "description": "Archive the list, or restore it when off.",
+          "name": "Archived"
+        },
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "entity_id": {
+          "description": "To-do list entity of the Alexa list. Set this or the list ID.",
+          "name": "List entity"
+        },
+        "list_id": {
+          "description": "ID of the Alexa list, from get_lists. Set this or the list entity; a list archived before Home Assistant read it has no entity.",
+          "name": "List ID"
+        }
+      },
+      "name": "Archive list"
+    },
     "create_alarm": {
       "description": "Создает будильник на устройстве Echo.",
       "fields": {
@@ -262,6 +284,20 @@
         }
       },
       "name": "Создать будильник"
+    },
+    "create_list": {
+      "description": "Creates a custom Alexa list. It appears as a to-do list entity.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "name": {
+          "description": "Name of the new list.",
+          "name": "Название"
+        }
+      },
+      "name": "Create list"
     },
     "create_smart_home_group": {
       "description": "Создает группу (комнату) умного дома и возвращает ее идентификатор.",
@@ -294,6 +330,24 @@
         }
       },
       "name": "Удалить будильник"
+    },
+    "delete_list": {
+      "description": "Deletes a custom Alexa list and its items, and removes its to-do list entity. This cannot be undone.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "entity_id": {
+          "description": "To-do list entity of the Alexa list. Set this or the list ID.",
+          "name": "List entity"
+        },
+        "list_id": {
+          "description": "ID of the Alexa list, from get_lists. Set this or the list entity; a list archived before Home Assistant read it has no entity.",
+          "name": "List ID"
+        }
+      },
+      "name": "Delete list"
     },
     "delete_smart_home_group": {
       "description": "Удаляет группу устройств умного дома. При этом устройства остаются в учетной записи.",
@@ -395,6 +449,16 @@
       },
       "name": "Получить исторические записи"
     },
+    "get_lists": {
+      "description": "Returns the lists of the Alexa account, archived lists included, with their IDs and to-do list entities.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        }
+      },
+      "name": "Get lists"
+    },
     "get_smart_home_groups": {
       "description": "Возвращает группы умного дома (комнаты) учетной записи Alexa и ее устройств умного дома с их идентификаторами конечных точек и устройств.",
       "fields": {
@@ -413,6 +477,28 @@
         }
       },
       "name": "List alarms (experimental)"
+    },
+    "rename_list": {
+      "description": "Renames a custom Alexa list. The shopping list and the to-do list cannot be renamed.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "entity_id": {
+          "description": "To-do list entity of the Alexa list. Set this or the list ID.",
+          "name": "List entity"
+        },
+        "list_id": {
+          "description": "ID of the Alexa list, from get_lists. Set this or the list entity; a list archived before Home Assistant read it has no entity.",
+          "name": "List ID"
+        },
+        "name": {
+          "description": "New name of the list.",
+          "name": "Название"
+        }
+      },
+      "name": "Rename list"
     },
     "rename_smart_home_device": {
       "description": "Переименовывает устройство умного дома в учетной записи Alexa. Alexa не принимает имена, содержащие нижнее подчеркивание.",
@@ -519,6 +605,28 @@
         }
       },
       "name": "Пропустить следующий будильник"
+    },
+    "update_alarm": {
+      "description": "Change an active Echo alarm's time or recurrence, keeping its tone, music or radio selection. Disabled alarms cannot be edited.",
+      "fields": {
+        "alarm_id": {
+          "description": "Alarm ID or notification index from sorted_all on the next alarm sensor.",
+          "name": "Alarm ID"
+        },
+        "days": {
+          "description": "Omit or set to null to keep the current recurrence and a future one-off date. A time already past on the original date rolls forward to the next occurrence. An empty list selects the next one-off occurrence, which may move a future alarm to today. Presets must be used alone. Monthly alarms cannot be edited. All edits require the Echo's timezone.",
+          "name": "Alarm days"
+        },
+        "entity_id": {
+          "description": "Alexa Media Player device the alarm belongs to.",
+          "name": "Entity"
+        },
+        "time": {
+          "description": "New alarm time in the Echo's timezone.",
+          "name": "Time"
+        }
+      },
+      "name": "Update alarm"
     },
     "update_last_called": {
       "description": "Принудительное обновление последнего вызванного устройства для каждого аккаунта Алекса.",

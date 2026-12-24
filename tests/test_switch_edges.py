@@ -18,6 +18,8 @@ from runtime_test_helpers import install_account
 from custom_components.alexa_media import hide_email, switch as switch_platform
 from custom_components.alexa_media.amazon_kids import AmazonKidsState
 from custom_components.alexa_media.const import DOMAIN
+from custom_components.alexa_media.device_metadata import project_device_metadata
+from custom_components.alexa_media.discovery_routing import discovery_routing
 from custom_components.alexa_media.switch import (
     AlexaMediaSwitch,
     AmazonKidsSwitch,
@@ -771,3 +773,51 @@ def test_smart_switch_available_follows_coordinator():
     }
     coordinator.last_update_success = False
     assert switch.available is False
+
+
+async def test_ascending_alarm_accepted_write_survives_failed_and_older_read():
+    """A failed or pre-write poll cannot roll back an accepted switch command."""
+    hass = _hass()
+    login = MagicMock(email=EMAIL, url="amazon.com")
+    device = {
+        "serialNumber": SERIAL,
+        "deviceType": "A3S5BH2HU6VAYF",
+        "capabilities": ["ASCENDING_ALARM_VOLUME"],
+    }
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "devices": {"media_player": {SERIAL: device}},
+            "entities": {"media_player": {}, "switch": {}},
+            "options": {},
+            "login_obj": login,
+        },
+    )
+    metadata = discovery_routing(account).device_metadata
+    metadata.inventory(metadata.begin(), [device])
+    rows = [{"deviceSerialNumber": SERIAL, "ascendingAlarmEnabled": True}]
+    metadata.publish("ascending_alarm", metadata.begin(), rows)
+    project_device_metadata(device, metadata, account["devices"])
+    client = _client()
+    client._login = login
+    entity = AscendingAlarmSwitch(client)
+    entity.hass = hass
+    entity.async_write_ha_state = MagicMock()
+    entity.check_login_changes = MagicMock()
+    assert entity.is_on is True
+    prewrite = metadata.begin()
+    with patch.object(
+        switch_platform.AlexaAPI, "set_ascending_alarm", AsyncMock(return_value=True)
+    ):
+        await entity.async_turn_off()
+    assert entity.is_on is False
+    for sequence, response in ((prewrite, rows), (metadata.begin(), None)):
+        metadata.publish("ascending_alarm", sequence, response)
+        project_device_metadata(device, metadata, account["devices"])
+        assert entity.is_on is False
+        assert entity.available
+    metadata.publish("ascending_alarm", metadata.begin(), [])
+    project_device_metadata(device, metadata, account["devices"])
+    assert entity.is_on is None
+    assert not entity.available

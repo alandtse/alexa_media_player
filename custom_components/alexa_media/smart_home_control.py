@@ -13,6 +13,21 @@ from .helpers import get_account_or_none
 _LOGGER = logging.getLogger(__name__)
 
 
+def control_owner(entity):
+    """Return the current authentication and endpoint ownership, if available."""
+    account = (
+        get_account_or_none(
+            entity.hass, entity._login.email, getattr(entity._login, "url", None)
+        )
+        if entity.hass is not None
+        else None
+    )
+    if account is None:
+        return None
+    routing = discovery_routing(account)
+    return routing.owner, routing.endpoint_epochs.get(entity.alexa_entity_id)
+
+
 async def async_control_gql(
     entity,
     power_on,

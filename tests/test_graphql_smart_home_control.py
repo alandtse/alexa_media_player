@@ -2145,3 +2145,54 @@ async def test_refusal_preserved_when_legacy_refresh_raises(monkeypatch, cls):
     with pytest.raises(HomeAssistantError, match="did not accept"):
         await entity.async_turn_off()
     coordinator.async_request_refresh.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cls", [AlexaLight, SmartSwitch])
+async def test_replacement_endpoint_does_not_inherit_accepted_power(monkeypatch, cls):
+    login = SimpleNamespace(email="test")
+    coordinator = MagicMock(data={}, async_request_refresh=AsyncMock())
+    entity = cls(
+        coordinator,
+        login,
+        {
+            "id": "device",
+            "name": "Device",
+            "brightness": False,
+            "color": False,
+            "color_temperature": False,
+        },
+    )
+    rows = [{"id": "old", "legacyAppliance": {"entityId": "device"}}]
+    account = {"login_obj": login, "control_endpoint_snapshot": (login, rows)}
+    entity.hass = _hass_for_account(account)
+    monkeypatch.setattr(AlexaAPI, "set_light_state_gql", AsyncMock(return_value=True))
+    monkeypatch.setattr(entity, "schedule_update_ha_state", MagicMock())
+    routing = discovery_routing(account)
+    routing.publish(account, 1, rows, {"device"} if cls is AlexaLight else set(), {})
+    await entity.async_turn_on()
+    assert entity.is_on is True
+
+    replacement = [{**rows[0], "id": "replacement"}]
+    account["control_endpoint_snapshot"] = (login, replacement)
+    routing.publish(
+        account, 2, replacement, {"device"} if cls is AlexaLight else set(), {}
+    )
+    coordinator.data = {
+        "device": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": "OK",
+            }
+        ]
+    }
+    assert entity.available
+    assert entity.is_on is None
+    assert entity._requested_state_at is None
+    if cls is SmartSwitch:
+        assert entity.assumed_state
+    coordinator.data["device"].append(_light_sample("Power", "powerState", "OFF"))
+    assert entity.is_on is False
+    if cls is SmartSwitch:
+        assert not entity.assumed_state

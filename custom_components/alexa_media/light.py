@@ -60,7 +60,6 @@ from .alexa_entity import (
     valid_alexa_brightness,
 )
 from .const import CONF_EXTENDED_ENTITY_DISCOVERY
-from .discovery_routing import discovery_routing
 from .helpers import (
     add_devices,
     config_entry_config,
@@ -69,7 +68,7 @@ from .helpers import (
     get_account_or_none,
     safe_get,
 )
-from .smart_home_control import async_control_gql, refresh_after_refusal
+from .smart_home_control import async_control_gql, control_owner, refresh_after_refusal
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -216,6 +215,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         self._color_brightness = None
         self._color_brightness_observation = None
         self._control_owner = None
+        self._power_owner_changed = False
         self._accepted_color_brightness = None
         self._color_before_request = None
         self._color_requested_monotonic = None
@@ -262,11 +262,14 @@ class AlexaLight(CoordinatorEntity, LightEntity):
     @property
     def is_on(self):
         """Return whether on."""
+        self._sync_control_owner()
         power = parse_power_from_coordinator(
             self.coordinator, self.alexa_entity_id, self._requested_state_at
         )
         if power is None:
-            return self._requested_power if self._requested_power is not None else False
+            if self._requested_power is not None:
+                return self._requested_power
+            return None if self._power_owner_changed else False
         return power == "ON"
 
     @property
@@ -341,18 +344,13 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         )
 
     def _sync_control_owner(self):
-        account = (
-            get_account_or_none(
-                self.hass, self._login.email, getattr(self._login, "url", None)
-            )
-            if self.hass is not None
-            else None
-        )
-        if account is None:
+        owner = control_owner(self)
+        if owner is None:
             return
-        routing = discovery_routing(account)
-        owner = (routing.owner, routing.endpoint_epochs.get(self.alexa_entity_id))
         if self._control_owner is not None and owner != self._control_owner:
+            self._requested_power = None
+            self._requested_state_at = None
+            self._power_owner_changed = True
             self._color_brightness = None
             self._color_brightness_observation = None
             self._accepted_color_brightness = None

@@ -52,6 +52,7 @@ from .const import (
     SERVICE_DISABLE_ALARM,
     SERVICE_ENABLE_ALARM,
 )
+from .discovery_routing import discovery_routing
 from .display import (
     DISPLAY_REGISTRATION_ATTEMPTS,
     DISPLAY_REGISTRATION_RETRY_DELAY,
@@ -75,7 +76,7 @@ from .helpers import (
     safe_get,
 )
 from .services import alarm_days
-from .smart_home_control import async_control_gql, refresh_after_refusal
+from .smart_home_control import async_control_gql, control_owner, refresh_after_refusal
 
 try:
     from homeassistant.components.switch import SwitchEntity as SwitchDevice
@@ -820,6 +821,10 @@ class AscendingAlarmSwitch(SwitchDevice, AlexaMedia):
     @_catch_login_errors
     async def _set_ascending_alarm(self, enabled: bool) -> None:
         device = self._device
+        account = get_account(self.hass, self.email, getattr(self._login, "url", None))
+        routing = discovery_routing(account)
+        owner = routing.owner
+        serial = self._client.device_serial_number
         if not await AlexaAPI.set_ascending_alarm(
             self._login,
             self._client.device_serial_number,
@@ -829,7 +834,16 @@ class AscendingAlarmSwitch(SwitchDevice, AlexaMedia):
             raise HomeAssistantError(
                 f"Could not set ascending alarm on {self._client.device_name}"
             )
-        device["ascending_alarm"] = enabled
+        if (
+            get_account_or_none(
+                self.hass, self.email, getattr(self._login, "url", None)
+            )
+            is not account
+            or discovery_routing(account).owner is not owner
+        ):
+            return
+        routing.device_metadata.accept_ascending_alarm(serial, enabled)
+        self._device["ascending_alarm"] = enabled
         self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs):
@@ -860,6 +874,8 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
         self._requested_state_at = None  # When was state last set in UTC
         self._requested_power = None
         self._command_lock = asyncio.Lock()
+        self._control_owner = None
+        self._power_owner_changed = False
 
     @property
     def device_name(self):
@@ -886,19 +902,40 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
             self.coordinator, self.alexa_entity_id
         )
 
+    def _sync_control_owner(self):
+        owner = control_owner(self)
+        if owner is None:
+            return
+        if self._control_owner is not None and owner != self._control_owner:
+            self._requested_power = None
+            self._requested_state_at = None
+            self._power_owner_changed = True
+        self._control_owner = owner
+
     @property
     def is_on(self):
         """Return whether on."""
+        self._sync_control_owner()
         power = parse_power_from_coordinator(
             self.coordinator, self.alexa_entity_id, self._requested_state_at
         )
         if power is None:
-            return self._requested_power if self._requested_power is not None else False
+            if self._requested_power is not None:
+                return self._requested_power
+            return None if self._power_owner_changed else False
         return power == "ON"
 
     @property
     def assumed_state(self) -> bool:
         """Return whether state is assumed."""
+        self._sync_control_owner()
+        if self._power_owner_changed:
+            return (
+                parse_power_from_coordinator(
+                    self.coordinator, self.alexa_entity_id, self._requested_state_at
+                )
+                is None
+            )
         last_refresh_success = (
             self.coordinator.data and self.alexa_entity_id in self.coordinator.data
         )
@@ -909,6 +946,8 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
             await self._write_state(power_on, confirmation)
 
     async def _write_state(self, power_on: bool, confirmation: AsyncExitStack) -> None:
+        self._sync_control_owner()
+
         def record_accepted_power(requested_at: datetime.datetime) -> None:
             self._requested_power = power_on
             self._requested_state_at = requested_at

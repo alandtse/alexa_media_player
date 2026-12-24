@@ -13,6 +13,7 @@ class DeviceMetadata:
         self.serials = {}
         self.snapshots = {}
         self.bluetooth_changes = {}
+        self.ascending_alarm_changes = {}
 
     def begin(self):
         """Stamp a request before it can yield."""
@@ -33,8 +34,9 @@ class DeviceMetadata:
         for _, rows in self.snapshots.values():
             for serial in rows.keys() - self.serials.keys():
                 del rows[serial]
-        for serial in self.bluetooth_changes.keys() - self.serials.keys():
-            del self.bluetooth_changes[serial]
+        for changes in (self.bluetooth_changes, self.ascending_alarm_changes):
+            for serial in changes.keys() - self.serials.keys():
+                del changes[serial]
 
     def publish(self, kind, sequence, rows):
         """Apply a usable collection and keep failures from changing its state."""
@@ -85,6 +87,14 @@ class DeviceMetadata:
         self.bluetooth_changes[serial] = sequence, deepcopy(row)
         return deepcopy(row)
 
+    def accept_ascending_alarm(self, serial, enabled):
+        """Retain an acknowledged write until a later successful read."""
+        if serial in self.serials:
+            self.ascending_alarm_changes[serial] = (
+                self.begin(),
+                {"deviceSerialNumber": serial, "ascendingAlarmEnabled": enabled},
+            )
+
     def accepted_rows(self, kind):
         """Return eligible rows from the most recently accepted collection."""
         return deepcopy(list(self.snapshots.get(kind, (0, {}))[1].values()))
@@ -92,10 +102,13 @@ class DeviceMetadata:
     def read(self, kind, serial):
         """Return a private copy of the last eligible device observation."""
         sequence, rows = self.snapshots.get(kind, (0, {}))
-        if kind == "bluetooth":
-            push_sequence, row = self.bluetooth_changes.get(serial, (0, None))
-            if push_sequence > sequence:
-                return deepcopy(row)
+        changes = {
+            "bluetooth": self.bluetooth_changes,
+            "ascending_alarm": self.ascending_alarm_changes,
+        }.get(kind, {})
+        change_sequence, row = changes.get(serial, (0, None))
+        if change_sequence > sequence:
+            return deepcopy(row)
         return deepcopy(rows.get(serial))
 
 

@@ -76,7 +76,12 @@ from .helpers import (
     safe_get,
 )
 from .services import alarm_days
-from .smart_home_control import async_control_gql, control_owner, refresh_after_refusal
+from .smart_home_control import (
+    async_control_gql,
+    control_owner,
+    refresh_after_refusal,
+    verify_legacy_control_owner,
+)
 
 try:
     from homeassistant.components.switch import SwitchEntity as SwitchDevice
@@ -961,6 +966,7 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
             confirmation=confirmation,
         ):
             return
+        dispatched_owner = control_owner(self)
         response = await AlexaAPI.set_light_state(
             self._login,
             self.alexa_entity_id,
@@ -974,6 +980,7 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
                 f"Alexa did not accept the switch command for {self._name}"
             )
 
+        verify_legacy_control_owner(self, dispatched_owner, confirmation)
         record_accepted_power(datetime.datetime.now(datetime.timezone.utc))
 
         # Confirm quickly, but debounce to avoid spamming across multiple entities.

@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from contextlib import AsyncExitStack
+from functools import partial
 import logging
 
 from alexapy import AlexaAPI
@@ -124,6 +125,15 @@ async def async_control_gql(
     return True
 
 
+def verify_legacy_control_owner(entity, dispatched_owner, confirmation):
+    """Do not attribute a late Phoenix acknowledgement to a replacement route."""
+    if control_owner(entity) != dispatched_owner:
+        confirmation.push_async_exit(partial(refresh_after_refusal, entity))
+        raise HomeAssistantError(
+            "Alexa control route changed during smart-home control"
+        )
+
+
 async def refresh_after_refusal(entity, _exc_type, dispatch_error, _traceback):
     """Reconcile a refused legacy command without replacing its error."""
     try:
@@ -132,6 +142,7 @@ async def refresh_after_refusal(entity, _exc_type, dispatch_error, _traceback):
         if dispatch_error is None:
             raise
         _LOGGER.warning(
-            "Alexa smart-home refresh also failed after a refused command (%s)",
+            "Alexa smart-home refresh also failed after a legacy command error for %s (%s)",
+            getattr(entity, "entity_id", None) or "an unregistered entity",
             type(refresh_error).__name__,
         )

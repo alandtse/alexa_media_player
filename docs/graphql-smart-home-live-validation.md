@@ -101,10 +101,13 @@ level. AMP refuses a colour-only command and requests a confirmation refresh;
 retry after brightness is known, or provide an explicit brightness. It does
 not substitute full brightness or retry through Phoenix.
 
-After authentication recovery, a partial discovery response must not route
-a previously mapped light or plug through Phoenix. Confirm that subsequent
-discovery restores its mapping, and that a replacement endpoint does not
-inherit the old light's colour or brightness fallback.
+After authentication recovery or ordinary rediscovery, a partial discovery
+response must not route a previously mapped light or plug through Phoenix.
+Confirm that discovery retries until the mapping is restored. Never-mapped
+devices remain eligible for Phoenix. Authentication changes retire old control
+samples immediately; a replacement endpoint must not inherit old power, colour
+or brightness. Confirm that a Phoenix command already in flight does not
+publish its acknowledgement to a newly mapped GraphQL endpoint.
 
 ## Abbotsford HAOS smoke test
 

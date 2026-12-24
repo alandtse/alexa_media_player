@@ -2123,7 +2123,7 @@ async def test_partial_discovery_keeps_unresolved_control_in_recovery(graph_ql_l
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cls", [AlexaLight, SmartSwitch])
-async def test_refusal_preserved_when_legacy_refresh_raises(monkeypatch, cls):
+async def test_refusal_preserved_when_legacy_refresh_raises(monkeypatch, cls, caplog):
     login = SimpleNamespace(email="test")
     coordinator = MagicMock(
         async_request_refresh=AsyncMock(side_effect=NotImplementedError)
@@ -2137,6 +2137,7 @@ async def test_refusal_preserved_when_legacy_refresh_raises(monkeypatch, cls):
     }
     entity = cls(coordinator, login, details)
     entity.hass = _hass_for_account({"login_obj": login})
+    entity.entity_id = "switch.test_device"
     monkeypatch.setattr(
         AlexaAPI,
         "set_light_state",
@@ -2145,6 +2146,7 @@ async def test_refusal_preserved_when_legacy_refresh_raises(monkeypatch, cls):
     with pytest.raises(HomeAssistantError, match="did not accept"):
         await entity.async_turn_off()
     coordinator.async_request_refresh.assert_awaited_once()
+    assert "switch.test_device" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -2196,3 +2198,187 @@ async def test_replacement_endpoint_does_not_inherit_accepted_power(monkeypatch,
     assert entity.is_on is False
     if cls is SmartSwitch:
         assert not entity.assumed_state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cls", [AlexaLight, SmartSwitch])
+async def test_ordinary_rediscovery_keeps_missing_control_pending(monkeypatch, cls):
+    login = SimpleNamespace(email="test")
+    coordinator = MagicMock(data={}, async_request_refresh=AsyncMock())
+    entity = cls(
+        coordinator,
+        login,
+        {
+            "id": "device",
+            "name": "Device",
+            "brightness": False,
+            "color": False,
+            "color_temperature": False,
+        },
+    )
+    kind = "light" if cls is AlexaLight else "smart_switch"
+    light_ids = {"device"} if cls is AlexaLight else set()
+    rows = [{"id": "mapped", "legacyAppliance": {"entityId": "device"}}]
+    account = {
+        "login_obj": login,
+        "control_endpoint_snapshot": (login, rows),
+        "devices": {kind: [{"id": "device"}]},
+    }
+    entity.hass = _hass_for_account(account)
+    entity.schedule_update_ha_state = MagicMock()
+    gql = AsyncMock(return_value=True)
+    phoenix = AsyncMock(return_value={})
+    monkeypatch.setattr(AlexaAPI, "set_light_state_gql", gql)
+    monkeypatch.setattr(AlexaAPI, "set_light_state", phoenix)
+    routing = discovery_routing(account)
+    routing.publish(account, 1, rows, light_ids, {})
+    # Ordinary rediscovery replaces the appliance inventory before publication.
+    account["should_get_network"] = True
+    account["devices"][kind] = [{"id": "never-mapped"}]
+    unrelated = [{"id": "elsewhere", "legacyAppliance": {"entityId": "other"}}]
+    account["control_endpoint_snapshot"] = (login, unrelated)
+    routing.publish(account, 2, unrelated, set(), {})
+    assert account["should_get_network"]
+    assert routing.pending_endpoint_ids == {"device"}
+    with pytest.raises(HomeAssistantError, match="discovery is unavailable"):
+        await entity.async_turn_off()
+    phoenix.assert_not_awaited()
+    gql.assert_not_awaited()
+    # A control which was never mapped can still use Phoenix.
+    other = cls(
+        coordinator,
+        login,
+        {
+            "id": "never-mapped",
+            "name": "Other",
+            "brightness": False,
+            "color": False,
+            "color_temperature": False,
+        },
+    )
+    other.hass = entity.hass
+    other.schedule_update_ha_state = MagicMock()
+    await other.async_turn_off()
+    phoenix.assert_awaited_once()
+    account["devices"][kind] = [{"id": "device"}]
+    account["control_endpoint_snapshot"] = (login, rows)
+    routing.publish(account, 3, rows, light_ids, {})
+    assert not account["should_get_network"]
+    await entity.async_turn_off()
+    gql.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cls", [AlexaLight, SmartSwitch])
+@pytest.mark.parametrize("timestamped", [True, False])
+async def test_authentication_change_retires_old_control_samples(
+    monkeypatch, cls, timestamped
+):
+    login = SimpleNamespace(email="test")
+    coordinator = MagicMock(data={}, async_request_refresh=AsyncMock())
+    entity = cls(
+        coordinator,
+        login,
+        {
+            "id": "device",
+            "name": "Device",
+            "brightness": False,
+            "color": False,
+            "color_temperature": False,
+        },
+    )
+    rows = [{"id": "mapped", "legacyAppliance": {"entityId": "device"}}]
+    kind = "light" if cls is AlexaLight else "smart_switch"
+    account = {
+        "login_obj": login,
+        "control_endpoint_snapshot": (login, rows),
+        "devices": {kind: [{"id": "device"}]},
+        "coordinator": coordinator,
+    }
+    entity.hass = _hass_for_account(account)
+    entity.schedule_update_ha_state = MagicMock()
+    monkeypatch.setattr(AlexaAPI, "set_light_state_gql", AsyncMock(return_value=True))
+    routing = discovery_routing(account)
+    routing.publish(account, 1, rows, {"device"} if cls is AlexaLight else set(), {})
+    coordinator.data = {
+        "device": [_light_sample("Power", "powerState", "ON", timestamped=timestamped)],
+        "sensor": [{"name": "temperature", "value": 21}],
+    }
+    await entity.async_turn_off()
+    assert entity.is_on is False
+    coordinator.light_brightness_observations = {"device": {"retained": None}}
+    coordinator.light_color_observations = {"device": {"retained": None}}
+    coordinator.entity_sample_observations = {
+        ("device", "power"): 1,
+        ("sensor", "temperature"): 2,
+    }
+    invalidate_discovery_authentication(account)
+    # Old refreshes can return coordinator.data while authentication recovers.
+    assert entity.is_on is None
+    assert "device" not in coordinator.data
+    assert "sensor" in coordinator.data
+    assert coordinator.light_brightness_observations == {}
+    assert coordinator.light_color_observations == {}
+    assert coordinator.entity_sample_observations == {("sensor", "temperature"): 2}
+    if cls is SmartSwitch:
+        assert entity.assumed_state
+    account["control_endpoint_snapshot"] = (login, rows)
+    routing.publish(account, 2, rows, {"device"} if cls is AlexaLight else set(), {})
+    coordinator.data["device"] = [
+        _light_sample("Power", "powerState", "ON", timestamped=False)
+    ]
+    assert entity.is_on is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cls", [AlexaLight, SmartSwitch])
+async def test_late_phoenix_ack_cannot_update_new_graphql_owner(monkeypatch, cls):
+    login = SimpleNamespace(email="test")
+    coordinator = MagicMock(data={}, async_request_refresh=AsyncMock())
+    entity = cls(
+        coordinator,
+        login,
+        {
+            "id": "device",
+            "name": "Device",
+            "brightness": True,
+            "color": False,
+            "color_temperature": False,
+        },
+    )
+    account = {"login_obj": login, "control_endpoint_snapshot": (login, [])}
+    entity.hass = _hass_for_account(account)
+    entity.schedule_update_ha_state = MagicMock()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def phoenix(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return {"controlResponses": [{"code": "SUCCESS"}]}
+
+    monkeypatch.setattr(AlexaAPI, "set_light_state", phoenix)
+    gql = AsyncMock(return_value=True)
+    monkeypatch.setattr(AlexaAPI, "set_light_state_gql", gql)
+    routing = discovery_routing(account)
+    routing.publish(account, 1, [], set(), {})
+    task = asyncio.create_task(entity.async_turn_on())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        rows = [{"id": "replacement", "legacyAppliance": {"entityId": "device"}}]
+        account["control_endpoint_snapshot"] = (login, rows)
+        routing.publish(
+            account, 2, rows, {"device"} if cls is AlexaLight else set(), {}
+        )
+        assert entity.is_on is None
+        release.set()
+        with pytest.raises(HomeAssistantError, match="changed during"):
+            await task
+        assert entity.is_on is None
+        entity.schedule_update_ha_state.assert_not_called()
+        coordinator.async_request_refresh.assert_awaited_once()
+        gql.assert_not_awaited()
+        await entity.async_turn_off()
+        gql.assert_awaited_once()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)

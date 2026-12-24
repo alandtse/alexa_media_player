@@ -27,6 +27,7 @@ class DiscoveryRouting:
         self.device_metadata = DeviceMetadata()
         self.endpoints = None
         self.light_ids = set()
+        self.mapped_control_ids = set()
         self.color_properties = {}
 
     def sync(self, account):
@@ -43,16 +44,39 @@ class DiscoveryRouting:
             }
         # Only light/switch mappings need the prolonged recovery hold. Sensor
         # discovery retains its existing removal semantics.
-        devices = account.get("devices", {})
         controls = (
             self.pending_control_ids
+            | self.mapped_control_ids
             | self.light_ids
+            | control_ids(account)
             | {
-                row["id"]
+                entity.alexa_entity_id
                 for kind in ("light", "smart_switch")
-                for row in devices.get(kind, ())
+                for entity in account.get("entities", {}).get(kind, ())
             }
         )
+        # Invalidate control samples synchronously, before a stale refresh can
+        # return coordinator.data. Unlike device timestamps, ownership also
+        # handles valid untimestamped readings and cannot expire.
+        coordinator = account.get("coordinator")
+        if isinstance(getattr(coordinator, "data", None), dict):
+            coordinator.data = {
+                key: value
+                for key, value in coordinator.data.items()
+                if key not in controls
+            }
+            for name in ("light_color_observations", "light_brightness_observations"):
+                observations = getattr(coordinator, name, None)
+                if isinstance(observations, dict):
+                    for key in controls:
+                        observations.pop(key, None)
+            observations = getattr(coordinator, "entity_sample_observations", None)
+            if isinstance(observations, dict):
+                coordinator.entity_sample_observations = {
+                    key: value
+                    for key, value in observations.items()
+                    if key[0] not in controls
+                }
         self._reset(account)
         self.pending_endpoint_ids = pending
         self.pending_control_ids = pending & controls
@@ -73,7 +97,10 @@ class DiscoveryRouting:
         self.color_properties = color_properties
         # A partial response cannot establish that a previously mapped device
         # is now legacy-only. Keep unresolved IDs held until explicitly mapped.
-        self.pending_control_ids.difference_update(new)
+        mapped_controls = new.keys() & (control_ids(account) | light_ids)
+        self.pending_control_ids.update(self.mapped_control_ids - mapped_controls)
+        self.pending_control_ids.difference_update(mapped_controls)
+        self.mapped_control_ids = mapped_controls
         self.pending_endpoint_ids = self.pending_control_ids.copy()
         account["should_get_network"] = bool(self.pending_endpoint_ids)
         return changed
@@ -108,6 +135,15 @@ def invalidate_discovery_authentication(account):
     discovery_routing(account)
     connectivity_state(account).invalidate(authentication=True)
     discovery_routing(account)
+
+
+def control_ids(account):
+    """Return discovered legacy IDs of lights and smart switches."""
+    return {
+        row["id"]
+        for kind in ("light", "smart_switch")
+        for row in account.get("devices", {}).get(kind, ())
+    }
 
 
 def endpoint_mapping(rows):

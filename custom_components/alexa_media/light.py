@@ -68,7 +68,12 @@ from .helpers import (
     get_account_or_none,
     safe_get,
 )
-from .smart_home_control import async_control_gql, control_owner, refresh_after_refusal
+from .smart_home_control import (
+    async_control_gql,
+    control_owner,
+    refresh_after_refusal,
+    verify_legacy_control_owner,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -679,6 +684,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             ):
                 return
 
+        dispatched_owner = control_owner(self)
         response = await AlexaAPI.set_light_state(
             self._login,
             self.alexa_entity_id,
@@ -692,6 +698,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             raise HomeAssistantError(
                 f"Alexa did not accept the light command for {self._name}"
             )
+        verify_legacy_control_owner(self, dispatched_owner, confirmation)
         record_accepted_state(datetime.datetime.now(datetime.timezone.utc))
 
         # Confirm quickly, but debounce to avoid spamming during slider drags.

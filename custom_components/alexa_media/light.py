@@ -1,3 +1,5 @@
+from homeassistant.const import CONF_URL
+
 """
 Alexa Devices Lights.
 
@@ -24,7 +26,7 @@ from homeassistant.components.light import (
     LightEntity,
 )
 from homeassistant.core import callback
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util.color import (
     color_hs_to_RGB,
@@ -37,7 +39,6 @@ from . import (
     CONF_EMAIL,
     CONF_EXCLUDE_DEVICES,
     CONF_INCLUDE_DEVICES,
-    DATA_ALEXAMEDIA,
     DOMAIN as ALEXA_DOMAIN,
     hide_email,
 )
@@ -45,9 +46,11 @@ from .alexa_entity import (
     _RETAINED_SAMPLE_TTL,
     capability_sample_key,
     capability_sample_time,
+    control_refused,
     is_cap_state_still_acceptable,
     is_light_color_sample,
     nested_color_brightness,
+    parse_availability_from_coordinator,
     parse_brightness_from_coordinator,
     parse_color_from_coordinator,
     parse_color_temp_from_coordinator,
@@ -56,7 +59,15 @@ from .alexa_entity import (
     valid_alexa_brightness,
 )
 from .const import CONF_EXTENDED_ENTITY_DISCOVERY
-from .helpers import add_devices, config_entry_config, safe_get
+from .discovery_routing import discovery_routing
+from .helpers import (
+    add_devices,
+    config_entry_config,
+    get_account,
+    get_account_for_entry_or_email,
+    get_account_or_none,
+    safe_get,
+)
 from .smart_home_control import async_control_gql
 
 _LOGGER = logging.getLogger(__name__)
@@ -100,7 +111,10 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account = safe_get(discovery_info, ["config", CONF_EMAIL])
     if account is None:
         raise ConfigEntryNotReady
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_url = (config or {}).get(CONF_URL)
+    if not account_url and discovery_info:
+        account_url = safe_get(discovery_info, ["config", CONF_URL])
+    account_dict = get_account(hass, account, account_url)
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
     coordinator = account_dict["coordinator"]
@@ -143,8 +157,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
 
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
-    account = entry.data[CONF_EMAIL]
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account_for_entry_or_email(hass, entry)
     _LOGGER.debug("Attempting to unload lights")
     for light in account_dict["entities"]["light"]:
         await light.async_remove()
@@ -201,6 +214,8 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         self._brightness_requested_monotonic = None
         self._color_brightness = None
         self._color_brightness_observation = None
+        self._brightness_owner = None
+        self._accepted_color_brightness = None
         self._color_before_request = None
         self._color_requested_monotonic = None
 
@@ -237,6 +252,13 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         return self._attr_supported_color_modes[0]
 
     @property
+    def available(self) -> bool:
+        """Return whether the light is available."""
+        return super().available and parse_availability_from_coordinator(
+            self.coordinator, self.alexa_entity_id
+        )
+
+    @property
     def is_on(self):
         """Return whether on."""
         power = parse_power_from_coordinator(
@@ -255,6 +277,26 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             )
         )
         if bright is None:
+            account = (
+                get_account_or_none(
+                    self.hass, self._login.email, getattr(self._login, "url", None)
+                )
+                if self.hass is not None
+                else None
+            )
+            if (
+                self._brightness_sample() is None
+                and account is not None
+                and any(
+                    row["legacyAppliance"]["entityId"] == self.alexa_entity_id
+                    for row in (account.get("control_endpoint_snapshot") or (None, []))[
+                        1
+                    ]
+                )
+            ):
+                observation, level = self._color_brightness_sample()
+                if observation is not None and level is not None:
+                    return round(level * 255)
             if self._observed_brightness is not None:
                 return self._observed_brightness
             return self._requested_ha_brightness
@@ -296,7 +338,31 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             if sample is not None
         )
 
+    def _sync_brightness_owner(self):
+        account = (
+            get_account_or_none(
+                self.hass, self._login.email, getattr(self._login, "url", None)
+            )
+            if self.hass is not None
+            else None
+        )
+        if account is None:
+            return
+        routing = discovery_routing(account)
+        owner = (routing.owner, routing.endpoint_epochs.get(self.alexa_entity_id))
+        if self._brightness_owner is not None and owner != self._brightness_owner:
+            self._color_brightness = None
+            self._color_brightness_observation = None
+            self._accepted_color_brightness = None
+            self._requested_ha_brightness = None
+            self._observed_brightness = None
+            self._requested_brightness_at = None
+            self._brightness_before_request = ()
+            self._brightness_requested_monotonic = None
+        self._brightness_owner = owner
+
     def _color_brightness_sample(self):
+        self._sync_brightness_owner()
         candidates = list(self._brightness_observations())
         if self._color_brightness_observation is not None:
             candidates.append(self._color_brightness_observation)
@@ -342,11 +408,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             return newest_dated[1]
         if newest_undated is not None:
             return newest_undated[1]
-        level = (
-            self._color_brightness
-            if self._color_brightness_observation is None
-            else None
-        )
+        level = self._accepted_color_brightness
         return None, level
 
     def _color_samples(self):
@@ -420,6 +482,11 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             self._color_brightness_observation, self._color_brightness = (
                 self._color_brightness_sample()
             )
+            if (
+                self._color_brightness_observation is not None
+                and self._accepted_color_brightness is not None
+            ):
+                self._accepted_color_brightness = self._color_brightness
         if self._color_before_request is not None:
             hs, kelvin = self._confirmed_colors()
             if hs is not None or kelvin is not None:
@@ -519,6 +586,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             adjusted_hs = None
             color_name = None
 
+        self._sync_brightness_owner()
         brightness_before = tuple(
             sample for sample, _ in self._brightness_observations()
         )
@@ -535,6 +603,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
                 self._brightness_before_request = brightness_before
                 self._brightness_requested_monotonic = dispatch_started
                 self._color_brightness = brightness / 255
+                self._accepted_color_brightness = self._color_brightness
                 self._color_brightness_observation = None
             elif _sample_after_request(
                 dedicated := self._brightness_sample(),
@@ -610,22 +679,17 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             color_temperature_name=color_temperature_name,
             color_name=color_name,
         )
-        if not isinstance(response, dict):
+        if control_refused(response):
             confirmation.push_async_callback(self.coordinator.async_request_refresh)
-            return
-        control_responses = response.get("controlResponses", [])
-        if not control_responses:
-            confirmation.push_async_callback(self.coordinator.async_request_refresh)
-            return
-        for response in control_responses:
-            if not response.get("code") == "SUCCESS":
-                # If something failed any state is possible, fallback to a full refresh
-                confirmation.push_async_callback(self.coordinator.async_request_refresh)
-                return
+            raise HomeAssistantError(
+                f"Alexa did not accept the light command for {self._name}"
+            )
         record_accepted_state(datetime.datetime.now(datetime.timezone.utc))
 
         # Confirm quickly, but debounce to avoid spamming during slider drags.
-        account = self.hass.data[DATA_ALEXAMEDIA]["accounts"].get(self._login.email)
+        account = get_account_or_none(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        )
         if account:
             debouncer = account.get("confirm_refresh_debouncer")
             if debouncer:

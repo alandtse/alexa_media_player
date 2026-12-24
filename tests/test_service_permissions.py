@@ -7,6 +7,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context
 from homeassistant.exceptions import Unauthorized, UnknownUser
 import pytest
+from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
 from custom_components.alexa_media.services import AlexaMediaServices
@@ -21,6 +22,12 @@ SERIAL = "SERIAL"
     [
         ("create_alarm", {"time": "06:30"}, POLICY_CONTROL, "create_alarm"),
         ("list_alarms", {}, POLICY_READ, None),
+        (
+            "update_alarm",
+            {"alarm_id": f"ECHO-{SERIAL}-idx", "time": "08:30"},
+            POLICY_CONTROL,
+            "update_alarm",
+        ),
         ("enable_alarm", {"alarm_id": "idx"}, POLICY_CONTROL, "enable_alarm"),
         ("disable_alarm", {"alarm_id": "idx"}, POLICY_CONTROL, "disable_alarm"),
         ("skip_next_alarm", {"alarm_id": "idx"}, POLICY_CONTROL, "skip_next_alarm"),
@@ -38,23 +45,31 @@ async def test_service_entity_permissions(
     hass, service, data, permission, api_method, caller
 ):
     """Exercise registered handlers with both permitted and forbidden contexts."""
-    login = MagicMock(email=EMAIL)
+    login = MagicMock(email=EMAIL, url="amazon.com")
     alarm = {
+        "id": f"ECHO-{SERIAL}-idx",
         "notificationIndex": "idx",
+        "deviceSerialNumber": SERIAL,
+        "type": "Alarm",
         "originalDate": "2026-01-01",
         "originalTime": "06:30:00.000",
         "recurringPattern": "XXXX-WD",
         "status": "ON",
+        "sound": {"id": "system_alerts_melodic_02"},
     }
-    hass.data[DATA_ALEXAMEDIA] = {
-        "accounts": {
-            EMAIL: {
-                "config_entry": MagicMock(state=ConfigEntryState.LOADED),
-                "login_obj": login,
-                "notifications": {SERIAL: {"Alarm": {"idx": alarm}}},
+    install_account(
+        hass,
+        EMAIL,
+        {
+            "config_entry": MagicMock(state=ConfigEntryState.LOADED),
+            "login_obj": login,
+            "notifications": {SERIAL: {"Alarm": {"idx": alarm}}},
+            "entities": {"media_player": {SERIAL: MagicMock(unique_id=SERIAL)}},
+            "devices": {
+                "media_player": {SERIAL: {"deviceType": "ECHO", "timeZoneId": "UTC"}}
             },
         },
-    }
+    )
     hass.states.async_set(ENTITY_ID, "idle", {"previous_volume": 0.25})
     volume_set = AsyncMock()
     hass.services.async_register("media_player", "volume_set", volume_set)
@@ -98,6 +113,7 @@ async def test_service_entity_permissions(
         registry.return_value.async_get.return_value = MagicMock(
             platform=DOMAIN, unique_id=SERIAL
         )
+        amazon.get_notifications.return_value = [alarm]
         amazon.devices = {EMAIL: [{"serialNumber": SERIAL, "deviceType": "ECHO"}]}
         amazon.get_child_profiles.return_value = [
             {"firstName": "Alex", "directedId": "profile"}

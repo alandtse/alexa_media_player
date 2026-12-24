@@ -7,8 +7,8 @@ import logging
 from alexapy import AlexaAPI
 from homeassistant.exceptions import HomeAssistantError
 
-from .const import DATA_ALEXAMEDIA
 from .discovery_routing import discovery_routing
+from .helpers import get_account_or_none
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -33,10 +33,8 @@ async def async_control_gql(
     login = entity._login
 
     def current_account():
-        return (
-            entity.hass.data.get(DATA_ALEXAMEDIA, {})
-            .get("accounts", {})
-            .get(login.email)
+        return get_account_or_none(
+            entity.hass, login.email, getattr(login, "url", None)
         )
 
     account = current_account()
@@ -44,6 +42,7 @@ async def async_control_gql(
         raise HomeAssistantError("Alexa smart-home control requires the current login")
     routing = discovery_routing(account)
     owner = routing.owner
+    epoch = routing.endpoint_epochs.get(entity.alexa_entity_id)
     if entity.alexa_entity_id in routing.pending_endpoint_ids:
         raise HomeAssistantError("Alexa GraphQL endpoint discovery is unavailable")
     snapshot = account.get("control_endpoint_snapshot")
@@ -97,6 +96,7 @@ async def async_control_gql(
         if (
             current_account() is not account
             or discovery_routing(account).owner is not owner
+            or routing.endpoint_epochs.get(entity.alexa_entity_id) is not epoch
         ):
             raise HomeAssistantError("Alexa login changed during smart-home control")
         if on_accepted is not None:

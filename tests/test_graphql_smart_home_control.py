@@ -21,16 +21,26 @@ from custom_components.alexa_media.alexa_entity import (
     retain_entity_samples,
     sensor_polling_endpoints,
 )
+from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.discovery_routing import (
+    discovery_routing,
     invalidate_discovery_authentication,
 )
 from custom_components.alexa_media.light import AlexaLight, alexa_brightness_to_ha
-from custom_components.alexa_media.smart_home_control import (
-    DATA_ALEXAMEDIA,
-    AlexaAPI,
-    async_control_gql,
-)
+from custom_components.alexa_media.smart_home_control import AlexaAPI, async_control_gql
 from custom_components.alexa_media.switch import SmartSwitch
+
+
+def _hass_for_account(account):
+    """Represent a config-entry runtime while retaining the test's dictionary."""
+    entry = SimpleNamespace(
+        data={"email": "test", "url": "amazon.com"}, runtime_data=account
+    )
+    return SimpleNamespace(
+        data={DATA_ALEXAMEDIA: {}},
+        config_entries=SimpleNamespace(async_entries=lambda _domain: [entry]),
+        test_entry=entry,
+    )
 
 
 def test_smart_home_mapping_opt_in():
@@ -62,7 +72,7 @@ async def test_graphql_control_and_reconciliation():
     entity = SimpleNamespace(
         _login=login,
         alexa_entity_id="bulb",
-        hass=SimpleNamespace(data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}),
+        hass=_hass_for_account(account),
     )
     with patch.object(AlexaAPI, "set_light_state_gql", None, create=True):
         assert (await async_control_gql(entity, False)) is False
@@ -233,9 +243,7 @@ async def test_published_graphql_control_and_state_feedback(
         "control_endpoint_snapshot": (login, rows),
         "confirm_refresh_debouncer": SimpleNamespace(async_call=debounce),
     }
-    entity.hass = SimpleNamespace(
-        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
-    )
+    entity.hass = _hass_for_account(account)
     monkeypatch.setattr(AlexaAPI, "_static_request", request)
     legacy = AsyncMock()
     monkeypatch.setattr(AlexaAPI, "set_light_state", legacy)
@@ -296,9 +304,7 @@ async def test_switch_records_only_accepted_power_before_refresh(monkeypatch, ac
             [{"id": "endpoint", "legacyAppliance": {"entityId": "plug"}}],
         ),
     }
-    entity.hass = SimpleNamespace(
-        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
-    )
+    entity.hass = _hass_for_account(account)
     assert entity.is_on is False
     if accepted:
         await entity.async_turn_on()
@@ -332,7 +338,7 @@ async def test_switch_records_only_accepted_power_before_refresh(monkeypatch, ac
         ("graphql_raised", 51),
         ("legacy", 204),
         ("legacy_rejected", 51),
-        ("legacy_missing_confirmation", 51),
+        ("legacy_missing_confirmation", 204),
     ],
 )
 async def test_light_color_only_preserves_accepted_brightness(
@@ -364,9 +370,7 @@ async def test_light_color_only_preserves_accepted_brightness(
         "login_obj": login,
         "control_endpoint_snapshot": (login, [] if use_legacy else rows),
     }
-    entity.hass = SimpleNamespace(
-        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
-    )
+    entity.hass = _hass_for_account(account)
     setter = AsyncMock(return_value=route != "graphql_rejected")
     if route == "graphql_raised":
         setter.side_effect = HomeAssistantError("GraphQL request failed")
@@ -389,8 +393,10 @@ async def test_light_color_only_preserves_accepted_brightness(
             await entity.async_turn_on(brightness=204)
         coordinator.async_request_refresh.assert_awaited_once()
         coordinator.async_request_refresh.side_effect = None
-    elif route in {"graphql_rejected", "graphql_raised"}:
-        with pytest.raises(HomeAssistantError, match="confirm every|request failed"):
+    elif route in {"graphql_rejected", "graphql_raised", "legacy_rejected"}:
+        with pytest.raises(
+            HomeAssistantError, match="confirm every|request failed|did not accept"
+        ):
             await entity.async_turn_on(brightness=204)
     else:
         await entity.async_turn_on(brightness=204)
@@ -401,7 +407,11 @@ async def test_light_color_only_preserves_accepted_brightness(
     if use_legacy:
         setter.assert_not_awaited()
         assert legacy.await_args.kwargs["brightness"] == 80
-        await entity.async_turn_on(hs_color=(0, 100))
+        if route == "legacy_rejected":
+            with pytest.raises(HomeAssistantError, match="did not accept"):
+                await entity.async_turn_on(hs_color=(0, 100))
+        else:
+            await entity.async_turn_on(hs_color=(0, 100))
         assert legacy.await_args.kwargs["brightness"] is None
     else:
         assert setter.await_args.kwargs["brightness"] == 80
@@ -472,9 +482,7 @@ async def test_light_requested_state_after_write(
         "login_obj": login,
         "control_endpoint_snapshot": (login, [] if use_phoenix else endpoints),
     }
-    entity.hass = SimpleNamespace(
-        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
-    )
+    entity.hass = _hass_for_account(account)
     old_request = datetime.now(timezone.utc) - timedelta(seconds=2)
     entity._requested_state_at = old_request
     entity._requested_color_at = old_request
@@ -634,9 +642,7 @@ def graph_ql_light(monkeypatch):
             [{"id": "endpoint", "legacyAppliance": {"entityId": "bulb"}}],
         ),
     }
-    light.hass = SimpleNamespace(
-        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
-    )
+    light.hass = _hass_for_account(account)
     coordinator.entity_sample_observations = {}
     coordinator.light_brightness_observations = {}
     coordinator.light_color_observations = {}
@@ -880,7 +886,7 @@ async def test_ambiguous_controls_use_phoenix_readback_but_reject_writes(monkeyp
     assert polled == {**phoenix_reads, "unique": [on], "sensor": [on]}
 
     coordinator = MagicMock(data=polled, async_request_refresh=AsyncMock())
-    hass = SimpleNamespace(data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}})
+    hass = _hass_for_account(account)
     setter = AsyncMock(return_value=True)
     phoenix_write = AsyncMock(return_value={"controlResponses": [{"code": "SUCCESS"}]})
     monkeypatch.setattr(AlexaAPI, "set_light_state_gql", setter)
@@ -1008,7 +1014,7 @@ async def test_nested_brightness_survives_mode_pruning(graph_ql_light, level):
         assert nested is color
         assert seen == (start, 1)
         assert light.hs_color is None
-        assert light.brightness is None
+        assert light.brightness == round(level * 255)
         await light.async_turn_on(hs_color=(120, 100))
         assert setter.await_args.kwargs["color"][2] == level
         if level:
@@ -1222,9 +1228,7 @@ async def test_graphql_dispatch_error_survives_failed_confirmation(
             [{"id": "endpoint", "legacyAppliance": {"entityId": "bulb"}}],
         ),
     }
-    entity.hass = SimpleNamespace(
-        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
-    )
+    entity.hass = _hass_for_account(account)
     monkeypatch.setattr(entity, "schedule_update_ha_state", MagicMock())
     refresh_error = RuntimeError("confirmation failure for test-account@example.com")
     dispatch_error = OSError("dispatch failure")
@@ -1314,7 +1318,7 @@ async def test_power_write_keeps_observed_attribute_fallbacks(
 ):
     light, setter = graph_ql_light
     if phoenix:
-        account = light.hass.data[DATA_ALEXAMEDIA]["accounts"]["test"]
+        account = light.hass.test_entry.runtime_data
         account["control_endpoint_snapshot"] = (light._login, [])
         legacy = AsyncMock(return_value={"controlResponses": [{"code": "SUCCESS"}]})
         monkeypatch.setattr(AlexaAPI, "set_light_state", legacy)
@@ -1636,9 +1640,7 @@ async def test_switch_dispatch_order_and_newer_external_power(monkeypatch):
             [{"id": "endpoint", "legacyAppliance": {"entityId": "plug"}}],
         ),
     }
-    switch.hass = SimpleNamespace(
-        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
-    )
+    switch.hass = _hass_for_account(account)
     monkeypatch.setattr(switch, "schedule_update_ha_state", MagicMock())
     dispatch_started, release_dispatch = asyncio.Event(), asyncio.Event()
     confirm_started, release_confirm = asyncio.Event(), asyncio.Event()
@@ -1729,9 +1731,7 @@ async def test_control_does_not_retry_after_graphql(monkeypatch, cls, route):
         for endpoint_id in endpoint_ids
     ]
     account = {"login_obj": login, "control_endpoint_snapshot": (login, rows)}
-    entity.hass = SimpleNamespace(
-        data={DATA_ALEXAMEDIA: {"accounts": {"test": account}}}
-    )
+    entity.hass = _hass_for_account(account)
     setter = AsyncMock(return_value=False)
     if route == "raised":
         setter.side_effect = HomeAssistantError("GraphQL request failed")
@@ -1751,7 +1751,9 @@ async def test_control_does_not_retry_after_graphql(monkeypatch, cls, route):
         legacy.assert_not_awaited()
         coordinator.async_request_refresh.assert_not_awaited()
     else:
-        with pytest.raises(HomeAssistantError, match="confirm every|request failed"):
+        with pytest.raises(
+            HomeAssistantError, match="confirm every|request failed|did not accept"
+        ):
             await entity.async_turn_off()
         setter.assert_awaited_once()
         legacy.assert_not_awaited()
@@ -1861,7 +1863,9 @@ async def test_retained_color_removes_every_unselected_instance(
         assert len(light.coordinator.data["bulb"]) == 2
         assert winner in light.coordinator.data["bulb"]
         assert power in light.coordinator.data["bulb"]
-        assert len(light.coordinator.entity_sample_observations) == 2
+        assert (
+            len(light.coordinator.entity_sample_observations) == 3
+        )  # two samples and upstream last-read marker
         assert light.color_mode == ColorMode.COLOR_TEMP
         assert light.color_temp_kelvin == 4000
         assert light.hs_color is None
@@ -1909,8 +1913,7 @@ async def test_invalid_hs_preserves_temperature_and_nested_brightness(
 )
 async def test_graphql_loses_account_ownership_without_acceptance(graph_ql_light, loss):
     light, setter = graph_ql_light
-    registry = light.hass.data[DATA_ALEXAMEDIA]["accounts"]
-    account = registry["test"]
+    account = light.hass.test_entry.runtime_data
     started = asyncio.Event()
     release = asyncio.Event()
     on_accepted = MagicMock()
@@ -1922,7 +1925,7 @@ async def test_graphql_loses_account_ownership_without_acceptance(graph_ql_light
 
     setter.side_effect = dispatch
     if loss == "before":
-        light.hass.data.clear()
+        light.hass.test_entry.runtime_data = None
         with pytest.raises(HomeAssistantError, match="requires the current login"):
             await async_control_gql(light, True, on_accepted=on_accepted)
         setter.assert_not_awaited()
@@ -1938,10 +1941,9 @@ async def test_graphql_loses_account_ownership_without_acceptance(graph_ql_light
                 elif loss == "reset":
                     invalidate_discovery_authentication(account)
                 elif loss == "another_account":
-                    registry["other"] = {}
-                    registry.pop("test")
+                    light.hass.test_entry.runtime_data = None
                 else:
-                    light.hass.data.clear()
+                    light.hass.test_entry.runtime_data = None
             finally:
                 release.set()
                 with pytest.raises(HomeAssistantError, match="login changed"):
@@ -2005,3 +2007,51 @@ async def test_graphql_poll_keeps_valid_light_candidates(
         _publish_brightness_poll(light, raw["bulb"], 2, light_module.monotonic())
         await light.async_turn_on(hs_color=(0, 100))
         assert setter.await_args.kwargs["color"][2] == level
+
+
+@pytest.mark.asyncio
+async def test_accepted_brightness_survives_expired_confirmation(graph_ql_light):
+    light, setter = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        await light.async_turn_on(brightness=204)
+        clock.tick(timedelta(seconds=1))
+        _publish_brightness_poll(
+            light,
+            [_light_sample("Brightness", "brightness", 80)],
+            1,
+            light_module.monotonic(),
+        )
+        clock.tick(_RETAINED_SAMPLE_TTL + timedelta(seconds=1))
+        _publish_brightness_poll(light, [], 2, light_module.monotonic())
+        await light.async_turn_on(hs_color=(120, 100))
+        assert setter.await_args.kwargs["color"][2] == 0.8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["new_login", "remap"])
+async def test_color_brightness_is_owned_by_current_route(graph_ql_light, change):
+    light, setter = graph_ql_light
+    account = light.hass.test_entry.runtime_data
+    routing = discovery_routing(account)
+    rows = account["control_endpoint_snapshot"][1]
+    routing.publish(account, 1, rows, {"bulb"}, {})
+    _publish_brightness_poll(
+        light,
+        [_light_sample("Brightness", "brightness", 20)],
+        1,
+        light_module.monotonic(),
+    )
+    await light.async_turn_on(hs_color=(120, 100))
+    assert setter.await_args.kwargs["color"][2] == 0.2
+    if change == "new_login":
+        invalidate_discovery_authentication(account)
+        routing = discovery_routing(account)
+    else:
+        rows = [{**rows[0], "id": "new-endpoint"}]
+    account["control_endpoint_snapshot"] = (light._login, rows)
+    routing.publish(account, 2, rows, {"bulb"}, {})
+    light.coordinator.data = {}
+    light.coordinator.light_brightness_observations.clear()
+    light.coordinator.entity_sample_observations.clear()
+    await light.async_turn_on(hs_color=(120, 100))
+    assert setter.await_args.kwargs["color"][2] == 1

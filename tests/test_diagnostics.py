@@ -101,6 +101,7 @@ def test_find_coordinators_finds_nested_coordinator(mock_hass):
         logger=logging.getLogger(__name__),
         name="test",
         update_interval=timedelta(seconds=30),
+        config_entry=None,
     )
 
     tree = {"a": [{"b": coordinator}], "c": {"d": "nope"}}
@@ -116,6 +117,7 @@ def test_summarize_coordinator_error_handling(mock_hass):
         logger=logging.getLogger(__name__),
         name="test",
         update_interval=timedelta(seconds=30),
+        config_entry=None,
     )
 
     with patch(
@@ -140,6 +142,19 @@ def test_summarize_amp_entry_runtime_mapping(monkeypatch):
     assert out["present"] is True
     assert out["runtime_type"] == "mapping"
     assert out["runtime_keys"] == ["aa...zz"]
+
+
+def test_summarize_amp_entry_runtime_dataclass():
+    """The host runtime record is summarized instead of being reported as empty."""
+    from custom_components.alexa_media.runtime_data import AlexaRuntimeData
+
+    runtime = AlexaRuntimeData()
+    out = _summarize_amp_entry_runtime(runtime)
+
+    assert out["present"] is True
+    assert out["runtime_type"] == "AlexaRuntimeData"
+    assert "entities" in out["runtime_keys"]
+    assert out["devices_count"] == len(runtime.devices)
 
 
 @pytest.mark.asyncio

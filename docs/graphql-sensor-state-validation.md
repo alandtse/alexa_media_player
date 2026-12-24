@@ -7,7 +7,7 @@ login object changes. Failed rediscovery keeps the current login's snapshot.
 Partial state responses preserve the original sample timestamps for metrics
 missing from the reply.
 
-Published AlexaPy 1.40.0 provides both GraphQL APIs and is pinned by AMP.
+Published AlexaPy 1.40.2 provides both GraphQL APIs and is pinned by AMP.
 Mapped Echo temperatures, AQM entities, lights, and smart switches use GraphQL. Without a usable mapping or the
 required APIs, lights and smart switches continue to poll through Phoenix.
 Guard and standalone contact and battery sensors remain on Phoenix.
@@ -23,7 +23,7 @@ addresses a transport issue separately from AMP. In
 Phoenix POST and PUT returned HTTP 403 with the hardcoded `DNT: 1` header
 and HTTP 200 when the header was omitted. Physical bulb control was
 confirmed under those conditions. Results may differ for other accounts and
-request configurations. AMP continues to pin AlexaPy 1.40.0.
+request configurations. AMP continues to pin AlexaPy 1.40.2.
 
 ## Validation
 

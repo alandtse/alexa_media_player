@@ -16,7 +16,12 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.const import PERCENTAGE, UnitOfTemperature, __version__ as HA_VERSION
+from homeassistant.const import (
+    CONF_URL,
+    PERCENTAGE,
+    UnitOfTemperature,
+    __version__ as HA_VERSION,
+)
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryNotReady, NoEntitySpecifiedError
 from homeassistant.helpers import device_registry as dr
@@ -31,7 +36,6 @@ from . import (
     CONF_EMAIL,
     CONF_EXCLUDE_DEVICES,
     CONF_INCLUDE_DEVICES,
-    DATA_ALEXAMEDIA,
     DOMAIN as ALEXA_DOMAIN,
     account_device_identifier,
     hide_email,
@@ -59,6 +63,8 @@ from .helpers import (
     add_devices,
     alarm_just_dismissed,
     config_entry_config,
+    get_account,
+    get_account_for_entry_or_email,
     is_http2_enabled,
     safe_get,
 )
@@ -69,6 +75,10 @@ _LOGGER = logging.getLogger(__name__)
 LOCAL_TIMEZONE = datetime.datetime.now(datetime.timezone.utc).astimezone().tzinfo
 
 _ABSOLUTE_ZERO = {"CELSIUS": -273.15, "FAHRENHEIT": -459.67, "KELVIN": 0}
+
+# Fired timer runs are remembered after Amazon stops reporting the timer, so
+# keep only the most recent ones.
+_MAX_FIRED_TIMER_RUNS = 50
 
 
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
@@ -90,10 +100,13 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
     debug = bool(config.get(CONF_DEBUG, False))
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_url = (config or {}).get(CONF_URL)
+    if not account_url and discovery_info:
+        account_url = safe_get(discovery_info, ["config", CONF_URL])
+    account_dict = get_account(hass, account, account_url)
     _LOGGER.debug("%s: Loading sensors", hide_email(account))
     if "sensor" not in account_dict["entities"]:
-        hass.data[DATA_ALEXAMEDIA]["accounts"][account]["entities"]["sensor"] = {}
+        get_account(hass, account, account_url)["entities"]["sensor"] = {}
     for key, device in account_dict["devices"]["media_player"].items():
         if key not in account_dict["entities"]["media_player"]:
             _LOGGER.debug(
@@ -182,7 +195,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
     )
     if not result:
         return False
-    account = hass.data[DATA_ALEXAMEDIA]["accounts"][config_entry.data[CONF_EMAIL]]
+    account = get_account_for_entry_or_email(hass, config_entry)
     account["sensor_add_devices"] = async_add_devices
     if not account.get("account_sensor_forwarded"):
         async_add_devices([AlexaAccountAuthenticationSensor(account, config_entry)])
@@ -192,8 +205,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
 
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
-    account = entry.data[CONF_EMAIL]
-    account_dict = hass.data[DATA_ALEXAMEDIA]["accounts"][account]
+    account_dict = get_account_for_entry_or_email(hass, entry)
     _LOGGER.debug("Attempting to unload sensors")
 
     for key, sensors in list(account_dict["entities"]["sensor"].items()):
@@ -738,6 +750,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._prior_value = None
         self._timestamp: Optional[datetime.datetime] = None
         self._tracker: Optional[Callable] = None
+        self._expired_trackers: dict[str, Callable] = {}
+        # Version of the last run that fired, by timer id.
+        self._fired_timer_runs: dict[str, str] = {}
         self._dismissed: Optional[datetime.datetime] = None
         self._status: Optional[str] = None
         self._amz_id: Optional[str] = None
@@ -856,6 +871,95 @@ class AlexaMediaNotificationSensor(SensorEntity):
             else (self._active[0][1] if self._active else None)
         )
 
+    def _select_next_timer(self):
+        """Select the next timer that still has time left."""
+        # Amazon keeps a finished timer as ON with no time remaining, which
+        # would otherwise sort ahead of every running timer.
+        return next(
+            (
+                item[1]
+                for item in self._active
+                if (item[1].get(self._sensor_property) or 0) > 0
+            ),
+            None,
+        )
+
+    def _timer_ran_out(self, timer) -> bool:
+        """Return whether the given timer is still ON with no time left."""
+        # Without an id the record cannot be matched to the same timer.
+        if self._type != "Timer" or not timer or timer.get("id") is None:
+            return False
+        return any(
+            item[1].get("id") == timer.get("id")
+            and (item[1].get(self._sensor_property) or 0) <= 0
+            for item in self._active
+        )
+
+    def _keep_expired_timer_event(self, timer_id) -> None:
+        """Move the pending event of a timer that reached zero out of _tracker."""
+        # Keep the original handle: it holds the deadline that was registered.
+        tracker, self._tracker = self._tracker, None
+        if cancel := self._expired_trackers.pop(timer_id, None):
+            cancel()
+        self._expired_trackers[timer_id] = tracker
+
+    def _schedule_event(self, event, when) -> None:
+        """Fire the event of the given notification at its deadline."""
+        timer_id = event[1].get("id")
+
+        @callback
+        def _fire(time_date) -> None:
+            if self._tracker is cancel:
+                self._tracker = None
+            else:
+                self._expired_trackers.pop(timer_id, None)
+            self._trigger_timer_event(time_date, event)
+
+        cancel = async_track_point_in_utc_time(self.hass, _fire, when)
+        self._tracker = cancel
+
+    def _drop_stale_expired_timer_events(self) -> None:
+        """Cancel kept events whose timer was removed, stopped or restarted."""
+        for timer_id in list(self._expired_trackers):
+            if not self._timer_ran_out({"id": timer_id}):
+                self._expired_trackers.pop(timer_id)()
+
+    def _trigger_timer_event(self, time_date, event) -> None:
+        """Fire the event of a notification once for the run it ended."""
+        timer_id, version = event[1].get("id"), event[1].get("version")
+        # Without an id or a version one run cannot be told apart from another.
+        if self._type == "Timer" and timer_id is not None and version is not None:
+            if self._fired_timer_runs.get(timer_id) == version:
+                return
+            self._fired_timer_runs.pop(timer_id, None)
+            self._fired_timer_runs[timer_id] = version
+            if len(self._fired_timer_runs) > _MAX_FIRED_TIMER_RUNS:
+                del self._fired_timer_runs[next(iter(self._fired_timer_runs))]
+        self._trigger_event(time_date, event=event)
+
+    def _fire_timers_that_ran_out_unselected(self, previous_active) -> None:
+        """Fire the event of a timer that reached zero while it was not next."""
+        # Only the next timer has an event scheduled, so another timer that was
+        # still running at the last refresh and is now at zero never got one.
+        was_running = {
+            item[1].get("id")
+            for item in previous_active
+            if item[1] is not self._prior_value
+            and (item[1].get(self._sensor_property) or 0) > 0
+        }
+        # A refresh without the timer says nothing about a later stale reading,
+        # so a fired run is only forgotten once the timer shows another version.
+        for item in self._all:
+            timer_id, version = item[1].get("id"), item[1].get("version")
+            fired = self._fired_timer_runs.get(timer_id)
+            if fired is not None and version is not None and fired != version:
+                del self._fired_timer_runs[timer_id]
+        for item in self._active:
+            # A stale reading keeps the version of the run that already fired;
+            # restarting the timer changes it.
+            if item[1].get("id") in was_running and self._timer_ran_out(item[1]):
+                self._trigger_timer_event(dt.utcnow(), item)
+
     def _process_raw_notifications(self):
         # Build full list for this device/type
         self._all = (
@@ -904,13 +1008,19 @@ class AlexaMediaNotificationSensor(SensorEntity):
 
         now = dt.now()
 
+        previous_active = self._active
         # Filter ACTIVE (ON / SNOOZED, excluding expired snoozes)
         self._active = list(
             filter(lambda item: self._is_active_notification(item, now), self._all)
         )
 
+        self._drop_stale_expired_timer_events()
+
         if self._type == "Alarm":
             self._next = self._select_next_alarm(now)
+        elif self._type == "Timer":
+            self._fire_timers_that_ran_out_unselected(previous_active)
+            self._next = self._select_next_timer()
         else:
             self._next = self._active[0][1] if self._active else None
 
@@ -962,6 +1072,10 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._amz_id = self._next.get("id") if self._next else None
 
         if self._attr_native_value is None or self._next != self._prior_value:
+            if self._tracker and self._timer_ran_out(self._prior_value):
+                # Amazon can report the timer at zero before its callback runs;
+                # its event still has to fire once, at the time already set.
+                self._keep_expired_timer_event(self._prior_value["id"])
             # cancel any event triggers
             if self._tracker:
                 _LOGGER.debug("%s: Cancelling old event", self)
@@ -972,13 +1086,14 @@ class AlexaMediaNotificationSensor(SensorEntity):
                     self,
                     dt.as_utc(self._attr_native_value) - dt.utcnow(),
                 )
-                self._tracker = async_track_point_in_utc_time(
-                    self.hass,
-                    self._trigger_event,
-                    dt.as_utc(self._attr_native_value),
-                )
+                # _next is not always _active[0]: an alarm that already rang
+                # can stay ON and still sort first.
+                scheduled = next(item for item in self._active if item[1] is self._next)
+                self._schedule_event(scheduled, dt.as_utc(self._attr_native_value))
 
-    def _trigger_event(self, time_date) -> None:
+    def _trigger_event(self, time_date, event=None) -> None:
+        if event is None:
+            event = self._active[0] if self._active else None
         _LOGGER.debug(
             "%s:Firing %s at %s",
             self,
@@ -990,7 +1105,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             event_data={
                 "email": hide_email(self._account),
                 "device": {"name": self.name, "entity_id": self.entity_id},
-                "event": self._active[0],
+                "event": event,
             },
         )
 
@@ -1035,6 +1150,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
     def _update_recurring_alarm(self, value):
         if getattr(self, "_debug", False):
             _LOGGER.debug("Sensor value %s", value)
+        # A timer holds a duration; rounding would turn under 500 ms into zero.
+        if self._sensor_property == "remainingTime":
+            return value
         next_item = value[1]
         alarm = next_item[self._sensor_property]
         reminder = None
@@ -1118,6 +1236,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._listener()
         if self._tracker:
             self._tracker()
+        for cancel in list(self._expired_trackers.values()):
+            cancel()
+        self._expired_trackers.clear()
 
     def _handle_event(self, event):
         """Handle events.
@@ -1180,7 +1301,11 @@ class AlexaMediaNotificationSensor(SensorEntity):
     @property
     def should_poll(self):
         """Return the polling state."""
-        return not is_http2_enabled(self.hass, self._account)
+        return not is_http2_enabled(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        )
 
     def _process_state(self, value) -> Optional[datetime.datetime]:
         return dt.as_local(value[self._sensor_property]) if value else None
@@ -1192,7 +1317,11 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 return
         except AttributeError:
             pass
-        account_dict = self.hass.data[DATA_ALEXAMEDIA]["accounts"][self._account]
+        account_dict = get_account(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        )
         notifications = account_dict.get("notifications")
         if notifications is None:
             _LOGGER.debug(

@@ -1,0 +1,116 @@
+rules:
+  # Bronze
+  action-setup: done
+  appropriate-polling:
+    status: done
+    comment: The default base polling interval is 60 seconds. With an active HTTP2 push connection the coordinator polls at ten times the base interval (600 seconds by default); without push it stays at the base interval. A custom interval stored by an existing entry is used as the base, so the same multiplier applies. The interval is not exposed as a config-flow field.
+  brands:
+    status: done
+    comment: The brand mark is square, so icon.png and icon@2x.png are the complete asset set; Home Assistant falls back to the icon for the logo.
+  common-modules: done
+  config-flow-test-coverage:
+    status: done
+    comment: config_flow.py has 100% test coverage, and the tests cover error recovery, duplicate detection and unique IDs.
+  config-flow:
+    status: done
+    comment: Connection data stays in ConfigEntry.data and settings in ConfigEntry.options; every config and options field has a label and a data_description in strings.json.
+  dependency-transparency: done
+  docs-actions: done
+  docs-conditions:
+    status: exempt
+    comment: Alexa Media Player does not provide automation conditions.
+  docs-high-level-description: done
+  docs-installation-instructions: done
+  docs-removal-instructions: done
+  docs-triggers:
+    status: exempt
+    comment: Alexa Media Player does not provide automation triggers.
+  entity-event-setup: done
+  entity-unique-id: done
+  has-entity-name: done
+  runtime-data:
+    status: done
+    comment: Every per-entry value lives in AlexaRuntimeData on entry.runtime_data; platforms, services, the config flow and diagnostics resolve accounts through it. The hass.data account dictionary was removed; only domain-wide registries remain in hass.data.
+  test-before-configure: done
+  test-before-setup: done
+  unique-config-entry: done
+
+  # Silver
+  action-exceptions: done
+  config-entry-unloading: done
+  docs-configuration-parameters:
+    status: todo
+    comment: The README covers the main options, but a complete options reference is still missing.
+  docs-installation-parameters:
+    status: todo
+    comment: The README covers setup, but every setup field is not documented individually.
+  entity-unavailable: done
+  integration-owner: done
+  log-when-unavailable:
+    status: todo
+    comment: The integration logs failures, but not one transition message when it becomes unavailable and one when it recovers.
+  parallel-updates:
+    status: todo
+    comment: Only todo.py sets PARALLEL_UPDATES; the remaining entity platforms do not set it yet.
+  reauthentication-flow: done
+  test-coverage:
+    status: todo
+    comment: The full test suite exists, but every module has not reached the Silver 95% coverage target yet.
+
+  # Gold
+  devices: done
+  diagnostics: done
+  discovery:
+    status: exempt
+    comment: Alexa devices are discovered from the Amazon account, not through local network discovery.
+  discovery-update-info:
+    status: exempt
+    comment: There is no local discovery source whose network information could be updated.
+  docs-data-update:
+    status: todo
+    comment: The polling and push behaviour is not documented as a dedicated section yet.
+  docs-examples:
+    status: todo
+    comment: Automation examples and blueprints are not documented yet.
+  docs-known-limitations:
+    status: todo
+    comment: Known limitations are not collected in one documentation section yet.
+  docs-supported-devices:
+    status: todo
+    comment: A supported-device list is not documented yet.
+  docs-supported-functions: done
+  docs-troubleshooting:
+    status: todo
+    comment: A troubleshooting section is not documented yet.
+  docs-use-cases:
+    status: todo
+    comment: Common use cases are not documented yet.
+  dynamic-devices: done
+  entity-category: done
+  entity-device-class:
+    status: todo
+    comment: Some entities still need an audit for the most specific device class.
+  entity-disabled-by-default: done
+  entity-translations: done
+  exception-translations:
+    status: todo
+    comment: Not every user-facing exception uses a translation key yet.
+  icon-translations:
+    status: todo
+    comment: Icons are still declared on entities instead of icons.json.
+  reconfiguration-flow:
+    status: todo
+    comment: The options flow exists, but a dedicated reconfigure flow does not.
+  repair-issues:
+    status: todo
+    comment: Only the deprecated YAML configuration issue exists today; the leftover-entity repair is parked locally until the reliability gates are ready.
+  stale-devices: done
+
+  # Platinum
+  async-dependency: done
+  inject-websession:
+    status: todo
+    comment: AlexaPy owns its HTTP session and does not accept the Home Assistant websession yet.
+  strict-typing:
+    status: todo
+    comment: The integration is not yet checked with the strict-typing settings.

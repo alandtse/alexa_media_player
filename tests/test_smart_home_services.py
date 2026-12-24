@@ -20,10 +20,12 @@ from homeassistant.exceptions import (
     UnknownUser,
 )
 import pytest
+from runtime_test_helpers import install_account
 import voluptuous as vol
 
 from custom_components import alexa_media
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
+from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.services import (
     CREATE_SMART_HOME_GROUP_SCHEMA,
     SET_SMART_HOME_DEVICE_ENABLED_SCHEMA,
@@ -135,8 +137,9 @@ def _account(state=ConfigEntryState.LOADED, email=EMAIL):
 @pytest.fixture
 def accounts(hass):
     """Provide one loaded account and register the services."""
-    hass.data[DATA_ALEXAMEDIA] = {"accounts": {EMAIL: _account()}}
-    return hass.data[DATA_ALEXAMEDIA]["accounts"]
+    account = _account()
+    install_account(hass, EMAIL, account)
+    return {EMAIL: account}
 
 
 @pytest.fixture
@@ -373,9 +376,10 @@ async def test_creations_on_one_account_do_not_overlap(call, amazon):
     assert second["appliance_ids"] == ["A2"]
 
 
-async def test_creation_lock_is_per_account(call, amazon, accounts):
+async def test_creation_lock_is_per_account(hass, call, amazon, accounts):
     """A creation on one account does not wait for another account."""
     accounts[OTHER_EMAIL] = _account(email=OTHER_EMAIL)
+    install_account(hass, OTHER_EMAIL, accounts[OTHER_EMAIL])
     started = asyncio.Event()
     release = asyncio.Event()
 
@@ -440,6 +444,7 @@ async def test_rename_smart_home_device_rejects_underscore(call, amazon):
 async def test_email_selects_account(hass, call, amazon, accounts, service):
     """With several accounts, email picks the one the request uses."""
     accounts[OTHER_EMAIL] = _account(email=OTHER_EMAIL)
+    install_account(hass, OTHER_EMAIL, accounts[OTHER_EMAIL])
     data = DATA[service]
 
     await call(service, {**data, "email": OTHER_EMAIL})
@@ -453,9 +458,10 @@ async def test_email_selects_account(hass, call, amazon, accounts, service):
 
 
 @pytest.mark.parametrize("service", SERVICES)
-async def test_several_accounts_need_email(call, amazon, accounts, service):
+async def test_several_accounts_need_email(hass, call, amazon, accounts, service):
     """Without email, a call never guesses between accounts."""
     accounts[OTHER_EMAIL] = _account(email=OTHER_EMAIL)
+    install_account(hass, OTHER_EMAIL, accounts[OTHER_EMAIL])
     data = DATA[service]
 
     with pytest.raises(ServiceValidationError, match="set email"):
@@ -475,18 +481,23 @@ async def test_empty_email_is_rejected(call, amazon, accounts, service, email):
 @pytest.mark.parametrize(
     "email", [OTHER_EMAIL, "unknown@example.com"], ids=["not_loaded", "unknown"]
 )
-async def test_unavailable_account_is_rejected(call, amazon, accounts, email):
+async def test_unavailable_account_is_rejected(hass, call, amazon, accounts, email):
     """An account that is unknown or not loaded is an invalid target."""
-    accounts[OTHER_EMAIL] = _account(ConfigEntryState.SETUP_RETRY, OTHER_EMAIL)
+    if email == OTHER_EMAIL:
+        accounts[OTHER_EMAIL] = _account(ConfigEntryState.SETUP_RETRY, OTHER_EMAIL)
+        installed = install_account(hass, OTHER_EMAIL, accounts[OTHER_EMAIL])
+        # The retrying account is in the runtime registry, not a phantom fixture.
+        assert get_account(hass, OTHER_EMAIL) is installed
 
     with pytest.raises(ServiceValidationError, match=email):
         await call("discover_smart_home_devices", {"email": email})
     assert amazon.mock_calls == []
 
 
-async def test_no_loaded_account_is_rejected(call, amazon, accounts):
+async def test_no_loaded_account_is_rejected(hass, call, amazon, accounts):
     """The services explain when no account can be used."""
     accounts[EMAIL] = _account(ConfigEntryState.SETUP_RETRY)
+    install_account(hass, EMAIL, accounts[EMAIL])
 
     with pytest.raises(ServiceValidationError, match="No eligible"):
         await call("get_smart_home_groups")
@@ -635,55 +646,88 @@ async def test_member_change_keeps_the_echo_devices_of_the_room(call, amazon):
     assert appliance_ids == [APPLIANCE_ID, "NEW"]
 
 
-async def test_member_change_refuses_members_it_cannot_list(call, amazon):
-    """A member stored in another form would be dropped, so nothing is written."""
-    amazon.get_appliance_groups.return_value = [
-        {
-            "groupId": GROUP_ID,
-            "name": "Office",
-            "applianceIds": [
-                APPLIANCE_ID,
-                {"dsn": ECHO_SERIAL, "deviceType": ECHO_TYPE},
-            ],
-        }
-    ]
-
-    with pytest.raises(ServiceValidationError, match="cannot list"):
+async def test_member_change_keeps_members_it_cannot_list(call, accounts):
+    """A member stored in another form stays in the group AlexaPy writes."""
+    echo = {"dsn": ECHO_SERIAL, "deviceType": ECHO_TYPE}
+    group = {
+        "groupId": GROUP_ID,
+        "name": "Office",
+        "applianceIds": [APPLIANCE_ID, echo],
+    }
+    with (
+        patch.object(AlexaAPI, "get_appliance_groups", AsyncMock(return_value=[group])),
+        patch.object(AlexaAPI, "_static_request", AsyncMock()) as request,
+    ):
         await call(
             "set_smart_home_group_members",
-            {"group_id": GROUP_ID, "appliance_ids": [APPLIANCE_ID]},
+            {"group_id": GROUP_ID, "appliance_ids": ["NEW"]},
         )
 
-    amazon.set_appliance_group_members.assert_not_awaited()
+    request.assert_awaited_once()
+    assert request.await_args.args[0] == "put"
+    assert request.await_args.kwargs["data"] == {**group, "applianceIds": ["NEW", echo]}
 
 
-@pytest.mark.parametrize("first_read", [None, []], ids=["unreadable", "missing"])
-async def test_member_change_stops_when_the_group_cannot_be_checked(
-    call, accounts, first_read
+@pytest.mark.parametrize(
+    "groups",
+    [
+        None,
+        [],
+        [{"groupId": GROUP_ID, "name": "Office", "applianceIds": {"dsn": "X"}}],
+    ],
+    ids=["unreadable", "missing", "malformed"],
+)
+async def test_member_change_writes_nothing_without_a_valid_group(
+    call, accounts, groups
 ):
-    """Without the group to check, no PUT is sent, even if a later read finds it."""
-    later_read = [
-        {
-            "groupId": GROUP_ID,
-            "name": "Office",
-            "applianceIds": [
-                APPLIANCE_ID,
-                {"dsn": ECHO_SERIAL, "deviceType": ECHO_TYPE},
-            ],
-        }
-    ]
+    """Without a group to change, no PUT is sent and the call fails."""
     with (
-        patch.object(
-            AlexaAPI,
-            "get_appliance_groups",
-            AsyncMock(side_effect=[first_read, later_read]),
-        ),
+        patch.object(AlexaAPI, "get_appliance_groups", AsyncMock(return_value=groups)),
         patch.object(AlexaAPI, "_static_request", AsyncMock()) as request,
-        pytest.raises(HomeAssistantError),
+        pytest.raises(HomeAssistantError, match="check the IDs"),
     ):
         await call(
             "set_smart_home_group_members",
             {"group_id": GROUP_ID, "appliance_ids": [APPLIANCE_ID]},
         )
 
-    assert not [c for c in request.await_args_list if c.args[0] == "put"]
+    request.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("service", "data"),
+    [
+        (
+            "set_smart_home_group_members",
+            {"group_id": GROUP_ID, "appliance_ids": [APPLIANCE_ID]},
+        ),
+        ("rename_smart_home_group", {"group_id": GROUP_ID, "name": "Study"}),
+        ("create_smart_home_group", {"name": "Study"}),
+    ],
+)
+async def test_malformed_group_entry_is_reported(call, accounts, service, data):
+    """A null entry in the group list fails the call and nothing is written."""
+    with (
+        patch.object(
+            AlexaAPI, "get_appliance_groups", AsyncMock(return_value=[None, *GROUPS])
+        ),
+        patch.object(AlexaAPI, "_static_request", AsyncMock()) as request,
+        pytest.raises(HomeAssistantError, match="unexpected response"),
+    ):
+        await call(service, data)
+
+    request.assert_not_awaited()
+
+
+async def test_malformed_group_entry_after_create_warns_against_retry(call, accounts):
+    """The group may exist if only the read after the request is malformed."""
+    with (
+        patch.object(
+            AlexaAPI, "get_appliance_groups", AsyncMock(side_effect=[[], [None]])
+        ),
+        patch.object(AlexaAPI, "_static_request", AsyncMock()) as request,
+        pytest.raises(HomeAssistantError, match="may have been created"),
+    ):
+        await call("create_smart_home_group", {"name": "Study"})
+
+    request.assert_awaited_once()

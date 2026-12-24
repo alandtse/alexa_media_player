@@ -21,6 +21,8 @@ class DiscoveryRouting:
         self.pending_endpoint_ids = set()
         self.sequence = 0
         self.inventory_sequence = 0
+        self.last_inventory = None
+        self.endpoint_epochs = {}
         self.device_metadata = DeviceMetadata()
         self.endpoints = None
         self.light_ids = set()
@@ -42,12 +44,20 @@ class DiscoveryRouting:
 
     def publish(self, account, sequence, endpoints, light_ids, color_properties):
         """Finish publishing the current discovery without yielding."""
+        old = endpoint_mapping(self.endpoints)
+        new = endpoint_mapping(endpoints)
+        changed = {
+            key for key in old.keys() | new.keys() if old.get(key) != new.get(key)
+        }
+        for key in changed:
+            self.endpoint_epochs[key] = object()
         self.sequence = sequence
         self.endpoints = endpoints
         self.light_ids = light_ids
         self.color_properties = color_properties
         self.pending_endpoint_ids.clear()
         account["should_get_network"] = False
+        return changed
 
     def read_inventory(self, cache, key):
         """Return working inventory isolated from the cached payload."""
@@ -59,7 +69,8 @@ class DiscoveryRouting:
     def publish_inventory(self, cache, key, owner, sequence, devices):
         """Store a private raw payload if no later refresh published one."""
         if owner is self.owner and sequence > self.inventory_sequence:
-            cache.cache_set(key, (owner, devices))
+            if cache is not None:
+                cache.cache_set(key, (owner, devices))
             self.inventory_sequence = sequence
 
 
@@ -78,3 +89,11 @@ def invalidate_discovery_authentication(account):
     discovery_routing(account)
     connectivity_state(account).invalidate(authentication=True)
     discovery_routing(account)
+
+
+def endpoint_mapping(rows):
+    """Index endpoint IDs by their explicit legacy identifiers."""
+    mapping = {}
+    for row in rows or ():
+        mapping.setdefault(row["legacyAppliance"]["entityId"], set()).add(row["id"])
+    return mapping

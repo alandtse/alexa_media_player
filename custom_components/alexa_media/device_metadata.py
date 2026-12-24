@@ -26,7 +26,9 @@ class DeviceMetadata:
         self.serials = {
             serial: self.serials.get(serial, sequence)
             for device in devices
-            if (serial := device.get("serialNumber"))
+            if isinstance(device, dict)
+            and isinstance(serial := device.get("serialNumber"), str)
+            and serial
         }
         for _, rows in self.snapshots.values():
             for serial in rows.keys() - self.serials.keys():
@@ -41,12 +43,19 @@ class DeviceMetadata:
             or sequence <= self.snapshots.get(kind, (0, {}))[0]
         ):
             return False
-        self.snapshots[kind] = sequence, {
+        valid = {
             serial: deepcopy(row)
             for row in rows
             if isinstance(row, dict)
-            and (serial := row.get("deviceSerialNumber")) in self.serials
-            and self.serials[serial] <= sequence
+            and isinstance(serial := row.get("deviceSerialNumber"), str)
+            and serial
+        }
+        if rows and not valid:
+            return False
+        self.snapshots[kind] = sequence, {
+            serial: row
+            for serial, row in valid.items()
+            if serial in self.serials and self.serials[serial] <= sequence
         }
         return True
 
@@ -69,10 +78,16 @@ class DeviceMetadata:
                 for row in rows
                 if isinstance(row, dict) and row.get("deviceSerialNumber") == serial
             ),
-            {"deviceSerialNumber": serial, "pairedDeviceList": []},
+            None,
         )
+        if row is None:
+            return None
         self.bluetooth_changes[serial] = sequence, deepcopy(row)
         return deepcopy(row)
+
+    def accepted_rows(self, kind):
+        """Return eligible rows from the most recently accepted collection."""
+        return deepcopy(list(self.snapshots.get(kind, (0, {}))[1].values()))
 
     def read(self, kind, serial):
         """Return a private copy of the last eligible device observation."""
@@ -87,3 +102,37 @@ class DeviceMetadata:
 def metadata_rows(response, name):
     """Read an explicit list, leaving failed or malformed responses unknown."""
     return response.get(name) if isinstance(response, dict) else None
+
+
+def project_device_metadata(device, metadata, devices_by_type):
+    """Project last successful optional observations onto one inventory row."""
+    serial = device["serialNumber"]
+    for field in (
+        "bluetooth_state",
+        "locale",
+        "timeZoneId",
+        "dnd",
+        "ascending_alarm",
+        "notification_volume",
+        "notification_software_version",
+    ):
+        device.pop(field, None)
+    if (row := metadata.read("bluetooth", serial)) is not None:
+        device["bluetooth_state"] = row
+    if (row := metadata.read("preferences", serial)) is not None:
+        device.update(
+            {field: row[field] for field in ("locale", "timeZoneId") if field in row}
+        )
+    if (row := metadata.read("dnd", serial)) is not None and "enabled" in row:
+        device["dnd"] = row["enabled"]
+        devices_by_type["switch"].setdefault(serial, {})["dnd"] = True
+    if "ASCENDING_ALARM_VOLUME" in device.get("capabilities", []):
+        row = metadata.read("ascending_alarm", serial) or {}
+        if "ascendingAlarmEnabled" in row:
+            device["ascending_alarm"] = row["ascendingAlarmEnabled"]
+    if "TIMERS_AND_ALARMS" in device.get("capabilities", []):
+        row = metadata.read("notification", serial) or {}
+        if "volumeLevel" in row and "softwareVersion" in row:
+            device["notification_volume"] = row["volumeLevel"]
+            device["notification_software_version"] = row["softwareVersion"]
+            devices_by_type["number"].setdefault(serial, {"notification_volume": True})

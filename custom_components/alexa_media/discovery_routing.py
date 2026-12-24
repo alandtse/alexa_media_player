@@ -59,24 +59,7 @@ class DiscoveryRouting:
         # return coordinator.data. Unlike device timestamps, ownership also
         # handles valid untimestamped readings and cannot expire.
         coordinator = account.get("coordinator")
-        if isinstance(getattr(coordinator, "data", None), dict):
-            coordinator.data = {
-                key: value
-                for key, value in coordinator.data.items()
-                if key not in controls
-            }
-            for name in ("light_color_observations", "light_brightness_observations"):
-                observations = getattr(coordinator, name, None)
-                if isinstance(observations, dict):
-                    for key in controls:
-                        observations.pop(key, None)
-            observations = getattr(coordinator, "entity_sample_observations", None)
-            if isinstance(observations, dict):
-                coordinator.entity_sample_observations = {
-                    key: value
-                    for key, value in observations.items()
-                    if key[0] not in controls
-                }
+        _discard_samples(coordinator, controls)
         self._reset(account)
         self.pending_endpoint_ids = pending
         self.pending_control_ids = pending & controls
@@ -91,6 +74,9 @@ class DiscoveryRouting:
         changed = {
             key for key in old.keys() | new.keys() if old.get(key) != new.get(key)
         }
+        # Retire samples at the same instant as their route, before the
+        # replacement poll or any entity state read can run.
+        _discard_samples(account.get("coordinator"), changed)
         for key in changed:
             self.endpoint_epochs[key] = object()
         self.sequence = sequence
@@ -120,6 +106,30 @@ class DiscoveryRouting:
             if cache is not None:
                 cache.cache_set(key, (owner, devices))
             self.inventory_sequence = sequence
+
+
+def _discard_samples(coordinator, entity_ids):
+    """Retire coordinator samples and observation history for changed routes."""
+    if not entity_ids or coordinator is None:
+        return
+    if isinstance(getattr(coordinator, "data", None), dict):
+        coordinator.data = {
+            key: value
+            for key, value in coordinator.data.items()
+            if key not in entity_ids
+        }
+    for name in ("light_color_observations", "light_brightness_observations"):
+        observations = getattr(coordinator, name, None)
+        if isinstance(observations, dict):
+            for key in entity_ids:
+                observations.pop(key, None)
+    observations = getattr(coordinator, "entity_sample_observations", None)
+    if isinstance(observations, dict):
+        coordinator.entity_sample_observations = {
+            key: value
+            for key, value in observations.items()
+            if key[0] not in entity_ids
+        }
 
 
 def discovery_routing(account):

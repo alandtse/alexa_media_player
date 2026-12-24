@@ -913,7 +913,10 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
             return
         if self._control_owner is not None and owner != self._control_owner:
             self._requested_power = None
-            self._requested_state_at = datetime.datetime.now(datetime.timezone.utc)
+            # Routing retires old samples at publication, independently of
+            # device timestamps. A local cutoff would reject valid replacement
+            # samples (including untimestamped values) until the command TTL.
+            self._requested_state_at = None
             self._power_owner_changed = True
         self._control_owner = owner
 

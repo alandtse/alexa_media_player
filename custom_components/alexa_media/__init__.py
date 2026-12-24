@@ -1941,20 +1941,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     graphql_light_ids,
                                     color_properties,
                                 )
-                                if changed_endpoints and coordinator.data:
-                                    coordinator.data = {
-                                        key: value
-                                        for key, value in coordinator.data.items()
-                                        if key not in changed_endpoints
-                                    }
                                 for changed_id in changed_endpoints:
                                     last_good_entity_state.pop(changed_id, None)
-                                    coordinator.light_brightness_observations.pop(
-                                        changed_id, None
-                                    )
-                                    coordinator.light_color_observations.pop(
-                                        changed_id, None
-                                    )
                                 last_entity_state_seen = {
                                     key: value
                                     for key, value in last_entity_state_seen.items()

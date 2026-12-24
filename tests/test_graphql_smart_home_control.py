@@ -2151,7 +2151,11 @@ async def test_refusal_preserved_when_legacy_refresh_raises(monkeypatch, cls, ca
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cls", [AlexaLight, SmartSwitch])
-async def test_replacement_endpoint_does_not_inherit_accepted_power(monkeypatch, cls):
+@pytest.mark.parametrize("timestamped", [True, False])
+@pytest.mark.parametrize("read_before_poll", [True, False])
+async def test_replacement_endpoint_does_not_inherit_accepted_power(
+    monkeypatch, cls, timestamped, read_before_poll
+):
     login = SimpleNamespace(email="test")
     coordinator = MagicMock(data={}, async_request_refresh=AsyncMock())
     entity = cls(
@@ -2166,7 +2170,11 @@ async def test_replacement_endpoint_does_not_inherit_accepted_power(monkeypatch,
         },
     )
     rows = [{"id": "old", "legacyAppliance": {"entityId": "device"}}]
-    account = {"login_obj": login, "control_endpoint_snapshot": (login, rows)}
+    account = {
+        "login_obj": login,
+        "control_endpoint_snapshot": (login, rows),
+        "coordinator": coordinator,
+    }
     entity.hass = _hass_for_account(account)
     monkeypatch.setattr(AlexaAPI, "set_light_state_gql", AsyncMock(return_value=True))
     monkeypatch.setattr(entity, "schedule_update_ha_state", MagicMock())
@@ -2175,27 +2183,39 @@ async def test_replacement_endpoint_does_not_inherit_accepted_power(monkeypatch,
     await entity.async_turn_on()
     assert entity.is_on is True
 
+    coordinator.data = {
+        "device": [_light_sample("Power", "powerState", "ON", timestamped=timestamped)],
+        "sensor": [{"name": "temperature", "value": 21}],
+    }
     replacement = [{**rows[0], "id": "replacement"}]
     account["control_endpoint_snapshot"] = (login, replacement)
     routing.publish(
         account, 2, replacement, {"device"} if cls is AlexaLight else set(), {}
     )
-    coordinator.data = {
-        "device": [
-            {
-                "namespace": "Alexa.EndpointHealth",
-                "name": "connectivity",
-                "value": "OK",
-            }
-        ]
-    }
+    assert coordinator.data == {"sensor": [{"name": "temperature", "value": 21}]}
+    coordinator.data["device"] = [
+        {
+            "namespace": "Alexa.EndpointHealth",
+            "name": "connectivity",
+            "value": "OK",
+        }
+    ]
     assert entity.available
-    assert entity.is_on is None
-    assert entity._requested_state_at is None
-    if cls is SmartSwitch:
-        assert entity.assumed_state
-    coordinator.data["device"].append(_light_sample("Power", "powerState", "OFF"))
+    if read_before_poll:
+        assert entity.is_on is None
+        if cls is SmartSwitch:
+            assert entity.assumed_state
+    # The replacement can report a valid value before the entity first reads
+    # the route, with an old device-side timestamp or no timestamp at all.
+    fresh = _light_sample("Power", "powerState", "OFF", timestamped=timestamped)
+    if timestamped:
+        fresh["timeOfSample"] = (
+            datetime.now(timezone.utc) - timedelta(seconds=5)
+        ).isoformat()
+    coordinator.data["device"].append(fresh)
     assert entity.is_on is False
+    assert entity._requested_power is None
+    assert entity._requested_state_at is None
     if cls is SmartSwitch:
         assert not entity.assumed_state
 
@@ -2313,6 +2333,7 @@ async def test_authentication_change_retires_old_control_samples(
         ("sensor", "temperature"): 2,
     }
     invalidate_discovery_authentication(account)
+    coordinator.async_update_listeners.assert_called_once()
     # Old refreshes can return coordinator.data while authentication recovers.
     assert entity.is_on is None
     assert "device" not in coordinator.data

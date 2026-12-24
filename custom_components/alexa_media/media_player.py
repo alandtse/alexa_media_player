@@ -888,7 +888,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self._available = payload["dopplerConnectionState"] == "ONLINE"
                 self.schedule_update_ha_state()
                 return
-            changed = playback.observe_audio(payload, self.device_serial_number)
+            changed = playback.observe_audio(
+                payload, self.device_serial_number, now=util.utcnow()
+            )
             if changed is None:
                 return
             if not changed:
@@ -924,7 +926,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 )
                 for other in players
             )
-            if not playback.observe_metadata(event["now_playing"], ambiguous=ambiguous):
+            if not playback.observe_metadata(
+                event["now_playing"], ambiguous=ambiguous, now=util.utcnow()
+            ):
                 return
         else:
             return
@@ -933,12 +937,15 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._session = None
         else:
             self._session = {**playback.metadata, "state": playback.state}
-            observed_at = (
-                util.utcnow()
-                if "now_playing" in event
-                else (self._player_info or {}).get("last_update")
-            )
-            self._player_info = {**self._session, "last_update": observed_at}
+            if isinstance(self._session.get("progress"), dict):
+                self._session["progress"] = {
+                    **self._session["progress"],
+                    "mediaProgress": playback.position,
+                }
+            self._player_info = {
+                **self._session,
+                "last_update": playback.position_updated_at,
+            }
             self._set_attrs(self._session)
         self._media_player_state = playback.state
         self._media_vol_level = None
@@ -1708,6 +1715,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     @property
     def media_position_updated_at(self):
         """When was the position of the current playing media valid."""
+        if self._mobile_playback is not None:
+            return self._mobile_playback.position_updated_at
         # Fix: Prevent timestamp leaking when a simulated session has no linear timeline
         if self._session and self._session.get("mediaId") == "BluetoothMediaId":
             return None

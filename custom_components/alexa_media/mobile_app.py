@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from math import isfinite
 import re
 from urllib.parse import unquote, urlsplit
@@ -158,8 +158,11 @@ class MobilePlayback:
     reference: str | None = None
     session_id: str | None = None
     metadata: dict | None = None
+    progress_observed_at: datetime | None = None
+    position_updated_at: datetime | None = None
+    position: float | None = None
 
-    def observe_audio(self, payload, serial):
+    def observe_audio(self, payload, serial, *, now=None):
         """Return None for rejected events, otherwise whether playback changed."""
         if not isinstance(payload, dict) or payload.get("error") is True:
             return None
@@ -182,12 +185,27 @@ class MobilePlayback:
         if reference != self.reference or state == "IDLE":
             self.metadata = None
             self.session_id = None
+            self.progress_observed_at = None
+            self.position_updated_at = None
+            self.position = None
+        elif state != self.state and self.position_updated_at is not None:
+            # Rebase only on a real state transition; do not relabel old
+            # progress as a new observation or count time spent paused.
+            now = now or datetime.now(timezone.utc)
+            if self.state == "PLAYING":
+                self.position += max(
+                    0, (now - self.position_updated_at).total_seconds()
+                )
+                duration = self.metadata["progress"]["mediaLength"]
+                if duration is not None:
+                    self.position = min(self.position, duration)
+            self.position_updated_at = now
         changed = state != self.state or reference != self.reference
         self.state = state
         self.reference = reference
         return changed
 
-    def observe_metadata(self, payload, *, ambiguous=False):
+    def observe_metadata(self, payload, *, ambiguous=False, now=None):
         """Correlate account-wide metadata conservatively to a current track."""
         if (
             ambiguous
@@ -236,6 +254,12 @@ class MobilePlayback:
         data["volume"] = None
         data["lemurVolume"] = None
         self.metadata = data
+        self.position = (
+            progress.get("mediaProgress") if isinstance(progress, dict) else None
+        )
+        self.progress_observed_at = self.position_updated_at = (
+            (now or datetime.now(timezone.utc)) if self.position is not None else None
+        )
         return True
 
 

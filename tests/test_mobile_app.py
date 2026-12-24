@@ -1,11 +1,12 @@
 """Regression tests for independently addressable Android Alexa endpoints."""
 
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
-from custom_components.alexa_media import mobile_app as mobile
+from custom_components.alexa_media import media_player, mobile_app as mobile
 from custom_components.alexa_media.media_player import AlexaClient
 
 SERIAL = "phone1234"
@@ -251,10 +252,15 @@ class PlaybackTests(unittest.TestCase):
         )
         self.assertTrue(self.player.observe_metadata(data))
         self.assertIsNone(self.player.metadata["progress"]["mediaProgress"])
+        self.assertIsNone(self.player.position_updated_at)
+        self.player.observe_audio(audio("PAUSED"), SERIAL)
+        self.assertIsNone(self.player.position_updated_at)
 
 
-def test_entity_mobile_playback():
+def test_entity_mobile_playback(monkeypatch):
     """Apply real mobile push handling without advertising unverified controls."""
+    clock = SimpleNamespace(now=datetime(2026, 12, 23, tzinfo=timezone.utc))
+    monkeypatch.setattr(media_player.util, "utcnow", lambda: clock.now)
     player = SimpleNamespace(
         _mobile_playback=mobile.MobilePlayback(),
         device_serial_number=SERIAL,
@@ -300,8 +306,14 @@ def test_entity_mobile_playback():
     handle({"now_playing": metadata()})
     assert player._session["infoText"]["title"] == "Track"
     observed_at = player._player_info["last_update"]
+    clock.now += timedelta(seconds=12)
     handle({"player_state": audio("PAUSED")})
-    assert player._player_info["last_update"] == observed_at
+    assert player._player_info["last_update"] == clock.now
+    assert player._session["progress"]["mediaProgress"] == 42
+    assert player._mobile_playback.progress_observed_at == observed_at
+    assert player._mobile_playback.metadata["progress"]["mediaProgress"] == 30
+    paused_at = clock.now
+    clock.now += timedelta(seconds=60)
     handle(
         {
             "player_state": {
@@ -315,10 +327,17 @@ def test_entity_mobile_playback():
     assert not player._available
     handle({"player_state": audio("PAUSED")})
     assert player._available
-    assert player._player_info["last_update"] == observed_at
+    assert player._player_info["last_update"] == paused_at
+    handle({"player_state": audio()})
+    assert player._player_info["last_update"] == clock.now
+    assert player._session["progress"]["mediaProgress"] == 42
+    clock.now += timedelta(seconds=999)
+    handle({"player_state": audio("PAUSED")})
+    assert player._session["progress"]["mediaProgress"] == 180
     handle({"player_state": audio("FINISHED")})
     assert player._media_player_state == "IDLE"
     assert player._session is None
+    assert player._mobile_playback.position_updated_at is None
 
 
 if __name__ == "__main__":

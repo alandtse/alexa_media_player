@@ -291,10 +291,12 @@ async def test_switch_records_only_accepted_power_before_refresh(monkeypatch, ac
     legacy = AsyncMock()
     monkeypatch.setattr(AlexaAPI, "set_light_state", legacy)
 
+    during_refresh = []
+
     async def refresh():
-        assert entity.is_on is accepted
-        assert (entity._requested_state_at is not None) is accepted
-        assert write.call_count == int(accepted)
+        during_refresh.append(
+            (entity.is_on, entity._requested_state_at, write.call_count)
+        )
 
     coordinator.async_request_refresh = AsyncMock(side_effect=refresh)
     account = {
@@ -325,6 +327,11 @@ async def test_switch_records_only_accepted_power_before_refresh(monkeypatch, ac
             await entity.async_turn_on()
         assert entity.is_on is False
     coordinator.async_request_refresh.assert_awaited_once()
+    assert len(during_refresh) == 1
+    state, requested_at, count = during_refresh[0]
+    assert state is accepted
+    assert (requested_at is not None) is accepted
+    assert count == int(accepted)
     legacy.assert_not_awaited()
 
 
@@ -1027,12 +1034,20 @@ async def test_nested_brightness_survives_mode_pruning(graph_ql_light, level):
             assert setter.await_args.kwargs["color"][2] == 0.8
         else:
             clock.tick(_RETAINED_SAMPLE_TTL + timedelta(seconds=1))
-            await light.async_turn_on(hs_color=(120, 100))
-            assert setter.await_args.kwargs["color"][2] == 1
+            setter.reset_mock()
+            with pytest.raises(
+                HomeAssistantError, match="known or explicit brightness"
+            ):
+                await light.async_turn_on(hs_color=(120, 100))
+            setter.assert_not_awaited()
             _publish_brightness_poll(light, [], 2, light_module.monotonic())
             assert light.coordinator.light_brightness_observations == {}
-            await light.async_turn_on(hs_color=(120, 100))
-            assert setter.await_args.kwargs["color"][2] == 1
+            setter.reset_mock()
+            with pytest.raises(
+                HomeAssistantError, match="known or explicit brightness"
+            ):
+                await light.async_turn_on(hs_color=(120, 100))
+            setter.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1101,7 +1116,7 @@ async def test_color_poll_start_protects_accepted_mode(graph_ql_light, request_h
         started = light_module.monotonic()
         clock.tick(timedelta(seconds=1))
         if request_hs:
-            await light.async_turn_on(hs_color=(120, 100))
+            await light.async_turn_on(hs_color=(120, 100), brightness=153)
             sample = _light_sample(
                 "ColorTemperature", "colorTemperatureInKelvin", 4000, timestamped=False
             )
@@ -1276,7 +1291,7 @@ async def test_graphql_dispatch_error_survives_failed_confirmation(
     [
         (None, 0.2, None, 0.2),
         (None, 0, None, 0),
-        (None, 1.2, None, 1),
+        (None, 1.2, None, None),
         (20, 0.7, -1, 0.2),
         (20, 0.7, 0, 0.2),
         (20, 0.7, 1, 0.7),
@@ -1300,8 +1315,15 @@ async def test_color_write_reuses_best_brightness_property(
             timestamped=offset is not None,
         )
         light.coordinator.data = {"bulb": [*samples, color]}
-        await light.async_turn_on(hs_color=(120, 100))
-        assert setter.await_args.kwargs["color"][2] == expected
+        if expected is None:
+            with pytest.raises(
+                HomeAssistantError, match="known or explicit brightness"
+            ):
+                await light.async_turn_on(hs_color=(120, 100))
+            setter.assert_not_awaited()
+        else:
+            await light.async_turn_on(hs_color=(120, 100))
+            assert setter.await_args.kwargs["color"][2] == expected
         clock.tick(timedelta(seconds=2))
         await light.async_turn_on(hs_color=(120, 100), brightness=204)
         assert setter.await_args.kwargs["color"][2] == 0.8
@@ -1368,7 +1390,11 @@ async def test_power_write_keeps_observed_attribute_fallbacks(
     ("first", "second", "expected"),
     [
         ({"brightness": 51}, {"brightness": 204}, 204),
-        ({"hs_color": (0, 100)}, {"hs_color": (120, 100)}, (120, 100)),
+        (
+            {"hs_color": (0, 100), "brightness": 153},
+            {"hs_color": (120, 100)},
+            0.6,
+        ),
         ({"brightness": 204}, {"hs_color": (120, 100)}, 0.8),
     ],
 )
@@ -1408,6 +1434,8 @@ async def test_overlapping_light_writes_serialize_dispatch(
             assert light.brightness == expected
         elif "brightness" in first:
             assert setter.await_args.kwargs["color"][2] == expected
+            if "hs_color" in second:
+                assert light.hs_color == second["hs_color"]
         else:
             assert light.hs_color == expected
         release_refresh.set()
@@ -1518,7 +1546,7 @@ async def test_external_color_mode_supersedes_requested_mode(
         light.coordinator.data = {"bulb": [stale]}
         clock.tick(timedelta(seconds=1))
         if request_hs:
-            await light.async_turn_on(hs_color=(0, 100))
+            await light.async_turn_on(hs_color=(0, 100), brightness=153)
         else:
             await light.async_turn_on(color_temp_kelvin=2700)
         requested_at = light._requested_color_at
@@ -1569,7 +1597,7 @@ async def test_single_color_mode_ignores_unsupported_sample(
     light._attr_supported_color_modes = [mode]
     with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
         if supports_hs:
-            await light.async_turn_on(hs_color=(0, 100))
+            await light.async_turn_on(hs_color=(0, 100), brightness=153)
         else:
             await light.async_turn_on(color_temp_kelvin=2700)
         clock.tick(timedelta(seconds=1))
@@ -2029,7 +2057,7 @@ async def test_accepted_brightness_survives_expired_confirmation(graph_ql_light)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["new_login", "remap"])
-async def test_color_brightness_is_owned_by_current_route(graph_ql_light, change):
+async def test_color_and_brightness_are_owned_by_current_route(graph_ql_light, change):
     light, setter = graph_ql_light
     account = light.hass.test_entry.runtime_data
     routing = discovery_routing(account)
@@ -2053,5 +2081,67 @@ async def test_color_brightness_is_owned_by_current_route(graph_ql_light, change
     light.coordinator.data = {}
     light.coordinator.light_brightness_observations.clear()
     light.coordinator.entity_sample_observations.clear()
-    await light.async_turn_on(hs_color=(120, 100))
-    assert setter.await_args.kwargs["color"][2] == 1
+    assert light.hs_color is None
+    assert light.color_temp_kelvin is None
+    assert light.brightness is None
+    setter.reset_mock()
+    with pytest.raises(HomeAssistantError, match="known or explicit brightness"):
+        await light.async_turn_on(hs_color=(120, 100))
+    setter.assert_not_awaited()
+    await light.async_turn_on(hs_color=(120, 100), brightness=153)
+    assert setter.await_args.kwargs["color"][2] == 0.6
+
+
+@pytest.mark.asyncio
+async def test_partial_discovery_keeps_unresolved_control_in_recovery(graph_ql_light):
+    light, setter = graph_ql_light
+    account = light.hass.test_entry.runtime_data
+    rows = account["control_endpoint_snapshot"][1]
+    routing = discovery_routing(account)
+    routing.publish(account, 1, rows, {"bulb"}, {})
+    invalidate_discovery_authentication(account)
+    routing = discovery_routing(account)
+    unrelated = [{"id": "other", "legacyAppliance": {"entityId": "other"}}]
+    account["control_endpoint_snapshot"] = (light._login, unrelated)
+    routing.publish(account, 2, unrelated, set(), {})
+    assert account["should_get_network"]
+    assert routing.pending_endpoint_ids == {"bulb"}
+    with pytest.raises(HomeAssistantError, match="discovery is unavailable"):
+        await light.async_turn_off()
+    setter.assert_not_awaited()
+    # A second authentication failure must not forget the unresolved mapping.
+    invalidate_discovery_authentication(account)
+    routing = discovery_routing(account)
+    assert "bulb" in routing.pending_endpoint_ids
+    account["control_endpoint_snapshot"] = (light._login, rows)
+    routing.publish(account, 3, rows, {"bulb"}, {})
+    assert not account["should_get_network"]
+    assert not routing.pending_endpoint_ids
+    await light.async_turn_off()
+    setter.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cls", [AlexaLight, SmartSwitch])
+async def test_refusal_preserved_when_legacy_refresh_raises(monkeypatch, cls):
+    login = SimpleNamespace(email="test")
+    coordinator = MagicMock(
+        async_request_refresh=AsyncMock(side_effect=NotImplementedError)
+    )
+    details = {
+        "id": "device",
+        "name": "Device",
+        "brightness": False,
+        "color": False,
+        "color_temperature": False,
+    }
+    entity = cls(coordinator, login, details)
+    entity.hass = _hass_for_account({"login_obj": login})
+    monkeypatch.setattr(
+        AlexaAPI,
+        "set_light_state",
+        AsyncMock(return_value={"controlResponses": [{"code": "FAILED"}]}),
+    )
+    with pytest.raises(HomeAssistantError, match="did not accept"):
+        await entity.async_turn_off()
+    coordinator.async_request_refresh.assert_awaited_once()

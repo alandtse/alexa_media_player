@@ -1600,3 +1600,53 @@ async def test_rediscovery_invalidates_only_changed_endpoint_samples(
         assert all(
             key[0] != "aqm-entity" for key in coordinator.entity_sample_observations
         )
+
+
+async def test_initial_empty_inventory_distinguishes_success_from_fallback(monkeypatch):
+    login = SimpleNamespace(email=EMAIL)
+    monkeypatch.setattr(AlexaAPI, "devices", {})
+    monkeypatch.setattr(
+        AlexaAPI, "_static_request", AsyncMock(side_effect=[None, [], None])
+    )
+
+    async def decode(response, *_args):
+        return (response,)
+
+    monkeypatch.setattr("alexapy.alexaapi.get_json_value", decode)
+    assert await _get_inventory(login) == ([], True)
+    assert EMAIL not in AlexaAPI.devices
+    assert await _get_inventory(login) == ([], False)
+    assert EMAIL in AlexaAPI.devices
+    assert await _get_inventory(login) == ([], True)
+
+
+async def test_confirmed_empty_inventory_prunes_owned_metadata(
+    hass, amazon_api, monkeypatch
+):
+    devices, _ = amazon_api
+    devices.return_value = [_sample_echo_device()]
+    entry, _ = _entry_with_registered_device(hass)
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+        AsyncMock(),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        account = entry.runtime_data
+        routing = discovery_routing(account)
+        metadata = routing.device_metadata
+        assert DEVICE_SERIAL in metadata.serials
+        cache = hass.data[DATA_ALEXAMEDIA]["metrics"].api_cache
+        cache.invalidate(f"{EMAIL}_{entry.entry_id}_devices")
+        monkeypatch.setattr(AlexaAPI, "devices", {})
+
+        # Model the pinned API's successful empty list, not its fallback marker.
+        async def empty_inventory(login):
+            fresh = []
+            AlexaAPI.devices[login.email] = fresh
+            return fresh
+
+        devices.side_effect = empty_inventory
+        await account["coordinator"]._async_refresh()
+        assert routing.last_inventory == []
+        assert metadata.serials == {}

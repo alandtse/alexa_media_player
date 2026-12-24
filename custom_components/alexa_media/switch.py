@@ -75,7 +75,7 @@ from .helpers import (
     safe_get,
 )
 from .services import alarm_days
-from .smart_home_control import async_control_gql
+from .smart_home_control import async_control_gql, refresh_after_refusal
 
 try:
     from homeassistant.components.switch import SwitchEntity as SwitchDevice
@@ -930,7 +930,7 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
 
         if control_refused(response):
             # If something failed any state is possible, fallback to a full refresh
-            confirmation.push_async_callback(self.coordinator.async_request_refresh)
+            confirmation.push_async_exit(partial(refresh_after_refusal, self))
             raise HomeAssistantError(
                 f"Alexa did not accept the switch command for {self._name}"
             )

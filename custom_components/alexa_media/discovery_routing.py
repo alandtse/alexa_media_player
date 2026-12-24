@@ -19,6 +19,7 @@ class DiscoveryRouting:
         ).authentication_generation
         self.owner = object()
         self.pending_endpoint_ids = set()
+        self.pending_control_ids = set()
         self.sequence = 0
         self.inventory_sequence = 0
         self.last_inventory = None
@@ -37,9 +38,24 @@ class DiscoveryRouting:
         snapshot = account.pop("control_endpoint_snapshot", None)
         pending = self.pending_endpoint_ids
         if snapshot is not None:
-            pending = {row["legacyAppliance"]["entityId"] for row in snapshot[1]}
+            pending = pending | {
+                row["legacyAppliance"]["entityId"] for row in snapshot[1]
+            }
+        # Only light/switch mappings need the prolonged recovery hold. Sensor
+        # discovery retains its existing removal semantics.
+        devices = account.get("devices", {})
+        controls = (
+            self.pending_control_ids
+            | self.light_ids
+            | {
+                row["id"]
+                for kind in ("light", "smart_switch")
+                for row in devices.get(kind, ())
+            }
+        )
         self._reset(account)
         self.pending_endpoint_ids = pending
+        self.pending_control_ids = pending & controls
         account["should_get_network"] = True
 
     def publish(self, account, sequence, endpoints, light_ids, color_properties):
@@ -55,8 +71,11 @@ class DiscoveryRouting:
         self.endpoints = endpoints
         self.light_ids = light_ids
         self.color_properties = color_properties
-        self.pending_endpoint_ids.clear()
-        account["should_get_network"] = False
+        # A partial response cannot establish that a previously mapped device
+        # is now legacy-only. Keep unresolved IDs held until explicitly mapped.
+        self.pending_control_ids.difference_update(new)
+        self.pending_endpoint_ids = self.pending_control_ids.copy()
+        account["should_get_network"] = bool(self.pending_endpoint_ids)
         return changed
 
     def read_inventory(self, cache, key):

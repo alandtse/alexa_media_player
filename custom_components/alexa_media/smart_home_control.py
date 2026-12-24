@@ -84,6 +84,11 @@ async def async_control_gql(
     async with AsyncExitStack() as local_confirmation:
         stack = confirmation if confirmation is not None else local_confirmation
         stack.push_async_exit(refresh)
+        color = kwargs.get("color")
+        if color is not None and color[2] is None:
+            raise HomeAssistantError(
+                "Alexa GraphQL colour control requires a known or explicit brightness"
+            )
         accepted = await setter(
             login,
             entity.alexa_entity_id,
@@ -102,3 +107,16 @@ async def async_control_gql(
         if on_accepted is not None:
             on_accepted()
     return True
+
+
+async def refresh_after_refusal(entity, _exc_type, dispatch_error, _traceback):
+    """Reconcile a refused legacy command without replacing its error."""
+    try:
+        await entity.coordinator.async_request_refresh()
+    except Exception as refresh_error:
+        if dispatch_error is None:
+            raise
+        _LOGGER.warning(
+            "Alexa smart-home refresh also failed after a refused command (%s)",
+            type(refresh_error).__name__,
+        )

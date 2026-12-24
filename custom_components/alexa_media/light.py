@@ -12,6 +12,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 import asyncio
 from contextlib import AsyncExitStack
 import datetime
+from functools import partial
 import logging
 from math import sqrt
 from time import monotonic
@@ -68,7 +69,7 @@ from .helpers import (
     get_account_or_none,
     safe_get,
 )
-from .smart_home_control import async_control_gql
+from .smart_home_control import async_control_gql, refresh_after_refusal
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -214,7 +215,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         self._brightness_requested_monotonic = None
         self._color_brightness = None
         self._color_brightness_observation = None
-        self._brightness_owner = None
+        self._control_owner = None
         self._accepted_color_brightness = None
         self._color_before_request = None
         self._color_requested_monotonic = None
@@ -271,6 +272,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
     @property
     def brightness(self):
         """Return brightness."""
+        self._sync_control_owner()
         bright = alexa_brightness_to_ha(
             parse_brightness_from_coordinator(
                 self.coordinator, self.alexa_entity_id, self._requested_brightness_at
@@ -338,7 +340,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             if sample is not None
         )
 
-    def _sync_brightness_owner(self):
+    def _sync_control_owner(self):
         account = (
             get_account_or_none(
                 self.hass, self._login.email, getattr(self._login, "url", None)
@@ -350,7 +352,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             return
         routing = discovery_routing(account)
         owner = (routing.owner, routing.endpoint_epochs.get(self.alexa_entity_id))
-        if self._brightness_owner is not None and owner != self._brightness_owner:
+        if self._control_owner is not None and owner != self._control_owner:
             self._color_brightness = None
             self._color_brightness_observation = None
             self._accepted_color_brightness = None
@@ -359,10 +361,17 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             self._requested_brightness_at = None
             self._brightness_before_request = ()
             self._brightness_requested_monotonic = None
-        self._brightness_owner = owner
+            self._requested_hs = None
+            self._requested_kelvin = None
+            self._observed_hs = None
+            self._observed_kelvin = None
+            self._requested_color_at = None
+            self._color_before_request = None
+            self._color_requested_monotonic = None
+        self._control_owner = owner
 
     def _color_brightness_sample(self):
-        self._sync_brightness_owner()
+        self._sync_control_owner()
         candidates = list(self._brightness_observations())
         if self._color_brightness_observation is not None:
             candidates.append(self._color_brightness_observation)
@@ -478,6 +487,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
 
     @callback
     def _handle_coordinator_update(self):
+        self._sync_control_owner()
         if ColorMode.HS in self._attr_supported_color_modes:
             self._color_brightness_observation, self._color_brightness = (
                 self._color_brightness_sample()
@@ -523,6 +533,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
     @property
     def color_temp_kelvin(self):
         """Return color temperature."""
+        self._sync_control_owner()
         if self._color_before_request is not None:
             hs, kelvin = self._confirmed_colors()
             if hs is not None or kelvin is not None:
@@ -540,6 +551,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
     @property
     def hs_color(self):
         """Return hs color."""
+        self._sync_control_owner()
         if self._color_before_request is not None:
             hs, kelvin = self._confirmed_colors()
             if hs is not None or kelvin is not None:
@@ -586,7 +598,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             adjusted_hs = None
             color_name = None
 
-        self._sync_brightness_owner()
+        self._sync_control_owner()
         brightness_before = tuple(
             sample for sample, _ in self._brightness_observations()
         )
@@ -651,8 +663,6 @@ class AlexaLight(CoordinatorEntity, LightEntity):
                 level = brightness / 255 if brightness is not None else None
                 if level is None:
                     _, level = self._color_brightness_sample()
-                if level is None:
-                    level = 1
                 color = (adjusted_hs[0], adjusted_hs[1] / 100, level)
             color_before = self._color_samples()
             # A coordinator poll may collect a newer sample during the write.
@@ -680,7 +690,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             color_name=color_name,
         )
         if control_refused(response):
-            confirmation.push_async_callback(self.coordinator.async_request_refresh)
+            confirmation.push_async_exit(partial(refresh_after_refusal, self))
             raise HomeAssistantError(
                 f"Alexa did not accept the light command for {self._name}"
             )

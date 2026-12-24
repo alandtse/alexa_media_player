@@ -95,7 +95,16 @@ the latest untimestamped reading by poll sequence, with dedicated brightness
 breaking a tie. For example, nested 50% at device time 20 from poll 1,
 untimestamped nested 60% from poll 2, and dedicated 20% at device time 10
 from poll 3 always produce 60%, regardless of delivery order. Explicit
-brightness always takes precedence.
+brightness always takes precedence. When no eligible or accepted brightness
+is available, the pinned AlexaPy API cannot send RGB without specifying a
+level. AMP refuses a colour-only command and requests a confirmation refresh;
+retry after brightness is known, or provide an explicit brightness. It does
+not substitute full brightness or retry through Phoenix.
+
+After authentication recovery, a partial discovery response must not route
+a previously mapped light or plug through Phoenix. Confirm that subsequent
+discovery restores its mapping, and that a replacement endpoint does not
+inherit the old light's colour or brightness fallback.
 
 ## Abbotsford HAOS smoke test
 

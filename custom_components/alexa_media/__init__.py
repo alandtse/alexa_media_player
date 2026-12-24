@@ -351,18 +351,16 @@ async def _get_inventory(login, hass=None):
             and sum(1 for email, _ in iter_accounts(hass) if email == login.email) > 1
         ):
             AlexaAPI.devices.pop(login.email, None)
-        previous = AlexaAPI.devices.get(login.email)
-        devices = await AlexaAPI.get_devices(login)
-        cached = (
-            devices is None
-            or devices is previous
-            or (
-                not devices
-                and previous is None
-                and AlexaAPI.devices.get(login.email) is devices
-            )
-        )
-        return deepcopy(devices), cached
+        # Seed an identity marker only when no list exists. AlexaPy returns the
+        # existing object on failure and a new object on success, even for [].
+        marker = []
+        previous = AlexaAPI.devices.setdefault(login.email, marker)
+        try:
+            devices = await AlexaAPI.get_devices(login)
+            return deepcopy(devices), devices is None or devices is previous
+        finally:
+            if AlexaAPI.devices.get(login.email) is marker:
+                AlexaAPI.devices.pop(login.email, None)
 
 
 async def _async_get_devices(hass, login):
@@ -1988,6 +1986,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     "%s: Network Discovery: %s entities will be monitored",
                                     hide_email(email),
                                     len(list(_entities_to_monitor)),
+                                )
+                                _entities_to_monitor -= routing.pending_endpoint_ids
+                                network_discovery_failed = bool(
+                                    routing.pending_endpoint_ids
                                 )
                                 if bootstrap_pending:
                                     registered, _ = _state_entity_ids(

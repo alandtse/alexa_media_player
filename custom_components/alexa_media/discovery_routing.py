@@ -81,6 +81,8 @@ class DiscoveryRouting:
         self.pending_endpoint_ids = pending
         self.pending_control_ids = pending & controls
         account["should_get_network"] = True
+        if coordinator is not None:
+            coordinator.async_update_listeners()
 
     def publish(self, account, sequence, endpoints, light_ids, color_properties):
         """Finish publishing the current discovery without yielding."""

@@ -258,6 +258,8 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         # Set while an authentication failure of the list API is reported.
         self._relogin_reported = False
         self._renewed_token: str | None = None
+        # Set when the list API refuses the login for the items of a list.
+        self._item_read_refused = False
         # The renewal before the first read is tried once per setup.
         self._early_renewal_tried = False
         # A requested read that has not started yet, and the task that runs it.
@@ -324,7 +326,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             if not isinstance(records, list):
                 return self._keep_or_fail("Alexa returned no list data")
 
-            all_items_confirmed = True
+            self._item_read_refused = False
             previous = self.data or {}
             lists: dict[str, AlexaList] = {}
             for record in records:
@@ -344,8 +346,6 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     )
                     if confirmed:
                         read_at = dt_util.utcnow()
-                    else:
-                        all_items_confirmed = False
                     if confirmed and items is not None:
                         await self._reconcile_order(list_id, items)
                 lists[list_id] = AlexaList(
@@ -357,7 +357,9 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     confirmed=confirmed,
                     read_at=read_at,
                 )
-            if all_items_confirmed:
+            # An item read that fails for another reason ends the episode too, or
+            # the next expired login would not be reported.
+            if not self._item_read_refused:
                 self._relogin_reported = False
                 self._renewed_token = None
         # This read may have found a new list or the first lists.
@@ -476,6 +478,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     await self.async_report_login_error(login)
                     raise
         except AlexapyLoginError as err:
+            self._item_read_refused = True
             _LOGGER.debug(
                 "%s: Unable to read the items of Alexa list %s: %s",
                 hide_email(self.email),
@@ -536,7 +539,8 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
     async def async_report_login_error(self, login) -> bool:
         """Report an authentication failure of the list API once per episode.
 
-        The episode ends with the next successful read of the lists and their items.
+        The episode ends with the next successful read of the lists in which no
+        item read is refused.
 
         The list API needs a valid OAuth access token, which runs out while
         Home Assistant is stopped, and it can also refuse a token that has not

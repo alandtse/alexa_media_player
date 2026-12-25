@@ -926,6 +926,51 @@ async def test_item_read_401_while_get_lists_succeeds_reports_relogin_once(
         assert report.call_count == 2
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"side_effect": AlexapyConnectionError("down")},
+        {"side_effect": ValueError("bad answer")},
+        {"return_value": {"itemInfoList": None}},
+    ],
+    ids=["connection", "value", "malformed"],
+)
+async def test_an_item_failure_for_another_reason_ends_the_relogin_episode(
+    hass, api, entry, account, failure
+):
+    """A list that keeps failing does not hide the next expired login."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    account["login_obj"].test_loggedin = AsyncMock(return_value=False)
+    shop_page = AsyncMock(**failure)
+
+    async def _page(login, list_id, **kwargs):
+        if list_id == "shop-1":
+            return await shop_page()
+        return {"itemInfoList": deepcopy(api.items[list_id])}
+
+    api.get_list_items_page.side_effect = _page
+    read_lists = api.get_lists.side_effect
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        api.get_lists.side_effect = AlexapyLoginError("401")
+        await coordinator.async_refresh()
+        assert report.call_count == 1
+
+        # The login works again, but the items of one list still can't be read.
+        api.get_lists.side_effect = read_lists
+        await coordinator.async_refresh()
+        shop_page.assert_awaited_once()
+        assert coordinator.data["shop-1"].confirmed is False
+        assert report.call_count == 1
+
+        api.get_lists.side_effect = AlexapyLoginError("401")
+        await coordinator.async_refresh()
+        assert report.call_count == 2
+
+
 async def test_a_refused_token_is_retried_with_the_renewed_token(
     hass, api, entry, account
 ):
@@ -1150,6 +1195,30 @@ async def test_failed_read_without_push_polls_at_the_shorter_interval(
 
     assert coordinator.update_interval == LISTS_SCAN_INTERVAL_WITHOUT_PUSH
     assert hass.states.get(shop).state == "1"
+
+
+async def test_disabled_lists_keep_the_long_interval(hass, api, entry, account):
+    """Neither a failed read nor a push close shortens it for disabled lists."""
+    account["http2"] = MagicMock()
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    registry = er.async_get(hass)
+    for list_id in ("shop-1", "todo-1", "custom-1"):
+        registry.async_update_entity(
+            _entity_id(hass, entry, list_id),
+            disabled_by=er.RegistryEntryDisabler.USER,
+        )
+    await coordinator.async_refresh()
+    assert coordinator.update_interval == LISTS_SCAN_INTERVAL_DISABLED
+
+    account["http2"] = None
+    coordinator.async_push_closed()
+    assert coordinator.update_interval == LISTS_SCAN_INTERVAL_DISABLED
+
+    api.get_lists.side_effect = AlexapyConnectionError("offline")
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success is False
+    assert coordinator.update_interval == LISTS_SCAN_INTERVAL_DISABLED
 
 
 async def test_interval_uses_the_entry_marketplace(hass, api, entry, account):

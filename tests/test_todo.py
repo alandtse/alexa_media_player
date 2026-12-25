@@ -2217,7 +2217,11 @@ def _use_translation_sentinels(monkeypatch):
         entity_platform.EntityPlatform
     )
     real_get_translations = translation_owner._async_get_translations
-    sentinel = "{list} · translated"
+    sentinels = {
+        "last_read": "{list} · translated",
+        "shopping_list_last_read": "Shopping · translated",
+        "to_do_list_last_read": "To-do · translated",
+    }
 
     async def _sentinel_translations(platform, language, category, integration):
         translations = await real_get_translations(
@@ -2226,7 +2230,10 @@ def _use_translation_sentinels(monkeypatch):
         if category == "entity" and integration == "alexa_media":
             translations = {
                 **translations,
-                "component.alexa_media.entity.sensor.last_read.name": sentinel,
+                **{
+                    f"component.alexa_media.entity.sensor.{key}.name": value
+                    for key, value in sentinels.items()
+                },
                 "component.alexa_media.entity.todo.shopping_list.name": "Compra",
                 "component.alexa_media.entity.todo.to_do_list.name": "Tarefas",
             }
@@ -2235,37 +2242,37 @@ def _use_translation_sentinels(monkeypatch):
     monkeypatch.setattr(
         translation_owner, "_async_get_translations", _sentinel_translations
     )
-    return sentinel
+    return sentinels
 
 
 async def test_last_read_sensor_name_uses_translations(
     hass, api, entry, account, read_sensors, monkeypatch
 ):
     """The sensor uses the translated name and the custom list name."""
-    sentinel = _use_translation_sentinels(monkeypatch)
+    sentinels = _use_translation_sentinels(monkeypatch)
     await _load(hass, entry)
     registry = er.async_get(hass)
     shop = _sensor_id(hass, entry, "shop-1")
     todo = _sensor_id(hass, entry, "todo-1")
     custom = _sensor_id(hass, entry, "custom-1")
 
-    assert registry.async_get(shop).translation_key == "last_read"
-    assert registry.async_get(todo).translation_key == "last_read"
+    assert registry.async_get(shop).translation_key == "shopping_list_last_read"
+    assert registry.async_get(todo).translation_key == "to_do_list_last_read"
     assert registry.async_get(custom).translation_key == "last_read"
     assert (
         hass.states.get(shop)
         .attributes["friendly_name"]
-        .endswith(sentinel.format(list="Compra"))
+        .endswith(sentinels["shopping_list_last_read"])
     )
     assert (
         hass.states.get(todo)
         .attributes["friendly_name"]
-        .endswith(sentinel.format(list="Tarefas"))
+        .endswith(sentinels["to_do_list_last_read"])
     )
     assert (
         hass.states.get(custom)
         .attributes["friendly_name"]
-        .endswith(sentinel.format(list="Hardware store"))
+        .endswith(sentinels["last_read"].format(list="Hardware store"))
     )
 
     renamed = deepcopy(LISTS)
@@ -2276,7 +2283,7 @@ async def test_last_read_sensor_name_uses_translations(
     assert (
         hass.states.get(custom)
         .attributes["friendly_name"]
-        .endswith(sentinel.format(list="Supplies"))
+        .endswith(sentinels["last_read"].format(list="Supplies"))
     )
 
 
@@ -2284,19 +2291,33 @@ async def test_disabled_last_read_sensors_store_translated_registry_name(
     hass, api, entry, account, read_sensors, monkeypatch
 ):
     """Default-disabled sensors store the translated built-in list name."""
-    sentinel = _use_translation_sentinels(monkeypatch)
+    sentinels = _use_translation_sentinels(monkeypatch)
     monkeypatch.setattr(
         AlexaListReadSensor, "_attr_entity_registry_enabled_default", False
     )
     await _load(hass, entry)
     registry = er.async_get(hass)
 
-    for list_id, list_name in (("shop-1", "Compra"), ("todo-1", "Tarefas")):
+    expected = {
+        "shop-1": (
+            "shopping_list_last_read",
+            sentinels["shopping_list_last_read"],
+        ),
+        "todo-1": (
+            "to_do_list_last_read",
+            sentinels["to_do_list_last_read"],
+        ),
+        "custom-1": (
+            "last_read",
+            sentinels["last_read"].format(list="Hardware store"),
+        ),
+    }
+    for list_id, (translation_key, original_name) in expected.items():
         entity_id = _sensor_id(hass, entry, list_id)
         registry_entry = registry.async_get(entity_id)
         assert registry_entry.disabled is True
-        assert registry_entry.translation_key == "last_read"
-        assert registry_entry.original_name == sentinel.format(list=list_name)
+        assert registry_entry.translation_key == translation_key
+        assert registry_entry.original_name == original_name
         assert registry_entry.unique_id == (
             f"{entry.entry_id}_list_{list_id}_last_read"
         )

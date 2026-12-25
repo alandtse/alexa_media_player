@@ -982,7 +982,6 @@ class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity
     """
 
     _attr_has_entity_name = True
-    _attr_translation_key = "last_read"
     _attr_device_class = SensorDeviceClass.TIMESTAMP
     _attr_entity_category = EntityCategory.DIAGNOSTIC
     _attr_entity_registry_enabled_default = False
@@ -1001,39 +1000,17 @@ class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity
         )
         description = LIST_DESCRIPTIONS.get(alexa_list.list_type)
         self._custom = description is None
-        self._list_translation_key = (
-            description.translation_key if description else None
-        )
-        self._list_name = description.name if description else alexa_list.name
-        self._set_list_placeholder()
+        if self._custom:
+            self._attr_translation_key = "last_read"
+            self._list_name = alexa_list.name
+            self._set_custom_list_placeholder()
+        else:
+            self._attr_translation_key = f"{description.translation_key}_last_read"
 
-    def add_to_platform_start(self, hass, platform, parallel_updates) -> None:
-        """Refresh the placeholder once platform translations are loaded."""
-        super().add_to_platform_start(hass, platform, parallel_updates)
-        self._set_list_placeholder()
-
-    def _set_list_placeholder(self) -> None:
-        """Set the list name in the name translation and clear its cache."""
-        list_name = self._list_name
-        platform = getattr(self, "platform_data", None) or getattr(
-            self, "platform", None
-        )
-        if (
-            not self._custom
-            and platform is not None
-            and self._list_translation_key is not None
-        ):
-            key = (
-                f"component.{platform.platform_name}.entity.todo."
-                f"{self._list_translation_key}.name"
-            )
-            list_name = platform.platform_translations.get(key, list_name)
-        self._attr_translation_placeholders = {"list": list_name or "List"}
+    def _set_custom_list_placeholder(self) -> None:
+        """Set the custom list name in the name translation and clear its cache."""
+        self._attr_translation_placeholders = {"list": self._list_name or "List"}
         self.__dict__.pop("name", None)
-
-    async def async_added_to_hass(self) -> None:
-        await super().async_added_to_hass()
-        self._set_list_placeholder()
 
     @callback
     def _handle_coordinator_update(self) -> None:
@@ -1041,7 +1018,7 @@ class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity
         alexa_list = self._list
         if self._custom and alexa_list is not None and alexa_list.name:
             self._list_name = alexa_list.name
-            self._set_list_placeholder()
+            self._set_custom_list_placeholder()
         super()._handle_coordinator_update()
 
     @property

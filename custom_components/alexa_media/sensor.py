@@ -753,8 +753,10 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._expired_trackers: dict[str, Callable] = {}
         self._deadline_retained_timers: dict[str, str | None] = {}
         self._expired_timer_versions: dict[str, str | None] = {}
-        # Pending timer callback records by timer id, for DELETE push matching.
-        self._pending_timer_notifications: dict[str, dict] = {}
+        # Pending timer callback records by run key, for DELETE push matching.
+        self._pending_timer_notifications: dict[object, tuple[object, dict]] = {}
+        # Version of canceled runs, kept so a stale snapshot cannot reschedule them.
+        self._cancelled_timer_runs: dict[object, str | None] = {}
         # Version of the last run that fired, by timer id.
         self._fired_timer_runs: dict[str, str] = {}
         self._prior_amz_id: Optional[str] = None
@@ -928,8 +930,10 @@ class AlexaMediaNotificationSensor(SensorEntity):
     def _schedule_event(self, event, when) -> None:
         """Fire the event of the given notification at its deadline."""
         timer_id = event[1].get("id")
-        if self._type == "Timer" and timer_id is not None:
-            self._pending_timer_notifications[timer_id] = event[1]
+        item_key, timer = event
+        pending_key = self._timer_run_key(timer, item_key)
+        if self._type == "Timer" and pending_key is not None:
+            self._pending_timer_notifications[pending_key] = (item_key, timer)
 
         @callback
         def _fire(time_date) -> None:
@@ -939,11 +943,35 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 self._expired_trackers.pop(timer_id, None)
                 self._deadline_retained_timers.pop(timer_id, None)
                 self._expired_timer_versions.pop(timer_id, None)
-            self._pending_timer_notifications.pop(timer_id, None)
+            self._pending_timer_notifications.pop(pending_key, None)
             self._trigger_timer_event(time_date, event)
 
         cancel = async_track_point_in_utc_time(self.hass, _fire, when)
         self._tracker = cancel
+
+    @staticmethod
+    def _timer_run_key(timer, item_key=None):
+        """Return a stable identity for a timer's id or notification index."""
+        if timer:
+            timer_id = timer.get("id")
+            if timer_id is not None:
+                return timer_id
+            notification_index = timer.get("notificationIndex")
+            if notification_index is not None:
+                return f"index:{notification_index}"
+        if item_key is not None:
+            return f"index:{item_key}"
+        return None
+
+    @staticmethod
+    def _notification_matches(notification_id, timer, item_key, pending_key=None):
+        """Return whether a DELETE notification id matches this timer record."""
+        return notification_id in (
+            timer.get("id"),
+            timer.get("notificationIndex"),
+            item_key,
+            pending_key,
+        )
 
     def _cancel_pending_timer_notification(self, notification_id) -> None:
         """Cancel a pending timer callback when Alexa pushes DELETE.
@@ -954,26 +982,98 @@ class AlexaMediaNotificationSensor(SensorEntity):
         """
         if self._type != "Timer" or not notification_id:
             return
-        for timer_id, timer in list(self._pending_timer_notifications.items()):
-            if notification_id not in (
-                timer.get("id"),
-                timer.get("notificationIndex"),
-                timer_id,
+        for pending_key, (item_key, timer) in list(
+            self._pending_timer_notifications.items()
+        ):
+            if not self._notification_matches(
+                notification_id, timer, item_key, pending_key
             ):
                 continue
-            if timer_id in self._expired_trackers:
-                self._expired_trackers.pop(timer_id)()
-                self._deadline_retained_timers.pop(timer_id, None)
-                self._expired_timer_versions.pop(timer_id, None)
-            elif (
-                self._tracker is not None
+            self._cancel_timer_notification(timer, item_key)
+            return
+        for item_key, timer in self._all:
+            if not self._notification_matches(notification_id, timer, item_key):
+                continue
+            self._cancel_timer_notification(timer, item_key)
+            return
+
+    def _cancel_timer_notification(self, timer, item_key) -> None:
+        """Cancel a timer's active/retained callback and remember its run."""
+        timer_id = timer.get("id")
+        self._remember_cancelled_timer(timer, item_key)
+        if timer_id is not None and timer_id in self._expired_trackers:
+            self._expired_trackers.pop(timer_id)()
+            self._deadline_retained_timers.pop(timer_id, None)
+            self._expired_timer_versions.pop(timer_id, None)
+        if self._tracker is not None and (
+            self._next == timer
+            or (
+                timer_id is not None
                 and self._next is not None
                 and self._next.get("id") == timer_id
+            )
+        ):
+            self._tracker()
+            self._tracker = None
+        self._discard_pending_timer_notification(timer, item_key)
+
+    def _discard_pending_timer_notification(self, timer, item_key=None) -> None:
+        """Remove pending callback records matching a timer or notification."""
+        timer_id = timer.get("id") if timer else None
+        run_key = self._timer_run_key(timer, item_key) if timer else None
+        for pending_key, (pending_item_key, record) in list(
+            self._pending_timer_notifications.items()
+        ):
+            if (
+                record is timer
+                or record == timer
+                or (item_key is not None and pending_item_key == item_key)
+                or (
+                    run_key is not None
+                    and self._timer_run_key(record, pending_item_key) == run_key
+                )
+                or (timer_id is not None and record.get("id") == timer_id)
             ):
-                self._tracker()
-                self._tracker = None
-            self._pending_timer_notifications.pop(timer_id, None)
+                self._pending_timer_notifications.pop(pending_key, None)
+
+    def _remember_cancelled_timer(self, timer, item_key=None) -> None:
+        """Store a bounded cancellation marker for the deleted timer run."""
+        run_key = self._timer_run_key(timer, item_key)
+        if run_key is None:
             return
+        self._cancelled_timer_runs.pop(run_key, None)
+        self._cancelled_timer_runs[run_key] = timer.get("version")
+        if len(self._cancelled_timer_runs) > _MAX_FIRED_TIMER_RUNS:
+            del self._cancelled_timer_runs[next(iter(self._cancelled_timer_runs))]
+
+    @staticmethod
+    def _version_is_newer(cancelled_version, version) -> bool:
+        """Return whether a numeric run version is strictly newer.
+
+        Unknown or nonnumeric versions never count as newer, so they keep the
+        cancellation marker active rather than risk re-arming a deleted run.
+        """
+        if version is None:
+            return False
+        if cancelled_version is None:
+            return True
+        try:
+            return int(version) > int(cancelled_version)
+        except (TypeError, ValueError):
+            return False
+
+    def _timer_run_is_cancelled(self, timer, item_key=None) -> bool:
+        """Return whether this timer run still matches a DELETE cancellation."""
+        if self._type != "Timer" or not timer:
+            return False
+        run_key = self._timer_run_key(timer, item_key)
+        if run_key not in self._cancelled_timer_runs:
+            return False
+        cancelled_version = self._cancelled_timer_runs[run_key]
+        if self._version_is_newer(cancelled_version, timer.get("version")):
+            self._cancelled_timer_runs.pop(run_key, None)
+            return False
+        return True
 
     def _drop_stale_expired_timer_events(self) -> None:
         """Cancel kept events whose timer was removed, stopped or restarted."""
@@ -1000,6 +1100,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
 
     def _trigger_timer_event(self, time_date, event) -> None:
         """Fire the event of a notification once for the run it ended."""
+        if self._timer_run_is_cancelled(event[1], event[0]):
+            return
         timer_id, version = event[1].get("id"), event[1].get("version")
         # Without an id or a version one run cannot be told apart from another.
         if self._type == "Timer" and timer_id is not None and version is not None:
@@ -1190,11 +1292,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
             # cancel any event triggers
             if self._tracker:
                 _LOGGER.debug("%s: Cancelling old event", self)
-                if (
-                    self._prior_value is not None
-                    and self._prior_value.get("id") is not None
-                ):
-                    self._pending_timer_notifications.pop(self._prior_value["id"], None)
+                if self._prior_value is not None:
+                    self._discard_pending_timer_notification(self._prior_value)
                 self._tracker()
             if self._attr_native_value is not None and self._status != "SNOOZED":
                 _LOGGER.debug(
@@ -1205,7 +1304,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 # _next is not always _active[0]: an alarm that already rang
                 # can stay ON and still sort first.
                 scheduled = next(item for item in self._active if item[1] is self._next)
-                self._schedule_event(scheduled, dt.as_utc(self._attr_native_value))
+                if not self._timer_run_is_cancelled(self._next, scheduled[0]):
+                    self._schedule_event(scheduled, dt.as_utc(self._attr_native_value))
 
     def _trigger_event(self, time_date, event=None) -> None:
         if event is None:
@@ -1358,6 +1458,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._deadline_retained_timers.clear()
         self._expired_timer_versions.clear()
         self._pending_timer_notifications.clear()
+        self._cancelled_timer_runs.clear()
 
     def _handle_event(self, event):
         """Handle events.

@@ -166,6 +166,58 @@ create_alarm:
       selector:
         text:
 
+update_alarm:
+  name: Update alarm
+  description: Change an active Echo alarm's time or recurrence, keeping its tone, music or radio selection. Disabled alarms cannot be edited.
+  fields:
+    entity_id:
+      name: Entity
+      description: Alexa Media Player device the alarm belongs to.
+      required: true
+      selector:
+        entity:
+          domain: media_player
+          integration: alexa_media
+    alarm_id:
+      name: Alarm ID
+      description:
+        Alarm ID or notification index from sorted_all on the next alarm
+        sensor.
+      required: true
+      selector:
+        text: null
+    time:
+      name: Time
+      description: New alarm time in the Echo's timezone.
+      required: true
+      example: 06:30:00
+      selector:
+        time: null
+    days:
+      name: Alarm days
+      description:
+        Omit or set to null to keep the current recurrence and a future one-off date.
+        A time already past on the original date rolls forward to the next occurrence.
+        An empty list selects the next one-off occurrence, which may move a future alarm to today. Presets must be used alone.
+        Monthly alarms cannot be edited. All edits require the Echo's timezone.
+      required: false
+      selector:
+        select:
+          multiple: true
+          options:
+            - mon
+            - tue
+            - wed
+            - thu
+            - fri
+            - sat
+            - sun
+            - weekdays
+            - weekends
+            - everyday
+            - today
+            - tomorrow
+
 list_alarms:
   name: List alarms (experimental)
   description: Returns cached alarm metadata for one Echo, including music station/provider.

@@ -29,6 +29,7 @@ from homeassistant.helpers.event import async_call_later
 from . import CONF_EMAIL, DATA_ALEXAMEDIA, DOMAIN as ALEXA_DOMAIN, hide_email
 from .alexa_media import AlexaMedia
 from .amazon_kids import KIDS_CAPABLE_FAMILIES, OPTION_NONE, async_get_state
+from .const import LOCAL_SPEAKER
 from .helpers import (
     _catch_login_errors,
     add_devices,
@@ -43,7 +44,6 @@ _LOGGER = logging.getLogger(__name__)
 # Only the alarm sound select polls, one request per Echo
 SCAN_INTERVAL = timedelta(minutes=30)
 PARALLEL_UPDATES = 1
-# A failed sound-list read is retried sooner than SCAN_INTERVAL, a few times
 SOUNDS_RETRY_DELAY = timedelta(minutes=1)
 SOUNDS_MAX_RETRIES = 5
 
@@ -288,6 +288,8 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
     @callback
     def _async_retry_sounds(self, _now) -> None:
         self._sounds_retry_unsub = None
+        if self._sounds_retry_task is not None:
+            self._sounds_retry_task.cancel()
         self._sounds_retry_task = self.hass.async_create_task(
             self._async_tracked_sounds_retry(), f"{self.entity_id} alarm sound list"
         )
@@ -407,16 +409,13 @@ class BluetoothSourceSelect(SelectEntity, AlexaMedia):
     @property
     def options(self) -> list[str]:
         """Return the paired Bluetooth audio sources."""
-        return [s for s in self._client.source_list if s != "Local Speaker"]
+        return [s for s in self._client.source_list if s != LOCAL_SPEAKER]
 
     @property
     def current_option(self) -> str | None:
         """Return the connected source, if it is still paired."""
-        source = self._client.source
-        if source in self.options:
-            return source
-        connected = self._client._connected_bluetooth
-        return connected if connected in self.options else None
+        source = self._client._get_source()
+        return source if source in self.options else None
 
     @property
     def available(self) -> bool:
@@ -471,7 +470,5 @@ class BluetoothSourceSelect(SelectEntity, AlexaMedia):
     @_catch_login_errors
     async def async_select_option(self, option: str) -> None:
         """Connect the Echo to the chosen Bluetooth source."""
-        if option not in self.options:
-            raise HomeAssistantError(f"Unknown Bluetooth source: {option}")
         await self._client.async_select_source(option)
         self.async_write_ha_state()

@@ -67,6 +67,8 @@ from . import (
 )
 from .alexa_media import AlexaMedia
 from .const import (
+    CONF_EXCLUDE_DEVICES,
+    CONF_INCLUDE_DEVICES,
     DEPENDENT_ALEXA_COMPONENTS,
     LOCAL_SPEAKER,
     MIN_TIME_BETWEEN_FORCED_SCANS,
@@ -236,6 +238,11 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         switch_adder = account_dict.get("switch_add_devices")
         if switch_adder:
             refresh_config = dict(config or {})
+            if discovery_info:
+                discovery_config = safe_get(discovery_info, ["config"], {}) or {}
+                for key in (CONF_INCLUDE_DEVICES, CONF_EXCLUDE_DEVICES):
+                    if key not in refresh_config and key in discovery_config:
+                        refresh_config[key] = discovery_config[key]
             refresh_config[CONF_EMAIL] = account
             if account_url:
                 refresh_config[CONF_URL] = account_url

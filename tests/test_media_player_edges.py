@@ -28,6 +28,8 @@ from runtime_test_helpers import attach_account, install_account
 
 from custom_components.alexa_media import media_player as mp
 from custom_components.alexa_media.const import (
+    CONF_EXCLUDE_DEVICES,
+    CONF_INCLUDE_DEVICES,
     CONF_PUBLIC_URL,
     CONF_QUEUE_DELAY,
     DATA_ALEXAMEDIA,
@@ -532,12 +534,21 @@ async def test_async_setup_platform_refresh_switch_from_discovery_config():
             hass,
             None,
             MagicMock(),
-            discovery_info={"config": {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}},
+            discovery_info={
+                "config": {
+                    CONF_EMAIL: EMAIL,
+                    CONF_URL: "amazon.com",
+                    CONF_INCLUDE_DEVICES: "Kitchen",
+                    CONF_EXCLUDE_DEVICES: "Garage",
+                }
+            },
         )
 
     called_config = setup_switches.await_args.args[1]
     assert called_config[CONF_EMAIL] == EMAIL
     assert called_config[CONF_URL] == "amazon.com"
+    assert called_config[CONF_INCLUDE_DEVICES] == "Kitchen"
+    assert called_config[CONF_EXCLUDE_DEVICES] == "Garage"
     assert setup_switches.await_args.args[2] is switch_adder
 
 

@@ -83,8 +83,12 @@ these patterns when touching integration code:
   objects, listeners or retry timers behind.
 - Redact emails and serials with `hide_email`/`hide_serial`; never log tokens,
   cookies, passwords or OTP secrets.
-- Keep `strings.json`, `services.yaml` and translations in sync with
-  user-facing names and descriptions.
+- Keep `strings.json`, `services.yaml` and `translations/en.json` in sync with
+  user-facing names and descriptions. Do not edit the other files in
+  `translations/`: they come from
+  [Lokalise](https://app.lokalise.com/project/465185555eee18dd537ca6.39714580/)
+  and are overwritten on release. Home Assistant uses English until a string is
+  translated.
 - Add regression tests for service, options, reauth, setup-retry and unload
   paths.
 

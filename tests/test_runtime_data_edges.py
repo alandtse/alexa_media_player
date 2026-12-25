@@ -24,19 +24,17 @@ def test_email_and_url_fallbacks():
     assert bare.email == ""
     assert bare.url == ""
 
-    # A missing/empty stored email falls back to the login email.
     entry = SimpleNamespace(data={CONF_EMAIL: "", CONF_URL: "amazon.de"}, options={})
     with_login = AlexaRuntimeData(login_obj=login, config_entry=entry)
     assert with_login.email == "login@example.com"
     assert with_login.url == "amazon.co.uk"
 
-    # Without a login the entry URL is used even though there is no login yet.
     entry_only = AlexaRuntimeData(config_entry=entry)
     assert entry_only.url == "amazon.de"
 
 
 def test_mapping_update_values_and_extra_contains():
-    """update/values include typed and extra keys, including deleted keys."""
+    """update/values include typed and extra keys; iteration excludes deleted keys."""
     runtime = AlexaRuntimeData()
     runtime.update({"coordinator": "coord", "platform_value": {"a": 1}})
     assert runtime.coordinator == "coord"
@@ -51,6 +49,7 @@ def test_mapping_update_values_and_extra_contains():
 
     del runtime["setup_alexa"]
     assert "setup_alexa" not in list(runtime.keys())
+    assert "setup_alexa" not in list(runtime)
     assert "setup_alexa" not in dict(runtime.items())
     assert runtime.get("setup_alexa") is None
     assert len(list(runtime.values())) == len(list(runtime.keys()))
@@ -64,7 +63,6 @@ def test_direct_assignment_updates_mirrored_extra_key():
     assert runtime["platform_value"] == 2
     assert runtime.extra["platform_value"] == 2
 
-    # Assigning a typed field after deletion makes it visible again.
     runtime["http2error"] = 7
     del runtime["http2error"]
     assert "http2error" not in runtime

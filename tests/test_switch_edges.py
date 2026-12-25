@@ -11,6 +11,7 @@ from homeassistant.exceptions import (
     NoEntitySpecifiedError,
 )
 from homeassistant.helpers.entity import EntityCategory
+from homeassistant.util import slugify
 import pytest
 from runtime_test_helpers import install_account
 
@@ -44,7 +45,8 @@ def _client(serial=SERIAL, email=EMAIL, url="amazon.com"):
     login.email = email
     login.url = url
     client = MagicMock()
-    client.unique_id = serial
+    # A second account scopes the client's unique_id to the serial and email.
+    client.unique_id = slugify(f"{serial}_{email}")
     client.device_serial_number = serial
     client._login = login
     client.available = True
@@ -318,7 +320,7 @@ async def test_unload_removes_amazon_kids_switches():
 
 
 async def test_media_switch_added_to_hass_registers_only_when_enabled():
-    """Disabled switches do not subscribe, while missing enabled continues."""
+    """Disabled switches do not subscribe; enabled switches register their handler."""
     client = _client()
     switch = ShuffleSwitch(client)
     switch.hass = MagicMock()
@@ -430,7 +432,7 @@ def test_media_switch_hidden_icon_and_base_icon():
     assert switch.icon == "mdi:minus-circle"
     assert switch.assumed_state is True
     assert switch.device_class == "switch"
-    assert switch.device_info == {"identifiers": {(DOMAIN, SERIAL)}}
+    assert switch.device_info == {"identifiers": {(DOMAIN, client.unique_id)}}
 
     client.dnd_state = False
     assert switch.icon == "mdi:minus-circle-off"
@@ -624,9 +626,9 @@ def test_kids_switch_state_and_device_info():
     assert entity.entity_category == EntityCategory.CONFIG
     assert entity.is_on is None
     assert entity.available is False
-    assert entity.unique_id == f"{SERIAL}_amazon_kids_switch"
+    assert entity.unique_id == f"{client.unique_id}_amazon_kids_switch"
     assert entity.device_info == {
-        "identifiers": {(DOMAIN, SERIAL)},
+        "identifiers": {(DOMAIN, client.unique_id)},
     }
 
     kids.devices[SERIAL] = {"kids": True, "child": "kid-1", "last_child": "kid-1"}
@@ -710,3 +712,62 @@ async def test_kids_switch_turn_off_disables_and_refreshes():
 
     disable.assert_awaited_once_with(login, SERIAL, "echo")
     kids.async_refresh.assert_awaited_once()
+
+
+def test_smart_switch_available_follows_coordinator():
+    """SmartSwitch.available reflects coordinator health and entity connectivity."""
+    coordinator = MagicMock()
+    coordinator.last_update_success = True
+    switch = SmartSwitch(
+        coordinator, MagicMock(), {"id": "switch-1", "name": "Coffee Maker"}
+    )
+
+    coordinator.data = {
+        "switch-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "OK"},
+            }
+        ]
+    }
+    assert switch.available is True
+
+    coordinator.data = {
+        "switch-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "UNREACHABLE"},
+            }
+        ]
+    }
+    assert switch.available is False
+
+    coordinator.data = {
+        "switch-1": [
+            {
+                "namespace": "__alexa_media_polling_error__",
+                "error": "DEVICE_OFFLINE",
+            }
+        ]
+    }
+    assert switch.available is False
+
+    coordinator.data = {"switch-1": []}
+    assert switch.available is False
+
+    coordinator.data = {"other": []}
+    assert switch.available is True
+
+    coordinator.data = {
+        "switch-1": [
+            {
+                "namespace": "Alexa.EndpointHealth",
+                "name": "connectivity",
+                "value": {"value": "OK"},
+            }
+        ]
+    }
+    coordinator.last_update_success = False
+    assert switch.available is False

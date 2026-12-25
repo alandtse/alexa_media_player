@@ -1,5 +1,6 @@
 """Edge-case tests for helper functions."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,6 +19,7 @@ from custom_components.alexa_media.helpers import (
     _norm_filter_token,
     add_devices,
     alarm_just_dismissed,
+    async_recover_login,
     async_restart_device,
     config_entry_config,
     config_entry_option,
@@ -442,6 +444,81 @@ def test_report_relogin_required_validates_context_and_fires_event():
             "stats": {"api_calls": 2},
         },
     )
+
+
+@pytest.fixture
+def failed_login():
+    """Provide an account whose login failed, and the patched relogin report."""
+    login = MagicMock(email=EMAIL, url="amazon.com")
+    login.status = {"login_successful": False}
+    login.test_loggedin = AsyncMock(return_value=False)
+    hass = MagicMock()
+    account = install_account(hass, EMAIL, {"login_obj": login})
+    with patch(
+        "custom_components.alexa_media.helpers.report_relogin_required"
+    ) as report:
+        yield hass, account, login, report
+
+
+@pytest.mark.asyncio
+async def test_reads_that_fail_together_report_one_lost_login(failed_login):
+    """Only one login test and one report happen for concurrent failures."""
+    hass, account, login, report = failed_login
+    release = asyncio.Event()
+
+    async def _test_loggedin():
+        await release.wait()
+        return False
+
+    login.test_loggedin.side_effect = _test_loggedin
+    first = asyncio.create_task(async_recover_login(hass, login))
+    await asyncio.sleep(0)
+    await async_recover_login(hass, login)
+    report.assert_not_called()
+    release.set()
+    await first
+    login.test_loggedin.assert_awaited_once_with()
+    report.assert_called_once_with(hass, login, EMAIL, require_status=False)
+
+    # A later episode is tested and reported again.
+    await async_recover_login(hass, login)
+    assert report.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_login_is_not_reported_when_it_works_or_was_replaced(failed_login):
+    """A working, replaced or already renewing login is not reported."""
+    hass, account, login, report = failed_login
+    login.test_loggedin.return_value = True
+    assert await async_recover_login(hass, login) is True
+
+    account["login_in_progress"] = True
+    assert await async_recover_login(hass, login) is False
+    account["login_in_progress"] = False
+    login.test_loggedin.assert_awaited_once_with()
+
+    async def _replaced_during_test():
+        account["login_obj"] = MagicMock()
+        return False
+
+    login.test_loggedin.side_effect = _replaced_during_test
+    assert await async_recover_login(hass, login) is False
+    assert login.test_loggedin.await_count == 2
+    await async_recover_login(hass, login)
+    assert login.test_loggedin.await_count == 2
+    await async_recover_login(hass, MagicMock(email="other@example.com"))
+    report.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_login_test_does_not_block_the_next_one(failed_login):
+    """A login test that raises leaves the account ready for another test."""
+    hass, _account, login, report = failed_login
+    login.test_loggedin.side_effect = [RuntimeError("boom"), False]
+    with pytest.raises(RuntimeError, match="boom"):
+        await async_recover_login(hass, login)
+    await async_recover_login(hass, login)
+    report.assert_called_once()
 
 
 @pytest.mark.parametrize(

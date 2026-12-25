@@ -563,6 +563,35 @@ def report_relogin_required(hass, login, email, *, require_status: bool = True) 
     return True
 
 
+async def async_recover_login(hass, login) -> bool:
+    """Return whether the login still works after a read failed on login.
+
+    AlexaPy marks the login failed when Amazon answers a read with 401 or its
+    sign-in page, and polling pauses until that is resolved. Testing the login
+    restores it if it still works; if not, a relogin is requested. One test per
+    account runs at a time, so reads that fail together request one relogin,
+    and a login that reauthentication replaced is left alone.
+    """
+    account = get_account_or_none(hass, login.email, login.url)
+    if (
+        account is None
+        or account.get("login_obj") is not login
+        or account.get("login_in_progress")
+        or account.get("failed_login_test")
+    ):
+        return False
+    account["failed_login_test"] = True
+    try:
+        logged_in = await login.test_loggedin()
+    finally:
+        account.pop("failed_login_test", None)
+    if account.get("login_obj") is not login:
+        return False
+    if not logged_in:
+        report_relogin_required(hass, login, login.email, require_status=False)
+    return logged_in
+
+
 def _existing_serials(hass, login_obj) -> list:
     """Retrieve existing serial numbers for a given login object."""
     email: str = login_obj.email

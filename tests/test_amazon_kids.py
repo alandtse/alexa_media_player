@@ -4,6 +4,7 @@ import asyncio
 import socket
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
+from alexapy import AlexapyLoginError
 import pytest
 from runtime_test_helpers import install_account
 
@@ -589,3 +590,84 @@ async def test_alexapy_without_dashboard_check_keeps_entities(kids):
     await state.async_refresh()
     assert added == ["switch"]
     assert state.dashboard_available is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failing", ["get_child_profiles", "get_child_mode", "get_device_child"]
+)
+async def test_login_error_stops_the_poll_and_asks_for_a_login_once(kids, failing):
+    """A lost login is reported once, keeps the cache and recovers afterwards."""
+    state, api, _ = kids
+    state.login.status = {"login_successful": True}
+    state.track("A", "echo")
+    state.track("B", "echo")
+    api.get_child_profiles.return_value = [
+        {"directedId": "child-id", "firstName": "Child"}
+    ]
+    api.get_child_mode.return_value = True
+    await state.async_refresh()
+    cached = {serial: state.state(serial).copy() for serial in ("A", "B")}
+    listener = MagicMock()
+    state.async_add_listener(listener)
+
+    def _signed_out(*_args):
+        state.login.status = {"login_successful": False}
+        raise AlexapyLoginError("sign-in page")
+
+    api.reset_mock()
+    getattr(api, failing).side_effect = _signed_out
+    with patch(
+        "custom_components.alexa_media.amazon_kids.async_recover_login",
+        AsyncMock(return_value=False),
+    ) as report:
+        await state.async_refresh()
+        report.assert_awaited_once_with(state.hass, state.login)
+        # Nothing else is read once the login is known to be lost.
+        assert getattr(api, failing).await_count == 1
+        assert api.get_child_mode.await_count <= 1
+
+        # Polls wait for the new login instead of asking for it again.
+        reads = len(api.mock_calls)
+        await state.async_refresh()
+        assert len(api.mock_calls) == reads
+        report.assert_awaited_once()
+        assert {serial: state.state(serial) for serial in ("A", "B")} == cached
+        assert state.child_options == ["Child"]
+
+        getattr(api, failing).side_effect = None
+        api.get_child_mode.return_value = False
+        state.login.status = {"login_successful": True}
+        await state.async_refresh()
+        report.assert_awaited_once()
+    assert state.state("A")["kids"] is False
+    assert state.state("B")["kids"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refused", ["get_child_profiles", "get_device_child"])
+async def test_dashboard_refusing_a_working_login_keeps_devices_updating(kids, refused):
+    """A sign-in page from the parent dashboard alone does not stop the poll."""
+    state, api, _ = kids
+    for serial in ("A", "B", "C"):
+        state.track(serial, "echo")
+    api.get_child_profiles.return_value = [
+        {"directedId": "child-id", "firstName": "Child"}
+    ]
+    api.get_child_mode.return_value = True
+    await state.async_refresh()
+
+    api.reset_mock()
+    getattr(api, refused).side_effect = AlexapyLoginError("sign-in page")
+    api.get_child_mode.side_effect = lambda _login, serial, _type: serial != "C"
+    with patch(
+        "custom_components.alexa_media.amazon_kids.async_recover_login",
+        AsyncMock(return_value=True),
+    ) as recover:
+        await state.async_refresh()
+    # The dashboard is asked, and the login tested, only once per poll.
+    recover.assert_awaited_once_with(state.hass, state.login)
+    assert api.get_device_child.await_count == int(refused == "get_device_child")
+    assert [state.state(serial)["kids"] for serial in "ABC"] == [True, True, False]
+    assert state.state("A")["child"] == state.state("B")["child"] == "child-id"
+    assert state.child_options == ["Child"]

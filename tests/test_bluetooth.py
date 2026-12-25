@@ -139,7 +139,10 @@ def _add_echo(account, capabilities=("PAIR_BT_SOURCE",), **client_kwargs):
 
 def _entry():
     return SimpleNamespace(
-        data={"email": EMAIL}, options={}, async_on_unload=MagicMock()
+        entry_id="entry-bluetooth",
+        data={"email": EMAIL},
+        options={},
+        async_on_unload=MagicMock(),
     )
 
 
@@ -630,10 +633,18 @@ async def test_switch_setup_registers_and_deduplicates(mock_hass, account):
     assert await switch_platform.async_setup_entry(mock_hass, _entry(), callback)
     registered = account["entities"]["switch"][SERIAL]["bluetooth"]
     assert registered.unique_id == f"{SERIAL}_bluetooth"
-    assert scheduled == [registered]
+    assert [
+        entity for entity in scheduled if entity.unique_id.endswith("_bluetooth")
+    ] == [registered]
+    assert [
+        entity.unique_id
+        for entity in scheduled
+        if entity.unique_id.endswith("_connected_devices")
+    ] == ["entry-bluetooth_connected_devices"]
 
     assert await switch_platform.async_setup_entry(mock_hass, _entry(), callback)
-    assert scheduled == [registered]
+    assert len(scheduled) == 2
+    assert scheduled[-1].unique_id == "entry-bluetooth_connected_devices"
 
 
 @pytest.mark.asyncio

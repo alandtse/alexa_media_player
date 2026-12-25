@@ -102,6 +102,40 @@ async def test_binary_sensor_setup_adds_extended_discovery_contact():
     assert add.await_args.args[2] is callback
 
 
+async def test_binary_sensor_setup_skips_extended_discovery_contact_when_disabled():
+    """Extended discovery off creates no Alexa-connected contact sensors."""
+    hass = _hass()
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "devices": {
+                "media_player": {},
+                "binary_sensor": [{"id": "contact-1", "name": "Back Door"}],
+            },
+            "entities": {
+                "media_player": {},
+                "binary_sensor": [],
+            },
+            "options": {CONF_EXTENDED_ENTITY_DISCOVERY: False},
+            "coordinator": MagicMock(),
+            "login_obj": MagicMock(email=EMAIL, url="amazon.com"),
+        },
+    )
+    callback = MagicMock()
+
+    with patch.object(
+        binary_platform, "add_devices", AsyncMock(return_value=True)
+    ) as add:
+        assert await binary_platform.async_setup_platform(
+            hass, {"email": EMAIL}, callback
+        )
+
+    assert account["entities"]["binary_sensor"] == []
+    add.assert_awaited_once()
+    assert add.await_args.args[1] == []
+
+
 async def test_binary_sensor_setup_adds_kids_sensor_for_echo():
     """A Kids-capable Echo with a media player gets a shared-state sensor."""
     hass = _hass()

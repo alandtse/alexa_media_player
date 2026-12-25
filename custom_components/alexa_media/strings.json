@@ -573,6 +573,9 @@
       "bluetooth": {
         "name": "Bluetooth"
       },
+      "connected_devices": {
+        "name": "Connected devices"
+      },
       "do_not_disturb": {
         "name": "Do not disturb"
       },

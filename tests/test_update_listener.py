@@ -138,6 +138,40 @@ async def _wait_until(predicate, timeout=1.0):
     await asyncio.wait_for(_poll(), timeout=timeout)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_extended_discovery_change_reloads_entry(enabled):
+    """Changing the connected-device option reloads and mirrors runtime state."""
+    hass = MagicMock()
+    hass.config_entries.async_reload = AsyncMock()
+    entry = MagicMock()
+    entry.entry_id = "entry-id"
+    entry.data = {}
+    entry.options = {CONF_EXTENDED_ENTITY_DISCOVERY: enabled}
+    entry.runtime_data = {"options": {CONF_EXTENDED_ENTITY_DISCOVERY: not enabled}}
+
+    await alexa_media.update_listener(hass, entry)
+
+    hass.config_entries.async_reload.assert_awaited_once_with("entry-id")
+    assert entry.runtime_data["options"][CONF_EXTENDED_ENTITY_DISCOVERY] is enabled
+
+
+@pytest.mark.asyncio
+async def test_unchanged_extended_discovery_does_not_reload():
+    """An unchanged connected-device option leaves the loaded entry alone."""
+    hass = MagicMock()
+    hass.config_entries.async_reload = AsyncMock()
+    entry = MagicMock()
+    entry.entry_id = "entry-id"
+    entry.data = {}
+    entry.options = {CONF_EXTENDED_ENTITY_DISCOVERY: True}
+    entry.runtime_data = {"options": {CONF_EXTENDED_ENTITY_DISCOVERY: True}}
+
+    await alexa_media.update_listener(hass, entry)
+
+    hass.config_entries.async_reload.assert_not_awaited()
+
+
 def _stored_options(hass, entry):
     """Return the options the integration keeps for the entry's account."""
     return entry.runtime_data["options"]

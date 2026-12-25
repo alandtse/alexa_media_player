@@ -152,6 +152,9 @@
       "bluetooth": {
         "name": "Bluetooth"
       },
+      "connected_devices": {
+        "name": "Connected devices"
+      },
       "display_power": {
         "name": "Display"
       },

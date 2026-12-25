@@ -43,7 +43,9 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 - Echo temperature, Amazon Indoor Air Quality Monitor sensors and Alexa Guard.
 - Amazon Kids child-mode switch, select and binary sensor.
 - Optional extended discovery of lights, smart plugs/switches, contact sensors
-  and their battery levels through Alexa.
+  and their battery levels through Alexa. A config switch on the Alexa Account
+  device toggles that option and reloads the entry so the entities are added
+  or removed.
 - Echo Show / Echo Dot with clock display power, brightness and adaptive
   brightness controls.
 - Restart button for Echo devices that support remote reboot.

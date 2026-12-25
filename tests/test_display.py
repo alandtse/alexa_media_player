@@ -1596,7 +1596,10 @@ async def test_display_retry_stops_when_entry_is_unloaded(monkeypatch):
         "login_obj": MagicMock(),
     }
     entry = SimpleNamespace(
-        data={"email": EMAIL}, options={}, async_on_unload=MagicMock()
+        entry_id="entry-display",
+        data={"email": EMAIL},
+        options={},
+        async_on_unload=MagicMock(),
     )
     account_dict["config_entry"] = entry
     entry.runtime_data = account_dict

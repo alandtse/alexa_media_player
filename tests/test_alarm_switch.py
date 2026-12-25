@@ -123,7 +123,9 @@ async def test_switch_per_repeating_alarm(hass, entry, account_dict):
 
     assert alarm_entity(hass, "idx-1") is None
     assert [
-        state.attributes["alarm_id"] for state in hass.states.async_all("switch")
+        state.attributes["alarm_id"]
+        for state in hass.states.async_all("switch")
+        if "alarm_id" in state.attributes
     ] == ["idx-3"]
     weekends = hass.states.get(alarm_entity(hass, "idx-3"))
     assert weekends.state == "off"
@@ -219,7 +221,11 @@ async def test_switches_wait_for_media_player(hass, entry, account_dict):
     platform = await setup_switches(hass, entry)
 
     assert alarm_entity(hass, "idx-1")
-    assert not platform.entities
+    assert [
+        entity
+        for entity in platform.entities.values()
+        if entity.unique_id.startswith(f"{SERIAL}_alarm_")
+    ] == []
 
     client.entity_id = entity_id
     async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})

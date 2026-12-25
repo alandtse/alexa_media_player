@@ -178,7 +178,6 @@ async def entry(hass, account):
 
 WITH_SENSORS = "_test_with_sensors"
 LAST_READ_CLOCK_START = "2026-01-05 08:00:00+00:00"
-LIST_POLL_INTERVAL = timedelta(minutes=15)
 SERVICE_READ_INTERVAL = timedelta(minutes=1)
 
 
@@ -2178,7 +2177,7 @@ async def test_last_read_sensors_follow_complete_reads(
 
     # The items of one list cannot be read: its read time and count stay,
     # while the other list moves on.
-    freezer.tick(LIST_POLL_INTERVAL)
+    freezer.tick(LISTS_SCAN_INTERVAL)
     second = dt_util.utcnow()
     api.items["custom-1"].append(
         {"itemId": "nails", "itemName": "nails", "itemStatus": "ACTIVE", "version": 1}
@@ -2193,14 +2192,14 @@ async def test_last_read_sensors_follow_complete_reads(
     assert hass.states.get(custom).attributes[ATTR_LAST_READ_ITEMS] == 2
 
     # The whole read fails: every list keeps its read time.
-    freezer.tick(LIST_POLL_INTERVAL)
+    freezer.tick(LISTS_SCAN_INTERVAL)
     api.get_lists.side_effect = AlexapyConnectionError("down")
     await coordinator.async_refresh()
     assert _read_at(hass, shop) == first
     assert _read_at(hass, custom) == second
 
     # Recovery moves the read time on.
-    freezer.tick(LIST_POLL_INTERVAL)
+    freezer.tick(LISTS_SCAN_INTERVAL)
     third = dt_util.utcnow()
     api.get_lists.side_effect = lambda login, **kwargs: deepcopy(LISTS)
     api.read_items.side_effect = lambda login, list_id, **kwargs: deepcopy(
@@ -2234,8 +2233,6 @@ def _use_translation_sentinels(monkeypatch):
                     f"component.alexa_media.entity.sensor.{key}.name": value
                     for key, value in sentinels.items()
                 },
-                "component.alexa_media.entity.todo.shopping_list.name": "Compra",
-                "component.alexa_media.entity.todo.to_do_list.name": "Tarefas",
             }
         return translations
 
@@ -2333,7 +2330,7 @@ async def test_a_poll_with_the_same_items_leaves_the_list_entity_unchanged(
     shop = _entity_id(hass, entry, "shop-1")
     before = hass.states.get(shop)
 
-    freezer.tick(LIST_POLL_INTERVAL)
+    freezer.tick(LISTS_SCAN_INTERVAL)
     await coordinator.async_refresh()
     await hass.async_block_till_done()
 

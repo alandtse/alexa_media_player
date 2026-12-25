@@ -62,8 +62,11 @@ For power and colour commands, compare the Home Assistant state immediately
 after Alexa accepts the write and after the coordinator receives a newer
 sample. An accepted colour-temperature write should switch HA to
 `color_temp` mode even while the coordinator still holds the previous HS
-sample. An unrelated power or colour command should preserve brightness and
-allow a newer brightness sample to take precedence.
+sample. A power-only or colour-temperature command should not establish a new
+brightness cutoff unless it also writes brightness. An accepted RGB command
+establishes a brightness cutoff even when it inferred the level; a delayed
+pre-dispatch poll must not undo that level. A genuinely newer brightness
+observation remains eligible, including during the command.
 
 Repeat the rapid-command test after the 15-second requested-state window while
 the coordinator still holds the pre-write brightness sample. A colour-only
@@ -80,14 +83,16 @@ latest coordinator poll determines which value the colour-only command uses.
 If dispatch and confirmation both fail, Home Assistant should surface the
 dispatch error and log the confirmation failure.
 
-GraphQL colour and outgoing brightness use device timestamps when available.
+GraphQL colour, displayed brightness on mapped colour lights and outgoing
+brightness use device timestamps when available.
 An untimestamped reading can supersede an accepted write only when its
 original poll started after dispatch and it was absent from the pre-write
 snapshot. The display TTL does not establish freshness. Nested brightness
 keeps the original colour property's observation and retention lifetime even
 when temperature wins colour-mode selection.
 
-For outgoing brightness, keep at most one timestamped and one untimestamped
+For displayed and outgoing brightness on mapped colour lights, keep at most
+one timestamped and one untimestamped
 reading per brightness source, with each reading's own retention lifetime.
 Rank timestamped readings by newest device timestamp, then later poll
 sequence, then dedicated brightness if both tie. Compare that winner with
@@ -103,8 +108,13 @@ not substitute full brightness or retry through Phoenix.
 
 After authentication recovery or ordinary rediscovery, a partial discovery
 response must not route a previously mapped light or plug through Phoenix.
-Confirm that discovery retries until the mapping is restored. Never-mapped
-devices remain eligible for Phoenix. Authentication changes retire old control
+Confirm that a missing control triggers at most three successful incomplete
+discovery snapshots per recovery episode (the initial omission and two
+automatic retries). The control remains non-writable afterward, but unrelated
+devices no longer require full discovery each poll. A later independently
+requested discovery may restore the mapping. Newly missing controls have
+their own retry budget, and never-mapped devices remain eligible for Phoenix.
+Authentication changes retire old control
 samples immediately; a replacement endpoint must not inherit old power, colour
 or brightness. Confirm that a Phoenix command already in flight does not
 publish its acknowledgement to a newly mapped GraphQL endpoint.

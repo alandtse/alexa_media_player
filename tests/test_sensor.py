@@ -894,6 +894,20 @@ def test_cancelled_timer_without_version_allows_a_new_version() -> None:
     assert _fired_timer_ids(sensor) == ["tea"]
 
 
+def test_cancelled_timer_aliases_are_bounded() -> None:
+    """One retained timer cannot grow an unbounded alias set."""
+    sensor = _timer_sensor({"tea": TEA_MS})
+    sensor._cancelled_timer_aliases = {f"old-{i}": "old" for i in range(200)}
+
+    sensor._remember_cancelled_timer(
+        {"id": "tea", "notificationIndex": "idx", "version": "1"}, "idx"
+    )
+
+    assert len(sensor._cancelled_timer_aliases) == 200
+    assert "old-0" not in sensor._cancelled_timer_aliases
+    assert sensor._cancelled_timer_aliases["index:idx"] == "tea"
+
+
 def test_cancelled_timer_marker_is_bounded() -> None:
     """Cancellation history keeps only the most recent timer ids."""
     scheduler = _FakeScheduler()
@@ -1186,6 +1200,7 @@ def test_cancelled_timer_non_numeric_versions_stay_blocked() -> None:
     assert sensor._timer_run_is_cancelled({"id": "tea", "version": None}, "tea")
     assert sensor._cancelled_timer_runs["tea"] == "beta"
     assert sensor._merge_cancelled_version(["2", "beta"]) == "beta"
+    assert sensor._merge_cancelled_version(["5", 5]) == "5"
     sensor._remember_cancelled_timer({}, None)
     assert sensor._cancelled_timer_runs == {"tea": "beta"}
 

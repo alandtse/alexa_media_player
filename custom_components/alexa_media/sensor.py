@@ -79,6 +79,7 @@ _ABSOLUTE_ZERO = {"CELSIUS": -273.15, "FAHRENHEIT": -459.67, "KELVIN": 0}
 # Fired timer runs are remembered after Amazon stops reporting the timer, so
 # keep only the most recent ones.
 _MAX_FIRED_TIMER_RUNS = 50
+_MAX_CANCELLED_TIMER_ALIASES = 200
 
 
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
@@ -1059,7 +1060,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 numeric.append((int(version), version))
             except (TypeError, ValueError):
                 return version
-        return max(numeric)[1] if numeric else None
+        return max(numeric, key=lambda item: item[0])[1] if numeric else None
 
     def _remember_cancelled_timer(self, timer, item_key=None) -> None:
         """Store a bounded cancellation marker for the deleted timer run."""
@@ -1098,6 +1099,10 @@ class AlexaMediaNotificationSensor(SensorEntity):
         )
         for alias in alias_keys:
             self._cancelled_timer_aliases[alias] = primary_key
+        while len(self._cancelled_timer_aliases) > _MAX_CANCELLED_TIMER_ALIASES:
+            self._cancelled_timer_aliases.pop(
+                next(iter(self._cancelled_timer_aliases)), None
+            )
         if len(self._cancelled_timer_runs) > _MAX_FIRED_TIMER_RUNS:
             self._forget_cancelled_timer(next(iter(self._cancelled_timer_runs)))
 

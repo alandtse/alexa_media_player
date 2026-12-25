@@ -37,7 +37,10 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 - Next alarm, timer and reminder sensors with dismissal events.
 - A switch for each repeating alarm.
 - Do Not Disturb, shuffle, repeat and Bluetooth switches; a Bluetooth source
-  select; alarm and notification volume.
+  select; alarm and notification volume. Duplicate Bluetooth source names are
+  disambiguated by address, non-source paired entries never share a source
+  label, and a label changes when a duplicate is added or removed. Addressless
+  duplicates with no distinguishing data follow the snapshot order.
 - Ascending alarm switch and alarm sound select.
 - Echo temperature, Amazon Indoor Air Quality Monitor sensors and Alexa Guard.
 - Amazon Kids child-mode switch, select and binary sensor.
@@ -130,8 +133,9 @@ Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 Amazon turns alarms on when it changes their schedule. This action only
 edits active alarms. It requires the Echo's timezone and a stable alarm ID.
 Monthly alarms are unsupported. The action checks the alarm with Alexa
-before writing. An overlapping action on the same alarm is rejected while a
-change is in progress. Wait for it to finish before retrying. Alexa can
+before writing. If the Alexa login changes during this check, refresh the
+alarm list and retry the edit. An overlapping action on the same alarm is
+rejected while a change is in progress. Wait for it to finish before retrying. Alexa can
 return cached data, so wait for the alarm list to
 refresh after changes. If a request times out, check the alarm in Alexa
 before retrying.

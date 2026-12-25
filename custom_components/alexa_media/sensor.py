@@ -753,6 +753,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._expired_trackers: dict[str, Callable] = {}
         self._deadline_retained_timers: dict[str, str | None] = {}
         self._expired_timer_versions: dict[str, str | None] = {}
+        # Pending timer callback records by timer id, for DELETE push matching.
+        self._pending_timer_notifications: dict[str, dict] = {}
         # Version of the last run that fired, by timer id.
         self._fired_timer_runs: dict[str, str] = {}
         self._prior_amz_id: Optional[str] = None
@@ -926,6 +928,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
     def _schedule_event(self, event, when) -> None:
         """Fire the event of the given notification at its deadline."""
         timer_id = event[1].get("id")
+        if self._type == "Timer" and timer_id is not None:
+            self._pending_timer_notifications[timer_id] = event[1]
 
         @callback
         def _fire(time_date) -> None:
@@ -935,10 +939,41 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 self._expired_trackers.pop(timer_id, None)
                 self._deadline_retained_timers.pop(timer_id, None)
                 self._expired_timer_versions.pop(timer_id, None)
+            self._pending_timer_notifications.pop(timer_id, None)
             self._trigger_timer_event(time_date, event)
 
         cancel = async_track_point_in_utc_time(self.hass, _fire, when)
         self._tracker = cancel
+
+    def _cancel_pending_timer_notification(self, notification_id) -> None:
+        """Cancel a pending timer callback when Alexa pushes DELETE.
+
+        A plain omission from the notifications snapshot cannot distinguish a
+        canceled timer from one that completed; keep the due event in that case
+        and use the DELETE push, when available, to cancel it.
+        """
+        if self._type != "Timer" or not notification_id:
+            return
+        for timer_id, timer in list(self._pending_timer_notifications.items()):
+            if notification_id not in (
+                timer.get("id"),
+                timer.get("notificationIndex"),
+                timer_id,
+            ):
+                continue
+            if timer_id in self._expired_trackers:
+                self._expired_trackers.pop(timer_id)()
+                self._deadline_retained_timers.pop(timer_id, None)
+                self._expired_timer_versions.pop(timer_id, None)
+            elif (
+                self._tracker is not None
+                and self._next is not None
+                and self._next.get("id") == timer_id
+            ):
+                self._tracker()
+                self._tracker = None
+            self._pending_timer_notifications.pop(timer_id, None)
+            return
 
     def _drop_stale_expired_timer_events(self) -> None:
         """Cancel kept events whose timer was removed, stopped or restarted."""
@@ -950,6 +985,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 self._deadline_retained_timers.pop(timer_id, None)
                 if zero_timer.get("version") != pending_version:
                     self._expired_timer_versions.pop(timer_id, None)
+                    self._pending_timer_notifications.pop(timer_id, None)
                     self._expired_trackers.pop(timer_id)()
                 continue
             still_omitted = retained and not any(
@@ -959,6 +995,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 continue
             self._deadline_retained_timers.pop(timer_id, None)
             self._expired_timer_versions.pop(timer_id, None)
+            self._pending_timer_notifications.pop(timer_id, None)
             self._expired_trackers.pop(timer_id)()
 
     def _trigger_timer_event(self, time_date, event) -> None:
@@ -1153,6 +1190,11 @@ class AlexaMediaNotificationSensor(SensorEntity):
             # cancel any event triggers
             if self._tracker:
                 _LOGGER.debug("%s: Cancelling old event", self)
+                if (
+                    self._prior_value is not None
+                    and self._prior_value.get("id") is not None
+                ):
+                    self._pending_timer_notifications.pop(self._prior_value["id"], None)
                 self._tracker()
             if self._attr_native_value is not None and self._status != "SNOOZED":
                 _LOGGER.debug(
@@ -1315,6 +1357,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._expired_trackers.clear()
         self._deadline_retained_timers.clear()
         self._expired_timer_versions.clear()
+        self._pending_timer_notifications.clear()
 
     def _handle_event(self, event):
         """Handle events.
@@ -1349,10 +1392,15 @@ class AlexaMediaNotificationSensor(SensorEntity):
             return
 
         if "notification_update" in event:
+            update = event["notification_update"]
             if (
-                event["notification_update"]["dopplerId"]["deviceSerialNumber"]
+                update["dopplerId"]["deviceSerialNumber"]
                 == self._client.device_serial_number
             ):
+                if str(update.get("eventType", "")).upper() == "DELETE":
+                    self._cancel_pending_timer_notification(
+                        update.get("notificationId")
+                    )
                 _LOGGER.debug("Updating sensor %s from notification_update", self)
                 self.schedule_update_ha_state(True)
 

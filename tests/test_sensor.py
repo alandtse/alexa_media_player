@@ -642,6 +642,7 @@ async def test_removing_sensor_cancels_every_pending_timer_event() -> None:
     scheduler.run_pending()
 
     sensor.hass.bus.fire.assert_not_called()
+    assert not sensor._pending_timer_notifications
 
 
 @pytest.mark.parametrize(
@@ -745,6 +746,117 @@ def test_timer_removed_after_deadline_still_fires_once() -> None:
 
     assert sorted(_fired_timer_ids(sensor)) == ["pasta", "tea"]
     assert not sensor._deadline_retained_timers
+    assert not sensor._pending_timer_notifications
+
+
+@pytest.mark.parametrize(
+    ("notification_id", "expected"),
+    [("tea", ["pasta"]), ("tea-index", ["pasta"])],
+)
+def test_cancelled_timer_omitted_after_deadline_does_not_fire(
+    notification_id, expected
+) -> None:
+    """A DELETE push cancels a timer before its delayed omission refresh."""
+    scheduler = _FakeScheduler()
+    notifications = {
+        "tea-index": {
+            "id": "tea",
+            "notificationIndex": "tea-index",
+            "type": "Timer",
+            "status": "ON",
+            "version": "1",
+            "remainingTime": TEA_MS,
+        },
+        "pasta-index": {
+            "id": "pasta",
+            "notificationIndex": "pasta-index",
+            "type": "Timer",
+            "status": "ON",
+            "version": "1",
+            "remainingTime": 60000,
+        },
+    }
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_notifications(sensor, notifications, scheduler)
+    sensor.schedule_update_ha_state = MagicMock()
+    sensor._handle_event(
+        {
+            "notification_update": {
+                "dopplerId": {"deviceSerialNumber": "SERIAL123"},
+                "eventType": "DELETE",
+                "notificationId": notification_id,
+            }
+        }
+    )
+
+    sensor._timestamp += AFTER_DEADLINE
+    _refresh_notifications(
+        sensor, {"pasta-index": notifications["pasta-index"]}, scheduler
+    )
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == expected
+    assert not sensor._pending_timer_notifications
+
+
+def test_delete_push_after_omission_cancels_retained_timer_event() -> None:
+    """A late DELETE push still cancels a callback retained on omission."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 60000}, scheduler)
+    sensor.schedule_update_ha_state = MagicMock()
+
+    sensor._timestamp += AFTER_DEADLINE
+    _refresh_timers(sensor, {"pasta": 60000}, scheduler)
+    assert sensor._deadline_retained_timers == {"tea": "1"}
+
+    sensor._handle_event(
+        {
+            "notification_update": {
+                "dopplerId": {"deviceSerialNumber": "SERIAL123"},
+                "eventType": "DELETE",
+                "notificationId": "tea",
+            }
+        }
+    )
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == ["pasta"]
+    assert not sensor._deadline_retained_timers
+    assert not sensor._expired_trackers
+    assert not sensor._pending_timer_notifications
+
+
+def test_delete_push_ignores_unrelated_and_non_timer_callbacks() -> None:
+    """Only matching timer DELETE pushes cancel a pending callback."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    sensor.schedule_update_ha_state = MagicMock()
+
+    sensor._handle_event(
+        {
+            "notification_update": {
+                "dopplerId": {"deviceSerialNumber": "SERIAL123"},
+                "eventType": "UPDATE",
+                "notificationId": "tea",
+            }
+        }
+    )
+    sensor._handle_event(
+        {
+            "notification_update": {
+                "dopplerId": {"deviceSerialNumber": "SERIAL123"},
+                "eventType": "DELETE",
+                "notificationId": "missing",
+            }
+        }
+    )
+    sensor._cancel_pending_timer_notification(None)
+    sensor._type = "Alarm"
+    sensor._cancel_pending_timer_notification("tea")
+    sensor._type = "Timer"
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == ["tea"]
 
 
 @pytest.mark.parametrize("status", ["OFF", "PAUSED"])
@@ -906,6 +1018,7 @@ async def test_removing_sensor_clears_deadline_retained_event() -> None:
     assert not sensor._deadline_retained_timers
     assert not sensor._expired_trackers
     assert not sensor._expired_timer_versions
+    assert not sensor._pending_timer_notifications
     sensor.hass.bus.fire.assert_not_called()
 
 

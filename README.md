@@ -125,8 +125,10 @@ Assistant alarm switch, so automations that use that switch stop working.
 Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 `everyday` presets work as for `create_alarm`. Use each preset alone.
 
-Amazon turns alarms on when it changes their schedule. This action only
-edits active alarms. It requires the Echo's timezone and a stable alarm ID.
+Amazon turns alarms on when it changes their schedule. Disabled alarms may be edited with more than five minutes of lead time.
+Amazon temporarily enables the alarm. Home Assistant attempts to restore OFF
+and checks the resulting schedule. This is not atomic; if restoration fails,
+check Alexa immediately. It requires the Echo's timezone and a stable alarm ID.
 Monthly alarms are unsupported. The action checks the alarm with Alexa
 before writing. An overlapping action on the same alarm is rejected while a
 change is in progress. Wait for it to finish before retrying. Alexa can

@@ -437,7 +437,7 @@
     },
     "update_alarm": {
       "name": "Update alarm",
-      "description": "Change an active Echo alarm's time or recurrence, keeping its tone, music or radio selection. Disabled alarms cannot be edited.",
+      "description": "Change an Echo alarm's time or recurrence, keeping its tone or music. Disabled alarms require more than five minutes of lead time and are temporarily enabled. Check Alexa if restoration fails.",
       "fields": {
         "entity_id": {
           "name": "Entity",

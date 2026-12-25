@@ -755,6 +755,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._expired_timer_versions: dict[str, str | None] = {}
         # Version of the last run that fired, by timer id.
         self._fired_timer_runs: dict[str, str] = {}
+        self._prior_amz_id: Optional[str] = None
         self._dismissed: Optional[datetime.datetime] = None
         self._status: Optional[str] = None
         self._amz_id: Optional[str] = None
@@ -1113,7 +1114,10 @@ class AlexaMediaNotificationSensor(SensorEntity):
             self._attr_native_value = self._process_state(self._next)
         self._status = self._next.get("status", "OFF") if self._next else "OFF"
         self._version = self._next.get("version", "0") if self._next else None
-        self._amz_id = self._next.get("id") if self._next else None
+        amz_id = self._next.get("id") if self._next else None
+        if amz_id != self._amz_id:
+            self._prior_amz_id = self._amz_id
+        self._amz_id = amz_id
 
         if self._attr_native_value is None or self._next != self._prior_value:
             prior_expired = (
@@ -1329,6 +1333,19 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if "notifications_refreshed" in event:
             _LOGGER.debug("Force-refreshing notification sensor %s", self)
             self.schedule_update_ha_state(True)
+            return
+
+        if "alarm_dismissed" in event:
+            alarm = event["alarm_dismissed"]
+            if (
+                self._type == "Alarm"
+                and alarm["deviceSerialNumber"] == self._client.device_serial_number
+                and alarm.get("id") is not None
+                # The newer snapshot may already have moved on from this alarm.
+                and alarm["id"] in (self._amz_id, self._prior_amz_id)
+            ):
+                self._dismissed = dt.now().isoformat()
+                self.schedule_update_ha_state()
             return
 
         if "notification_update" in event:

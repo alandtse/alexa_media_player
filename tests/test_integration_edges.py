@@ -14,6 +14,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_URL
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.util import dt as dt_util
 import integration_test_helpers
 from integration_test_helpers import (
     ECHO,
@@ -25,12 +26,16 @@ from integration_test_helpers import (
     capture_setup,
 )
 import pytest
-from pytest_homeassistant_custom_component.common import async_capture_events
+from pytest_homeassistant_custom_component.common import (
+    MockEntityPlatform,
+    async_capture_events,
+)
 from runtime_test_helpers import install_account
 
 import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media.const import CONF_DEBUG, DATA_ALEXAMEDIA, DOMAIN
 from custom_components.alexa_media.runtime_data import AlexaRuntimeData
+from custom_components.alexa_media.sensor import AlarmSensor
 
 OTHER_SERIAL = "G090EDGE00000002"
 
@@ -1497,6 +1502,75 @@ async def test_overlapping_notification_reads_report_each_dismissal_once(
     )
 
     assert dismissals == expected
+    await captured.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", ["poll", "push"])
+@pytest.mark.parametrize(
+    ("late_status", "newer"),
+    [
+        pytest.param("ON", [("wake", "5", 2)], id="edited"),
+        pytest.param("OFF", [], id="deleted"),
+        pytest.param("ON", [("wake", "5", 4), ("gym", "1", 3)], id="other-alarm-next"),
+    ],
+)
+async def test_alarm_sensor_records_a_dismissal_from_a_late_response(
+    hass, late, late_status, newer
+):
+    """The sensor follows the event when the response showing it is dropped."""
+    captured = await capture_setup(hass)
+    now = dt_util.now()
+
+    def _alarm(index, version, hours, status="ON"):
+        when = now + timedelta(hours=hours)
+        return {
+            "deviceSerialNumber": ECHO,
+            "type": "Alarm",
+            "id": f"echo-{index}",
+            "notificationIndex": index,
+            "status": status,
+            "version": version,
+            "originalDate": when.strftime("%Y-%m-%d"),
+            "originalTime": when.strftime("%H:%M:%S.000"),
+            "date_time": when.strftime("%Y-%m-%d %H:%M:%S.000"),
+        }
+
+    captured.account["notifications"] = {
+        "process_timestamp": dt_util.utcnow(),
+        ECHO: {"Alarm": {"wake": _alarm("wake", "2", 1)}},
+    }
+    client = SimpleNamespace(
+        unique_id=ECHO,
+        device_serial_number=ECHO,
+        assumed_state=False,
+        available=True,
+        device_name="Echo",
+        _timezone=str(dt_util.DEFAULT_TIME_ZONE),
+        _login=captured.login,
+    )
+    sensor = AlarmSensor(client, {}, EMAIL)
+    platform = MockEntityPlatform(hass, domain="sensor", platform_name=DOMAIN)
+    await platform.async_add_entities([sensor])
+    await hass.async_block_till_done()
+    assert sensor._amz_id == "echo-wake"
+    assert hass.states.get(sensor.entity_id).attributes["dismissed"] is None
+    dismissals = async_capture_events(hass, "alexa_media_alarm_dismissal_event")
+
+    await _overlap_notification_reads(
+        hass,
+        captured,
+        late,
+        [[_alarm("wake", "3", 1, late_status)], [_alarm(*alarm) for alarm in newer]],
+    )
+
+    assert [event.data["event"]["version"] for event in dismissals] == ["3"]
+    assert hass.states.get(sensor.entity_id).attributes["dismissed"] is not None
+    alarms = captured.account["notifications"].get(ECHO, {}).get("Alarm", {})
+    assert {index: alarm["version"] for index, alarm in alarms.items()} == {
+        index: version for index, version, _hours in newer
+    }
+    await platform.async_reset()
     await captured.close()
 
 

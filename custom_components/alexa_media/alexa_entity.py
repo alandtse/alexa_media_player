@@ -125,6 +125,41 @@ def is_local(appliance: dict[str, Any]) -> bool:
     if appliance.get("manufacturerName") in manufacturerNames:
         return not is_skill(appliance)
 
+    # Allow common third-party smart home devices (SmartLife, SmartThings, Tuya, Koogeek, Tapo, etc.)
+    # while explicitly excluding loopback bridges from Home Assistant, Node-RED, or Matterbridge.
+    third_party_manufacturers = (
+        "smartlife",
+        "smartthings",
+        "tuya",
+        "koogeek",
+        "tapo",
+        "tp-link",
+        "nanoleaf",
+        "meross",
+        "gosund",
+        "broadlink",
+        "govee",
+        "lifx",
+        "yeelight",
+        "switchbot",
+    )
+    manufacturer = str(appliance.get("manufacturerName", "")).lower()
+    if manufacturer:
+        if any(
+            loopback in manufacturer
+            for loopback in (
+                "node-red",
+                "home assistant",
+                "homeassistant",
+                "matterbridge",
+                "t0bst4r",
+            )
+        ):
+            return False
+
+        if any(brand in manufacturer for brand in third_party_manufacturers):
+            return True
+
     # Zigbee devices are guaranteed to be local and have a particular pattern of id
     zigbee_pattern = re.compile(
         "AAA_SonarCloudService_([0-9A-F][0-9A-F]:){7}[0-9A-F][0-9A-F]", flags=re.I
@@ -704,6 +739,23 @@ async def get_entity_data(
     }
 
 
+_POLLING_ERROR_NAMESPACE = "__alexa_media_polling_error__"
+# Observation key, not a sample: the latest poll that read an endpoint.
+_LAST_READ_KEY = (_POLLING_ERROR_NAMESPACE, "last_read", None)
+_HARD_ERROR_CODES = (
+    "ENDPOINT_UNREACHABLE",
+    "NO_SUCH_ENDPOINT",
+    "DEVICE_DELETED",
+    "DEVICE_OFFLINE",
+    "UNREACHABLE",
+)
+
+
+def _is_polling_error(state: AlexaCapabilityState) -> bool:
+    """Return True if a state entry is a synthesized polling error."""
+    return state.get("namespace") == _POLLING_ERROR_NAMESPACE
+
+
 def merge_entity_samples(
     entity_ids: Iterable[str],
     previous: AlexaEntityData | None,
@@ -800,6 +852,8 @@ def retain_entity_samples(
     merged = {}
     observed: dict[tuple[str, SampleKey], SampleObservation] = {}
     for entity_id in entity_ids:
+        current_states = current.get(entity_id, [])
+        has_usable_current = any(not _is_polling_error(s) for s in current_states)
         retained = {}
         for state in previous.get(entity_id, []):
             key = _sample_key(state)
@@ -810,12 +864,38 @@ def retain_entity_samples(
                 seen = previous_seen
             elif ttl is not None and seen_now[0] - seen[0] > ttl.total_seconds():
                 continue
+            # A later poll's error outlives the reply of an older, slower one.
+            if (
+                has_usable_current
+                and _is_polling_error(state)
+                and seen[1] <= poll_sequence
+            ):
+                continue
             retained[key] = state
             observed[(entity_id, key)] = seen
 
-        for state in current.get(entity_id, []):
+        # A later poll already read this endpoint, so an error from this older
+        # reply is out of date. This is recorded apart from the samples: one
+        # may keep an earlier poll's sequence, or have expired.
+        last_read = previously_seen.get((entity_id, _LAST_READ_KEY))
+        superseded = last_read is not None and last_read[1] > poll_sequence
+        if has_usable_current and not superseded:
+            last_read = seen_now
+        if last_read is not None:
+            observed[(entity_id, _LAST_READ_KEY)] = last_read
+        for state in current_states:
+            if superseded and _is_polling_error(state):
+                continue
             key = _sample_key(state)
             existing = key if key in retained else _sample_rival(retained, key)
+            if (
+                _is_polling_error(state)
+                and state.get("error") not in _HARD_ERROR_CODES
+                and existing is not None
+                and _is_polling_error(retained[existing])
+                and retained[existing].get("error") in _HARD_ERROR_CODES
+            ):
+                continue
             if existing is not None and (
                 _newest_sample(
                     retained[existing], observed[(entity_id, existing)], state, seen_now
@@ -850,19 +930,91 @@ async def _get_legacy_entity_data(
     login_obj: AlexaLogin, entity_ids: list[str]
 ) -> AlexaEntityData:
     """Read the legacy string-encoded capability states."""
-    entities = {}
+    entities: AlexaEntityData = {}
     if entity_ids:
         raw = await AlexaAPI.get_entity_state(login_obj, entity_ids=entity_ids)
-        device_states = raw.get("deviceStates", []) if isinstance(raw, dict) else None
-        if device_states:
+        if isinstance(raw, dict):
+            device_states = raw.get("deviceStates") or []
             for device_state in device_states:
+                if not isinstance(device_state, dict):
+                    continue
                 entity_id = safe_get(device_state, ["entity", "entityId"])
                 if entity_id:
-                    entities[entity_id] = []
-                    cap_states = device_state.get("capabilityStates", [])
+                    entities.setdefault(entity_id, [])
+                    if device_state.get("error"):
+                        entities[entity_id].append(
+                            {
+                                "namespace": _POLLING_ERROR_NAMESPACE,
+                                "error": device_state.get("error"),
+                            }
+                        )
+                    cap_states = device_state.get("capabilityStates") or []
                     for cap_state in cap_states:
-                        entities[entity_id].append(json.loads(cap_state))
+                        try:
+                            parsed = json.loads(cap_state)
+                            if isinstance(parsed, dict):
+                                entities[entity_id].append(parsed)
+                            else:
+                                _LOGGER.debug(
+                                    "Ignoring non-dict capability state for %s: %s",
+                                    entity_id,
+                                    type(parsed).__name__,
+                                )
+                        except (json.JSONDecodeError, TypeError) as err:
+                            _LOGGER.debug(
+                                "Failed to parse capability state for %s: %s",
+                                entity_id,
+                                err,
+                            )
+
+            for err in raw.get("errors") or []:
+                if not isinstance(err, dict):
+                    continue
+                entity_id = safe_get(err, ["entity", "entityId"])
+                has_usable_caps = any(
+                    not _is_polling_error(s) for s in entities.get(entity_id, [])
+                )
+                if entity_id and not has_usable_caps:
+                    code = err.get("code") or "ENDPOINT_UNREACHABLE"
+                    if code in _HARD_ERROR_CODES:
+                        entities.setdefault(entity_id, []).append(
+                            {
+                                "namespace": _POLLING_ERROR_NAMESPACE,
+                                "error": code,
+                            }
+                        )
     return entities
+
+
+def parse_availability_from_coordinator(
+    coordinator: DataUpdateCoordinator, entity_id: str
+) -> bool:
+    """Get the availability of an entity from the coordinator data."""
+    if not coordinator.last_update_success:
+        return False
+    if not coordinator.data:
+        return False
+    if entity_id not in coordinator.data:
+        return True
+
+    cap_states = coordinator.data[entity_id]
+    if not cap_states:
+        return False
+
+    for cap_state in cap_states:
+        if (
+            cap_state.get("namespace") == "Alexa.EndpointHealth"
+            and cap_state.get("name") == "connectivity"
+        ):
+            val = cap_state.get("value")
+            if isinstance(val, dict):
+                val = val.get("value")
+            if str(val).upper() in ("UNREACHABLE", "OFFLINE", "DOWN"):
+                return False
+        if cap_state.get("error") in _HARD_ERROR_CODES:
+            return False
+
+    return True
 
 
 def sensor_polling_endpoints(

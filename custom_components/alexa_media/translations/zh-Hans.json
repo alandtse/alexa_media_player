@@ -21,6 +21,9 @@
         "data": {
           "use_reported_domain": "Change configuration to the Amazon-reported region"
         },
+        "data_description": {
+          "use_reported_domain": "Change the configured Amazon region to the one Amazon reported for this account."
+        },
         "description": "Amazon reports that this account belongs to **{reported_domain}**, but Alexa Media Player was configured to use **{configured_domain}**.\n\nYou can change to the reported region and authenticate again, or deselect and attempt to continue with your currently configured region.",
         "title": "Alexa Media Player - Amazon Region Mismatch"
       },
@@ -28,12 +31,18 @@
         "data": {
           "proxy_warning": "忽略并继续 - 我了解不提供对登录问题的支持来绕过此警告。"
         },
+        "data_description": {
+          "proxy_warning": "Continue even though Home Assistant cannot reach the configured URL. Login issues are then unsupported."
+        },
         "description": "HA 服务器无法连接到提供的 URL：{hass_url}。\n> {error}\n\n要解决此问题，请确认您的浏览器可以访问 {hass_url}。此字段位于“设置”>“系统”>“网络”>“Home Assistant URL”中。\n\n如果您**确定**您的浏览器可以访问此 URL，则可以绕过此警告。",
         "title": "Alexa 媒体播放器 - 无法连接到 HA URL"
       },
       "totp_register": {
         "data": {
           "registered": "是的，OTP验证码已验证"
+        },
+        "data_description": {
+          "registered": "Confirm that the OTP code was verified in Amazon two-step verification."
         },
         "description": "**{email} - alexa.{url}**  \n您是否已在亚马逊 2SV 中验证过 OTP 代码？\n >OTP Code {message}",
         "title": "Alexa 媒体播放器 - OTP 确认"
@@ -45,19 +54,33 @@
           "exclude_devices": "或者将这些设备从所有列表中排除（以逗号分隔）",
           "extended_entity_discovery": "增加额外的传感器、开关和灯",
           "hass_url": "用于访问 Home Assistant 的本地网络 URL",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "仅包含以下设备（以逗号分隔）",
           "otp_secret": "亚马逊双重验证的 52 字符身份验证器应用密钥",
           "password": "密码",
           "public_url": "与外部托管服务共享的公共 URL",
           "queue_delay": "将多个命令排队的延迟时间（秒）",
-          "scan_interval": "计划轮询间隔（秒）",
+          "remove_otp_secret": "Remove stored authenticator key",
           "securitycode": "一次性密码（OTP）",
           "should_get_network": "发现 Alexa 网络",
           "url": "亚马逊区域域名（例如 amazon.co.uk）"
         },
         "data_description": {
           "debug": "Enables very verbose, trace-level logging for advanced troubleshooting.\nNot recommended for normal operation due to increased log volume.\nEnsure logger levels are set to DEBUG for full output.",
-          "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA"
+          "email": "Amazon account email address.",
+          "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
+          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "hass_url": "Local URL Home Assistant uses to reach the Alexa login proxy. Leave empty to detect it automatically.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
+          "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
+          "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
+          "password": "Amazon account password.",
+          "public_url": "External URL shared with external services. Leave the detected value, or clear it to keep the URL unset.",
+          "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
+          "remove_otp_secret": "Clear the saved two-step verification key and its generator. Leave unchecked to keep the current key.",
+          "securitycode": "One-time password from the authenticator app, if Amazon asks for it.",
+          "should_get_network": "Run Alexa network discovery during setup to find devices on the local network.",
+          "url": "Amazon region domain, for example amazon.com or amazon.co.uk."
         }
       }
     }
@@ -79,6 +102,9 @@
     "select": {
       "alarm_sound": {
         "name": "Alarm sound"
+      },
+      "bluetooth_source": {
+        "name": "Bluetooth source"
       }
     },
     "sensor": {
@@ -123,6 +149,9 @@
       "ascending_alarm": {
         "name": "Ascending alarm"
       },
+      "bluetooth": {
+        "name": "Bluetooth"
+      },
       "display_power": {
         "name": "Display"
       },
@@ -158,16 +187,23 @@
           "debug": "高级调试",
           "exclude_devices": "或者将这些设备从所有列表中排除（以逗号分隔）",
           "extended_entity_discovery": "增加额外的传感器、开关和灯",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "仅包含以下设备（以逗号分隔）",
           "otp_secret": "52-character Authenticator App Key for Amazon 2SV",
           "public_url": "与外部托管服务共享的公共 URL",
           "queue_delay": "将多个命令排队的延迟时间（秒）",
-          "scan_interval": "计划轮询频率（秒）",
           "should_get_network": "发现 Alexa 网络"
         },
         "data_description": {
           "debug": "Enables very verbose, trace-level logging for advanced troubleshooting.\nNot recommended for normal operation due to increased log volume.\nEnsure logger levels are set to DEBUG for full output.",
-          "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA"
+          "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
+          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
+          "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
+          "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
+          "public_url": "External URL shared with external services. Leave empty to keep it unset.",
+          "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",
+          "should_get_network": "Run Alexa network discovery during setup to find devices on the local network."
         },
         "description": "* 必填项",
         "title": "Alexa 媒体播放器 - 重新配置"
@@ -199,6 +235,28 @@
       },
       "name": "Enable Amazon Kids"
     },
+    "archive_list": {
+      "description": "Archives a custom Alexa list, or restores an archived one. The to-do list entity of an archived list is unavailable.",
+      "fields": {
+        "archived": {
+          "description": "Archive the list, or restore it when off.",
+          "name": "Archived"
+        },
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "entity_id": {
+          "description": "To-do list entity of the Alexa list. Set this or the list ID.",
+          "name": "List entity"
+        },
+        "list_id": {
+          "description": "ID of the Alexa list, from get_lists. Set this or the list entity; a list archived before Home Assistant read it has no entity.",
+          "name": "List ID"
+        }
+      },
+      "name": "Archive list"
+    },
     "create_alarm": {
       "description": "Creates an alarm on an Echo.",
       "fields": {
@@ -226,6 +284,20 @@
         }
       },
       "name": "Create alarm"
+    },
+    "create_list": {
+      "description": "Creates a custom Alexa list. It appears as a to-do list entity.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "name": {
+          "description": "Name of the new list.",
+          "name": "Name"
+        }
+      },
+      "name": "Create list"
     },
     "create_smart_home_group": {
       "description": "Creates a smart-home group (room) and returns its ID.",
@@ -258,6 +330,24 @@
         }
       },
       "name": "Delete alarm"
+    },
+    "delete_list": {
+      "description": "Deletes a custom Alexa list and its items, and removes its to-do list entity. This cannot be undone.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "entity_id": {
+          "description": "To-do list entity of the Alexa list. Set this or the list ID.",
+          "name": "List entity"
+        },
+        "list_id": {
+          "description": "ID of the Alexa list, from get_lists. Set this or the list entity; a list archived before Home Assistant read it has no entity.",
+          "name": "List ID"
+        }
+      },
+      "name": "Delete list"
     },
     "delete_smart_home_group": {
       "description": "Deletes a smart-home group. Its devices stay in the account.",
@@ -359,6 +449,16 @@
       },
       "name": "获取历史记录"
     },
+    "get_lists": {
+      "description": "Returns the lists of the Alexa account, archived lists included, with their IDs and to-do list entities.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        }
+      },
+      "name": "Get lists"
+    },
     "get_smart_home_groups": {
       "description": "Returns the smart-home groups (rooms) of an Alexa account and its smart-home devices with their endpoint and appliance IDs.",
       "fields": {
@@ -377,6 +477,28 @@
         }
       },
       "name": "List alarms (experimental)"
+    },
+    "rename_list": {
+      "description": "Renames a custom Alexa list. The shopping list and the to-do list cannot be renamed.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "entity_id": {
+          "description": "To-do list entity of the Alexa list. Set this or the list ID.",
+          "name": "List entity"
+        },
+        "list_id": {
+          "description": "ID of the Alexa list, from get_lists. Set this or the list entity; a list archived before Home Assistant read it has no entity.",
+          "name": "List ID"
+        },
+        "name": {
+          "description": "New name of the list.",
+          "name": "Name"
+        }
+      },
+      "name": "Rename list"
     },
     "rename_smart_home_device": {
       "description": "Renames a smart-home device in the Alexa account. Alexa does not accept names with an underscore.",
@@ -483,6 +605,28 @@
         }
       },
       "name": "Skip next alarm"
+    },
+    "update_alarm": {
+      "description": "Change an active Echo alarm's time or recurrence, keeping its tone, music or radio selection. Disabled alarms cannot be edited.",
+      "fields": {
+        "alarm_id": {
+          "description": "Alarm ID or notification index from sorted_all on the next alarm sensor.",
+          "name": "Alarm ID"
+        },
+        "days": {
+          "description": "Omit or set to null to keep the current recurrence and a future one-off date. A time already past on the original date rolls forward to the next occurrence. An empty list selects the next one-off occurrence, which may move a future alarm to today. Presets must be used alone. Monthly alarms cannot be edited. All edits require the Echo's timezone.",
+          "name": "Alarm days"
+        },
+        "entity_id": {
+          "description": "Alexa Media Player device the alarm belongs to.",
+          "name": "Entity"
+        },
+        "time": {
+          "description": "New alarm time in the Echo's timezone.",
+          "name": "Time"
+        }
+      },
+      "name": "Update alarm"
     },
     "update_last_called": {
       "description": "强制更新每个 Alexa 帐户的 last_called 回声设备。",

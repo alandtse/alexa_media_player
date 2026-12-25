@@ -50,6 +50,7 @@ import httpx
 import voluptuous as vol
 from yarl import URL
 
+from .auth_proxy import EmptyFormActionInterceptor
 from .const import (
     AMAZON_DOMAINS,
     AUTH_CALLBACK_NAME,
@@ -60,6 +61,7 @@ from .const import (
     CONF_EXCLUDE_DEVICES,
     CONF_EXTENDED_ENTITY_DISCOVERY,
     CONF_HASS_URL,
+    CONF_INCLUDE_ALEXA_LISTS,
     CONF_INCLUDE_DEVICES,
     CONF_OAUTH,
     CONF_OTPSECRET,
@@ -75,6 +77,7 @@ from .const import (
     DEFAULT_DEBUG,
     DEFAULT_EXTENDED_ENTITY_DISCOVERY,
     DEFAULT_HASS_URL,
+    DEFAULT_INCLUDE_ALEXA_LISTS,
     DEFAULT_PUBLIC_URL,
     DEFAULT_QUEUE_DELAY,
     DOMAIN,
@@ -147,6 +150,28 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("Unable to close the displaced login: %s", err)
 
+    async def _reload_after_reauth(self, entry: config_entries.ConfigEntry) -> bool:
+        """Reload the entry and close the login the reauth displaced.
+
+        The reload returns the result of the setup that follows the unload, so
+        a failed setup hides a successful unload. A failed unload leaves the
+        entry ``LOADED`` on Home Assistant 2025.2 and ``FAILED_UNLOAD`` on
+        newer versions; both still use the displaced login, because platforms
+        loaded before the reauth can hold it. Close it for every other outcome.
+        """
+        reloaded = await self.hass.config_entries.async_reload(entry.entry_id)
+        if reloaded or entry.state not in (
+            config_entries.ConfigEntryState.LOADED,
+            config_entries.ConfigEntryState.FAILED_UNLOAD,
+        ):
+            if not reloaded:
+                _LOGGER.debug(
+                    "Unload succeeded but the replacement setup failed; "
+                    "closing the displaced login"
+                )
+            await self._close_displaced_login()
+        return reloaded
+
     def _reuse_login_for(self, email: str | None):
         """Return a loaded login only when it belongs to this email and entry."""
         if not email:
@@ -208,6 +233,12 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 (vol.Optional(CONF_EXCLUDE_DEVICES, default=""), str),
                 (vol.Optional(CONF_QUEUE_DELAY, default=1.5), float),
                 (vol.Optional(CONF_EXTENDED_ENTITY_DISCOVERY, default=False), bool),
+                (
+                    vol.Optional(
+                        CONF_INCLUDE_ALEXA_LISTS, default=DEFAULT_INCLUDE_ALEXA_LISTS
+                    ),
+                    bool,
+                ),
                 (vol.Optional(CONF_DEBUG, default=False), bool),
             ]
         )
@@ -313,6 +344,15 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                         default=self.config.get(
                             CONF_EXTENDED_ENTITY_DISCOVERY,
                             DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+                        ),
+                    ),
+                    bool,
+                ),
+                (
+                    vol.Optional(
+                        CONF_INCLUDE_ALEXA_LISTS,
+                        default=self.config.get(
+                            CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
                         ),
                     ),
                     bool,
@@ -456,6 +496,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                         )
                     ),
                 )
+                self.proxy.interceptors.append(EmptyFormActionInterceptor())
                 self.proxy.session_factory = lambda: create_async_httpx_client(
                     self.hass,
                     verify_ssl=True,
@@ -847,6 +888,11 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                         )
                         return self.async_abort(reason="already_configured")
 
+                # Authentication has succeeded, so a requested removal can now
+                # reach a login that setup borrowed from the runtime record.
+                if CONF_OTPSECRET in self.explicitly_removed:
+                    self.login.set_totp("")
+
                 runtime_data = getattr(existing_entry, "runtime_data", None)
                 if runtime_data is not None:
                     runtime_data["config_entry"] = existing_entry
@@ -891,10 +937,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                 # Reload the integration to apply new credentials and clear error state
                 try:
                     _LOGGER.debug("Reloading integration for %s", hide_email(email))
-                    if await self.hass.config_entries.async_reload(
-                        existing_entry.entry_id
-                    ):
-                        await self._close_displaced_login()
+                    await self._reload_after_reauth(existing_entry)
                 except Exception:  # noqa: BLE001
                     _LOGGER.warning(
                         "Failed to reload integration for %s; restart may be needed",
@@ -1061,6 +1104,8 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
             self.config[CONF_EXTENDED_ENTITY_DISCOVERY] = user_input[
                 CONF_EXTENDED_ENTITY_DISCOVERY
             ]
+        if CONF_INCLUDE_ALEXA_LISTS in user_input:
+            self.config[CONF_INCLUDE_ALEXA_LISTS] = user_input[CONF_INCLUDE_ALEXA_LISTS]
         if CONF_DEBUG in user_input:
             self.config[CONF_DEBUG] = user_input[CONF_DEBUG]
 
@@ -1104,6 +1149,12 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                     default=self.config.get(
                         CONF_EXTENDED_ENTITY_DISCOVERY,
                         DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+                    ),
+                ): bool,
+                vol.Optional(
+                    CONF_INCLUDE_ALEXA_LISTS,
+                    default=self.config.get(
+                        CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
                     ),
                 ): bool,
                 vol.Optional(
@@ -1181,6 +1232,17 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                             self.config_entry,
                             CONF_EXTENDED_ENTITY_DISCOVERY,
                             DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+                        ),
+                    ),
+                    bool,
+                ),
+                (
+                    vol.Optional(
+                        CONF_INCLUDE_ALEXA_LISTS,
+                        default=config_entry_option(
+                            self.config_entry,
+                            CONF_INCLUDE_ALEXA_LISTS,
+                            DEFAULT_INCLUDE_ALEXA_LISTS,
                         ),
                     ),
                     bool,

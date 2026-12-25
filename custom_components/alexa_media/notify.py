@@ -321,8 +321,13 @@ class AlexaNotificationService(BaseNotificationService):
                         )
                         alexa.async_set_last_message(message, data_type)
                 elif data_type == "announce":
+                    # Serials carry no account, and another Amazon site can
+                    # have the same one, so filter to this account first.
+                    members = list(account_dict["entities"]["media_player"].values())
                     targets = self.convert(
-                        entities, type_="serialnumbers", filter_matches=True
+                        [item for item in entities if item in members],
+                        type_="serialnumbers",
+                        filter_matches=True,
                     )
                     # _LOGGER.debug(
                     #     "Announce targets: %s entities: %s",

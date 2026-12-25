@@ -504,15 +504,19 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
         if not chain:
             chain = [self._client]
         target = chain[-1]
-        api = target.alexa_api if len(chain) > 1 else self.alexa_api
+        if len(chain) > 1:
+            target.check_login_changes()
+            api = target.alexa_api
+        else:
+            api = self.alexa_api
         success = await getattr(api, self._switch_function)(state)
         # if function returns success, make immediate state change
         if success:
             if len(chain) == 1:
                 setattr(self._client, self._switch_property, state)
             else:
-                setattr(target, self._switch_property, state)
-                for member in chain[:-1]:
+                target._apply_owner_mode(self._switch_function, state)
+                for member in target._get_current_group_members(target, chain[:-1]):
                     member._set_grouped_mode_state(self._switch_function, state)
                     member.schedule_update_ha_state()
             _LOGGER.debug(

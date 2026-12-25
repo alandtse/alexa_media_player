@@ -521,6 +521,7 @@ async def test_nested_group_switch_uses_root_group_and_updates_chain(client):
     root.alexa_api = MagicMock()
     root.alexa_api.repeat = AsyncMock(return_value=True)
     root.schedule_update_ha_state = MagicMock()
+    root.check_login_changes = MagicMock()
     parent._playing_parent = root
     client._playing_parent = parent
     client._native_repeat = False
@@ -534,6 +535,7 @@ async def test_nested_group_switch_uses_root_group_and_updates_chain(client):
     await switch.async_turn_on()
 
     root.alexa_api.repeat.assert_awaited_once_with(True)
+    root.check_login_changes.assert_called_once()
     parent.alexa_api.repeat.assert_not_awaited()
     switch.alexa_api.repeat.assert_not_awaited()
     assert root.repeat_state is True
@@ -605,11 +607,13 @@ async def test_group_media_command_with_hass_schedules_owner_task(
     command = AsyncMock(return_value=None)
     setattr(parent.alexa_api, api_method, command)
     parent.schedule_update_ha_state = MagicMock()
+    parent.check_login_changes = MagicMock()
     client._playing_parent = parent
     client.schedule_update_ha_state = MagicMock()
 
     await getattr(client, method)(argument)
 
+    parent.check_login_changes.assert_called_once()
     parent.hass.async_create_task.assert_called_once()
     assert command.call_count == 1
     assert getattr(parent, parent_state) is True
@@ -644,3 +648,62 @@ async def test_bluetooth_session_only_restriction_without_connected_source(clien
         | MediaPlayerEntityFeature.REPEAT_SET
     )
     assert not client.supported_features & restricted
+
+
+def test_apply_owner_mode_preserves_inherited_owner_view(client):
+    """A late owner mode update keeps its inherited group display separate."""
+    client._playing_parent = MagicMock()
+    client._native_shuffle = False
+    client._shuffle = True
+    client._native_repeat = False
+    client._native_attr_repeat = RepeatMode.OFF
+    client._repeat = True
+    client._attr_repeat = RepeatMode.ALL
+    client.schedule_update_ha_state = MagicMock()
+
+    client._apply_owner_mode("shuffle", True)
+    client._apply_owner_mode("repeat", False)
+
+    assert client._shuffle is True
+    assert client._repeat is True
+    assert client._attr_repeat == RepeatMode.ALL
+    assert client._native_shuffle is True
+    assert client._native_repeat is False
+    assert client._native_attr_repeat == RepeatMode.OFF
+
+
+async def test_late_group_switch_ack_does_not_update_departed_member(client):
+    """A member leaving during an awaited switch command keeps its own mode."""
+    parent = AlexaClient(None, client._login)
+    parent.alexa_api = MagicMock()
+    parent.check_login_changes = MagicMock()
+    parent.schedule_update_ha_state = MagicMock()
+    root = AlexaClient(None, client._login)
+    root.alexa_api = MagicMock()
+    root.schedule_update_ha_state = MagicMock()
+    root.check_login_changes = MagicMock()
+
+    async def _ack(_state):
+        client._playing_parent = None
+        return True
+
+    root.alexa_api.repeat = AsyncMock(side_effect=_ack)
+    parent._playing_parent = root
+    client._playing_parent = parent
+    client._native_repeat = False
+    client._native_attr_repeat = RepeatMode.OFF
+    client._repeat = False
+    client._attr_repeat = RepeatMode.OFF
+    client._group_view_active = True
+    parent.schedule_update_ha_state = MagicMock()
+    switch = RepeatSwitch(client)
+    switch._attr_name = "repeat"
+    switch.alexa_api = MagicMock()
+    switch.schedule_update_ha_state = MagicMock()
+
+    await switch.async_turn_on()
+
+    assert client._repeat is False
+    assert client._attr_repeat == RepeatMode.OFF
+    assert parent._repeat is True
+    root.check_login_changes.assert_called_once()

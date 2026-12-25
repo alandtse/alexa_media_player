@@ -3228,6 +3228,29 @@ def test_saved_choice_never_moves_to_another_device(before, after, address, reve
         assert client._find_bluetooth_source(saved)[1]["address"] == address
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_speaker_named_like_a_source_label_is_not_mistaken_for_it(reverse):
+    """A device that is never offered keeps a label that selects it."""
+    client = _client()
+    devices = [
+        {"friendlyName": "Phone", "address": "AA:BB", "profiles": ["A2DP-SOURCE"]},
+        {
+            "friendlyName": "Phone (AA:BB)",
+            "address": "CC:DD",
+            "profiles": ["A2DP-SINK"],
+        },
+    ]
+    client._bluetooth_state = {
+        "pairedDeviceList": devices[::-1] if reverse else devices
+    }
+    assert client._get_source_list() == [LOCAL_SPEAKER, "Phone"]
+    assert sorted(client._get_bluetooth_list()) == ["Phone", "Phone (AA:BB) (CC:DD)"]
+    selected = client._find_bluetooth_source("Phone (AA:BB) (CC:DD)")
+    assert selected[1]["address"] == "CC:DD"
+    with pytest.raises(ServiceValidationError, match="more than one device"):
+        client._find_bluetooth_source("Phone (AA:BB)")
+
+
 def test_device_listed_twice_keeps_distinct_labels():
     client = _client()
     client._bluetooth_state = {

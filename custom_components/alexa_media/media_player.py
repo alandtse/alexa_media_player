@@ -1253,7 +1253,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         A device gets the shortest label that no other device owns, so a saved
         label can't come to mean another device when the pairing changes.
         Audio sources are labeled first and only compared with each other,
-        because the other devices are never offered.
+        because the other devices are never offered. Another device can share a
+        source's name, but not its name with the address.
         Devices without an address are numbered by profile when they share a
         name; identical ones have no stable key and follow snapshot order.
         """
@@ -1274,7 +1275,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 other
                 for other in paired
                 if other is not device
-                and self._is_bluetooth_source(other) is is_source
+                and (self._is_bluetooth_source(other) or not is_source)
                 and not (
                     address
                     and other.get("address") == address
@@ -1286,7 +1287,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 for label in self._bluetooth_labels(device)
                 if label not in used
                 and not any(
-                    self._owns_bluetooth_label(other, label) for other in others
+                    self._owns_bluetooth_label(other, label)
+                    and (
+                        self._is_bluetooth_source(other) is is_source
+                        or other["friendlyName"] != label
+                    )
+                    for other in others
                 )
             )
             used.add(labels[index])
@@ -1295,21 +1301,27 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     def _find_bluetooth_source(self, source):
         """Return the label and device selected by a source option or name.
 
-        Raise ServiceValidationError when source is one audio source's name and
-        another one's name with its address.
+        Raise ServiceValidationError when source is one device's name and an
+        audio source's name with its address.
         """
+        entries = self._bluetooth_source_entries()
+        # Only audio sources are offered as options, so they come first.
+        for label, device in entries:
+            if label == source and self._is_bluetooth_source(device):
+                return label, device
         owners = [
             (label, device)
-            for label, device in self._bluetooth_source_entries()
+            for label, device in entries
             if label == source or self._owns_bluetooth_label(device, source)
         ]
         named = [pair for pair in owners if pair[1]["friendlyName"] == source]
-        # Only audio sources are offered as options, so they come first.
         offered = [pair for pair in owners if self._is_bluetooth_source(pair[1])]
-        if len({device.get("address") for _label, device in offered}) > 1 and any(
-            device["friendlyName"] != source for _label, device in offered
+        by_address = [pair for pair in offered if pair not in named]
+        if by_address and any(
+            device.get("address") != by_address[0][1]["address"]
+            for _label, device in named
         ):
-            options = ", ".join(sorted(label for label, _device in offered))
+            options = ", ".join(sorted(label for label, _device in by_address + named))
             raise ServiceValidationError(
                 f"Bluetooth source {source} matches more than one device paired with "
                 f"{self._device_name}. Choose one of: {options}"

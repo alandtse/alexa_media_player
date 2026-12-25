@@ -33,7 +33,7 @@ from .const import (
     LAST_CALLED_RETRY_LIMIT,
     LAST_CALLED_WAKE_ONLY_RETRY_LIMIT,
 )
-from .helpers import report_relogin_required
+from .helpers import get_account_or_none, report_relogin_required
 
 _LOGGER = logging.getLogger(__name__)
 _HISTORY_REQUEST_TIMEOUT = 10.0
@@ -178,6 +178,8 @@ async def history_request(hass, account, login) -> AsyncIterator[bool]:
         allowed = (
             not account.get("last_called_unloading")
             and account.get("login_obj", login) is login
+            and get_account_or_none(hass, login.email, getattr(login, "url", None))
+            is account
             and network_allowed(login)
             and time.monotonic() >= account.get("activity_backoff_until", 0)
         )
@@ -412,6 +414,8 @@ class ActivityWorker:
         if self.stopped or self.account.get("last_called_unloading"):
             _LOGGER.debug("%s: Activity hint rejected: worker stopping", self.email)
             return
+        if not isinstance(serial, str) or not serial.strip():
+            return
         if not isinstance(customer, str) or not customer:
             _LOGGER.debug("%s: Activity hint rejected: missing profile", self.email)
             return
@@ -584,6 +588,10 @@ class ActivityWorker:
                     or self.stopped
                     or self.account.get("last_called_unloading")
                     or self.account.get("login_obj") is not self.login
+                    or get_account_or_none(
+                        self.hass, self.login.email, getattr(self.login, "url", None)
+                    )
+                    is not self.account
                 ):
                     return
                 matched = self.match(records)

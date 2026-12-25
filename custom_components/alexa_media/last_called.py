@@ -243,7 +243,12 @@ async def refresh_last_called(hass, login_obj, email, last_called=None):
                 if not allowed:
                     return
                 last_called = await AlexaAPI.get_last_device_serial(login_obj)
-        except (AlexapyTooManyRequestsError, AlexapyConnectionError, AlexapyLoginError):
+        except (
+            AlexapyTooManyRequestsError,
+            AlexapyConnectionError,
+            AlexapyLoginError,
+            TypeError,
+        ):
             _LOGGER.debug(
                 "%s: Historical Last Called refresh failed", hide_email(email)
             )

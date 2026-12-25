@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 from alexapy.errors import AlexapyConnectionError, AlexapyTooManyRequestsError
 import pytest
-from runtime_test_helpers import install_account
+from runtime_test_helpers import install_account, remove_account
 
 from custom_components.alexa_media import activity
 from custom_components.alexa_media.activity import ActivityWorker
@@ -1389,3 +1389,82 @@ async def test_distinct_parent_keys_at_same_timestamp(runtime):
     assert [item["summary"] for item in voice(runtime)] == ["one", "two"]
     assert not await runtime.worker.publish([second, first])
     assert runtime.account["last_active"]["timestamp"] == NOW
+
+
+@pytest.mark.asyncio
+async def test_worker_stays_on_its_marketplace_across_sibling_changes(runtime):
+    """An added/removed same-email sibling cannot steal the worker or its records."""
+    runtime.login.url = "amazon.com"
+    worker = runtime.worker
+    first = NOW
+    second = NOW + 20_000
+    third = NOW + 40_000
+
+    async def deliver(timestamp, summary):
+        runtime.history.return_value = [record(ECHO, timestamp, summary)]
+        queue(worker, ECHO, timestamp)
+        await worker.task
+
+    await deliver(first, "first")
+    sibling = install_account(
+        runtime.hass,
+        EMAIL,
+        {"login_obj": SimpleNamespace(email=EMAIL, url="amazon.co.uk")},
+        url="amazon.co.uk",
+    )
+    await deliver(second, "second")
+    assert sibling.get("last_called") is None
+    remove_account(runtime.hass, EMAIL, "amazon.co.uk")
+    await deliver(third, "third")
+    assert [item["timestamp"] for item in voice(runtime)] == [first, second, third]
+    assert runtime.account["last_called"]["timestamp"] == third
+    assert runtime.history.await_count == 3
+    assert all(
+        call.args[0] is runtime.login for call in runtime.history.await_args_list
+    )
+
+    # Retire the owning entry during the next read; the result cannot publish.
+    async def remove_owner(*args, **kwargs):
+        remove_account(runtime.hass, EMAIL, "amazon.com")
+        return [record(ECHO, NOW + 60_000, "retired")]
+
+    runtime.history.side_effect = remove_owner
+    queue(worker, ECHO, NOW + 60_000)
+    await worker.task
+    assert runtime.account["last_called"]["timestamp"] == third
+    assert len(voice(runtime)) == 3
+    assert not worker.pending
+
+
+@pytest.mark.asyncio
+async def test_invalid_serial_does_not_start_worker(runtime):
+    runtime.worker.hint("", CUSTOMER, "invalid")
+    assert runtime.worker.task is None
+    assert not runtime.worker.pending
+    runtime.history.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_malformed_pages_retire_after_bounded_retries(runtime):
+    runtime.history.side_effect = [None, {"unexpected": True}, "bad"]
+    queue(runtime.worker, ECHO, NOW)
+    await runtime.worker.task
+    assert runtime.history.await_count == 3
+    assert not runtime.worker.pending
+    assert not voice(runtime)
+    runtime.direct.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_history_type_error_retires_cycle_and_later_hint_recovers(runtime):
+    runtime.history.side_effect = TypeError("bad header")
+    queue(runtime.worker, ECHO, NOW)
+    await runtime.worker.task
+    runtime.history.assert_awaited_once()
+    assert not runtime.worker.pending
+    assert not voice(runtime)
+    runtime.history.side_effect = None
+    runtime.history.return_value = [record(ECHO, NOW + 20_000, "recovered")]
+    queue(runtime.worker, ECHO, NOW + 20_000)
+    await runtime.worker.task
+    assert [item["summary"] for item in voice(runtime)] == ["recovered"]

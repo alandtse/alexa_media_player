@@ -129,8 +129,12 @@ from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
 from .services import AlexaMediaServices
+from .todo_order import async_remove_order
 
 _LOGGER = logging.getLogger(__name__)
+
+PER_TASK_API_TIMEOUT = 45
+ENTITY_POLL_TIMEOUT = 10
 
 
 ACCOUNT_CONFIG_SCHEMA = vol.Schema(
@@ -1015,8 +1019,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         if metrics:
             cached_devices = metrics.api_cache.get(f"{cache_key_prefix}_devices")
 
-        _PER_TASK_TIMEOUT = 45
-
         async def _timed(coro, fallback, label):
             """Wrap a coroutine with a per-task timeout and a safe fallback.
 
@@ -1025,13 +1027,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             the whole block.
             """
             try:
-                return await asyncio.wait_for(coro, timeout=_PER_TASK_TIMEOUT)
+                return await asyncio.wait_for(coro, timeout=PER_TASK_API_TIMEOUT)
             except asyncio.TimeoutError:
                 _LOGGER.warning(
-                    "%s: API call '%s' timed out after %ds; using default",
+                    "%s: API call '%s' timed out after %ss; using default",
                     hide_email(email),
                     label,
-                    _PER_TASK_TIMEOUT,
+                    PER_TASK_API_TIMEOUT,
                 )
                 return fallback
 
@@ -1234,13 +1236,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                             login_obj,
                                             list(_entities_to_monitor),
                                         ),
-                                        timeout=10.0,
+                                        timeout=ENTITY_POLL_TIMEOUT,
                                     )
                                 except asyncio.TimeoutError:
                                     _LOGGER.warning(
-                                        "%s: get_entity_data timed out after 10s, "
+                                        "%s: get_entity_data timed out after %ss, "
                                         "entity states will be fetched on next cycle",
                                         hide_email(email),
+                                        ENTITY_POLL_TIMEOUT,
                                     )
                                 _LOGGER.debug(
                                     "[BOOT] get_entity_data (network) in %.2fs",
@@ -1779,6 +1782,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         _LOGGER.debug("%s: get_dnd_state failed: dnd:%s", hide_email(email), dnd)
 
+    # A set alone cannot distinguish a second request for the same Echo.
+    refresh_revision = 0
+
     def _schedule_notifications_refresh(
         hass,
         email: str,
@@ -1791,10 +1797,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         we always refresh the full notifications payload once.
         """
 
+        nonlocal refresh_revision
         account = _owned_account()
         if not account:
             return
 
+        refresh_revision += 1
         if device_serial:
             account["notifications_pending"].add(device_serial)
         else:
@@ -1835,10 +1843,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         try:
             retries = 0
-            while (
-                account.get("notifications_pending", set())
-                and retries <= NOTIFY_REFRESH_MAX_RETRIES
-            ):
+            while account.get("notifications_pending"):
+                revision = refresh_revision
                 try:
                     data = await AlexaAPI.get_notifications(login)
                 except Exception as ex:
@@ -1850,8 +1856,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     data = None
 
                 if data is not None:
-                    # Success: update through the normal processing path
+                    # A later read may no longer contain this dismissal.
                     await process_notifications(login, raw_notifications=data)
+
+                if revision != refresh_revision:
+                    # Publish usable data but keep the newer request pending.
+                    retries = 0
+                    continue
+                if data is not None:
                     account["notifications_retry_count"] = 0
                     account["notifications_pending"].clear()
 
@@ -1865,6 +1877,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 retries += 1
                 account["notifications_retry_count"] = retries
 
+                if retries > NOTIFY_REFRESH_MAX_RETRIES:
+                    _LOGGER.debug(
+                        "%s: Giving up notifications refresh after %s attempts",
+                        hide_email(email),
+                        retries,
+                    )
+                    account["notifications_pending"].clear()
+                    return
                 if not account["notifications_pending"]:
                     # Nothing to do anymore, bail early
                     break
@@ -1880,15 +1900,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 )
                 await asyncio.sleep(NOTIFY_REFRESH_BACKOFF)
 
-            # If we fall through, give up for now but leave pending set alone
-            if account["notifications_pending"]:
-                _LOGGER.debug(
-                    "%s: Giving up notifications refresh after %s attempts; "
-                    "still pending=%s",
-                    hide_email(email),
-                    retries,
-                    account["notifications_pending"],
-                )
+                if revision != refresh_revision:
+                    retries = 0
 
         finally:
             # Always clear the task pointer so future pushes can schedule again
@@ -2737,6 +2750,10 @@ def _stop_display_recovery(hass, email: str, entry, *, clear_caches=False) -> No
 
 async def async_remove_entry(hass, entry) -> bool:
     """Handle removal of an entry."""
+    try:
+        await async_remove_order(hass, entry.entry_id)
+    except OSError as err:
+        _LOGGER.warning("Unable to remove the local Alexa list order: %s", err)
     email = entry.data["email"]
     obfuscated_email = hide_email(email)
     account = getattr(entry, "runtime_data", None)

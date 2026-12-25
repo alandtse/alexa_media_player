@@ -36,6 +36,7 @@ def removal_context(tmp_path):
         "activity_timing_store": Mock(
             return_value=SimpleNamespace(async_remove=AsyncMock())
         ),
+        "async_remove_order": AsyncMock(),
         "AlexaRuntimeData": dict,
         "_DISPLAY_RELOAD_BUDGET": {"entry": 1},
         "_DISPLAY_PENDING": {"entry": {"SERIAL"}},
@@ -74,6 +75,7 @@ async def test_remove_delegates_to_alexapy(removal_context, caplog):
     delete.assert_awaited_once_with()
     namespace["activity_timing_store"].assert_called_once_with(hass, entry.entry_id)
     namespace["activity_timing_store"].return_value.async_remove.assert_awaited_once()
+    namespace["async_remove_order"].assert_awaited_once_with(hass, entry.entry_id)
     assert not cookie.exists()
     assert ".cookies" in caplog.text
     assert all(
@@ -81,6 +83,21 @@ async def test_remove_delegates_to_alexapy(removal_context, caplog):
         for record in caplog.records
         if record.name == "cookie_removal_test"
     )
+
+
+@pytest.mark.asyncio
+async def test_order_cleanup_failure_does_not_skip_cookie_cleanup(
+    removal_context, caplog
+):
+    """A storage removal failure must not prevent other entry cleanup."""
+    namespace, hass, entry, cookie = removal_context
+    namespace["async_remove_order"].side_effect = OSError("denied")
+    namespace["AlexaLogin"].return_value.delete_cookiefile.side_effect = (
+        lambda: cookie.unlink()
+    )
+    assert await namespace["async_remove_entry"](hass, entry)
+    assert not cookie.exists()
+    assert "Unable to remove the local Alexa list order" in caplog.text
 
 
 @pytest.mark.asyncio

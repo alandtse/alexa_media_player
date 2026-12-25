@@ -403,7 +403,12 @@ async def test_direct_last_called_reads_unchanged_payload():
         "last_called_api_lock": lock,
     }
     hass = MagicMock(data={DATA_ALEXAMEDIA: {}})
-    login = MagicMock(close_requested=False, status={"login_successful": True})
+    login = MagicMock(
+        email=EMAIL,
+        url="amazon.com",
+        close_requested=False,
+        status={"login_successful": True},
+    )
     login.session.closed = False
     account = install_account(hass, EMAIL, {**account, "login_obj": login})
 
@@ -553,7 +558,12 @@ async def test_direct_last_called_keeps_newer_parent():
         "activity_floor": cutoff,
     }
     hass = MagicMock(data={DATA_ALEXAMEDIA: {}})
-    login = MagicMock(close_requested=False, status={"login_successful": True})
+    login = MagicMock(
+        email=EMAIL,
+        url="amazon.com",
+        close_requested=False,
+        status={"login_successful": True},
+    )
     login.session.closed = False
     account = install_account(hass, EMAIL, {**account, "login_obj": login})
     stale = {

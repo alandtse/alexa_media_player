@@ -371,6 +371,7 @@ async def test_throttled_dnd_refresh_is_tracked_and_cancelled_on_unload(hass) ->
         await hook(login, payload)
         deferred = account.get("deferred_dnd_tasks")
         assert deferred and all(not task.done() for task in deferred)
+        deferred_snapshot = list(deferred)
 
         entry.runtime_data = account
         with (
@@ -382,7 +383,8 @@ async def test_throttled_dnd_refresh_is_tracked_and_cancelled_on_unload(hass) ->
             assert await alexa_media.async_unload_entry(hass, entry)
 
     assert not account["deferred_dnd_tasks"]
-    assert all(task.cancelled() for task in deferred)
+    assert deferred_snapshot
+    assert all(task.cancelled() for task in deferred_snapshot)
 
 
 @pytest.mark.asyncio

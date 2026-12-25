@@ -3251,6 +3251,32 @@ def test_speaker_named_like_a_source_label_is_not_mistaken_for_it(reverse):
         client._find_bluetooth_source("Phone (AA:BB)")
 
 
+def test_source_label_never_takes_over_a_speaker_name():
+    """A speaker's plain name must not become a source's label."""
+    client = _client()
+    speaker = f"{LOCAL_SPEAKER} (AA:BB) [AA:BB]"
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {
+                "friendlyName": LOCAL_SPEAKER,
+                "address": "AA:BB",
+                "profiles": ["A2DP-SOURCE"],
+            },
+            {
+                "friendlyName": f"{LOCAL_SPEAKER} (AA:BB)",
+                "address": "CC:DD",
+                "profiles": ["A2DP-SOURCE"],
+            },
+            {"friendlyName": speaker, "address": "EE:FF", "profiles": ["A2DP-SINK"]},
+        ]
+    }
+    assert speaker not in client._get_source_list()
+    with pytest.raises(ServiceValidationError, match="more than one device"):
+        client._find_bluetooth_source(speaker)
+    for label, device in client._bluetooth_source_entries():
+        assert client._find_bluetooth_source(label)[1] is device
+
+
 def test_device_listed_twice_keeps_distinct_labels():
     client = _client()
     client._bluetooth_state = {

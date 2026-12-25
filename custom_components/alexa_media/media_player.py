@@ -1252,9 +1252,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
         A device gets the shortest label that no other device owns, so a saved
         label can't come to mean another device when the pairing changes.
-        Audio sources are labeled first and only compared with each other,
-        because the other devices are never offered. Another device can share a
-        source's name, but not its name with the address.
+        Audio sources are labeled first because only they are offered. A source
+        and another device can both go by the same plain name.
         Devices without an address are numbered by profile when they share a
         name; identical ones have no stable key and follow snapshot order.
         """
@@ -1269,17 +1268,17 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 sorted(item[1].get("profiles") or []),
             ),
         ):
+            name = device["friendlyName"]
             address = device.get("address")
             is_source = self._is_bluetooth_source(device)
             others = [
                 other
                 for other in paired
                 if other is not device
-                and (self._is_bluetooth_source(other) or not is_source)
                 and not (
                     address
                     and other.get("address") == address
-                    and other["friendlyName"] == device["friendlyName"]
+                    and other["friendlyName"] == name
                 )
             ]
             labels[index] = next(
@@ -1290,7 +1289,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     self._owns_bluetooth_label(other, label)
                     and (
                         self._is_bluetooth_source(other) is is_source
-                        or other["friendlyName"] != label
+                        or not label == name == other["friendlyName"]
                     )
                     for other in others
                 )

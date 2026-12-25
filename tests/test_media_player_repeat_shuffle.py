@@ -345,3 +345,83 @@ async def test_native_push_enabled_recovers_previously_disabled_bits(client):
     client._player_info = {"state": "PLAYING"}
     await client.refresh(no_throttle=True)
     assert client.supported_features & shuffle_repeat == shuffle_repeat
+
+
+async def test_bluetooth_poll_keeps_shuffle_repeat_hidden(client):
+    """Polls during Bluetooth playback keep restricted controls hidden."""
+    shuffle = MediaPlayerEntityFeature.SHUFFLE_SET
+    repeat = MediaPlayerEntityFeature.REPEAT_SET
+    restricted = shuffle | repeat | MediaPlayerEntityFeature.SEEK
+    client._push_shuffle_repeat_features = shuffle
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {
+                "friendlyName": "Phone",
+                "address": "AA:BB",
+                "profiles": ["A2DP-SOURCE"],
+                "connected": True,
+            }
+        ],
+        "streamingState": "MUSIC",
+    }
+    client._api_get_state = AsyncMock(
+        return_value={
+            "playerInfo": {
+                "state": "PLAYING",
+                "transport": {
+                    "repeat": "ENABLED",
+                    "shuffle": "ENABLED",
+                    "next": "ENABLED",
+                    "previous": "ENABLED",
+                    "seekForward": "ENABLED",
+                    "seekBackward": "ENABLED",
+                },
+            }
+        }
+    )
+
+    await client.refresh(no_throttle=True)
+    assert not (client.supported_features & restricted)
+    assert client._push_shuffle_repeat_features == shuffle
+
+    client._player_info = {"state": "PLAYING"}
+    await client.refresh(no_throttle=True)
+    assert not (client.supported_features & restricted)
+    assert client._push_shuffle_repeat_features == shuffle
+
+    client._bluetooth_state = {"pairedDeviceList": [], "streamingState": "NONE"}
+    client._player_info = {"state": "IDLE"}
+    await client.refresh(no_throttle=True)
+    assert client.supported_features & shuffle
+    assert not client.supported_features & repeat
+    assert client.supported_features & MediaPlayerEntityFeature.SEEK
+
+
+async def test_bluetooth_restriction_survives_skip_api_and_empty_poll(client):
+    """Early refresh returns still hide Bluetooth-restricted features."""
+    restricted = (
+        MediaPlayerEntityFeature.SHUFFLE_SET
+        | MediaPlayerEntityFeature.REPEAT_SET
+        | MediaPlayerEntityFeature.SEEK
+    )
+    client.hass = MagicMock()
+    client._get_last_called = MagicMock(return_value=False)
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {
+                "friendlyName": "Phone",
+                "address": "AA:BB",
+                "profiles": ["A2DP-SOURCE"],
+                "connected": True,
+            }
+        ],
+        "streamingState": "MUSIC",
+    }
+
+    await client.refresh(skip_api=True)
+    assert not (client.supported_features & restricted)
+
+    client._attr_supported_features = SUPPORT_ALEXA
+    client._api_get_state = AsyncMock(return_value={"playerInfo": {"state": None}})
+    await client.refresh(no_throttle=True)
+    assert not (client.supported_features & restricted)

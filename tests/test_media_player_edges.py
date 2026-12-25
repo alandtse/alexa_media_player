@@ -979,6 +979,7 @@ async def test_handle_event_queue_state_repeat_and_shuffle():
     client._attr_supported_features = SUPPORT_ALEXA & ~(
         MediaPlayerEntityFeature.REPEAT_SET | MediaPlayerEntityFeature.SHUFFLE_SET
     )
+    client._push_shuffle_repeat_features = MediaPlayerEntityFeature(0)
 
     async def _send(queue_state):
         await client._handle_event(
@@ -994,6 +995,7 @@ async def test_handle_event_queue_state_repeat_and_shuffle():
     assert client.repeat_state is True
     assert client.repeat == RepeatMode.ALL
     assert client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
+    assert client._push_shuffle_repeat_features == MediaPlayerEntityFeature.REPEAT_SET
 
     await _send({"trackOrderChanged": False, "loopMode": "LOOP_OFF"})
     assert client.repeat_state is False
@@ -1316,6 +1318,45 @@ async def test_refresh_playing_parent_session_and_lemur_volume():
     assert client._media_title == "Parent song"
     assert client.volume_level == pytest.approx(0.33)
     assert client._player_info is None
+
+
+@pytest.mark.asyncio
+async def test_refresh_parent_session_propagates_native_capabilities():
+    """Copying a parent session keeps its push-derived capability snapshot."""
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    parent = _client(serial="PARENT", hass=hass)
+    parent._available = True
+    parent._media_player_state = "PLAYING"
+    parent._push_shuffle_repeat_features = MediaPlayerEntityFeature.SHUFFLE_SET
+    parent._shuffle = True
+    parent._repeat = True
+    parent._attr_repeat = RepeatMode.ALL
+    parent._session = {
+        "mediaId": "queue:1",
+        "state": "PLAYING",
+        "transport": {"repeat": "HIDDEN", "shuffle": "HIDDEN"},
+    }
+    runtime["entities"]["media_player"]["PARENT"] = parent
+    client._parent_clusters = ["PARENT"]
+    device = _device(parentClusters=["PARENT"])
+
+    await client.refresh(device, skip_api=False)
+
+    assert client._push_shuffle_repeat_features == MediaPlayerEntityFeature.SHUFFLE_SET
+    assert client.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET
+    assert not client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
+    assert client._shuffle is True
+    assert client._repeat is True
+    assert client._attr_repeat == RepeatMode.ALL
+
+    parent._media_player_state = "IDLE"
+    client._player_info = {"state": "IDLE"}
+    await client.refresh(device, skip_api=False)
+    assert client._push_shuffle_repeat_features == MediaPlayerEntityFeature.SHUFFLE_SET
+    assert client.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET
+    assert not client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
 
 
 @pytest.mark.asyncio

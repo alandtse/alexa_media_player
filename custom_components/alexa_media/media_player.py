@@ -120,6 +120,7 @@ TRANSPORT_FEATURES: dict[str, MediaPlayerEntityFeature] = {
 SHUFFLE_REPEAT_FEATURES = (
     MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
 )
+BLUETOOTH_RESTRICTED_FEATURES = MediaPlayerEntityFeature.SEEK | SHUFFLE_REPEAT_FEATURES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -723,12 +724,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     self._media_pos = self._media_duration = None
 
                     # Prevent stale transport capabilities from previous media leaking into HA.
-                    self._attr_supported_features = (
-                        SUPPORT_ALEXA
-                        & ~MediaPlayerEntityFeature.SEEK
-                        & ~MediaPlayerEntityFeature.SHUFFLE_SET
-                        & ~MediaPlayerEntityFeature.REPEAT_SET
-                    )
+                    self._attr_supported_features = SUPPORT_ALEXA
+                    self._apply_bluetooth_feature_restriction()
 
                     # Use Bluetooth icon metadata for the synthesized Bluetooth session
                     self._session["mainArt"]["artType"] = "IconArtSource"
@@ -903,6 +900,14 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         json_payload["volume"] = None
         return json_payload
 
+    def _apply_bluetooth_feature_restriction(self) -> None:
+        """Keep Bluetooth playback features hidden while active."""
+        if (
+            self._has_connected_bluetooth_source
+            or (self._session or {}).get("mediaId") == "BluetoothMediaId"
+        ):
+            self._attr_supported_features &= ~BLUETOOTH_RESTRICTED_FEATURES
+
     def _preserve_shuffle_repeat_features(
         self,
         feature: MediaPlayerEntityFeature,
@@ -1004,8 +1009,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         self.account,
                         ex,
                     )
+        self._apply_bluetooth_feature_restriction()
         session = None
         api_call = False
+        inherited_parent_features = None
         if self.available:
             _LOGGER.debug(
                 "%s: Refreshing %s",
@@ -1067,6 +1074,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     self._playing_parent = parent
                     parent_session = parent.session
                 if parent_session:
+                    inherited_parent_features = getattr(
+                        parent, "_push_shuffle_repeat_features", SHUFFLE_REPEAT_FEATURES
+                    )
                     session = parent_session.copy()
                     # Remember the group, so commands still reach it once it pauses
                     session["dopplerId"] = {
@@ -1104,6 +1114,11 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         # Reset details; native push-derived shuffle/repeat bits are restored
         # from their own snapshot where this refresh has no transport data.
         self._clear_media_details()
+        if inherited_parent_features is not None:
+            self._push_shuffle_repeat_features = inherited_parent_features
+            self._shuffle = parent._shuffle
+            self._repeat = parent._repeat
+            self._attr_repeat = parent._attr_repeat
         # update the session if it exists
         self._session = session.get("playerInfo") if session else None
         if self._session:
@@ -1128,7 +1143,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                             )
 
             if _transport := self._session.get("transport"):
-                if not api_call:
+                treat_as_poll = api_call or inherited_parent_features is not None
+                if not treat_as_poll:
                     # API calls do not return correct values for "shuffle" and "repeat"
                     self._shuffle = (
                         _transport["shuffle"] == "SELECTED"
@@ -1151,7 +1167,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     )
                 self._attr_supported_features = SUPPORT_ALEXA
                 for transport_key, feature in TRANSPORT_FEATURES.items():
-                    if api_call and transport_key in ("shuffle", "repeat"):
+                    if treat_as_poll and transport_key in ("shuffle", "repeat"):
                         self._preserve_shuffle_repeat_features(
                             feature, self._push_shuffle_repeat_features
                         )
@@ -1164,7 +1180,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         self._attr_supported_features | feature
                     ):
                         self._attr_supported_features ^= feature
-                if not api_call:
+                if not treat_as_poll:
                     self._push_shuffle_repeat_features = (
                         self._attr_supported_features & SHUFFLE_REPEAT_FEATURES
                     )
@@ -1218,6 +1234,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._preserve_shuffle_repeat_features_from(
                 self._push_shuffle_repeat_features
             )
+
+        self._apply_bluetooth_feature_restriction()
 
         if self.hass:
             self.schedule_update_ha_state()

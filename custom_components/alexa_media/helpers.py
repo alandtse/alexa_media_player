@@ -588,6 +588,7 @@ async def async_recover_login(hass, login) -> bool:
         return await asyncio.shield(running)
     running = asyncio.get_running_loop().create_future()
     account["failed_login_test"] = running
+    was_failed = not login.status.get("login_successful")
     logged_in = False
     try:
         logged_in = bool(await login.test_loggedin())
@@ -597,8 +598,11 @@ async def async_recover_login(hass, login) -> bool:
     finally:
         account.pop("failed_login_test", None)
         running.set_result(logged_in)
-    if account.get("login_obj") is not login:
+    if account.get("login_obj") is not login or account.get("login_in_progress"):
+        # A relogin that started meanwhile replaced the session being tested.
         return False
+    if not logged_in and was_failed and login.status.get("login_successful"):
+        return True  # That relogin has already restored the login.
     if not logged_in:
         report_relogin_required(hass, login, login.email, require_status=False)
     return logged_in

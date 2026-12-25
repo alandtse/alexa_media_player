@@ -514,6 +514,25 @@ async def test_failed_login_is_not_reported_when_it_works_or_was_replaced(failed
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("finished", [False, True])
+async def test_relogin_during_the_login_test_is_not_requested_again(
+    failed_login, finished
+):
+    """A relogin that replaces the tested session must not be repeated."""
+    hass, account, login, report = failed_login
+    login.status = {"login_successful": False}
+
+    async def _relogin_meanwhile():
+        account["login_in_progress"] = not finished
+        login.status = {"login_successful": finished}
+        return False
+
+    login.test_loggedin.side_effect = _relogin_meanwhile
+    assert await async_recover_login(hass, login) is finished
+    report.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_login_that_cannot_be_tested_requests_a_relogin(failed_login):
     """An error from the login test stays contained and counts as a lost login."""
     hass, _account, login, report = failed_login

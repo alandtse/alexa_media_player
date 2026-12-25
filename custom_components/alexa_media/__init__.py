@@ -295,6 +295,7 @@ def _valid_utterance_type(record: dict) -> bool:
         "DEVICE_ARBITRATION",
         "ASR_TIMEOUT",
         "WAKE_WORD_ONLY",
+        "ROUTINES_3P",
     }:
         return False
     return True

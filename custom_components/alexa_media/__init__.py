@@ -1445,6 +1445,8 @@ async def _async_get_devices(hass, login):
 async def _retry_sleep(delay: float) -> None:
     """Wait before an HTTP2 reconnect retry (patched by tests)."""
     await asyncio.sleep(delay)
+
+
 async def _run_deferred_dnd_update(
     hass: HomeAssistant,
     account_data,

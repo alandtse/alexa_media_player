@@ -277,10 +277,14 @@ def _sound_patches(sounds):
 
 async def _run_retry(select, mock_later):
     """Fire the pending retry timer and run the task it starts."""
-    select.hass.async_create_task = MagicMock(side_effect=lambda coro, *a, **k: coro)
+    import asyncio
+
+    select.hass.async_create_task = MagicMock(
+        side_effect=lambda coro, *a, **k: asyncio.ensure_future(coro)
+    )
     mock_later.call_args.args[2](None)
     select.hass.async_create_task.assert_called_once()
-    await select.hass.async_create_task.call_args.args[0]
+    await select._sounds_retry_task
 
 
 @pytest.mark.asyncio
@@ -480,6 +484,46 @@ async def test_select_removal_cancels_inflight_retry_task(select):
 
 
 @pytest.mark.asyncio
+async def test_select_new_retry_replaces_one_still_checking_login(select):
+    """A retry cancels an older one whose login check outlasts the delay."""
+    import asyncio
+
+    from alexapy import AlexapyLoginError
+
+    checking = asyncio.Event()
+
+    async def _slow_login_check():
+        checking.set()
+        await asyncio.Event().wait()
+
+    select._login.test_loggedin = AsyncMock(side_effect=_slow_login_check)
+    sounds_patch, default_patch, later_patch = _sound_patches(
+        [None, AlexapyLoginError("login failed"), AlexapyLoginError("login failed")]
+    )
+    with sounds_patch, default_patch, later_patch as mock_later:
+        await select.async_update()
+        select.hass.async_create_task = (
+            lambda coro, *args, **kwargs: asyncio.ensure_future(coro)
+        )
+        tasks = []
+        for _ in range(2):
+            checking.clear()
+            mock_later.call_args.args[2](None)
+            await asyncio.wait_for(checking.wait(), timeout=1)
+            tasks.append(select._sounds_retry_task)
+
+        stale, current = tasks
+        assert stale is not current
+        assert stale.cancelled()
+        assert not current.done()
+
+        await select.async_will_remove_from_hass()
+
+    assert current.cancelled()
+    assert select._sounds_retry_task is None
+
+
+@pytest.mark.asyncio
 async def test_select_retry_login_error_reaches_login_handler(select):
     """A login error in a quick retry is handed to _catch_login_errors."""
     from alexapy import AlexapyLoginError
@@ -494,32 +538,45 @@ async def test_select_retry_login_error_reaches_login_handler(select):
 
         await _run_retry(select, mock_later)
 
-    # The decorator saw the login error and checked the login; before the
-    # fix the broad except in the retry swallowed it as a read failure.
     select._login.test_loggedin.assert_awaited_once()
     assert not select.available
 
 
 @pytest.mark.asyncio
-async def test_retry_task_stays_tracked_until_it_finishes(select):
+@pytest.mark.parametrize("removed", [True, False])
+async def test_retry_task_stays_tracked_until_it_finishes(select, removed):
     """Removal must reach a retry that is still handling a login error."""
     import asyncio
 
+    from alexapy import AlexapyLoginError
+
+    handling = asyncio.Event()
     release = asyncio.Event()
 
-    async def _login_handling():
+    async def _blocked_login_check():
+        handling.set()
         await release.wait()
+        return False
 
-    select._async_retry_sound_list = _login_handling
-    select.hass.async_create_task = lambda coro, *args, **kwargs: asyncio.ensure_future(
-        coro
+    select._login.test_loggedin = AsyncMock(side_effect=_blocked_login_check)
+    sounds_patch, default_patch, later_patch = _sound_patches(
+        [None, AlexapyLoginError("login failed")]
     )
-    select._async_retry_sounds(None)
-    task = select._sounds_retry_task
-    await asyncio.sleep(0)
-    assert select._sounds_retry_task is task
+    with sounds_patch, default_patch, later_patch as mock_later:
+        await select.async_update()
+        select.hass.async_create_task = (
+            lambda coro, *args, **kwargs: asyncio.ensure_future(coro)
+        )
+        mock_later.call_args.args[2](None)
+        await asyncio.wait_for(handling.wait(), timeout=1)
+        task = select._sounds_retry_task
+        assert task is not None
 
-    release.set()
-    await task
-    await asyncio.sleep(0)
+        if removed:
+            await select.async_will_remove_from_hass()
+        else:
+            release.set()
+            await task
+
+    assert task.cancelled() is removed
     assert select._sounds_retry_task is None

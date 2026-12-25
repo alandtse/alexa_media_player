@@ -284,6 +284,195 @@ async def test_lists_become_entities_on_the_account_device(hass, api, entry):
     ]
 
 
+async def test_local_reordering_survives_refresh_and_reload(hass, api, entry, account):
+    """Reordering is persisted locally and does not send requests to Alexa."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": "ACTIVE", "version": 1}
+        for uid in ("a", "b", "c")
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
+    api.get_list_items_page.reset_mock()
+    await entity.async_move_todo_item("c", None)
+    assert [item["uid"] for item in await _items(hass, shop)] == ["c", "a", "b"]
+    api.get_list_items_page.assert_not_awaited()
+    api.update_list_item.assert_not_awaited()
+    api.add_list_item.assert_not_awaited()
+    api.delete_list_item.assert_not_awaited()
+
+    api.items["shop-1"].insert(
+        0, {"itemId": "d", "itemName": "d", "itemStatus": "ACTIVE", "version": 1}
+    )
+    await account[ACCOUNT_KEY].async_refresh()
+    assert [item["uid"] for item in await _items(hass, shop)] == ["c", "a", "b", "d"]
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [item["uid"] for item in await _items(hass, shop)] == ["c", "a", "b", "d"]
+
+
+async def test_unordered_list_keeps_alexa_order(hass, api, entry):
+    """A list without a local order keeps Alexa's exact item order."""
+    api.items["shop-1"] = [
+        {"itemId": "done", "itemName": "done", "itemStatus": "COMPLETE", "version": 1},
+        {"itemId": "open", "itemName": "open", "itemStatus": "ACTIVE", "version": 1},
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    assert [item["uid"] for item in await _items(hass, shop)] == ["done", "open"]
+
+
+async def test_order_completion_reopening_and_failed_refresh(hass, api, entry, account):
+    """Only confirmed reads reconcile completed and reopened items."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": "ACTIVE", "version": 1}
+        for uid in ("a", "b", "c")
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
+    await entity.async_move_todo_item("c", None)
+    api.items["shop-1"][2]["itemStatus"] = "COMPLETE"
+    await account[ACCOUNT_KEY].async_refresh()
+    assert [item["uid"] for item in await _items(hass, shop)] == ["a", "b", "c"]
+    api.items["shop-1"][2]["itemStatus"] = "ACTIVE"
+    api.read_items.side_effect = AlexapyConnectionError("offline")
+    await account[ACCOUNT_KEY].async_refresh()
+    assert hass.states.get(shop).state != STATE_UNAVAILABLE
+    with pytest.raises(HomeAssistantError, match="unconfirmed"):
+        await entity.async_move_todo_item("a", "b")
+    api.read_items.side_effect = lambda login, list_id, **kwargs: deepcopy(
+        api.items[list_id]
+    )
+    await account[ACCOUNT_KEY].async_refresh()
+    assert [item["uid"] for item in await _items(hass, shop)] == ["a", "b", "c"]
+
+
+async def test_order_load_failure_does_not_block_lists(hass, api, entry, caplog):
+    """A storage read failure leaves the list available without local ordering."""
+    api.items["shop-1"].append(
+        {"itemId": "bread", "itemName": "bread", "itemStatus": "ACTIVE", "version": 1}
+    )
+    with patch(
+        "custom_components.alexa_media.todo_order.Store.async_load",
+        new_callable=AsyncMock,
+        side_effect=OSError("disk"),
+    ):
+        await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
+    assert hass.states.get(shop).state != STATE_UNAVAILABLE
+    assert [item["uid"] for item in await _items(hass, shop)] == [
+        "milk",
+        "eggs",
+        "bread",
+    ]
+    with pytest.raises(HomeAssistantError, match="could not be loaded"):
+        await entity.async_move_todo_item("bread", None)
+    assert "Unable to load the local Alexa list order" in caplog.text
+
+
+@pytest.mark.parametrize("single_list", [False, True])
+async def test_order_reconcile_save_failure_and_recovery(
+    hass, api, entry, account, caplog, single_list
+):
+    """A failed order save does not prevent item updates or later reconciliation."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": "ACTIVE", "version": 1}
+        for uid in ("a", "b", "c")
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
+    coordinator = account[ACCOUNT_KEY]
+    await entity.async_move_todo_item("c", None)
+    api.items["shop-1"].append(
+        {"itemId": "d", "itemName": "d", "itemStatus": "ACTIVE", "version": 1}
+    )
+    with patch.object(
+        coordinator.order._store, "async_save", AsyncMock(side_effect=OSError("disk"))
+    ):
+        if single_list:
+            await coordinator.async_refresh_list("shop-1")
+        else:
+            await coordinator.async_refresh()
+    assert hass.states.get(shop).state != STATE_UNAVAILABLE
+    assert [item["uid"] for item in await _items(hass, shop)] == ["c", "a", "b", "d"]
+    assert "Unable to save the local Alexa list order" in caplog.text
+    await coordinator.async_refresh()
+    api.items["shop-1"].insert(
+        0, {"itemId": "e", "itemName": "e", "itemStatus": "ACTIVE", "version": 1}
+    )
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert [item["uid"] for item in await _items(hass, shop)] == [
+        "c",
+        "a",
+        "b",
+        "d",
+        "e",
+    ]
+
+
+async def test_order_with_completed_items(hass, api, entry):
+    """Only active items can be moved; completed items keep their relative order."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": status, "version": 1}
+        for uid, status in (
+            ("done1", "COMPLETE"),
+            ("a", "ACTIVE"),
+            ("done2", "COMPLETE"),
+            ("b", "ACTIVE"),
+        )
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
+    await entity.async_move_todo_item("b", None)
+    assert [item["uid"] for item in await _items(hass, shop)] == [
+        "b",
+        "a",
+        "done1",
+        "done2",
+    ]
+    with pytest.raises(HomeAssistantError, match="not an active"):
+        await entity.async_move_todo_item("done1", None)
+    with pytest.raises(HomeAssistantError, match="preceding item"):
+        await entity.async_move_todo_item("a", "done1")
+
+
+@pytest.fixture
+async def todo_ws_client(hass, hass_ws_client):
+    """Set up HTTP for the websocket client."""
+    from homeassistant.setup import async_setup_component
+
+    assert await async_setup_component(hass, "http", {})
+    return await hass_ws_client()
+
+
+async def test_websocket_move_notifies_subscribers(hass, api, todo_ws_client, entry):
+    """Home Assistant's move command updates the subscribed list immediately."""
+    api.items["shop-1"] = [
+        {"itemId": uid, "itemName": uid, "itemStatus": "ACTIVE", "version": 1}
+        for uid in ("a", "b")
+    ]
+    await _load(hass, entry)
+    shop = _entity_id(hass, entry, "shop-1")
+    client = todo_ws_client
+    await client.send_json({"id": 1, "type": "todo/item/subscribe", "entity_id": shop})
+    assert (await client.receive_json())["success"]
+    assert [
+        item["uid"] for item in (await client.receive_json())["event"]["items"]
+    ] == ["a", "b"]
+    await client.send_json(
+        {"id": 2, "type": "todo/item/move", "entity_id": shop, "uid": "b"}
+    )
+    messages = [await client.receive_json(), await client.receive_json()]
+    assert any(msg.get("id") == 2 and msg.get("success") for msg in messages)
+    event = next(msg["event"] for msg in messages if msg.get("type") == "event")
+    assert [item["uid"] for item in event["items"]] == ["b", "a"]
+
+
 async def test_add_rename_check_off_and_delete(hass, api, entry, account):
     """Writes pass the item version and read the list again."""
     await _load(hass, entry)
@@ -1808,6 +1997,147 @@ async def test_a_renewed_token_that_ran_out_is_renewed_again(hass, api, entry, a
         assert login.refresh_access_token.await_count == 2
         assert login.access_token == "renewed again"  # nosec B105
         report.assert_not_called()
+
+
+def _expired_login(account, renewal):
+    """Give the account's login an access token that ran out while HA was stopped."""
+    login = account["login_obj"]
+    login.access_token = "expired"  # nosec B105
+    login.expires_in = time.time() - 60
+    login.refresh_token = "refresh"  # nosec B105
+
+    async def _refresh():
+        if isinstance(renewal, Exception):
+            raise renewal
+        if renewal:
+            login.access_token = "renewed"  # nosec B105
+            login.expires_in = time.time() + 3600
+        return renewal
+
+    login.refresh_access_token = AsyncMock(side_effect=_refresh)
+    return login
+
+
+def _lists_with_a_usable_token(login):
+    """Answer like AlexaPy: refuse the list API without a usable access token."""
+
+    def _get_lists(_login, **kwargs):
+        if login.access_token != "renewed":  # nosec B105
+            raise AlexapyLoginError("List API requires an active OAuth session")
+        return deepcopy(LISTS)
+
+    return _get_lists
+
+
+async def test_an_expired_token_is_renewed_before_the_first_read(
+    hass, api, entry, account, caplog
+):
+    """After a restart the lists are read at once, without a failed first read."""
+    login = _expired_login(account, True)
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    login.refresh_access_token.assert_awaited_once()
+    api.get_lists.assert_awaited_once()
+    assert hass.states.get(_entity_id(hass, entry, "shop-1")).state == "1"
+    assert "Unable to read the Alexa lists" not in caplog.text
+
+
+@pytest.mark.parametrize("renewal", [False, AlexapyError("network")])
+async def test_a_failed_early_renewal_is_left_to_the_read(
+    hass, api, entry, account, renewal
+):
+    """When the early renewal fails, the read fails and is retried as before."""
+    login = _expired_login(account, renewal)
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+
+    assert entry.state is ConfigEntryState.LOADED
+    login.refresh_access_token.assert_awaited_once()
+    api.get_lists.assert_awaited_once()
+    assert _entity_id(hass, entry, "shop-1") is None
+
+
+async def test_a_usable_token_is_not_renewed_before_a_read(hass, api, entry, account):
+    """A token that has not run out is used as it is."""
+    login = account["login_obj"]
+    login.access_token = "renewed"  # nosec B105
+    login.expires_in = time.time() + 3600
+    login.refresh_token = "refresh"  # nosec B105
+    login.refresh_access_token = AsyncMock(return_value=True)
+
+    await _load(hass, entry)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    login.refresh_access_token.assert_not_awaited()
+    assert hass.states.get(_entity_id(hass, entry, "shop-1")).state == "1"
+
+
+async def test_the_early_renewal_is_tried_once(hass, api, entry, account):
+    """The first read's retries don't renew again after a failed renewal."""
+    login = _expired_login(account, False)
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+    for delay in LISTS_DISCOVERY_RETRY_DELAYS:
+        await _advance(hass, delay + 1)
+
+    login.refresh_access_token.assert_awaited_once()
+
+
+async def test_the_early_renewal_waits_for_the_alexapy_backoff(
+    hass, api, entry, account
+):
+    """No renewal while AlexaPy waits after a failed refresh."""
+    login = _expired_login(account, True)
+    login._oauth_retry_at = time.monotonic() + 15 * 60
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+
+    login.refresh_access_token.assert_not_awaited()
+
+
+async def test_the_early_renewal_runs_right_after_a_cookie_login(
+    hass, api, entry, account, caplog
+):
+    """A cookie login sets AlexaPy's retry time 60 s ahead: no failed refresh,
+    so the token is renewed and the first read succeeds."""
+    login = _expired_login(account, True)
+    login._oauth_retry_at = time.monotonic() + 60
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    await _load(hass, entry)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    login.refresh_access_token.assert_awaited_once()
+    api.get_lists.assert_awaited_once()
+    assert hass.states.get(_entity_id(hass, entry, "shop-1")).state == "1"
+    assert "Unable to read the Alexa lists" not in caplog.text
+
+
+async def test_no_early_renewal_after_a_relogin_was_reported(hass, api, entry, account):
+    """After a reported relogin, the first read's retries leave the token alone."""
+    login = _expired_login(account, True)
+    # AlexaPy's backoff after a failed refresh holds the first renewal back;
+    # the read then fails.
+    login._oauth_retry_at = time.monotonic() + 15 * 60
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        await _load(hass, entry)
+        assert report.called
+        login._oauth_retry_at = 0.0
+        for delay in LISTS_DISCOVERY_RETRY_DELAYS:
+            await _advance(hass, delay + 1)
+
+    login.refresh_access_token.assert_not_awaited()
 
 
 async def test_last_read_sensors_follow_complete_reads(

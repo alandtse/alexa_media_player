@@ -1180,7 +1180,6 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 if device["friendlyName"] == source
             ]
             if matches:
-                # Names can repeat; connect one device, an audio source if any.
                 device = next(
                     (
                         item

@@ -8,6 +8,7 @@ import pytest
 from runtime_test_helpers import install_account
 from yarl import URL
 
+from custom_components.alexa_media.auth_proxy import EmptyFormActionInterceptor
 from custom_components.alexa_media.config_flow import (
     AlexaMediaAuthorizationProxyView,
     AlexaMediaFlowHandler,
@@ -612,6 +613,7 @@ class TestConfigFlowProxyReuse:
                     "callback_url": f"http://localhost/auth/alexamedia/callback?flow_id={flow_id}",
                 }
                 proxy.reset_data = AsyncMock()
+                proxy.interceptors = []
 
                 async def handle(request, **kwargs):
                     code = request.query.get("openid.oa2.authorization_code")
@@ -637,6 +639,10 @@ class TestConfigFlowProxyReuse:
             ):
                 result = await flow.async_step_start_proxy()
             assert URL(result["url"]).path.endswith("/" + flow_id)
+            assert any(
+                isinstance(item, EmptyFormActionInterceptor)
+                for item in flow.proxy.interceptors
+            )
             return flow
 
         first = await start("first")

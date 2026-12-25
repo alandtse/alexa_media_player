@@ -254,6 +254,11 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
         return list(dict.fromkeys(self._sounds.values()))
 
     @property
+    def extra_state_attributes(self) -> dict:
+        """Expose the sound IDs and display names for alarm service calls."""
+        return {"sound_ids": dict(self._sounds)}
+
+    @property
     def current_option(self) -> str | None:
         """Return the name of the default alarm sound."""
         return self._sounds.get(self._sound_id)

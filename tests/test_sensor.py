@@ -908,6 +908,41 @@ def test_cancelled_timer_aliases_are_bounded() -> None:
     assert sensor._cancelled_timer_aliases["index:idx"] == "tea"
 
 
+def test_cancelled_alias_merge_deduplicates_matching_identities() -> None:
+    """An identity used as both canonical and alias is stored once."""
+    sensor = _timer_sensor({"tea": TEA_MS})
+    sensor._cancelled_timer_runs = {"index:idx": "1"}
+    sensor._remember_cancelled_timer(
+        {"id": "coffee", "notificationIndex": "idx", "version": "2"}, "idx"
+    )
+
+    assert sensor._cancelled_timer_runs == {"coffee": "2"}
+    assert sensor._cancelled_timer_aliases == {"index:idx": "coffee"}
+
+
+def test_repeated_delete_preserves_alias_recency() -> None:
+    """Merging a repeated DELETE keeps touched aliases newest for eviction."""
+    sensor = _timer_sensor({"tea": TEA_MS})
+    sensor._cancelled_timer_runs = {"tea": "1"}
+    sensor._cancelled_timer_aliases = {f"index:old-{i}": "tea" for i in range(200)}
+
+    assert sensor._timer_run_is_cancelled(
+        {"id": "tea", "notificationIndex": "old-0", "version": "1"}, "old-0"
+    )
+    sensor._remember_cancelled_timer(
+        {"id": "tea", "notificationIndex": "new", "version": "1"}, "new"
+    )
+
+    assert len(sensor._cancelled_timer_aliases) == 200
+    assert list(sensor._cancelled_timer_aliases)[-2:] == [
+        "index:old-0",
+        "index:new",
+    ]
+    assert "index:old-0" in sensor._cancelled_timer_aliases
+    assert "index:old-1" not in sensor._cancelled_timer_aliases
+    assert sensor._cancelled_timer_aliases["index:new"] == "tea"
+
+
 def test_cancelled_alias_eviction_is_least_recently_used() -> None:
     """Touched and newly added aliases survive oldest-entry eviction."""
     sensor = _timer_sensor({"tea": TEA_MS})

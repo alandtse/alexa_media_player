@@ -1068,7 +1068,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if not run_keys:
             return
         matched = {}
-        alias_keys = set(run_keys[1:])
+        matched_aliases = set()
         for key in run_keys:
             canonical = (
                 key
@@ -1077,27 +1077,32 @@ class AlexaMediaNotificationSensor(SensorEntity):
             )
             if canonical in self._cancelled_timer_runs:
                 matched[canonical] = self._cancelled_timer_runs[canonical]
-                alias_keys.add(canonical)
-                alias_keys.update(
+                matched_aliases.update(
                     alias
                     for alias, target in self._cancelled_timer_aliases.items()
                     if target == canonical
                 )
         versions = [timer.get("version"), *matched.values()]
-        for run_key in matched:
-            alias_keys.add(run_key)
-            alias_keys.update(
-                alias
-                for alias, target in self._cancelled_timer_aliases.items()
-                if target == run_key
-            )
-            self._forget_cancelled_timer(run_key)
         primary_key = run_keys[0]
-        alias_keys.discard(primary_key)
+        explicit_aliases = [key for key in run_keys[1:] if key != primary_key]
+        new_aliases = [key for key in matched if key != primary_key]
+        preserved_aliases = [
+            alias
+            for alias in self._cancelled_timer_aliases
+            if alias in matched_aliases
+            and alias != primary_key
+            and alias not in explicit_aliases
+        ]
+        for run_key in matched:
+            self._forget_cancelled_timer(run_key)
         self._cancelled_timer_runs[primary_key] = self._merge_cancelled_version(
             versions
         )
-        for alias in alias_keys:
+        seen = set()
+        for alias in [*preserved_aliases, *explicit_aliases, *new_aliases]:
+            if alias == primary_key or alias in seen:
+                continue
+            seen.add(alias)
             self._cancelled_timer_aliases.pop(alias, None)
             self._cancelled_timer_aliases[alias] = primary_key
         while len(self._cancelled_timer_aliases) > _MAX_CANCELLED_TIMER_ALIASES:

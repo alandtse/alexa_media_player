@@ -5,6 +5,9 @@ from copy import deepcopy
 from .connectivity import connectivity_state
 from .device_metadata import DeviceMetadata
 
+# Count successful but incomplete snapshots, not transport failures.
+_MAX_MISSING_CONTROL_DISCOVERIES = 3
+
 
 class DiscoveryRouting:
     """Share authentication ownership between discovery, polling, and control."""
@@ -20,6 +23,7 @@ class DiscoveryRouting:
         self.owner = object()
         self.pending_endpoint_ids = set()
         self.pending_control_ids = set()
+        self.missing_control_discoveries = {}
         self.sequence = 0
         self.inventory_sequence = 0
         self.last_inventory = None
@@ -90,7 +94,20 @@ class DiscoveryRouting:
         self.pending_control_ids.difference_update(mapped_controls)
         self.mapped_control_ids = mapped_controls
         self.pending_endpoint_ids = self.pending_control_ids.copy()
-        account["should_get_network"] = bool(self.pending_endpoint_ids)
+        # A missing mapping remains non-writable, even after automatic full
+        # discovery retries stop. A later independently requested discovery can
+        # still recover it. Track each ID separately so new omissions get retries.
+        self.missing_control_discoveries = {
+            key: min(
+                self.missing_control_discoveries.get(key, 0) + 1,
+                _MAX_MISSING_CONTROL_DISCOVERIES,
+            )
+            for key in self.pending_control_ids
+        }
+        account["should_get_network"] = any(
+            count < _MAX_MISSING_CONTROL_DISCOVERIES
+            for count in self.missing_control_discoveries.values()
+        )
         return changed
 
     def read_inventory(self, cache, key):

@@ -1977,9 +1977,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     len(list(_entities_to_monitor)),
                                 )
                                 _entities_to_monitor -= routing.pending_endpoint_ids
-                                network_discovery_failed = bool(
-                                    routing.pending_endpoint_ids
-                                )
+                                # Pending controls remain non-writable after their
+                                # automatic discovery retry budget is exhausted.
+                                network_discovery_failed = account["should_get_network"]
                                 if bootstrap_pending:
                                     registered, _ = _state_entity_ids(
                                         account["entities"]

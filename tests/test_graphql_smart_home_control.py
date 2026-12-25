@@ -2121,6 +2121,32 @@ async def test_partial_discovery_keeps_unresolved_control_in_recovery(graph_ql_l
     setter.assert_awaited_once()
 
 
+def test_new_missing_controls_have_independent_discovery_retry_budgets():
+    login = SimpleNamespace(email="test")
+    account = {
+        "login_obj": login,
+        "devices": {"smart_switch": [{"id": "first"}, {"id": "second"}]},
+    }
+    first = {"id": "first-endpoint", "legacyAppliance": {"entityId": "first"}}
+    second = {"id": "second-endpoint", "legacyAppliance": {"entityId": "second"}}
+    unrelated = {"id": "other-endpoint", "legacyAppliance": {"entityId": "other"}}
+    routing = discovery_routing(account)
+    routing.publish(account, 1, [first, second, unrelated], set(), {})
+    for sequence in range(2, 5):
+        routing.publish(account, sequence, [second, unrelated], set(), {})
+    assert not account["should_get_network"]
+    assert routing.pending_endpoint_ids == {"first"}
+    routing.publish(account, 5, [unrelated], set(), {})
+    assert account["should_get_network"]
+    assert routing.pending_endpoint_ids == {"first", "second"}
+    for sequence in (6, 7):
+        routing.publish(account, sequence, [unrelated], set(), {})
+    assert not account["should_get_network"]
+    routing.publish(account, 8, [first, unrelated], set(), {})
+    assert not account["should_get_network"]
+    assert routing.pending_endpoint_ids == {"second"}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cls", [AlexaLight, SmartSwitch])
 async def test_refusal_preserved_when_legacy_refresh_raises(monkeypatch, cls, caplog):
@@ -2264,6 +2290,16 @@ async def test_ordinary_rediscovery_keeps_missing_control_pending(monkeypatch, c
         await entity.async_turn_off()
     phoenix.assert_not_awaited()
     gql.assert_not_awaited()
+    # Repeated successful snapshots exhaust the retry budget without allowing
+    # a previously mapped control to fall back to Phoenix.
+    for sequence in range(3, 7):
+        routing.publish(account, sequence, unrelated, set(), {})
+        assert account["should_get_network"] is (sequence == 3)
+        assert routing.pending_endpoint_ids == {"device"}
+        with pytest.raises(HomeAssistantError, match="discovery is unavailable"):
+            await entity.async_turn_off()
+    phoenix.assert_not_awaited()
+    gql.assert_not_awaited()
     # A control which was never mapped can still use Phoenix.
     other = cls(
         coordinator,
@@ -2282,8 +2318,10 @@ async def test_ordinary_rediscovery_keeps_missing_control_pending(monkeypatch, c
     phoenix.assert_awaited_once()
     account["devices"][kind] = [{"id": "device"}]
     account["control_endpoint_snapshot"] = (login, rows)
-    routing.publish(account, 3, rows, light_ids, {})
+    routing.publish(account, 7, rows, light_ids, {})
     assert not account["should_get_network"]
+    assert not routing.pending_endpoint_ids
+    assert not routing.missing_control_discoveries
     await entity.async_turn_off()
     gql.assert_awaited_once()
 

@@ -474,6 +474,132 @@ async def test_async_setup_entry_loads_and_forwards_components():
 
 
 @pytest.mark.asyncio
+async def test_async_setup_platform_refreshes_forwarded_switch_for_new_echo():
+    """Legacy loading refreshes switches for new Echoes without re-forwarding."""
+    _FakeClient.created = []
+    hass, runtime = _hass_with_account()
+    runtime["login_obj"] = _login()
+    runtime["devices"]["media_player"] = {"NEW": _device("NEW", "Kitchen")}
+    runtime["entities"]["media_player"] = {"OLD": MagicMock()}
+    runtime["account_sensor_forwarded"] = True
+    runtime["account_switch_forwarded"] = True
+    switch_adder = MagicMock()
+    runtime["switch_add_devices"] = switch_adder
+    config = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
+
+    with (
+        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "AlexaClient", _FakeClient),
+        patch.object(mp, "add_devices", AsyncMock(return_value=True)),
+        patch.object(mp, "DEPENDENT_ALEXA_COMPONENTS", ["notify", "switch"]),
+        patch.object(
+            mp, "async_load_platform", MagicMock(return_value="task")
+        ) as load_platform,
+        patch(
+            "custom_components.alexa_media.switch.async_setup_platform",
+            AsyncMock(return_value=True),
+        ) as setup_switches,
+    ):
+        await async_setup_platform(hass, config, MagicMock())
+
+    setup_switches.assert_awaited_once_with(hass, config, switch_adder)
+    assert [call.args[1] for call in load_platform.call_args_list] == ["notify"]
+
+
+@pytest.mark.asyncio
+async def test_async_setup_platform_refresh_switch_from_discovery_config():
+    """Discovery setup without config passes a resolved config to switch."""
+    _FakeClient.created = []
+    hass, runtime = _hass_with_account()
+    runtime["login_obj"] = _login()
+    runtime["devices"]["media_player"] = {"NEW": _device("NEW", "Kitchen")}
+    runtime["entities"]["media_player"] = {"OLD": MagicMock()}
+    runtime["account_sensor_forwarded"] = True
+    runtime["account_switch_forwarded"] = True
+    switch_adder = MagicMock()
+    runtime["switch_add_devices"] = switch_adder
+
+    with (
+        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "AlexaClient", _FakeClient),
+        patch.object(mp, "add_devices", AsyncMock(return_value=True)),
+        patch(
+            "custom_components.alexa_media.switch.async_setup_platform",
+            AsyncMock(return_value=True),
+        ) as setup_switches,
+    ):
+        await async_setup_platform(
+            hass,
+            None,
+            MagicMock(),
+            discovery_info={"config": {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}},
+        )
+
+    called_config = setup_switches.await_args.args[1]
+    assert called_config[CONF_EMAIL] == EMAIL
+    assert called_config[CONF_URL] == "amazon.com"
+    assert setup_switches.await_args.args[2] is switch_adder
+
+
+@pytest.mark.asyncio
+async def test_async_setup_entry_refreshes_forwarded_switch_once_for_new_echo():
+    """Entry setup refreshes switches once using the real platform setup path."""
+    _FakeClient.created = []
+    entry = MagicMock()
+    entry.data = {
+        CONF_EMAIL: EMAIL,
+        CONF_PASSWORD: "secret",  # noqa: S105
+        CONF_URL: "amazon.com",
+    }
+    entry.options = {}
+    switch_adder = MagicMock()
+    runtime = attach_account(
+        entry,
+        {
+            "login_obj": _login(),
+            "devices": {
+                "media_player": {"NEW": _device("NEW", "Kitchen")},
+                "number": {},
+                "smart_switch": [],
+                "aiaqm": [],
+            },
+            "entities": {
+                "media_player": {},
+                "switch": {},
+                "smart_switch": [],
+                "amazon_kids_switch": [],
+            },
+            "account_sensor_forwarded": True,
+            "account_switch_forwarded": True,
+            "switch_add_devices": switch_adder,
+            "second_account_index": 0,
+        },
+    )
+    hass = MagicMock()
+    hass.config.as_dict.return_value = {"components": set()}
+    hass.config_entries.async_entries.return_value = [entry]
+    hass.async_create_task = MagicMock()
+    hass.config_entries.async_forward_entry_setups = AsyncMock()
+    with (
+        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "AlexaClient", _FakeClient),
+        patch.object(mp, "add_devices", AsyncMock(return_value=True)),
+        patch.object(mp, "DEPENDENT_ALEXA_COMPONENTS", ["switch"]),
+        patch(
+            "custom_components.alexa_media.switch.async_setup_platform",
+            AsyncMock(return_value=True),
+        ) as setup_switches,
+    ):
+        assert await async_setup_entry(hass, entry, MagicMock())
+
+    setup_switches.assert_awaited_once()
+    assert setup_switches.await_args.args[2] is switch_adder
+    assert setup_switches.await_args.args[1][CONF_EMAIL] == EMAIL
+    hass.config_entries.async_forward_entry_setups.assert_not_awaited()
+    assert runtime["entities"]["switch"] == {}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("exc", [asyncio.TimeoutError, TimeoutException])
 async def test_async_setup_entry_wraps_forward_timeout(exc):
     entry = MagicMock()

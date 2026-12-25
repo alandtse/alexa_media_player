@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.exceptions import PlatformNotReady
 from homeassistant.helpers.entity import EntityCategory
+from integration_test_helpers import capture_setup
 import pytest
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -220,6 +221,8 @@ async def test_switch_setup_entry_adds_account_switch_once():
         account["account_connected_devices_switch"],
         AlexaAccountConnectedDevicesSwitch,
     )
+    assert account["account_switch_forwarded"] is True
+    assert account["switch_add_devices"] is add_devices
 
 
 def _runtime_account(entry, *, with_plug=True):
@@ -350,12 +353,16 @@ async def test_switch_setup_entry_does_not_add_account_switch_on_failure():
 
     add_devices.assert_not_called()
     assert "account_connected_devices_switch" not in account
+    assert "account_switch_forwarded" not in account
 
 
 @pytest.mark.asyncio
-async def test_switch_unload_removes_account_switch():
-    """Unload removes the account-level switch along with Echo switches."""
+@pytest.mark.parametrize("has_hass", [True, False])
+async def test_switch_unload_removes_only_started_account_switch(has_hass):
+    """Unload skips a switch whose add was aborted before hass was assigned."""
     account_switch = MagicMock(async_remove=AsyncMock())
+    if not has_hass:
+        account_switch.hass = None
     account = {
         "entities": {
             "switch": {},
@@ -371,5 +378,31 @@ async def test_switch_unload_removes_account_switch():
     ):
         assert await async_unload_entry(MagicMock(), entry)
 
-    account_switch.async_remove.assert_awaited_once()
+    if has_hass:
+        account_switch.async_remove.assert_awaited_once()
+    else:
+        account_switch.async_remove.assert_not_awaited()
     assert "account_connected_devices_switch" not in account
+
+
+@pytest.mark.asyncio
+async def test_setup_alexa_forwards_account_switch_without_echoes(hass):
+    """The account switch platform is forwarded even without Echo devices."""
+    captured = await capture_setup(hass)
+
+    forwarded = [call.args[1] for call in captured.forward_entry_setups.await_args_list]
+    assert ["switch"] in forwarded
+    assert ["sensor"] in forwarded
+    await captured.close()
+
+
+@pytest.mark.asyncio
+async def test_setup_alexa_skips_switch_when_already_forwarded(hass):
+    """A platform setup that already forwarded switch is not loaded twice."""
+    captured = await capture_setup(
+        hass, account_values={"account_switch_forwarded": True}
+    )
+
+    forwarded = [call.args[1] for call in captured.forward_entry_setups.await_args_list]
+    assert ["switch"] not in forwarded
+    await captured.close()

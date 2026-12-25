@@ -3874,6 +3874,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # Sensor forwarding is independent of the presence of Echo devices.
     if not account_data.get("account_sensor_forwarded"):
         await hass.config_entries.async_forward_entry_setups(config_entry, ["sensor"])
+    # The account-level connected-devices switch must exist without Echoes too.
+    if not account_data.get("account_switch_forwarded"):
+        await hass.config_entries.async_forward_entry_setups(config_entry, ["switch"])
     # The Alexa lists belong to the account as well, not to an Echo.
     if account_data["options"].get(
         CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS

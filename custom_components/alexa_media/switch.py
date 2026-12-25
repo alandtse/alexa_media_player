@@ -419,6 +419,8 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
         account_switch = AlexaAccountConnectedDevicesSwitch(config_entry)
         async_add_devices([account_switch], False)
         account_dict["account_connected_devices_switch"] = account_switch
+    account_dict["switch_add_devices"] = async_add_devices
+    account_dict["account_switch_forwarded"] = True
     return True
 
 
@@ -433,7 +435,7 @@ async def async_unload_entry(hass, entry) -> bool:
     for kids_switch in account_dict["entities"]["amazon_kids_switch"]:
         await kids_switch.async_remove()
     account_switch = account_dict.pop("account_connected_devices_switch", None)
-    if account_switch is not None:
+    if account_switch is not None and getattr(account_switch, "hass", None) is not None:
         await account_switch.async_remove()
     return True
 

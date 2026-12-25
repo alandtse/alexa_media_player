@@ -230,10 +230,22 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         sensor_adder = account_dict.get("sensor_add_devices")
         if sensor_adder:
             await setup_sensors(hass, config, sensor_adder)
+    if result and devices and account_dict.get("account_switch_forwarded"):
+        from .switch import async_setup_platform as setup_switches
+
+        switch_adder = account_dict.get("switch_add_devices")
+        if switch_adder:
+            refresh_config = dict(config or {})
+            refresh_config[CONF_EMAIL] = account
+            if account_url:
+                refresh_config[CONF_URL] = account_url
+            await setup_switches(hass, refresh_config, switch_adder)
     if result and entry_setup:
         _LOGGER.debug("Detected config entry already setup, using load platform")
         for component in DEPENDENT_ALEXA_COMPONENTS:
             if component == "sensor" and account_dict.get("account_sensor_forwarded"):
+                continue
+            if component == "switch" and account_dict.get("account_switch_forwarded"):
                 continue
             hass.async_create_task(
                 async_load_platform(
@@ -256,6 +268,8 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
         account_dict = get_account_for_entry_or_email(hass, config_entry)
         for component in DEPENDENT_ALEXA_COMPONENTS:
             if component == "sensor" and account_dict.get("account_sensor_forwarded"):
+                continue
+            if component == "switch" and account_dict.get("account_switch_forwarded"):
                 continue
             try:
                 entry_setup = len(account_dict["entities"][component])

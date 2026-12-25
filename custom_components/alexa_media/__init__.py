@@ -2965,7 +2965,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     @_catch_login_errors
     async def update_bluetooth_state(login_obj, device_serial):
         """Update the bluetooth state on ws bluetooth event."""
-        bluetooth = await AlexaAPI.get_bluetooth(login_obj)
+        if not _network_allowed(login_obj):
+            return None
+        try:
+            bluetooth = await AlexaAPI.get_bluetooth(login_obj)
+        except AlexapyLoginError:
+            _LOGGER.debug(
+                "%s: Login error while fetching bluetooth state", hide_email(email)
+            )
+            await async_recover_login(hass, login_obj)
+            return None
         device = account_data["devices"]["media_player"][device_serial]
 
         if bluetooth is not None and "bluetoothStates" in bluetooth:

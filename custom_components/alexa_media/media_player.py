@@ -81,6 +81,7 @@ from .exceptions import TimeoutException
 from .helpers import (
     _catch_login_errors,
     add_devices,
+    async_send_playback_mode,
     config_entry_config,
     get_account,
     get_account_for_entry_or_email,
@@ -117,6 +118,10 @@ TRANSPORT_FEATURES: dict[str, MediaPlayerEntityFeature] = {
     "seekForward": MediaPlayerEntityFeature.SEEK,
     "seekBackward": MediaPlayerEntityFeature.SEEK,
 }
+SHUFFLE_REPEAT_FEATURES = (
+    MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
+)
+BLUETOOTH_RESTRICTED_FEATURES = MediaPlayerEntityFeature.SEEK | SHUFFLE_REPEAT_FEATURES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -384,6 +389,15 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._state_call_later_cancel = None
 
         self._attr_supported_features = SUPPORT_ALEXA
+        # Last native push-derived shuffle/repeat capability bits. Bluetooth
+        # restrictions clear supported features without changing this state.
+        self._push_shuffle_repeat_features = SHUFFLE_REPEAT_FEATURES
+        # Parent group view kept separate so leaving a group restores itself.
+        self._group_shuffle_repeat_features = None
+        self._group_view_active = False
+        self._native_shuffle = None
+        self._native_repeat = None
+        self._native_attr_repeat = None
 
     async def init(self, device):
         """Initialize."""
@@ -717,12 +731,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     self._media_pos = self._media_duration = None
 
                     # Prevent stale transport capabilities from previous media leaking into HA.
-                    self._attr_supported_features = (
-                        SUPPORT_ALEXA
-                        & ~MediaPlayerEntityFeature.SEEK
-                        & ~MediaPlayerEntityFeature.SHUFFLE_SET
-                        & ~MediaPlayerEntityFeature.REPEAT_SET
-                    )
+                    self._attr_supported_features = SUPPORT_ALEXA
+                    self._apply_bluetooth_feature_restriction()
 
                     # Use Bluetooth icon metadata for the synthesized Bluetooth session
                     self._session["mainArt"]["artType"] = "IconArtSource"
@@ -742,7 +752,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     self._player_info = None
                     self._session = None
                     self._set_attrs({})
-                    self._attr_supported_features = SUPPORT_ALEXA
+                    self._restore_supported_features()
                     await self.refresh(no_throttle=True)
 
                 if self.hass and self.schedule_update_ha_state:
@@ -762,6 +772,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         self._media_player_state = "PLAYING"
                     elif player_state["audioPlayerState"] == "INTERRUPTED":
                         self._clear_media_details()
+                        self._restore_supported_features()
                     media_id = player_state.get("mediaReferenceId")
                     if media_id:
                         self._waiting_media_id = media_id
@@ -849,10 +860,30 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     and "loopMode" in queue_state
                 ):
                     self._attr_supported_features |= MediaPlayerEntityFeature.REPEAT_SET
+                    grouped = self._get_session_parent() is not None
+                    if grouped:
+                        self._group_view_active = True
+                        if self._group_shuffle_repeat_features is None:
+                            self._group_shuffle_repeat_features = (
+                                MediaPlayerEntityFeature(0)
+                            )
+                        self._group_shuffle_repeat_features |= (
+                            MediaPlayerEntityFeature.REPEAT_SET
+                        )
+                    else:
+                        self._clear_group_view()
+                        self._push_shuffle_repeat_features |= (
+                            MediaPlayerEntityFeature.REPEAT_SET
+                        )
+                        self._preserve_shuffle_repeat_features_from(
+                            self._push_shuffle_repeat_features
+                        )
                     self._repeat = queue_state["loopMode"] == "LOOP_QUEUE"
                     self._attr_repeat = (
                         RepeatMode.ALL if self._repeat else RepeatMode.OFF
                     )
+                    if not grouped:
+                        self._remember_native_modes()
                     _LOGGER.debug(
                         "%s: %s repeat updated to: %s %s",
                         hide_email(self._login.email),
@@ -864,7 +895,27 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     self._attr_supported_features |= (
                         MediaPlayerEntityFeature.SHUFFLE_SET
                     )
+                    grouped = self._get_session_parent() is not None
+                    if grouped:
+                        self._group_view_active = True
+                        if self._group_shuffle_repeat_features is None:
+                            self._group_shuffle_repeat_features = (
+                                MediaPlayerEntityFeature(0)
+                            )
+                        self._group_shuffle_repeat_features |= (
+                            MediaPlayerEntityFeature.SHUFFLE_SET
+                        )
+                    else:
+                        self._clear_group_view()
+                        self._push_shuffle_repeat_features |= (
+                            MediaPlayerEntityFeature.SHUFFLE_SET
+                        )
+                        self._preserve_shuffle_repeat_features_from(
+                            self._push_shuffle_repeat_features
+                        )
                     self._shuffle = queue_state["playBackOrder"] == "SHUFFLE_ALL"
+                    if not grouped:
+                        self._remember_native_modes()
                     _LOGGER.debug(
                         "%s: %s shuffle updated to: %s %s",
                         hide_email(self._login.email),
@@ -872,6 +923,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         self._shuffle,
                         queue_state["playBackOrder"],
                     )
+                self._apply_bluetooth_feature_restriction()
                 await _refresh_if_no_audiopush(already_refreshed)
 
     def _make_dispatcher_data(
@@ -887,6 +939,170 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         json_payload["lemurVolume"] = None
         json_payload["volume"] = None
         return json_payload
+
+    def _apply_bluetooth_feature_restriction(self) -> None:
+        """Keep Bluetooth playback features hidden while active."""
+        if (
+            self._has_connected_bluetooth_source
+            or (self._session or {}).get("mediaId") == "BluetoothMediaId"
+        ):
+            self._attr_supported_features &= ~BLUETOOTH_RESTRICTED_FEATURES
+
+    def _restore_supported_features(self) -> None:
+        """Reset features to base support plus effective shuffle/repeat bits."""
+        self._attr_supported_features = SUPPORT_ALEXA
+        self._preserve_shuffle_repeat_features_from(
+            self._effective_shuffle_repeat_features()
+        )
+        self._apply_bluetooth_feature_restriction()
+
+    def _preserve_shuffle_repeat_features(
+        self,
+        feature: MediaPlayerEntityFeature,
+        push_features: MediaPlayerEntityFeature,
+    ) -> None:
+        """Keep a push-derived shuffle/repeat bit on API polls and empty pushes."""
+        self._attr_supported_features = (self._attr_supported_features & ~feature) | (
+            push_features & feature
+        )
+
+    def _preserve_shuffle_repeat_features_from(
+        self, push_features: MediaPlayerEntityFeature
+    ) -> None:
+        """Keep only the push-derived shuffle/repeat bits, resetting the rest."""
+        for feature in (
+            MediaPlayerEntityFeature.SHUFFLE_SET,
+            MediaPlayerEntityFeature.REPEAT_SET,
+        ):
+            self._preserve_shuffle_repeat_features(feature, push_features)
+
+    def _effective_shuffle_repeat_features(self) -> MediaPlayerEntityFeature:
+        """Return the capability source for the active standalone/group view."""
+        if self._group_shuffle_repeat_features is not None:
+            return self._group_shuffle_repeat_features
+        return self._push_shuffle_repeat_features
+
+    def _remember_native_modes(self) -> None:
+        """Keep the speaker's own modes separate from an inherited group view."""
+        self._native_shuffle = self._shuffle
+        self._native_repeat = self._repeat
+        self._native_attr_repeat = self._attr_repeat
+
+    def _set_grouped_mode_state(self, switch_property: str, state) -> None:
+        """Update an inherited group's displayed mode without changing its own."""
+        self._group_view_active = True
+        if switch_property == "shuffle":
+            self._shuffle = state
+        else:
+            self._repeat = state
+            self._attr_repeat = RepeatMode.ALL if state else RepeatMode.OFF
+
+    def _apply_owner_mode(self, switch_property: str, state) -> None:
+        """Record a confirmed owner mode without clobbering an inherited view."""
+        if switch_property == "shuffle":
+            self._native_shuffle = state
+            if self._get_session_parent() is None:
+                self._shuffle = state
+            else:
+                self._group_view_active = True
+        else:
+            self._native_repeat = state
+            self._native_attr_repeat = RepeatMode.ALL if state else RepeatMode.OFF
+            if self._get_session_parent() is None:
+                self._repeat = state
+                self._attr_repeat = self._native_attr_repeat
+            else:
+                self._group_view_active = True
+        self.schedule_update_ha_state()
+
+    def _dispatch_group_mode_change(self, switch_property: str, serials) -> None:
+        """Tell switch entities that grouped shuffle/repeat state changed."""
+        if not self.hass:
+            return
+        async_dispatcher_send(
+            self.hass,
+            f"{ALEXA_DOMAIN}_{hide_email(self._login.email)}"[0:32],
+            {
+                "group_mode_change": {
+                    "function": switch_property,
+                    "serials": serials,
+                }
+            },
+        )
+
+    def _clear_group_view(self) -> None:
+        """Drop an inherited group view and restore the native modes."""
+        if not self._group_view_active and self._group_shuffle_repeat_features is None:
+            return
+        self._group_view_active = False
+        self._group_shuffle_repeat_features = None
+        self._shuffle = self._native_shuffle
+        self._repeat = self._native_repeat
+        self._attr_repeat = self._native_attr_repeat
+
+    def _get_current_group_members(self, owner, fallback=()):
+        """Return players still following owner's group view."""
+        candidates = list(fallback)
+        if self.hass:
+            try:
+                account = get_account(
+                    self.hass,
+                    self._login.email,
+                    getattr(self._login, "url", None),
+                )
+                candidates.extend(account["entities"]["media_player"].values())
+            except (AttributeError, KeyError, TypeError):
+                pass
+        members = []
+        seen = {id(owner)}
+        for member in candidates:
+            if id(member) in seen or not hasattr(member, "_get_group_command_targets"):
+                continue
+            seen.add(id(member))
+            try:
+                targets = member._get_group_command_targets()
+            except (AttributeError, TypeError):
+                continue
+            if targets and targets[-1] is owner:
+                members.append((len(targets), member))
+        # Stable sort keeps discovery order among siblings while ensuring a
+        # parent is refreshed before any member inheriting its view.
+        return [member for _depth, member in sorted(members, key=lambda item: item[0])]
+
+    def _get_group_modes_for_session(self, session):
+        """Return a copied group session's effective features and modes."""
+        parent_serial = safe_get(
+            session, ["playerInfo", "dopplerId", "parentSerialNumber"]
+        )
+        if not parent_serial or parent_serial not in (self._parent_clusters or []):
+            return None
+        if not self.hass:
+            return None
+        parent = get_account(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        )["entities"]["media_player"].get(parent_serial)
+        if not parent or parent.state not in (
+            MediaPlayerState.PLAYING,
+            MediaPlayerState.PAUSED,
+        ):
+            return None
+        return (
+            parent._effective_shuffle_repeat_features(),
+            parent._shuffle,
+            parent._repeat,
+            parent._attr_repeat,
+        )
+
+    def _get_group_command_targets(self) -> list["AlexaClient"]:
+        """Return this player and its parent chain, ending at the group owner."""
+        chain = [self]
+        seen = {id(self)}
+        parent = self._get_session_parent()
+        while parent is not None and id(parent) not in seen:
+            chain.append(parent)
+            seen.add(id(parent))
+            parent = parent._get_session_parent()
+        return chain
 
     def _clear_media_details(self):
         """Set all Media Items to None."""
@@ -944,7 +1160,15 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._available = device["online"]
             self._capabilities = device["capabilities"]
             self._cluster_members = device["clusterMembers"]
-            self._parent_clusters = device["parentClusters"]
+            parent_clusters = device["parentClusters"]
+            if (
+                self._playing_parent is not None
+                and self._playing_parent.device_serial_number
+                not in (parent_clusters or [])
+            ):
+                self._playing_parent = None
+                self._clear_group_view()
+            self._parent_clusters = parent_clusters
             self._bluetooth_state = device.get("bluetooth_state", {})
             self._locale = device["locale"] if "locale" in device else "en-US"
             self._timezone = device["timeZoneId"] if "timeZoneId" in device else "UTC"
@@ -969,8 +1193,21 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         self.account,
                         ex,
                     )
+        if skip_api:
+            if (
+                self._group_view_active
+                or self._group_shuffle_repeat_features is not None
+            ) and self._get_session_parent() is None:
+                self._clear_group_view()
+            self._preserve_shuffle_repeat_features_from(
+                self._effective_shuffle_repeat_features()
+            )
+            self._apply_bluetooth_feature_restriction()
+        else:
+            self._restore_supported_features()
         session = None
         api_call = False
+        parent_modes = None
         if self.available:
             _LOGGER.debug(
                 "%s: Refreshing %s",
@@ -1032,6 +1269,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     self._playing_parent = parent
                     parent_session = parent.session
                 if parent_session:
+                    parent_modes = (
+                        parent._effective_shuffle_repeat_features(),
+                        parent._shuffle,
+                        parent._repeat,
+                        parent._attr_repeat,
+                    )
                     session = parent_session.copy()
                     # Remember the group, so commands still reach it once it pauses
                     session["dopplerId"] = {
@@ -1066,11 +1309,24 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                             #     self if device is None else self._device_name,
                             # )
                             return
-        # Polled transport flags for shuffle/repeat are unreliable (see below), so a
-        # poll keeps the last push-derived shuffle/repeat feature bits. Capture them
-        # before _clear_media_details() resets supported_features.
-        previous_features = self._attr_supported_features
+        if parent_modes is None and session:
+            parent_modes = self._get_group_modes_for_session(session)
+        parent_derived_session = bool(
+            safe_get(session, ["playerInfo", "dopplerId", "parentSerialNumber"])
+        )
+        # Reset details; native push-derived shuffle/repeat bits are restored
+        # from their own snapshot where this refresh has no transport data.
         self._clear_media_details()
+        if parent_modes is not None:
+            self._group_view_active = True
+            (
+                self._group_shuffle_repeat_features,
+                self._shuffle,
+                self._repeat,
+                self._attr_repeat,
+            ) = parent_modes
+        elif self._group_view_active or self._group_shuffle_repeat_features is not None:
+            self._clear_group_view()
         # update the session if it exists
         self._session = session.get("playerInfo") if session else None
         if self._session:
@@ -1095,7 +1351,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                             )
 
             if _transport := self._session.get("transport"):
-                if not api_call:
+                treat_as_poll = (
+                    api_call or parent_modes is not None or parent_derived_session
+                )
+                if not treat_as_poll:
                     # API calls do not return correct values for "shuffle" and "repeat"
                     self._shuffle = (
                         _transport["shuffle"] == "SELECTED"
@@ -1116,17 +1375,14 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     self._attr_repeat = (
                         RepeatMode.ALL if self._repeat else RepeatMode.OFF
                     )
+                    self._remember_native_modes()
                 self._attr_supported_features = SUPPORT_ALEXA
+                effective_shuffle_repeat = self._effective_shuffle_repeat_features()
                 for transport_key, feature in TRANSPORT_FEATURES.items():
-                    if api_call and transport_key in ("shuffle", "repeat"):
-                        # API calls do not return correct values for "shuffle" and
-                        # "repeat": keep the last known bit instead of re-advertising
-                        # it. Re-adding it here and dropping it on the next push made
-                        # supported_features flap every poll, and HA rewrites the
-                        # whole entity registry on each change.
-                        self._attr_supported_features = (
-                            self._attr_supported_features & ~feature
-                        ) | (previous_features & feature)
+                    if treat_as_poll and transport_key in ("shuffle", "repeat"):
+                        self._preserve_shuffle_repeat_features(
+                            feature, effective_shuffle_repeat
+                        )
                         continue
                     if _transport.get(transport_key) in (
                         "DISABLED",
@@ -1136,6 +1392,16 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         self._attr_supported_features | feature
                     ):
                         self._attr_supported_features ^= feature
+                if not treat_as_poll:
+                    self._push_shuffle_repeat_features = (
+                        self._attr_supported_features & SHUFFLE_REPEAT_FEATURES
+                    )
+            else:
+                # Without transport data, still preserve only the push-derived
+                # shuffle/repeat bits while other features reset to SUPPORT_ALEXA.
+                self._preserve_shuffle_repeat_features_from(
+                    self._effective_shuffle_repeat_features()
+                )
 
             if self._session.get("state"):
                 self._set_attrs(self._session)
@@ -1174,6 +1440,15 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                             ),
                         )
                     )
+        else:
+            # An offline refresh resets supported_features; keep only the
+            # push-derived shuffle/repeat bits.
+            self._preserve_shuffle_repeat_features_from(
+                self._effective_shuffle_repeat_features()
+            )
+
+        self._apply_bluetooth_feature_restriction()
+
         if self.hass:
             self.schedule_update_ha_state()
 
@@ -1785,11 +2060,42 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     @_catch_login_errors
     async def async_set_shuffle(self, shuffle):
         """Enable/disable shuffle mode."""
-        if self.hass:
-            self.hass.async_create_task(self.alexa_api.shuffle(shuffle))
-        else:
-            await self.alexa_api.shuffle(shuffle)
+        chain = self._get_group_command_targets()
+        if len(chain) > 1:
+            owner = chain[-1]
+            owner.check_login_changes()
+            success = await async_send_playback_mode(
+                owner.alexa_api, "shuffle", shuffle
+            )
+            members = owner._get_current_group_members(owner, chain[:-1])
+            if success:
+                owner._apply_owner_mode("shuffle", shuffle)
+                for member in members:
+                    member._set_grouped_mode_state("shuffle", shuffle)
+                    member.schedule_update_ha_state()
+                owner._dispatch_group_mode_change(
+                    "shuffle",
+                    [owner.device_serial_number]
+                    + [member.device_serial_number for member in members],
+                )
+            else:
+                for node in [owner, *members]:
+                    await node.async_update()
+            return
+        if not await async_send_playback_mode(self.alexa_api, "shuffle", shuffle):
+            return
         self._shuffle = shuffle
+        self._native_shuffle = shuffle
+        self.schedule_update_ha_state()
+        members = self._get_current_group_members(self)
+        for member in members:
+            member._set_grouped_mode_state("shuffle", shuffle)
+            member.schedule_update_ha_state()
+        self._dispatch_group_mode_change(
+            "shuffle",
+            [self.device_serial_number]
+            + [member.device_serial_number for member in members],
+        )
 
     @property
     def shuffle(self):
@@ -1800,18 +2106,51 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     def shuffle(self, state):
         """Set the Shuffle state."""
         self._shuffle = state
+        self._native_shuffle = state
         self.schedule_update_ha_state()
 
     @_catch_login_errors
     async def async_set_repeat(self, repeat: RepeatMode) -> None:
         """Set repeat mode."""
         repeat_state = repeat == RepeatMode.ALL
-        if self.hass:
-            self.hass.async_create_task(self.alexa_api.repeat(repeat_state))
-        else:
-            await self.alexa_api.repeat(repeat_state)
+        chain = self._get_group_command_targets()
+        if len(chain) > 1:
+            owner = chain[-1]
+            owner.check_login_changes()
+            success = await async_send_playback_mode(
+                owner.alexa_api, "repeat", repeat_state
+            )
+            members = owner._get_current_group_members(owner, chain[:-1])
+            if success:
+                owner._apply_owner_mode("repeat", repeat_state)
+                for member in members:
+                    member._set_grouped_mode_state("repeat", repeat_state)
+                    member.schedule_update_ha_state()
+                owner._dispatch_group_mode_change(
+                    "repeat",
+                    [owner.device_serial_number]
+                    + [member.device_serial_number for member in members],
+                )
+            else:
+                for node in [owner, *members]:
+                    await node.async_update()
+            return
+        if not await async_send_playback_mode(self.alexa_api, "repeat", repeat_state):
+            return
         self._repeat = repeat_state
-        self._attr_repeat = RepeatMode.ALL if self._repeat else RepeatMode.OFF
+        self._attr_repeat = RepeatMode.ALL if repeat_state else RepeatMode.OFF
+        self._native_repeat = repeat_state
+        self._native_attr_repeat = self._attr_repeat
+        self.schedule_update_ha_state()
+        members = self._get_current_group_members(self)
+        for member in members:
+            member._set_grouped_mode_state("repeat", repeat_state)
+            member.schedule_update_ha_state()
+        self._dispatch_group_mode_change(
+            "repeat",
+            [self.device_serial_number]
+            + [member.device_serial_number for member in members],
+        )
 
     @property
     def repeat_state(self):
@@ -1823,6 +2162,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         """Set the Repeat state."""
         self._repeat = state
         self._attr_repeat = RepeatMode.ALL if self._repeat else RepeatMode.OFF
+        self._native_repeat = state
+        self._native_attr_repeat = self._attr_repeat
         self.schedule_update_ha_state()
 
     @_catch_login_errors

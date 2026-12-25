@@ -68,6 +68,7 @@ from .helpers import (
     _coerce_filter,
     _norm_filter_token,
     add_devices,
+    async_send_playback_mode,
     config_entry_config,
     get_account,
     get_account_for_entry_or_email,
@@ -485,6 +486,14 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
                 == self._client.device_serial_number
             ):
                 self.schedule_update_ha_state()
+        elif "group_mode_change" in event:
+            change = event["group_mode_change"]
+            if change.get(
+                "function"
+            ) == self._switch_function and self._client.device_serial_number in change.get(
+                "serials", ()
+            ):
+                self.schedule_update_ha_state()
 
     @_catch_login_errors
     async def _set_switch(self, state, **kwargs):
@@ -494,14 +503,54 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
                 return
         except AttributeError:
             pass
-        success = await getattr(self.alexa_api, self._switch_function)(state)
+        chain = None
+        if self._switch_function in ("shuffle", "repeat"):
+            targets = getattr(self._client, "_get_group_command_targets", None)
+            if callable(targets):
+                resolved = targets()
+                if isinstance(resolved, list) and resolved:
+                    chain = resolved
+        if not chain:
+            chain = [self._client]
+        target = chain[-1]
+        if len(chain) > 1:
+            target.check_login_changes()
+            api = target.alexa_api
+        else:
+            api = self.alexa_api
+        if self._switch_function in ("shuffle", "repeat"):
+            success = await async_send_playback_mode(api, self._switch_function, state)
+        else:
+            success = await getattr(api, self._switch_function)(state)
         # if function returns success, make immediate state change
         if success:
-            setattr(self._client, self._switch_property, state)
+            if len(chain) == 1:
+                setattr(self._client, self._switch_property, state)
+                if self._switch_function in ("shuffle", "repeat"):
+                    members = target._get_current_group_members(target)
+                    for member in members:
+                        member._set_grouped_mode_state(self._switch_function, state)
+                        member.schedule_update_ha_state()
+                    target._dispatch_group_mode_change(
+                        self._switch_function,
+                        [target.device_serial_number]
+                        + [member.device_serial_number for member in members],
+                    )
+            else:
+                target._apply_owner_mode(self._switch_function, state)
+                members = target._get_current_group_members(target, chain[:-1])
+                for member in members:
+                    member._set_grouped_mode_state(self._switch_function, state)
+                    member.schedule_update_ha_state()
+                target._dispatch_group_mode_change(
+                    self._switch_function,
+                    [target.device_serial_number]
+                    + [member.device_serial_number for member in members],
+                )
             _LOGGER.debug(
                 "Setting %s to %s",
                 self.name,
-                getattr(self._client, self._switch_property),
+                getattr(target, self._switch_property),
             )
             self.schedule_update_ha_state()
         elif self.should_poll:
@@ -512,7 +561,12 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
                 self._unique_id_suffix,
                 state,
             )
-            await self._client.async_update()
+            if len(chain) > 1:
+                members = target._get_current_group_members(target, chain[:-1])
+                for node in [target, *members]:
+                    await node.async_update()
+            else:
+                await self._client.async_update()
 
     @property
     def is_on(self):

@@ -3,8 +3,10 @@
 Tests the helper functions using pytest-homeassistant-custom-component.
 """
 
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from alexapy.errors import AlexapyLoginError, AlexapyTooManyRequestsError
 import pytest
 from runtime_test_helpers import install_account
 
@@ -12,6 +14,7 @@ from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.helpers import (
     _existing_serials,
     add_devices,
+    async_send_playback_mode,
     is_http2_enabled,
     last_called_target_key,
     report_relogin_required,
@@ -668,3 +671,59 @@ def test_report_relogin_required_requires_status_by_default():
     assert report_relogin_required(hass, login, "test@example.com") is False
 
     hass.bus.async_fire.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        AlexapyLoginError("auth"),
+        AlexapyTooManyRequestsError("rate"),
+        ConnectionError("network"),
+    ],
+)
+async def test_async_send_playback_mode_propagates_request_errors(error):
+    """Auth, rate-limit and transport errors are not mistaken for rejection."""
+    api = MagicMock()
+    api._device = SimpleNamespace(device_serial_number="SERIAL", _device_type="DEVICE")
+    api._post_request = AsyncMock(side_effect=error)
+
+    with pytest.raises(type(error)):
+        await async_send_playback_mode(api, "shuffle", True)
+
+
+@pytest.mark.asyncio
+async def test_async_send_playback_mode_uses_status_response_contract():
+    """A response means acceptance; None means rejection; bad modes are refused."""
+    api = MagicMock()
+    api._device = SimpleNamespace(device_serial_number="SERIAL", _device_type="DEVICE")
+    response = MagicMock()
+    api._post_request = AsyncMock(return_value=response)
+
+    assert await async_send_playback_mode(api, "Shuffle", True) is True
+    api._post_request.assert_awaited_once_with(
+        "/api/np/command",
+        data={"type": "ShuffleCommand", "shuffle": True},
+        query={"deviceSerialNumber": "SERIAL", "deviceType": "DEVICE"},
+    )
+    response.release.assert_called_once()
+
+    api._post_request = AsyncMock(return_value=None)
+    assert await async_send_playback_mode(api, "repeat", False) is False
+    api._post_request.assert_awaited_once_with(
+        "/api/np/command",
+        data={"type": "RepeatCommand", "repeat": False},
+        query={"deviceSerialNumber": "SERIAL", "deviceType": "DEVICE"},
+    )
+
+    api._post_request = AsyncMock(return_value=response)
+    assert await async_send_playback_mode(api, "next", True) is False
+    api._post_request.assert_not_awaited()
+
+    api._post_request = AsyncMock(return_value=object())
+    api._device = SimpleNamespace()
+    assert await async_send_playback_mode(api, "shuffle", True) is False
+    api._post_request.assert_not_awaited()
+
+    api._device = SimpleNamespace(device_serial_number="SERIAL", _device_type="DEVICE")
+    assert await async_send_playback_mode(api, "repeat", True) is True

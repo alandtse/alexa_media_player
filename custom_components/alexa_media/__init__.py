@@ -2321,12 +2321,43 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             )
         return last_good_entity_state
 
+    def _report_dismissal(before: dict, after: dict, superseded: bool) -> None:
+        """Fire the dismissal between two versions of an alarm, once."""
+        if not before or not alarm_just_dismissed(
+            after, before.get("status"), before.get("version")
+        ):
+            return
+        version = int(after.get("version", "0"))
+        if superseded and version < int(before["version"]):
+            return
+        reported_dismissals = account_data["reported_dismissals"]
+        key = (after["deviceSerialNumber"], after["notificationIndex"], version)
+        if key in reported_dismissals:
+            return
+        reported_dismissals.add(key)
+        hass.bus.async_fire(
+            "alexa_media_alarm_dismissal_event",
+            event_data={
+                "device": {"id": after["deviceSerialNumber"]},
+                "event": after,
+            },
+        )
+
     @_catch_login_errors
-    async def process_notifications(login_obj, raw_notifications=None) -> bool:
+    async def process_notifications(
+        login_obj,
+        raw_notifications=None,
+        read_started: float = 0.0,
+        known: dict | None = None,
+    ) -> bool:
         """Process raw notifications json.
 
+        read_started is the time.monotonic() at which raw_notifications was
+        requested.
+
         Returns True if notifications were updated, False if we skipped
-        (e.g. due to cooldown or alexapy returned None).
+        (e.g. due to cooldown, alexapy returned None or a newer read was
+        already published).
         """
         email: str = login_obj.email
         account_dict = account_data
@@ -2350,12 +2381,18 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
             # Small delay to let Alexa settle if we're polling explicitly
             await asyncio.sleep(4)
+            read_started = time.monotonic()
+            known = account_dict.get("notifications", {})
             raw_notifications = await AlexaAPI.get_notifications(login_obj)
             if raw_notifications is None:
                 # Keep the last snapshot, or every alarm would look deleted.
                 return False
 
-        previous = account_dict.get("notifications", {})
+        # The poll and the push refresh can overlap, so a slow response may
+        # arrive after a newer one.
+        superseded = read_started < account_dict.get("notifications_read_started", 0.0)
+        current = account_dict.get("notifications", {})
+        previous = (known or {}) if superseded else current
         notifications = {"process_timestamp": dt.utcnow()}
 
         if raw_notifications is not None:
@@ -2378,18 +2415,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         f"{n_date} {n_time}" if n_date and n_time else None
                     )
                     previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
-                    if previous_alarm and alarm_just_dismissed(
-                        notification,
-                        previous_alarm.get("status"),
-                        previous_alarm.get("version"),
-                    ):
-                        hass.bus.async_fire(
-                            "alexa_media_alarm_dismissal_event",
-                            event_data={
-                                "device": {"id": n_dev_id},
-                                "event": notification,
-                            },
-                        )
+                    _report_dismissal(previous_alarm, notification, superseded)
+                    if superseded:
+                        # Either response can hold the step the other missed.
+                        newer = safe_get(current, [n_dev_id, "Alarm", n_id], {})
+                        _report_dismissal(newer, notification, True)
+                        _report_dismissal(notification, newer, True)
 
                 if n_dev_id not in notifications:
                     notifications[n_dev_id] = {}
@@ -2397,6 +2428,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     notifications[n_dev_id][n_type] = {}
                 notifications[n_dev_id][n_type][n_id] = notification
 
+        if superseded:
+            _LOGGER.debug(
+                "%s: Ignoring notifications older than the current snapshot",
+                hide_email(email),
+            )
+            return False
+        account_dict["notifications_read_started"] = read_started
         account_dict["notifications"] = notifications
         _LOGGER.debug(
             "%s: Updated %s notifications for %s devices at %s",
@@ -3212,6 +3250,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             retries = 0
             while account.get("notifications_pending"):
                 revision = refresh_revision
+                read_started = time.monotonic()
+                known = account.get("notifications", {})
                 try:
                     data = await AlexaAPI.get_notifications(login)
                 except Exception as ex:
@@ -3224,7 +3264,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
                 if data is not None:
                     # A later read may no longer contain this dismissal.
-                    await process_notifications(login, raw_notifications=data)
+                    await process_notifications(
+                        login,
+                        raw_notifications=data,
+                        read_started=read_started,
+                        known=known,
+                    )
 
                 if revision != refresh_revision:
                     # Publish usable data but keep the newer request pending.
@@ -3784,6 +3829,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 "%s: Login error; will not reconnect http2", hide_email(email)
             )
             return
+        alexa_lists = account_data.get("alexa_lists")
+        if alexa_lists is not None:
+            alexa_lists.async_push_closed()
         errors: int = account_data["http2error"]
         delay: int = 5 * 2**errors
         last_attempt = account_data["http2_lastattempt"]

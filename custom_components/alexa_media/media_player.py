@@ -1201,7 +1201,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         elif self._bluetooth_state.get("pairedDeviceList"):
             label, device = self._find_bluetooth_source(source)
             if device is not None:
-                address = device.get("address")
+                address = AlexaClient._normalize_bluetooth_address(
+                    device.get("address")
+                )
                 if not address:
                     raise HomeAssistantError(
                         f"Bluetooth source {label or source} has no address for "
@@ -1233,11 +1235,11 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
     @staticmethod
     def _bluetooth_display_token(address):
-        """Return an opaque, stable token for a Bluetooth address."""
+        """Return an opaque full-length digest for a Bluetooth address."""
         normalized = AlexaClient._normalize_bluetooth_address(address)
         if not normalized:
             return None
-        return hashlib.sha256(normalized.encode()).hexdigest()[:12]
+        return hashlib.sha256(normalized.encode()).hexdigest()
 
     @staticmethod
     def _bluetooth_collision_token(address):

@@ -3729,3 +3729,26 @@ def test_tied_token_collisions_exhaust_to_terminal_labels(monkeypatch, reverse):
     assert len(set(labels)) == 2
     for label, device in entries:
         assert client._find_bluetooth_source(label)[1] is device
+
+
+@pytest.mark.asyncio
+async def test_async_select_source_rejects_whitespace_address():
+    """A blank Bluetooth address is rejected before reaching the device API."""
+    hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {
+                "friendlyName": "Phone",
+                "address": "   ",
+                "profiles": ["A2DP-SOURCE"],
+            }
+        ]
+    }
+
+    with pytest.raises(HomeAssistantError, match="has no address"):
+        await client.async_select_source("Phone")
+    assert not tasks
+    client.alexa_api.set_bluetooth.assert_not_awaited()

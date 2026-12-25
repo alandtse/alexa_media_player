@@ -48,6 +48,7 @@ from custom_components.alexa_media.media_player import (
     async_unload_entry,
     create_www_directory,
 )
+from custom_components.alexa_media.select import BluetoothSourceSelect
 
 EMAIL = "test@example.com"
 SERIAL = "SERIAL"
@@ -3752,3 +3753,106 @@ async def test_async_select_source_rejects_whitespace_address():
         await client.async_select_source("Phone")
     assert not tasks
     client.alexa_api.set_bluetooth.assert_not_awaited()
+
+
+@pytest.mark.parametrize("name_length", [189, 250])
+def test_long_friendly_name_labels_fit_state_limit(name_length):
+    """Connected Bluetooth select labels stay within Home Assistant's limit."""
+    client = _client()
+    name = "P" * name_length
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {
+                "friendlyName": name,
+                "address": "AA:BB",
+                "profiles": ["A2DP-SOURCE"],
+                "connected": True,
+            },
+            {
+                "friendlyName": name,
+                "address": "CC:DD",
+                "profiles": ["A2DP-SOURCE"],
+            },
+        ]
+    }
+    client._source_list = client._get_source_list()
+    client._source = client._get_source()
+    labels = [label for label, _device in client._bluetooth_source_entries()]
+
+    assert all(len(label) <= 255 for label in labels)
+    assert len(set(labels)) == 2
+    for label, device in client._bluetooth_source_entries():
+        assert label in client.source_list
+        assert client._find_bluetooth_source(label)[1] is device
+    entity = BluetoothSourceSelect(client)
+    option = entity.current_option
+    assert option is not None
+    assert len(option) <= 255
+    assert option in entity.options
+    assert AlexaClient._fit_bluetooth_label("x", " (" + "a" * 300 + ")") == (
+        "(" + "a" * 300 + ")"
+    )
+    assert AlexaClient._fit_bluetooth_label("xy", "a" * 254) == "…" + "a" * 254
+
+
+def test_addressed_token_exhaustion_uses_opaque_fallback_not_numbered():
+    """An addressed device never falls back to numbered labels."""
+    client = _client()
+    token = _bt_token("AA:BB")
+    name = LOCAL_SPEAKER
+    blocked = []
+    suffix = f" ({token})"
+    while len(suffix) <= 255:
+        blocked.append(AlexaClient._fit_bluetooth_label(name, suffix))
+        suffix += f" [{token}]"
+    devices = [
+        {"friendlyName": name, "address": "AA:BB", "profiles": ["A2DP-SOURCE"]},
+        *[
+            {
+                "friendlyName": label,
+                "address": f"CC:{index:02X}",
+                "profiles": ["A2DP-SOURCE"],
+            }
+            for index, label in enumerate(blocked)
+        ],
+    ]
+    client._bluetooth_state = {"pairedDeviceList": devices}
+    entries = client._bluetooth_source_entries()
+    label, device = next(entry for entry in entries if entry[1] is devices[0])
+
+    assert label not in blocked
+    assert " #" not in label
+    assert label.startswith(f"{name[:60]}")
+    assert " ~" in label
+    assert len(label) <= 255
+    assert client._owns_bluetooth_label(device, label)
+    assert not client._owns_bluetooth_label(device, f"{label}x")
+    assert client._find_bluetooth_source(label)[1] is device
+
+
+def test_long_truncated_names_with_same_token_remain_distinct():
+    """Different long names sharing a token stay distinct without fallback."""
+    client = _client()
+    prefix = "Q" * 260
+    devices = [
+        {
+            "friendlyName": f"{prefix}-one",
+            "address": "AA:BB",
+            "profiles": ["A2DP-SOURCE"],
+        },
+        {
+            "friendlyName": f"{prefix}-two",
+            "address": "AA:BB",
+            "profiles": ["A2DP-SOURCE"],
+        },
+    ]
+    client._bluetooth_state = {"pairedDeviceList": devices}
+    entries = client._bluetooth_source_entries()
+    labels = [label for label, _device in entries]
+
+    assert labels[0] != labels[1]
+    assert all(len(label) <= 255 for label in labels)
+    assert all(" #" not in label for label in labels)
+    assert all("…" in label for label in labels)
+    for label, device in entries:
+        assert client._find_bluetooth_source(label)[1] is device

@@ -119,6 +119,8 @@ TRANSPORT_FEATURES: dict[str, MediaPlayerEntityFeature] = {
     "seekBackward": MediaPlayerEntityFeature.SEEK,
 }
 _MAX_TIED_TOKEN_ATTEMPTS = 8
+_MAX_STATE_LENGTH = 255
+_BLUETOOTH_TOKEN_LENGTH = 32
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1235,11 +1237,30 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
     @staticmethod
     def _bluetooth_display_token(address):
-        """Return an opaque full-length digest for a Bluetooth address."""
+        """Return an opaque 128-bit digest for a Bluetooth address."""
         normalized = AlexaClient._normalize_bluetooth_address(address)
         if not normalized:
             return None
-        return hashlib.sha256(normalized.encode()).hexdigest()
+        return hashlib.sha256(normalized.encode()).hexdigest()[:_BLUETOOTH_TOKEN_LENGTH]
+
+    @staticmethod
+    def _fit_bluetooth_label(name, suffix):
+        """Fit a Bluetooth label within Home Assistant's state length limit."""
+        max_name = _MAX_STATE_LENGTH - len(suffix)
+        if max_name <= 0:
+            return suffix.lstrip()
+        if len(name) <= max_name:
+            return f"{name}{suffix}"
+        if max_name == 1:
+            return f"…{suffix}"
+        digest = hashlib.sha256(name.encode()).hexdigest()[:8]
+        marker = f"…{digest}"
+        if max_name < len(marker):
+            marker = marker[:max_name]
+        else:
+            keep = max_name - len(marker)
+            marker = f"{name[:keep]}{marker}"
+        return f"{marker}{suffix}"
 
     @staticmethod
     def _bluetooth_collision_token(address):
@@ -1272,23 +1293,29 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     @staticmethod
     def _bluetooth_labels(device, token=None):
         """Yield the labels that can name a paired device, shortest first."""
-        label = name = device["friendlyName"]
-        yield label
+        name = device["friendlyName"]
+        yield AlexaClient._fit_bluetooth_label(name, "")
         if token is None:
             token = AlexaClient._bluetooth_display_token(device.get("address"))
         if token:
-            label = f"{name} ({token})"
-            while True:
-                yield label
-                label += f" [{token}]"
+            suffix = f" ({token})"
+            while len(suffix) <= _MAX_STATE_LENGTH:
+                yield AlexaClient._fit_bluetooth_label(name, suffix)
+                suffix += f" [{token}]"
+            terminal = AlexaClient._terminal_bluetooth_token(device.get("address"))
+            fallback_prefix = f" ~{terminal[:24]}~"
+            for attempt in itertools.count(1):
+                yield AlexaClient._fit_bluetooth_label(
+                    name, f"{fallback_prefix}{attempt}"
+                )
         for number in itertools.count(1):
-            yield f"{name} #{number}"
+            yield AlexaClient._fit_bluetooth_label(name, f" #{number}")
 
     @staticmethod
     def _owns_bluetooth_label(device, label):
         """Return whether label names a device or one of its saved aliases."""
         name = device["friendlyName"]
-        if label == name:
+        if label in (name, AlexaClient._fit_bluetooth_label(name, "")):
             return True
         address = device.get("address")
         normalized = AlexaClient._normalize_bluetooth_address(address)
@@ -1308,10 +1335,19 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 f"{token}-terminal-{AlexaClient._terminal_bluetooth_token(address)}"
             )
         for identifier in identifiers:
-            candidate = label
-            while candidate.endswith(f" [{identifier}]"):
-                candidate = candidate.removesuffix(f" [{identifier}]")
-            if candidate == f"{name} ({identifier})":
+            suffix = f" ({identifier})"
+            while len(suffix) <= _MAX_STATE_LENGTH:
+                if label == AlexaClient._fit_bluetooth_label(name, suffix):
+                    return True
+                suffix += f" [{identifier}]"
+        fallback_prefix = f" ~{AlexaClient._terminal_bluetooth_token(address)[:24]}~"
+        suffix_start = label.rfind(fallback_prefix)
+        if suffix_start != -1:
+            suffix = label[suffix_start:]
+            attempt = suffix[len(fallback_prefix) :]
+            if attempt.isdigit() and label == AlexaClient._fit_bluetooth_label(
+                name, suffix
+            ):
                 return True
         prefix = f"{name} ("
         candidate = label

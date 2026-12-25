@@ -908,6 +908,25 @@ def test_cancelled_timer_aliases_are_bounded() -> None:
     assert sensor._cancelled_timer_aliases["index:idx"] == "tea"
 
 
+def test_cancelled_alias_eviction_is_least_recently_used() -> None:
+    """Touched and newly added aliases survive oldest-entry eviction."""
+    sensor = _timer_sensor({"tea": TEA_MS})
+    sensor._cancelled_timer_runs = {"tea": "1"}
+    sensor._cancelled_timer_aliases = {f"index:old-{i}": "tea" for i in range(200)}
+
+    assert sensor._timer_run_is_cancelled(
+        {"notificationIndex": "old-0", "version": "1"}, "old-0"
+    )
+    sensor._remember_cancelled_timer(
+        {"id": "coffee", "notificationIndex": "new", "version": "1"}, "new"
+    )
+
+    assert len(sensor._cancelled_timer_aliases) == 200
+    assert "index:old-0" in sensor._cancelled_timer_aliases
+    assert "index:old-1" not in sensor._cancelled_timer_aliases
+    assert sensor._cancelled_timer_aliases["index:new"] == "coffee"
+
+
 def test_cancelled_timer_marker_is_bounded() -> None:
     """Cancellation history keeps only the most recent timer ids."""
     scheduler = _FakeScheduler()

@@ -1098,6 +1098,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             versions
         )
         for alias in alias_keys:
+            self._cancelled_timer_aliases.pop(alias, None)
             self._cancelled_timer_aliases[alias] = primary_key
         while len(self._cancelled_timer_aliases) > _MAX_CANCELLED_TIMER_ALIASES:
             self._cancelled_timer_aliases.pop(
@@ -1139,6 +1140,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if self._type != "Timer" or not timer:
             return False
         matched = {}
+        touched_aliases = []
         for key in self._timer_run_keys(timer, item_key):
             run_key = (
                 key
@@ -1147,6 +1149,12 @@ class AlexaMediaNotificationSensor(SensorEntity):
             )
             if run_key is not None and run_key in self._cancelled_timer_runs:
                 matched[run_key] = self._cancelled_timer_runs[run_key]
+                if key in self._cancelled_timer_aliases:
+                    touched_aliases.append(key)
+        for alias in touched_aliases:
+            target = self._cancelled_timer_aliases.pop(alias, None)
+            if target is not None:
+                self._cancelled_timer_aliases[alias] = target
         if not matched:
             return False
         version = timer.get("version")

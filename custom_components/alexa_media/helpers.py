@@ -584,20 +584,29 @@ async def async_recover_login(hass, login) -> bool:
     ):
         return False
     running = account.get("failed_login_test")
-    if running is not None:
-        return await asyncio.shield(running)
-    running = asyncio.get_running_loop().create_future()
+    if running is not None and running[0] is login:
+        return await asyncio.shield(running[1])
+    running = (login, asyncio.get_running_loop().create_future())
     account["failed_login_test"] = running
+    recovered = False
+    try:
+        recovered = await _async_test_failed_login(hass, account, login)
+    finally:
+        if account.get("failed_login_test") is running:
+            account.pop("failed_login_test")
+        running[1].set_result(recovered)
+    return recovered
+
+
+async def _async_test_failed_login(hass, account, login) -> bool:
+    """Test the login and request a relogin if it's lost."""
     was_failed = not login.status.get("login_successful")
     logged_in = False
     try:
         logged_in = bool(await login.test_loggedin())
     except Exception as ex:  # pylint: disable=broad-except
-        # AlexaPy does not wrap every failure; see above.
+        # AlexaPy does not wrap every failure; see async_recover_login.
         _LOGGER.debug("%s: Unable to test the login: %s", hide_email(login.email), ex)
-    finally:
-        account.pop("failed_login_test", None)
-        running.set_result(logged_in)
     if account.get("login_obj") is not login or account.get("login_in_progress"):
         # A relogin that started meanwhile replaced the session being tested.
         return False

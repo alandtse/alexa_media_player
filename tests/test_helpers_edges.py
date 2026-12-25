@@ -523,13 +523,42 @@ async def test_relogin_during_the_login_test_is_not_requested_again(
     login.status = {"login_successful": False}
 
     async def _relogin_meanwhile():
+        await asyncio.sleep(0)  # Let the second read join this test.
         account["login_in_progress"] = not finished
         login.status = {"login_successful": finished}
         return False
 
     login.test_loggedin.side_effect = _relogin_meanwhile
-    assert await async_recover_login(hass, login) is finished
+    reads = (async_recover_login(hass, login) for _ in range(2))
+    assert await asyncio.gather(*reads) == [finished] * 2
+    login.test_loggedin.assert_awaited_once_with()
     report.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_replacement_login_gets_its_own_test(failed_login):
+    """A new login that fails does not wait for the test of the old one."""
+    hass, account, old, report = failed_login
+    release = asyncio.Event()
+
+    async def _slow_test():
+        await release.wait()
+        return False
+
+    old.test_loggedin.side_effect = _slow_test
+    old_read = asyncio.create_task(async_recover_login(hass, old))
+    await asyncio.sleep(0)
+    new = MagicMock(email=EMAIL, url="amazon.com")
+    new.status = {"login_successful": False}
+    new.test_loggedin = AsyncMock(return_value=False)
+    account["login_obj"] = new
+    assert await asyncio.wait_for(async_recover_login(hass, new), 1) is False
+    report.assert_called_once_with(hass, new, EMAIL, require_status=False)
+
+    release.set()
+    assert await old_read is False
+    report.assert_called_once()
+    assert "failed_login_test" not in account
 
 
 @pytest.mark.asyncio

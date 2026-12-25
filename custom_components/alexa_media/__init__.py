@@ -124,6 +124,7 @@ from .helpers import (
     _catch_login_errors,
     _existing_serials,
     alarm_just_dismissed,
+    async_recover_login,
     calculate_uuid,
     config_entry_option,
     get_account_for_entry_or_email,
@@ -1620,17 +1621,25 @@ def merge_cached_mobile_notifications(account, raw_notifications):
 
 
 async def async_publish_notification_snapshot(
-    hass, account, login, raw_notifications, owned_account, publish
+    hass,
+    account,
+    login,
+    raw_notifications,
+    owned_account,
+    publish,
+    *,
+    accept_legacy=True,
 ):
     """Publish legacy data immediately and enrich the latest snapshot separately."""
     if owned_account() is not account or account.get("last_called_service_unloading"):
         return
-    account["legacy_notification_rows"] = raw_notifications
-    account["legacy_notification_timestamp"] = dt.utcnow()
-    publish(
-        merge_cached_mobile_notifications(account, raw_notifications),
-        account["legacy_notification_timestamp"],
-    )
+    if accept_legacy:
+        account["legacy_notification_rows"] = raw_notifications
+        account["legacy_notification_timestamp"] = dt.utcnow()
+        publish(
+            merge_cached_mobile_notifications(account, raw_notifications),
+            account["legacy_notification_timestamp"],
+        )
     if not any(
         device.get(MOBILE_APP) for device in account["devices"]["media_player"].values()
     ):
@@ -1643,8 +1652,10 @@ async def async_publish_notification_snapshot(
         ):
             return
         await async_merge_mobile_notifications(hass, account, login, [], owned_account)
-        if owned_account() is account and not account.get(
-            "last_called_service_unloading"
+        if (
+            owned_account() is account
+            and not account.get("last_called_service_unloading")
+            and "legacy_notification_timestamp" in account
         ):
             publish(
                 merge_cached_mobile_notifications(
@@ -2545,12 +2556,43 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         )
         return last_good_entity_state
 
+    def _report_dismissal(before: dict, after: dict, superseded: bool) -> None:
+        """Fire the dismissal between two versions of an alarm, once."""
+        if not before or not alarm_just_dismissed(
+            after, before.get("status"), before.get("version")
+        ):
+            return
+        version = int(after.get("version", "0"))
+        if superseded and version < int(before["version"]):
+            return
+        reported_dismissals = account_data["reported_dismissals"]
+        key = (after["deviceSerialNumber"], after["notificationIndex"], version)
+        if key in reported_dismissals:
+            return
+        reported_dismissals.add(key)
+        hass.bus.async_fire(
+            "alexa_media_alarm_dismissal_event",
+            event_data={
+                "device": {"id": after["deviceSerialNumber"]},
+                "event": after,
+            },
+        )
+
     @_catch_login_errors
-    async def process_notifications(login_obj, raw_notifications=None) -> bool:
+    async def process_notifications(
+        login_obj,
+        raw_notifications=None,
+        read_started: float = 0.0,
+        known: dict | None = None,
+    ) -> bool:
         """Process raw notifications json.
 
+        read_started is the time.monotonic() at which raw_notifications was
+        requested.
+
         Returns True if notifications were updated, False if we skipped
-        (e.g. due to cooldown or alexapy returned None).
+        (e.g. due to cooldown, alexapy returned None or a newer read was
+        already published).
         """
         email: str = login_obj.email
         account_dict = account_data
@@ -2574,22 +2616,27 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
             # Small delay to let Alexa settle if we're polling explicitly
             await asyncio.sleep(4)
+            read_started = time.monotonic()
+            known = account_dict.get("notifications", {})
             raw_notifications = await AlexaAPI.get_notifications(login_obj)
             if raw_notifications is None:
                 # Keep the last snapshot, or every alarm would look deleted.
                 return False
 
-        def publish(raw_notifications, process_timestamp):
-            """Publish a snapshot without suspending."""
-            previous = account_dict.get("notifications", {})
+        # Preserve upstream request ordering even though mobile enrichment
+        # may complete after a subsequent legacy read.
+        superseded = read_started < account_dict.get("notifications_read_started", 0.0)
+
+        def publish(raw_notifications, process_timestamp, *, stale=False):
+            """Publish a snapshot without suspending; reconcile stale dismissals only."""
+            current = account_dict.get("notifications", {})
+            previous = (known or {}) if stale else current
             notifications = {"process_timestamp": process_timestamp}
 
             if raw_notifications is not None:
                 for notification in raw_notifications:
                     n_dev_id = notification.get("deviceSerialNumber")
                     if n_dev_id is None:
-                        # skip notifications untied to a device for now
-                        # https://github.com/alandtse/alexa_media_player/issues/633#issuecomment-610705651
                         continue
                     n_type = notification.get("type")
                     if n_type is None:
@@ -2597,32 +2644,23 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     if n_type == "MusicAlarm":
                         n_type = "Alarm"
                     n_id = notification["notificationIndex"]
-                    if n_type == "Alarm":
+                    if n_type == "Alarm" and not notification.get(MOBILE_ALARM_SOURCE):
                         n_date = notification.get("originalDate")
                         n_time = notification.get("originalTime")
-                        if not notification.get(MOBILE_ALARM_SOURCE):
-                            notification["date_time"] = (
-                                f"{n_date} {n_time}" if n_date and n_time else None
-                            )
+                        notification["date_time"] = (
+                            f"{n_date} {n_time}" if n_date and n_time else None
+                        )
                         previous_alarm = safe_get(
                             previous, [n_dev_id, "Alarm", n_id], {}
                         )
-                        if (
-                            previous_alarm
-                            and not notification.get(MOBILE_ALARM_SOURCE)
-                            and alarm_just_dismissed(
-                                notification,
-                                previous_alarm.get("status"),
-                                previous_alarm.get("version"),
-                            )
-                        ):
-                            hass.bus.async_fire(
-                                "alexa_media_alarm_dismissal_event",
-                                event_data={
-                                    "device": {"id": n_dev_id},
-                                    "event": notification,
-                                },
-                            )
+                        if not previous_alarm.get(MOBILE_ALARM_SOURCE):
+                            _report_dismissal(previous_alarm, notification, stale)
+                        if stale:
+                            # Either response can hold the step the other missed.
+                            newer = safe_get(current, [n_dev_id, "Alarm", n_id], {})
+                            if not newer.get(MOBILE_ALARM_SOURCE):
+                                _report_dismissal(newer, notification, True)
+                                _report_dismissal(notification, newer, True)
 
                     if n_dev_id not in notifications:
                         notifications[n_dev_id] = {}
@@ -2630,6 +2668,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         notifications[n_dev_id][n_type] = {}
                     notifications[n_dev_id][n_type][n_id] = notification
 
+            if stale:
+                _LOGGER.debug(
+                    "%s: Ignoring notifications older than the current snapshot",
+                    hide_email(email),
+                )
+                return
             account_dict["notifications"] = notifications
             _LOGGER.debug(
                 "%s: Updated %s notifications for %s devices at %s",
@@ -2645,10 +2689,24 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 {"notifications_refreshed": True},
             )
 
+        if _owned_account() is not account_dict or account_dict.get(
+            "last_called_service_unloading"
+        ):
+            return False
+        if superseded:
+            publish(raw_notifications, dt.utcnow(), stale=True)
+        else:
+            account_dict["notifications_read_started"] = read_started
         await async_publish_notification_snapshot(
-            hass, account_dict, login_obj, raw_notifications, _owned_account, publish
+            hass,
+            account_dict,
+            login_obj,
+            raw_notifications,
+            _owned_account,
+            publish,
+            accept_legacy=not superseded,
         )
-        return True
+        return not superseded
 
     # ---------------------------------------------------------------------
     # Near-real-time last_called probing (customer history), single worker
@@ -3270,7 +3328,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     @_catch_login_errors
     async def update_bluetooth_state(login_obj, device_serial):
         """Update the bluetooth state on ws bluetooth event."""
-        bluetooth = await AlexaAPI.get_bluetooth(login_obj)
+        if not _network_allowed(login_obj):
+            return None
+        try:
+            bluetooth = await AlexaAPI.get_bluetooth(login_obj)
+        except AlexapyLoginError:
+            _LOGGER.debug(
+                "%s: Login error while fetching bluetooth state", hide_email(email)
+            )
+            await async_recover_login(hass, login_obj)
+            return None
         device = account_data["devices"]["media_player"][device_serial]
 
         if bluetooth is not None and "bluetoothStates" in bluetooth:
@@ -3309,7 +3376,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     @_catch_login_errors
     async def update_dnd_state(login_obj) -> None:
         """Update the DND state on websocket DND combo event."""
-        if account_data.get("dnd_updates_stopped"):
+        if account_data.get("dnd_updates_stopped") or not _network_allowed(login_obj):
             return
         email = login_obj.email
         now = datetime.utcnow()
@@ -3352,6 +3419,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 "%s: Timeout occurred while fetching DND state",
                 hide_email(email),
             )
+            return
+        except AlexapyLoginError:
+            _LOGGER.debug("%s: Login error while fetching DND state", hide_email(email))
+            await async_recover_login(hass, login_obj)
             return
         except Exception as err:  # pylint: disable=broad-except
             _LOGGER.error(
@@ -3438,6 +3509,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             retries = 0
             while account.get("notifications_pending"):
                 revision = refresh_revision
+                read_started = time.monotonic()
+                known = account.get("notifications", {})
                 try:
                     data = await AlexaAPI.get_notifications(login)
                 except Exception as ex:
@@ -3450,7 +3523,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
                 if data is not None:
                     # A later read may no longer contain this dismissal.
-                    await process_notifications(login, raw_notifications=data)
+                    await process_notifications(
+                        login,
+                        raw_notifications=data,
+                        read_started=read_started,
+                        known=known,
+                    )
 
                 if revision != refresh_revision:
                     # Publish usable data but keep the newer request pending.
@@ -4024,6 +4102,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 "%s: Login error; will not reconnect http2", hide_email(email)
             )
             return
+        alexa_lists = account_data.get("alexa_lists")
+        if alexa_lists is not None:
+            alexa_lists.async_push_closed()
         errors: int = account_data["http2error"]
         delay: int = 5 * 2**errors
         last_attempt = account_data["http2_lastattempt"]

@@ -50,10 +50,12 @@ def frozen_now():
 
 
 def make_services(alarm=ALARM):
-    login = MagicMock(email=EMAIL)
+    login = MagicMock(email=EMAIL, url="amazon.com")
     hass = MagicMock()
     install_account(
-        hass, EMAIL, {"notifications": {SERIAL: {"Alarm": {"idx-1": alarm}}}}
+        hass,
+        EMAIL,
+        {"login_obj": login, "notifications": {SERIAL: {"Alarm": {"idx-1": alarm}}}},
     )
     schedule = MagicMock()
     services = AlexaMediaServices(
@@ -85,9 +87,7 @@ async def test_skip_next_alarm_registered(alarm_id):
     """Verify both alarm ID formats through the registered service."""
     services, login, schedule = make_services(RECURRING_ALARM.copy())
     del services._resolve_device
-    login.url = "amazon.com"
     account = get_account(services.hass, EMAIL)
-    account["login_obj"] = login
     account["config_entry"] = MagicMock(state=ConfigEntryState.LOADED)
     account["entities"]["media_player"][SERIAL] = MagicMock(unique_id=SERIAL)
     account["devices"]["media_player"][SERIAL] = {"deviceType": DEVICE_TYPE}

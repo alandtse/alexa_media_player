@@ -92,6 +92,22 @@ def test_simultaneous_expiry_survives_refresh(timer_sensor):
     }
 
 
+def test_mobile_deadline_remains_authoritative_at_zero_rounded_ms(timer_sensor):
+    entity, clock, callbacks = timer_sensor
+    deadline = clock.now + timedelta(microseconds=500)
+    pending = row("short", deadline)
+    pending["remainingTime"] = 0
+    publish(entity, clock, pending)
+    assert entity._next is pending
+    assert entity._attr_native_value == deadline
+    assert entity._timer_at_zero("short") is None
+    assert len(callbacks) == 1
+    assert callbacks[0][1] == deadline
+    clock.now = deadline
+    callbacks[0][0](deadline)
+    entity._trigger_event.assert_called_once()
+
+
 def test_cancellation_and_reschedule(timer_sensor):
     entity, clock, callbacks = timer_sensor
     deadline = clock.now + timedelta(minutes=1)

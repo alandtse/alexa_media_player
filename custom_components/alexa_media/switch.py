@@ -68,6 +68,7 @@ from .helpers import (
     _coerce_filter,
     _norm_filter_token,
     add_devices,
+    async_send_playback_mode,
     config_entry_config,
     get_account,
     get_account_for_entry_or_email,
@@ -517,11 +518,24 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
             api = target.alexa_api
         else:
             api = self.alexa_api
-        success = await getattr(api, self._switch_function)(state)
+        if self._switch_function in ("shuffle", "repeat"):
+            success = await async_send_playback_mode(api, self._switch_function, state)
+        else:
+            success = await getattr(api, self._switch_function)(state)
         # if function returns success, make immediate state change
         if success:
             if len(chain) == 1:
                 setattr(self._client, self._switch_property, state)
+                if self._switch_function in ("shuffle", "repeat"):
+                    members = target._get_current_group_members(target)
+                    for member in members:
+                        member._set_grouped_mode_state(self._switch_function, state)
+                        member.schedule_update_ha_state()
+                    target._dispatch_group_mode_change(
+                        self._switch_function,
+                        [target.device_serial_number]
+                        + [member.device_serial_number for member in members],
+                    )
             else:
                 target._apply_owner_mode(self._switch_function, state)
                 members = target._get_current_group_members(target, chain[:-1])
@@ -549,7 +563,7 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
             )
             if len(chain) > 1:
                 members = target._get_current_group_members(target, chain[:-1])
-                for node in [target, *reversed(members)]:
+                for node in [target, *members]:
                     await node.async_update()
             else:
                 await self._client.async_update()

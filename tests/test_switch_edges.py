@@ -399,13 +399,16 @@ async def test_media_switch_set_guard_and_acknowledged_state():
     switch.check_login_changes = MagicMock()
     switch.schedule_update_ha_state = MagicMock()
     switch.alexa_api = MagicMock()
-    switch.alexa_api.shuffle = AsyncMock(return_value=True)
+    switch.alexa_api._device = SimpleNamespace(
+        device_serial_number=SERIAL, _device_type="TEST_DEVICE"
+    )
+    switch.alexa_api._post_request = AsyncMock(return_value=object())
 
     with patch.object(
         ShuffleSwitch, "enabled", new_callable=PropertyMock, return_value=False
     ):
         await switch.async_turn_on()
-    switch.alexa_api.shuffle.assert_not_awaited()
+    switch.alexa_api._post_request.assert_not_awaited()
     assert client.shuffle is False
 
     with patch.object(
@@ -415,8 +418,28 @@ async def test_media_switch_set_guard_and_acknowledged_state():
         side_effect=AttributeError,
     ):
         await switch.async_turn_on()
-    switch.alexa_api.shuffle.assert_awaited_once_with(True)
+    switch.alexa_api._post_request.assert_awaited_once_with(
+        "/api/np/command",
+        data={"type": "ShuffleCommand", "shuffle": True},
+        query={"deviceSerialNumber": SERIAL, "deviceType": "TEST_DEVICE"},
+    )
     assert client.shuffle is True
+    switch.schedule_update_ha_state.assert_called_once()
+
+
+async def test_dnd_switch_uses_api_acknowledgement():
+    """Non-mode switches still use their API boolean acknowledgement."""
+    client = _client()
+    switch = DNDSwitch(client)
+    switch._attr_name = "Do not disturb"
+    switch.alexa_api = MagicMock()
+    switch.alexa_api.set_dnd_state = AsyncMock(return_value=True)
+    switch.schedule_update_ha_state = MagicMock()
+
+    await switch.async_turn_on()
+
+    switch.alexa_api.set_dnd_state.assert_awaited_once_with(True)
+    assert client.dnd_state is True
     switch.schedule_update_ha_state.assert_called_once()
 
 

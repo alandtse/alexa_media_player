@@ -123,6 +123,11 @@ def _client(
     client.schedule_update_ha_state = MagicMock()
     client.async_schedule_update_ha_state = MagicMock()
     client.async_update = AsyncMock(return_value=None)
+    client._device_type = "A3S5BH2HU6VAYF"
+    client.alexa_api._device = SimpleNamespace(
+        device_serial_number=serial, _device_type=client._device_type
+    )
+    client.alexa_api._post_request = AsyncMock(return_value=object())
     return client
 
 
@@ -1455,7 +1460,6 @@ async def test_group_command_before_first_refresh_keeps_native_modes():
     parent._shuffle = True
     parent._repeat = True
     parent._attr_repeat = RepeatMode.ALL
-    parent.alexa_api.repeat = AsyncMock(return_value=True)
     parent._session = {
         "mediaId": "queue:1",
         "state": "PLAYING",
@@ -1925,7 +1929,6 @@ async def test_group_switch_updates_all_current_members_and_syncs_login():
     member._playing_parent = root
     sibling._playing_parent = root
     root.check_login_changes = MagicMock()
-    root.alexa_api.repeat = AsyncMock(return_value=True)
     member.schedule_update_ha_state = MagicMock()
     sibling.schedule_update_ha_state = MagicMock()
     switch = RepeatSwitch(member)
@@ -1968,7 +1971,6 @@ async def test_parent_state_command_then_idle_restores_native_modes():
     parent._repeat = True
     parent._attr_repeat = RepeatMode.ALL
     parent._push_shuffle_repeat_features = MediaPlayerEntityFeature.SHUFFLE_SET
-    parent.alexa_api.repeat = AsyncMock(return_value=True)
     parent._session = {"mediaId": "queue:1", "state": "PLAYING"}
     runtime["entities"]["media_player"]["PARENT"] = parent
     client._parent_clusters = ["PARENT"]
@@ -2627,41 +2629,242 @@ async def test_async_update_push_enabled_disables_polling():
 @pytest.mark.asyncio
 async def test_set_shuffle_and_repeat_with_and_without_hass():
     hass, runtime = _hass_with_account()
-    tasks = _track_tasks(hass)
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
     await client.async_set_shuffle(True)
-    await asyncio.gather(*tasks)
-    tasks.clear()
-    client.alexa_api.shuffle.assert_awaited_once_with(True)
+    assert client.alexa_api._post_request.await_args.kwargs["data"] == {
+        "type": "ShuffleCommand",
+        "shuffle": True,
+    }
     assert client.shuffle is True
+    assert client._native_shuffle is True
     client.shuffle = False
     assert client.shuffle is False
     client.schedule_update_ha_state.assert_called()
 
     await client.async_set_repeat(RepeatMode.ALL)
-    await asyncio.gather(*tasks)
-    tasks.clear()
-    client.alexa_api.repeat.assert_awaited_once_with(True)
+    assert client.alexa_api._post_request.await_args.kwargs["data"] == {
+        "type": "RepeatCommand",
+        "repeat": True,
+    }
     assert client.repeat_state is True
     assert client.repeat == RepeatMode.ALL
-    client.alexa_api.repeat.reset_mock()
+    client.alexa_api._post_request.reset_mock()
     await client.async_set_repeat(RepeatMode.OFF)
-    await asyncio.gather(*tasks)
-    tasks.clear()
-    client.alexa_api.repeat.assert_awaited_once_with(False)
+    assert client.alexa_api._post_request.await_args.kwargs["data"] == {
+        "type": "RepeatCommand",
+        "repeat": False,
+    }
     assert client.repeat_state is False
     assert client.repeat == RepeatMode.OFF
     client.repeat_state = True
     assert client.repeat == RepeatMode.ALL
 
     client.hass = None
-    client.alexa_api.shuffle.reset_mock()
-    client.alexa_api.repeat.reset_mock()
+    client.alexa_api._post_request.reset_mock()
     await client.async_set_shuffle(False)
-    client.alexa_api.shuffle.assert_awaited_once_with(False)
+    assert client.alexa_api._post_request.await_args.kwargs["data"] == {
+        "type": "ShuffleCommand",
+        "shuffle": False,
+    }
     await client.async_set_repeat(RepeatMode.ALL)
-    client.alexa_api.repeat.assert_awaited_once_with(True)
+    assert client.alexa_api._post_request.await_args.kwargs["data"] == {
+        "type": "RepeatCommand",
+        "repeat": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_standalone_mode_rejection_keeps_state_and_members_unchanged():
+    """Rejected or failed commands do not mutate root, members or switches."""
+    hass, runtime = _hass_with_account()
+    root = _client(serial="GROUP", hass=hass)
+    member = _client(serial="MEMBER", hass=hass)
+    runtime["login_obj"] = root._login
+    runtime["entities"]["media_player"] = {"GROUP": root, "MEMBER": member}
+    member._playing_parent = root
+    member.schedule_update_ha_state = MagicMock()
+    root._shuffle = False
+    root._native_shuffle = False
+    root._repeat = False
+    root._native_repeat = False
+    root._native_attr_repeat = RepeatMode.OFF
+    member._shuffle = False
+    member._repeat = False
+    member._attr_repeat = RepeatMode.OFF
+    root.alexa_api._post_request = AsyncMock(return_value=None)
+
+    with patch.object(mp, "async_dispatcher_send") as dispatch:
+        await root.async_set_shuffle(True)
+        await root.async_set_repeat(RepeatMode.ALL)
+
+    assert root.shuffle is False
+    assert root.repeat_state is False
+    assert root._native_shuffle is False
+    assert root._native_repeat is False
+    assert member.shuffle is False
+    assert member.repeat_state is False
+    member.schedule_update_ha_state.assert_not_called()
+    dispatch.assert_not_called()
+
+    root.alexa_api._post_request = AsyncMock(side_effect=RuntimeError("network"))
+    with pytest.raises(RuntimeError):
+        await root.async_set_shuffle(True)
+    with pytest.raises(RuntimeError):
+        await root.async_set_repeat(RepeatMode.ALL)
+    assert root.shuffle is False
+    assert root.repeat_state is False
+    member.schedule_update_ha_state.assert_not_called()
+
+    root.alexa_api._post_request = AsyncMock(return_value=object())
+    with patch.object(mp, "async_dispatcher_send") as dispatch:
+        await root.async_set_shuffle(True)
+        await root.async_set_repeat(RepeatMode.ALL)
+    assert root.shuffle is True
+    assert root._native_shuffle is True
+    assert root.repeat_state is True
+    assert root._native_repeat is True
+    assert root._native_attr_repeat == RepeatMode.ALL
+    assert root.repeat == RepeatMode.ALL
+    assert member.shuffle is True
+    assert member.repeat_state is True
+    assert member.schedule_update_ha_state.call_count == 2
+    assert dispatch.call_count == 2
+    assert root.schedule_update_ha_state.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_standalone_owner_command_updates_group_members():
+    """An unparented owner command updates current members optimistically."""
+    hass, runtime = _hass_with_account()
+    root = _client(serial="GROUP", hass=hass)
+    member = _client(serial="MEMBER", hass=hass)
+    runtime["login_obj"] = root._login
+    runtime["entities"]["media_player"] = {
+        "GROUP": root,
+        "MEMBER": member,
+    }
+    member._playing_parent = root
+    member.schedule_update_ha_state = MagicMock()
+    with patch.object(mp, "async_dispatcher_send"):
+        await root.async_set_shuffle(True)
+        await root.async_set_repeat(RepeatMode.ALL)
+
+    assert root.shuffle is True
+    assert root._native_shuffle is True
+    assert member.shuffle is True
+    assert member._native_shuffle is None
+    assert member.repeat_state is True
+    assert member._native_repeat is None
+    assert member.repeat == RepeatMode.ALL
+    member.schedule_update_ha_state.assert_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "argument", "api_method"),
+    [
+        ("async_set_shuffle", True, "shuffle"),
+        ("async_set_repeat", RepeatMode.ALL, "repeat"),
+    ],
+)
+async def test_nested_group_refresh_orders_parents_before_children(
+    method, argument, api_method
+):
+    """Recovery refreshes each parent before any member inheriting its view."""
+    hass, runtime = _hass_with_account()
+    root = _client(serial="ROOT", hass=hass)
+    pair = _client(serial="PAIR", hass=hass)
+    child = _client(serial="CHILD", hass=hass)
+    other = _client(serial="OTHER", hass=hass)
+    runtime["login_obj"] = child._login
+    runtime["entities"]["media_player"] = {
+        "OTHER": other,
+        "PAIR": pair,
+        "CHILD": child,
+        "ROOT": root,
+    }
+    pair._playing_parent = root
+    child._playing_parent = pair
+    other._playing_parent = root
+    calls = []
+    for name, node in (
+        ("root", root),
+        ("pair", pair),
+        ("child", child),
+        ("other", other),
+    ):
+        node.alexa_api._post_request = AsyncMock(return_value=None)
+        node.async_update = AsyncMock(side_effect=lambda name=name: calls.append(name))
+
+    await getattr(child, method)(argument)
+
+    assert calls == ["root", "pair", "other", "child"]
+
+
+@pytest.mark.asyncio
+async def test_nested_group_switch_refresh_orders_parents_before_children():
+    """A rejected grouped switch command refreshes parents before children."""
+    from custom_components.alexa_media.switch import RepeatSwitch
+
+    hass, runtime = _hass_with_account()
+    root = _client(serial="ROOT", hass=hass)
+    pair = _client(serial="PAIR", hass=hass)
+    child = _client(serial="CHILD", hass=hass)
+    runtime["login_obj"] = child._login
+    runtime["entities"]["media_player"] = {
+        "ROOT": root,
+        "PAIR": pair,
+        "CHILD": child,
+    }
+    pair._playing_parent = root
+    child._playing_parent = pair
+    calls = []
+    for name, node in (("root", root), ("pair", pair), ("child", child)):
+        node.alexa_api._post_request = AsyncMock(return_value=None)
+        node.async_update = AsyncMock(side_effect=lambda name=name: calls.append(name))
+    switch = RepeatSwitch(child)
+    switch._attr_name = "repeat"
+    switch.alexa_api = MagicMock()
+    switch.alexa_api._device = SimpleNamespace(
+        device_serial_number="CHILD", _device_type="TEST"
+    )
+    switch.alexa_api._post_request = AsyncMock(return_value=None)
+    switch.schedule_update_ha_state = MagicMock()
+
+    await switch.async_turn_on()
+
+    assert calls == ["root", "pair", "child"]
+
+
+@pytest.mark.asyncio
+async def test_standalone_switch_updates_current_group_members():
+    """A root RepeatSwitch command updates members mirroring its view."""
+    hass, runtime = _hass_with_account()
+    root = _client(serial="GROUP", hass=hass)
+    member = _client(serial="MEMBER", hass=hass)
+    runtime["login_obj"] = root._login
+    runtime["entities"]["media_player"] = {
+        "GROUP": root,
+        "MEMBER": member,
+    }
+    member._playing_parent = root
+    member.schedule_update_ha_state = MagicMock()
+    switch = RepeatSwitch(root)
+    switch._attr_name = "Repeat"
+    switch.alexa_api = root.alexa_api
+    switch.schedule_update_ha_state = MagicMock()
+
+    with patch.object(mp, "async_dispatcher_send") as dispatch:
+        await switch.async_turn_on()
+
+    assert member.repeat_state is True
+    assert member._native_repeat is None
+    assert member.repeat == RepeatMode.ALL
+    member.schedule_update_ha_state.assert_called_once()
+    assert dispatch.call_args.args[2] == {
+        "group_mode_change": {"function": "repeat", "serials": ["GROUP", "MEMBER"]}
+    }
 
 
 @pytest.mark.asyncio

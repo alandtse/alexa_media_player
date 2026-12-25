@@ -81,6 +81,7 @@ from .exceptions import TimeoutException
 from .helpers import (
     _catch_login_errors,
     add_devices,
+    async_send_playback_mode,
     config_entry_config,
     get_account,
     get_account_for_entry_or_email,
@@ -1063,8 +1064,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             except (AttributeError, TypeError):
                 continue
             if targets and targets[-1] is owner:
-                members.append(member)
-        return members
+                members.append((len(targets), member))
+        # Stable sort keeps discovery order among siblings while ensuring a
+        # parent is refreshed before any member inheriting its view.
+        return [member for _depth, member in sorted(members, key=lambda item: item[0])]
 
     def _get_group_modes_for_session(self, session):
         """Return a copied group session's effective features and modes."""
@@ -2061,7 +2064,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         if len(chain) > 1:
             owner = chain[-1]
             owner.check_login_changes()
-            success = await owner.alexa_api.shuffle(shuffle)
+            success = await async_send_playback_mode(
+                owner.alexa_api, "shuffle", shuffle
+            )
             members = owner._get_current_group_members(owner, chain[:-1])
             if success:
                 owner._apply_owner_mode("shuffle", shuffle)
@@ -2074,15 +2079,23 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     + [member.device_serial_number for member in members],
                 )
             else:
-                for node in [owner, *reversed(members)]:
+                for node in [owner, *members]:
                     await node.async_update()
             return
-        if self.hass:
-            self.hass.async_create_task(self.alexa_api.shuffle(shuffle))
-        else:
-            await self.alexa_api.shuffle(shuffle)
+        if not await async_send_playback_mode(self.alexa_api, "shuffle", shuffle):
+            return
         self._shuffle = shuffle
         self._native_shuffle = shuffle
+        self.schedule_update_ha_state()
+        members = self._get_current_group_members(self)
+        for member in members:
+            member._set_grouped_mode_state("shuffle", shuffle)
+            member.schedule_update_ha_state()
+        self._dispatch_group_mode_change(
+            "shuffle",
+            [self.device_serial_number]
+            + [member.device_serial_number for member in members],
+        )
 
     @property
     def shuffle(self):
@@ -2104,7 +2117,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         if len(chain) > 1:
             owner = chain[-1]
             owner.check_login_changes()
-            success = await owner.alexa_api.repeat(repeat_state)
+            success = await async_send_playback_mode(
+                owner.alexa_api, "repeat", repeat_state
+            )
             members = owner._get_current_group_members(owner, chain[:-1])
             if success:
                 owner._apply_owner_mode("repeat", repeat_state)
@@ -2117,17 +2132,25 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     + [member.device_serial_number for member in members],
                 )
             else:
-                for node in [owner, *reversed(members)]:
+                for node in [owner, *members]:
                     await node.async_update()
             return
-        if self.hass:
-            self.hass.async_create_task(self.alexa_api.repeat(repeat_state))
-        else:
-            await self.alexa_api.repeat(repeat_state)
+        if not await async_send_playback_mode(self.alexa_api, "repeat", repeat_state):
+            return
         self._repeat = repeat_state
-        self._attr_repeat = RepeatMode.ALL if self._repeat else RepeatMode.OFF
-        self._native_repeat = self._repeat
+        self._attr_repeat = RepeatMode.ALL if repeat_state else RepeatMode.OFF
+        self._native_repeat = repeat_state
         self._native_attr_repeat = self._attr_repeat
+        self.schedule_update_ha_state()
+        members = self._get_current_group_members(self)
+        for member in members:
+            member._set_grouped_mode_state("repeat", repeat_state)
+            member.schedule_update_ha_state()
+        self._dispatch_group_mode_change(
+            "repeat",
+            [self.device_serial_number]
+            + [member.device_serial_number for member in members],
+        )
 
     @property
     def repeat_state(self):

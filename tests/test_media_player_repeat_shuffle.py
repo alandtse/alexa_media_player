@@ -4,6 +4,7 @@ Transport payloads are synthetic; these tests do not establish what a particular
 Amazon provider reports or whether Amazon accepts a command.
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from homeassistant.components.media_player.const import (
@@ -16,6 +17,16 @@ from custom_components.alexa_media.media_player import SUPPORT_ALEXA, AlexaClien
 from custom_components.alexa_media.switch import RepeatSwitch, ShuffleSwitch
 
 
+def _mock_playback_api(accepted: bool = True) -> MagicMock:
+    """Return an AlexaAPI stand-in with a status-aware mode command."""
+    api = MagicMock()
+    api._device = SimpleNamespace(
+        device_serial_number="SERIAL", _device_type="TEST_DEVICE"
+    )
+    api._post_request = AsyncMock(return_value=object() if accepted else None)
+    return api
+
+
 @pytest.fixture
 def client():
     """Create a network-free client using the real entity properties."""
@@ -25,9 +36,7 @@ def client():
     player._device_serial_number = "SERIAL"
     player._available = True
     player._capabilities = ["MUSIC_SKILL"]
-    player.alexa_api = MagicMock()
-    player.alexa_api.repeat = AsyncMock(return_value=None)
-    player.alexa_api.shuffle = AsyncMock(return_value=None)
+    player.alexa_api = _mock_playback_api(True)
     player.schedule_update_ha_state = MagicMock()
     return player
 
@@ -61,14 +70,19 @@ async def test_switch_acknowledged_update(client, switch_type, api_method, value
     client._shuffle = not value
     switch = switch_type(client)
     switch._attr_name = api_method
-    switch.alexa_api = MagicMock()
-    command = AsyncMock(return_value=True)
-    setattr(switch.alexa_api, api_method, command)
+    switch.alexa_api = _mock_playback_api(True)
     switch.schedule_update_ha_state = MagicMock()
 
     await (switch.async_turn_on() if value else switch.async_turn_off())
 
-    command.assert_awaited_once_with(value)
+    switch.alexa_api._post_request.assert_awaited_once_with(
+        "/api/np/command",
+        data={
+            "type": f"{api_method.capitalize()}Command",
+            api_method: value,
+        },
+        query={"deviceSerialNumber": "SERIAL", "deviceType": "TEST_DEVICE"},
+    )
     assert switch.unique_id == f"SERIAL_{api_method}"
     assert switch.is_on is value
     if api_method == "repeat":
@@ -80,18 +94,18 @@ async def test_switch_acknowledged_update(client, switch_type, api_method, value
 @pytest.mark.parametrize(
     "switch_type,api_method", [(RepeatSwitch, "repeat"), (ShuffleSwitch, "shuffle")]
 )
-async def test_switch_none_return_requests_refresh(client, switch_type, api_method):
-    """AlexaPy 1.34.0 returns None; do not invent a success acknowledgement."""
+async def test_switch_rejected_command_requests_refresh(
+    client, switch_type, api_method
+):
+    """An HTTP rejection with no response refreshes instead of inventing state."""
     client.async_update = AsyncMock()
     switch = switch_type(client)
     switch._attr_name = api_method
-    switch.alexa_api = MagicMock()
-    command = AsyncMock(return_value=None)
-    setattr(switch.alexa_api, api_method, command)
+    switch.alexa_api = _mock_playback_api(False)
 
     await switch.async_turn_on()
 
-    command.assert_awaited_once_with(True)
+    switch.alexa_api._post_request.assert_awaited_once()
     client.async_update.assert_awaited_once()
     assert client.repeat_state is None
     assert client.shuffle is None
@@ -149,8 +163,11 @@ async def test_native_commands_share_switch_state(client, value, mode):
     await client.async_set_repeat(mode)
     await client.async_set_shuffle(value)
 
-    client.alexa_api.repeat.assert_awaited_once_with(value)
-    client.alexa_api.shuffle.assert_awaited_once_with(value)
+    calls = client.alexa_api._post_request.await_args_list
+    assert [call.kwargs["data"] for call in calls] == [
+        {"type": "RepeatCommand", "repeat": value},
+        {"type": "ShuffleCommand", "shuffle": value},
+    ]
     assert client.repeat_state is value
     assert client.repeat == mode
     assert client.shuffle is value
@@ -437,22 +454,19 @@ async def test_group_switch_routes_to_parent_and_updates_view(
 ):
     """A grouped member switch targets the parent and updates its own view."""
     parent = AlexaClient(None, client._login)
-    parent.alexa_api = MagicMock()
-    command = AsyncMock(return_value=True)
-    setattr(parent.alexa_api, api_method, command)
+    parent.alexa_api = _mock_playback_api(True)
     parent.schedule_update_ha_state = MagicMock()
     client._playing_parent = parent
     switch = switch_type(client)
     switch._attr_name = api_method
-    switch.alexa_api = MagicMock()
-    own_command = AsyncMock(return_value=True)
-    setattr(switch.alexa_api, api_method, own_command)
+    switch.alexa_api = _mock_playback_api(True)
     switch.schedule_update_ha_state = MagicMock()
 
     await switch.async_turn_on() if state else await switch.async_turn_off()
 
-    command.assert_awaited_once_with(state)
-    own_command.assert_not_awaited()
+    parent.alexa_api._post_request.assert_awaited_once()
+    switch.alexa_api._post_request.assert_not_awaited()
+    assert parent.alexa_api._post_request.await_args.kwargs["data"][api_method] is state
     if api_method == "shuffle":
         assert parent.shuffle is state
         assert client.shuffle is state
@@ -467,16 +481,14 @@ async def test_group_switch_routes_to_parent_and_updates_view(
 async def test_group_switch_without_ack_refreshes_parent_and_member(client):
     """An unacknowledged grouped switch command refreshes both players."""
     parent = AlexaClient(None, client._login)
-    parent.alexa_api = MagicMock()
-    parent.alexa_api.repeat = AsyncMock(return_value=None)
+    parent.alexa_api = _mock_playback_api(False)
     parent.schedule_update_ha_state = MagicMock()
     parent.async_update = AsyncMock()
     client._playing_parent = parent
     client.async_update = AsyncMock()
     switch = RepeatSwitch(client)
     switch._attr_name = "repeat"
-    switch.alexa_api = MagicMock()
-    switch.alexa_api.repeat = AsyncMock(return_value=None)
+    switch.alexa_api = _mock_playback_api(False)
 
     await switch.async_turn_on()
 
@@ -496,17 +508,17 @@ async def test_group_media_player_mode_commands_target_parent(
 ):
     """Media player shuffle/repeat commands follow the group session owner."""
     parent = AlexaClient(None, client._login)
-    parent.alexa_api = MagicMock()
-    command = AsyncMock(return_value=True)
-    setattr(parent.alexa_api, parent_method, command)
+    parent.alexa_api = _mock_playback_api(True)
     parent.schedule_update_ha_state = MagicMock()
     client._playing_parent = parent
 
     await getattr(client, method)(args)
 
-    command.assert_awaited_once_with(True)
-    client.alexa_api.shuffle.assert_not_awaited()
-    client.alexa_api.repeat.assert_not_awaited()
+    parent.alexa_api._post_request.assert_awaited_once()
+    assert (
+        parent.alexa_api._post_request.await_args.kwargs["data"][parent_method] is True
+    )
+    client.alexa_api._post_request.assert_not_awaited()
     assert getattr(parent, parent_state) is True
     assert getattr(client, parent_state) is True
 
@@ -514,12 +526,10 @@ async def test_group_media_player_mode_commands_target_parent(
 async def test_nested_group_switch_uses_root_group_and_updates_chain(client):
     """A nested group switch targets the root owner and refreshes member views."""
     parent = AlexaClient(None, client._login)
-    parent.alexa_api = MagicMock()
-    parent.alexa_api.repeat = AsyncMock(return_value=True)
+    parent.alexa_api = _mock_playback_api(True)
     parent.schedule_update_ha_state = MagicMock()
     root = AlexaClient(None, client._login)
-    root.alexa_api = MagicMock()
-    root.alexa_api.repeat = AsyncMock(return_value=True)
+    root.alexa_api = _mock_playback_api(True)
     root.schedule_update_ha_state = MagicMock()
     root.check_login_changes = MagicMock()
     parent._playing_parent = root
@@ -528,16 +538,15 @@ async def test_nested_group_switch_uses_root_group_and_updates_chain(client):
     client._native_attr_repeat = RepeatMode.OFF
     switch = RepeatSwitch(client)
     switch._attr_name = "repeat"
-    switch.alexa_api = MagicMock()
-    switch.alexa_api.repeat = AsyncMock(return_value=True)
+    switch.alexa_api = _mock_playback_api(True)
     switch.schedule_update_ha_state = MagicMock()
 
     await switch.async_turn_on()
 
-    root.alexa_api.repeat.assert_awaited_once_with(True)
+    root.alexa_api._post_request.assert_awaited_once()
     root.check_login_changes.assert_called_once()
-    parent.alexa_api.repeat.assert_not_awaited()
-    switch.alexa_api.repeat.assert_not_awaited()
+    parent.alexa_api._post_request.assert_not_awaited()
+    switch.alexa_api._post_request.assert_not_awaited()
     assert root.repeat_state is True
     assert parent.repeat_state is True
     assert client.repeat_state is True
@@ -553,13 +562,11 @@ async def test_nested_group_switch_none_ack_refreshes_root_to_member(client):
     """A failed acknowledgement refreshes the root first, then every member."""
     calls = []
     parent = AlexaClient(None, client._login)
-    parent.alexa_api = MagicMock()
-    parent.alexa_api.repeat = AsyncMock(return_value=None)
+    parent.alexa_api = _mock_playback_api(False)
     parent.schedule_update_ha_state = MagicMock()
     parent.async_update = AsyncMock(side_effect=lambda: calls.append("parent"))
     root = AlexaClient(None, client._login)
-    root.alexa_api = MagicMock()
-    root.alexa_api.repeat = AsyncMock(return_value=None)
+    root.alexa_api = _mock_playback_api(False)
     root.schedule_update_ha_state = MagicMock()
     root.async_update = AsyncMock(side_effect=lambda: calls.append("root"))
     parent._playing_parent = root
@@ -567,7 +574,7 @@ async def test_nested_group_switch_none_ack_refreshes_root_to_member(client):
     client.async_update = AsyncMock(side_effect=lambda: calls.append("client"))
     switch = RepeatSwitch(client)
     switch._attr_name = "repeat"
-    switch.alexa_api = MagicMock()
+    switch.alexa_api = _mock_playback_api(False)
     switch.schedule_update_ha_state = MagicMock()
 
     await switch.async_turn_on()
@@ -601,9 +608,7 @@ async def test_group_media_command_awaits_owner_before_commit(
     parent = AlexaClient(None, client._login)
     parent.hass = MagicMock()
     parent.hass.async_create_task = MagicMock()
-    parent.alexa_api = MagicMock()
-    command = AsyncMock(return_value=True)
-    setattr(parent.alexa_api, api_method, command)
+    parent.alexa_api = _mock_playback_api(True)
     parent.schedule_update_ha_state = MagicMock()
     parent.check_login_changes = MagicMock()
     client._playing_parent = parent
@@ -613,7 +618,8 @@ async def test_group_media_command_awaits_owner_before_commit(
 
     parent.check_login_changes.assert_called_once()
     parent.hass.async_create_task.assert_not_called()
-    command.assert_awaited_once_with(
+    parent.alexa_api._post_request.assert_awaited_once()
+    assert parent.alexa_api._post_request.await_args.kwargs["data"][api_method] is (
         argument if api_method == "shuffle" else argument == RepeatMode.ALL
     )
     assert getattr(parent, parent_state) is True
@@ -678,19 +684,19 @@ def test_apply_owner_mode_preserves_inherited_owner_view(client):
 async def test_late_group_switch_ack_does_not_update_departed_member(client):
     """A member leaving during an awaited switch command keeps its own mode."""
     parent = AlexaClient(None, client._login)
-    parent.alexa_api = MagicMock()
+    parent.alexa_api = _mock_playback_api(True)
     parent.check_login_changes = MagicMock()
     parent.schedule_update_ha_state = MagicMock()
     root = AlexaClient(None, client._login)
-    root.alexa_api = MagicMock()
+    root.alexa_api = _mock_playback_api(True)
     root.schedule_update_ha_state = MagicMock()
     root.check_login_changes = MagicMock()
 
-    async def _ack(_state):
+    async def _ack(*_args, **_kwargs):
         client._playing_parent = None
-        return True
+        return object()
 
-    root.alexa_api.repeat = AsyncMock(side_effect=_ack)
+    root.alexa_api._post_request = AsyncMock(side_effect=_ack)
     parent._playing_parent = root
     client._playing_parent = parent
     client._native_repeat = False
@@ -701,7 +707,7 @@ async def test_late_group_switch_ack_does_not_update_departed_member(client):
     parent.schedule_update_ha_state = MagicMock()
     switch = RepeatSwitch(client)
     switch._attr_name = "repeat"
-    switch.alexa_api = MagicMock()
+    switch.alexa_api = _mock_playback_api(True)
     switch.schedule_update_ha_state = MagicMock()
 
     await switch.async_turn_on()
@@ -725,13 +731,11 @@ async def test_group_media_command_unacknowledged_refreshes_chain(
     """An unacknowledged grouped media command refreshes owner to member."""
     calls = []
     parent = AlexaClient(None, client._login)
-    parent.alexa_api = MagicMock()
+    parent.alexa_api = _mock_playback_api(False)
     parent.check_login_changes = MagicMock()
     parent.async_update = AsyncMock(side_effect=lambda: calls.append("parent"))
     root = AlexaClient(None, client._login)
-    root.alexa_api = MagicMock()
-    command = AsyncMock(return_value=None)
-    setattr(root.alexa_api, api_method, command)
+    root.alexa_api = _mock_playback_api(False)
     root.check_login_changes = MagicMock()
     root.async_update = AsyncMock(side_effect=lambda: calls.append("root"))
     root.schedule_update_ha_state = MagicMock()
@@ -746,6 +750,7 @@ async def test_group_media_command_unacknowledged_refreshes_chain(
     await getattr(client, method)(argument)
 
     assert calls == ["root", "parent", "client"]
+    root.alexa_api._post_request.assert_awaited_once()
     if api_method == "repeat":
         assert client._repeat is False
         assert client._attr_repeat == RepeatMode.OFF

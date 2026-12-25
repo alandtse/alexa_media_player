@@ -3789,9 +3789,8 @@ def test_long_friendly_name_labels_fit_state_limit(name_length):
     assert option is not None
     assert len(option) <= 255
     assert option in entity.options
-    assert AlexaClient._fit_bluetooth_label("x", " (" + "a" * 300 + ")") == (
-        "(" + "a" * 300 + ")"
-    )
+    with pytest.raises(ValueError, match="state length limit"):
+        AlexaClient._fit_bluetooth_label("x", " (" + "a" * 300 + ")")
     assert AlexaClient._fit_bluetooth_label("xy", "a" * 254) == "…" + "a" * 254
 
 
@@ -3827,6 +3826,10 @@ def test_addressed_token_exhaustion_uses_opaque_fallback_not_numbered():
     assert len(label) <= 255
     assert client._owns_bluetooth_label(device, label)
     assert not client._owns_bluetooth_label(device, f"{label}x")
+    oversized_fallback = (
+        " ~" + AlexaClient._terminal_bluetooth_token("AA:BB")[:24] + "~" + "1" * 300
+    )
+    assert not client._owns_bluetooth_label(device, oversized_fallback)
     assert client._find_bluetooth_source(label)[1] is device
 
 

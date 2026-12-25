@@ -1246,6 +1246,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     @staticmethod
     def _fit_bluetooth_label(name, suffix):
         """Fit a Bluetooth label within Home Assistant's state length limit."""
+        if len(suffix) > _MAX_STATE_LENGTH:
+            raise ValueError("Bluetooth label suffix exceeds state length limit")
         max_name = _MAX_STATE_LENGTH - len(suffix)
         if max_name <= 0:
             return suffix.lstrip()
@@ -1345,8 +1347,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         if suffix_start != -1:
             suffix = label[suffix_start:]
             attempt = suffix[len(fallback_prefix) :]
-            if attempt.isdigit() and label == AlexaClient._fit_bluetooth_label(
-                name, suffix
+            if (
+                len(suffix) <= _MAX_STATE_LENGTH
+                and attempt.isdigit()
+                and label == AlexaClient._fit_bluetooth_label(name, suffix)
             ):
                 return True
         prefix = f"{name} ("

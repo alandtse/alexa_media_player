@@ -671,3 +671,26 @@ async def test_dashboard_refusing_a_working_login_keeps_devices_updating(kids, r
     assert [state.state(serial)["kids"] for serial in "ABC"] == [True, True, False]
     assert state.state("A")["child"] == state.state("B")["child"] == "child-id"
     assert state.child_options == ["Child"]
+
+
+@pytest.mark.asyncio
+async def test_device_refusing_a_working_login_does_not_block_the_others(kids):
+    """Devices after one that keeps answering with a sign-in page are read."""
+    state, api, _ = kids
+    for serial in ("A", "B", "C"):
+        state.track(serial, "echo")
+    await state.async_refresh()
+
+    async def _mode(_login, serial, _type):
+        if serial == "A":
+            raise AlexapyLoginError("sign-in page")
+        return True
+
+    api.get_child_mode.side_effect = _mode
+    with patch(
+        "custom_components.alexa_media.amazon_kids.async_recover_login",
+        AsyncMock(return_value=True),
+    ) as recover:
+        await state.async_refresh()
+    recover.assert_awaited_once_with(state.hass, state.login)
+    assert [state.state(serial)["kids"] for serial in "ABC"] == [False, True, True]

@@ -268,8 +268,8 @@ class AmazonKidsState:
             try:
                 kids = await AlexaAPI.get_child_mode(self.login, serial, device_type)
             except AlexapyLoginError as ex:
-                await self._async_login_works(ex)
-                return
+                if not await self._async_login_works(ex):
+                    return
             except Exception as ex:  # noqa: BLE001  pylint: disable=broad-except
                 _LOGGER.debug("Amazon Kids refresh failed for a device: %s", ex)
             if kids is None:

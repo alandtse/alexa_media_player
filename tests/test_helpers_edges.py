@@ -461,28 +461,31 @@ def failed_login():
 
 
 @pytest.mark.asyncio
-async def test_reads_that_fail_together_report_one_lost_login(failed_login):
-    """Only one login test and one report happen for concurrent failures."""
+@pytest.mark.parametrize("working", [False, True])
+async def test_reads_that_fail_together_share_one_login_test(failed_login, working):
+    """Concurrent failures get the same answer and request one relogin at most."""
     hass, account, login, report = failed_login
     release = asyncio.Event()
 
     async def _test_loggedin():
         await release.wait()
-        return False
+        return working
 
     login.test_loggedin.side_effect = _test_loggedin
-    first = asyncio.create_task(async_recover_login(hass, login))
+    reads = [asyncio.create_task(async_recover_login(hass, login)) for _ in range(3)]
     await asyncio.sleep(0)
-    await async_recover_login(hass, login)
     report.assert_not_called()
     release.set()
-    await first
+    assert await asyncio.wait_for(asyncio.gather(*reads), 1) == [working] * 3
     login.test_loggedin.assert_awaited_once_with()
-    report.assert_called_once_with(hass, login, EMAIL, require_status=False)
+    assert report.call_count == int(not working)
 
     # A later episode is tested and reported again.
-    await async_recover_login(hass, login)
-    assert report.call_count == 2
+    login.test_loggedin.side_effect = None
+    login.test_loggedin.return_value = False
+    assert await async_recover_login(hass, login) is False
+    assert login.test_loggedin.await_count == 2
+    report.assert_called_with(hass, login, EMAIL, require_status=False)
 
 
 @pytest.mark.asyncio
@@ -511,14 +514,16 @@ async def test_failed_login_is_not_reported_when_it_works_or_was_replaced(failed
 
 
 @pytest.mark.asyncio
-async def test_interrupted_login_test_does_not_block_the_next_one(failed_login):
-    """A login test that raises leaves the account ready for another test."""
+async def test_login_that_cannot_be_tested_requests_a_relogin(failed_login):
+    """An error from the login test stays contained and counts as a lost login."""
     hass, _account, login, report = failed_login
-    login.test_loggedin.side_effect = [RuntimeError("boom"), False]
-    with pytest.raises(RuntimeError, match="boom"):
-        await async_recover_login(hass, login)
-    await async_recover_login(hass, login)
-    report.assert_called_once()
+    login.test_loggedin.side_effect = TimeoutError("network")
+    assert await async_recover_login(hass, login) is False
+    report.assert_called_once_with(hass, login, EMAIL, require_status=False)
+
+    login.test_loggedin.side_effect = None
+    login.test_loggedin.return_value = True
+    assert await async_recover_login(hass, login) is True
 
 
 @pytest.mark.parametrize(

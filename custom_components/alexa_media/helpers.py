@@ -568,23 +568,35 @@ async def async_recover_login(hass, login) -> bool:
 
     AlexaPy marks the login failed when Amazon answers a read with 401 or its
     sign-in page, and polling pauses until that is resolved. Testing the login
-    restores it if it still works; if not, a relogin is requested. One test per
-    account runs at a time, so reads that fail together request one relogin,
-    and a login that reauthentication replaced is left alone.
+    restores it if it still works; if not, a relogin is requested. Reads that
+    fail together share one test and request one relogin, and a login that
+    reauthentication replaced is left alone.
+
+    AlexaPy also returns False when the network fails during the test, so that
+    can't be told from a lost login. It is reported too: nothing polls while
+    the login is marked failed, so staying quiet would stop all updates.
     """
     account = get_account_or_none(hass, login.email, login.url)
     if (
         account is None
         or account.get("login_obj") is not login
         or account.get("login_in_progress")
-        or account.get("failed_login_test")
     ):
         return False
-    account["failed_login_test"] = True
+    running = account.get("failed_login_test")
+    if running is not None:
+        return await asyncio.shield(running)
+    running = asyncio.get_running_loop().create_future()
+    account["failed_login_test"] = running
+    logged_in = False
     try:
-        logged_in = await login.test_loggedin()
+        logged_in = bool(await login.test_loggedin())
+    except Exception as ex:  # pylint: disable=broad-except
+        # AlexaPy does not wrap every failure; see above.
+        _LOGGER.debug("%s: Unable to test the login: %s", hide_email(login.email), ex)
     finally:
         account.pop("failed_login_test", None)
+        running.set_result(logged_in)
     if account.get("login_obj") is not login:
         return False
     if not logged_in:

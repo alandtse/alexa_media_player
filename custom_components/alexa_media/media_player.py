@@ -8,12 +8,15 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 """
 
 import asyncio
+import contextlib
+import itertools
 import logging
 import os
 import re
 import subprocess
 from typing import Any, Optional
 import urllib.request
+import uuid
 
 from alexapy import AlexapyLoginError
 from homeassistant import util
@@ -38,7 +41,11 @@ from homeassistant.const import (
     STATE_UNAVAILABLE,
 )
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
+from homeassistant.exceptions import (
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    ServiceValidationError,
+)
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.discovery import async_load_platform
 from homeassistant.helpers.dispatcher import (
@@ -61,6 +68,7 @@ from . import (
 from .alexa_media import AlexaMedia
 from .const import (
     DEPENDENT_ALEXA_COMPONENTS,
+    LOCAL_SPEAKER,
     MIN_TIME_BETWEEN_FORCED_SCANS,
     MIN_TIME_BETWEEN_SCANS,
     MODEL_IDS,
@@ -132,6 +140,39 @@ async def create_www_directory(hass: HomeAssistant):
                 os.makedirs(path, exist_ok=True)
 
     await hass.async_add_executor_job(mkdir)
+
+
+def _fetch_tts_audio(media_url: str, output_file_path: str) -> None:
+    """Download TTS audio as an Alexa-compatible MP3. Blocks; run in the executor."""
+    # Players can fetch the same announcement at the same time, so each call works
+    # on its own files, and output_file_path only appears once it is complete.
+    work_path = f"{output_file_path}.{uuid.uuid4().hex}"
+    input_file_path = f"{work_path}_input.mp3"
+    partial_file_path = f"{work_path}_partial.mp3"
+    command = [
+        "ffmpeg",
+        "-i",
+        input_file_path,
+        "-ac",
+        "2",
+        "-codec:a",
+        "libmp3lame",
+        "-b:a",
+        "48k",
+        "-ar",
+        "24000",
+        "-write_xing",
+        "0",
+        partial_file_path,
+    ]
+    try:
+        urllib.request.urlretrieve(media_url, input_file_path)  # nosec B310
+        subprocess.run(command, check=True)
+        os.replace(partial_file_path, output_file_path)
+    finally:
+        for path in (input_file_path, partial_file_path):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
 
 
 # @retry_async(limit=5, delay=2, catch_exceptions=True)
@@ -1149,66 +1190,166 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     @_catch_login_errors
     async def async_select_source(self, source):
         """Select input source."""
-        if source == "Local Speaker":
+        if source == LOCAL_SPEAKER:
             if self.hass:
                 self.hass.async_create_task(self.alexa_api.disconnect_bluetooth())
             else:
                 await self.alexa_api.disconnect_bluetooth()
-            self._source = "Local Speaker"
+            self._source = LOCAL_SPEAKER
         elif self._bluetooth_state.get("pairedDeviceList"):
-            matches = [
-                device
-                for device in self._bluetooth_state["pairedDeviceList"]
-                if device["friendlyName"] == source
-            ]
-            if matches:
-                device = next(
-                    (
-                        item
-                        for item in matches
-                        if "A2DP-SOURCE" in (item.get("profiles") or [])
-                    ),
-                    matches[0],
-                )
-                if self.hass:
-                    self.hass.async_create_task(
-                        self.alexa_api.set_bluetooth(device["address"])
+            label, device = self._find_bluetooth_source(source)
+            if device is not None:
+                address = device.get("address")
+                if not address:
+                    raise HomeAssistantError(
+                        f"Bluetooth source {label or source} has no address for "
+                        f"{self._device_name}"
                     )
+                if self.hass:
+                    self.hass.async_create_task(self.alexa_api.set_bluetooth(address))
                 else:
-                    await self.alexa_api.set_bluetooth(device["address"])
-                self._source = source
+                    await self.alexa_api.set_bluetooth(address)
+                self._source = label
         # Safely access 'http2' setting
         if not is_http2_enabled(
             self.hass, self._login.email, getattr(self._login, "url", None)
         ):
             await self.async_update()
 
+    @staticmethod
+    def _is_bluetooth_source(device):
+        """Return whether a paired device can play audio to the Echo."""
+        return "A2DP-SOURCE" in (device.get("profiles") or [])
+
+    @staticmethod
+    def _bluetooth_labels(device):
+        """Yield the labels that can name a paired device, shortest first."""
+        label = name = device["friendlyName"]
+        yield label
+        if address := device.get("address"):
+            label = f"{name} ({address})"
+            while True:
+                yield label
+                label += f" [{address}]"
+        for number in itertools.count(1):
+            yield f"{name} #{number}"
+
+    @staticmethod
+    def _owns_bluetooth_label(device, label):
+        """Return whether label is a device's name, alone or with its address."""
+        name = device["friendlyName"]
+        if label == name:
+            return True
+        address = device.get("address")
+        if not address:
+            return False
+        while label.endswith(f" [{address}]"):
+            label = label.removesuffix(f" [{address}]")
+        return label == f"{name} ({address})"
+
+    def _bluetooth_source_entries(self):
+        """Return paired devices with distinct source labels.
+
+        A device gets the shortest label that no other device owns, so a saved
+        label can't come to mean another device when the pairing changes.
+        Audio sources are labeled first because only they are offered. A source
+        and another device can both go by the same plain name.
+        Devices without an address are numbered by profile when they share a
+        name; identical ones have no stable key and follow snapshot order.
+        """
+        paired = (self._bluetooth_state or {}).get("pairedDeviceList") or []
+        labels = {}
+        used = {LOCAL_SPEAKER}
+        for index, device in sorted(
+            enumerate(paired),
+            key=lambda item: (
+                not self._is_bluetooth_source(item[1]),
+                not item[1].get("address"),
+                sorted(item[1].get("profiles") or []),
+            ),
+        ):
+            name = device["friendlyName"]
+            address = device.get("address")
+            is_source = self._is_bluetooth_source(device)
+            others = [
+                other
+                for other in paired
+                if other is not device
+                and not (
+                    address
+                    and other.get("address") == address
+                    and other["friendlyName"] == name
+                )
+            ]
+            labels[index] = next(
+                label
+                for label in self._bluetooth_labels(device)
+                if label not in used
+                and not any(
+                    self._owns_bluetooth_label(other, label)
+                    and (
+                        self._is_bluetooth_source(other) is is_source
+                        or not label == name == other["friendlyName"]
+                    )
+                    for other in others
+                )
+            )
+            used.add(labels[index])
+        return [(labels[index], device) for index, device in enumerate(paired)]
+
+    def _find_bluetooth_source(self, source):
+        """Return the label and device selected by a source option or name.
+
+        Raise ServiceValidationError when source is one device's name and an
+        audio source's name with its address.
+        """
+        entries = self._bluetooth_source_entries()
+        # Only audio sources are offered as options, so they come first.
+        for label, device in entries:
+            if label == source and self._is_bluetooth_source(device):
+                return label, device
+        owners = [
+            (label, device)
+            for label, device in entries
+            if label == source or self._owns_bluetooth_label(device, source)
+        ]
+        named = [pair for pair in owners if pair[1]["friendlyName"] == source]
+        offered = [pair for pair in owners if self._is_bluetooth_source(pair[1])]
+        by_address = [pair for pair in offered if pair not in named]
+        if by_address and any(
+            device.get("address") != by_address[0][1]["address"]
+            for _label, device in named
+        ):
+            options = ", ".join(sorted(label for label, _device in by_address + named))
+            raise ServiceValidationError(
+                f"Bluetooth source {source} matches more than one device paired with "
+                f"{self._device_name}. Choose one of: {options}"
+            )
+        return next(iter(offered or named or owners), (None, None))
+
     def _get_source(self):
-        source = "Local Speaker"
-        if self._bluetooth_state.get("pairedDeviceList"):
-            for device in self._bluetooth_state["pairedDeviceList"]:
-                if (
-                    device["connected"] is True
-                    and device["friendlyName"] in self.source_list
-                ):
-                    return device["friendlyName"]
-        return source
+        for label, device in self._bluetooth_source_entries():
+            if (
+                device.get("connected") is True
+                and "A2DP-SOURCE" in (device.get("profiles") or [])
+                and label in self.source_list
+            ):
+                return label
+        return LOCAL_SPEAKER
 
     def _get_source_list(self):
-        sources = []
-        if self._bluetooth_state.get("pairedDeviceList"):
-            for devices in self._bluetooth_state["pairedDeviceList"]:
-                if devices["profiles"] and "A2DP-SOURCE" in devices["profiles"]:
-                    sources.append(devices["friendlyName"])
-        return ["Local Speaker"] + sources
+        sources = [
+            label
+            for label, device in self._bluetooth_source_entries()
+            if "A2DP-SOURCE" in (device.get("profiles") or [])
+        ]
+        return [LOCAL_SPEAKER] + sources
 
     def _get_connected_bluetooth(self):
-        source = None
-        if self._bluetooth_state.get("pairedDeviceList"):
-            for device in self._bluetooth_state["pairedDeviceList"]:
-                if device["connected"] is True:
-                    return device["friendlyName"]
-        return source
+        for label, device in self._bluetooth_source_entries():
+            if device.get("connected") is True:
+                return label
+        return None
 
     @property
     def _has_connected_bluetooth_source(self) -> bool:
@@ -1222,11 +1363,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         )
 
     def _get_bluetooth_list(self):
-        sources = []
-        if self._bluetooth_state.get("pairedDeviceList"):
-            for devices in self._bluetooth_state["pairedDeviceList"]:
-                sources.append(devices["friendlyName"])
-        return sources
+        return [label for label, _device in self._bluetooth_source_entries()]
 
     def _get_last_called(self):
         try:
@@ -2089,41 +2226,14 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             media_id = async_process_play_media_url(self.hass, media.url)
 
         if kwargs.get(ATTR_MEDIA_ANNOUNCE):
-            input_file_path = self.hass.config.path(
-                f"{UPLOAD_PATH}{file_name}_input.mp3"
-            )
             output_file_name = f"{file_name}_output.mp3"
             output_file_path = self.hass.config.path(f"{UPLOAD_PATH}{output_file_name}")
 
             # file might already exist -> the same tts is cached from previous calls
             if not os.path.exists(output_file_path):
                 await self.hass.async_add_executor_job(
-                    urllib.request.urlretrieve, media_id, input_file_path
+                    _fetch_tts_audio, media_id, output_file_path
                 )
-                command = [
-                    "ffmpeg",
-                    "-i",
-                    input_file_path,
-                    "-ac",
-                    "2",
-                    "-codec:a",
-                    "libmp3lame",
-                    "-b:a",
-                    "48k",
-                    "-ar",
-                    "24000",
-                    "-write_xing",
-                    "0",
-                    output_file_path,
-                ]
-                if subprocess.run(command, check=True).returncode != 0:
-                    _LOGGER.error(
-                        "%s: %s:ffmpeg command FAILED converting %s to %s",
-                        hide_email(self._login.email),
-                        self,
-                        input_file_path,
-                        output_file_path,
-                    )
 
             _LOGGER.debug(
                 "%s: %s:Playing %slocal/alexa_tts%s",

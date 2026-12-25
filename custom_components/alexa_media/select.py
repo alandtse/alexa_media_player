@@ -43,7 +43,6 @@ _LOGGER = logging.getLogger(__name__)
 # Only the alarm sound select polls, one request per Echo
 SCAN_INTERVAL = timedelta(minutes=30)
 PARALLEL_UPDATES = 1
-# A failed sound-list read is retried sooner than SCAN_INTERVAL, a few times
 SOUNDS_RETRY_DELAY = timedelta(minutes=1)
 SOUNDS_MAX_RETRIES = 5
 
@@ -288,6 +287,8 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
     @callback
     def _async_retry_sounds(self, _now) -> None:
         self._sounds_retry_unsub = None
+        if self._sounds_retry_task is not None:
+            self._sounds_retry_task.cancel()
         self._sounds_retry_task = self.hass.async_create_task(
             self._async_tracked_sounds_retry(), f"{self.entity_id} alarm sound list"
         )

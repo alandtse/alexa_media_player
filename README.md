@@ -60,7 +60,9 @@ Allows for control of Amazon Echo products as home assistant media devices with 
   state is the time of the last complete read of the list, which a failed read
   leaves as it is, and its `last_read_items` attribute the item count of that
   read. `older_completed_unread` is true when that read left older completed
-  items out.
+  items out. Active items can be reordered in Home Assistant. The order is
+  stored locally per account and list; it does not change the order in the Alexa
+  app. New and reopened items are appended.
 - Button for each enabled Alexa routine.
 
 # Services
@@ -76,6 +78,7 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.amazon_kids_disable`           | Release an Echo from Amazon Kids.                       |
 | `alexa_media.repeat_last_message`           | Repeat the last message sent to a media player.         |
 | `alexa_media.create_alarm`                  | Create an alarm on an Echo.                             |
+| `alexa_media.update_alarm`                  | Edit an active Echo alarm's schedule.                   |
 | `alexa_media.list_alarms`                   | Return cached alarm metadata for one Echo.              |
 | `alexa_media.enable_alarm`                  | Turn on an Echo alarm.                                  |
 | `alexa_media.disable_alarm`                 | Turn off an Echo alarm without deleting it.             |
@@ -90,6 +93,11 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.set_smart_home_device_enabled` | Enable or disable a smart-home device.                  |
 | `alexa_media.forget_smart_home_device`      | Remove a smart-home device from the Alexa account.      |
 | `alexa_media.discover_smart_home_devices`   | Start an Alexa smart-home device search.                |
+| `alexa_media.get_lists`                     | Return an account's Alexa lists, archived ones too.     |
+| `alexa_media.create_list`                   | Create a custom Alexa list.                             |
+| `alexa_media.rename_list`                   | Rename a custom Alexa list.                             |
+| `alexa_media.archive_list`                  | Archive a custom Alexa list, or restore it.             |
+| `alexa_media.delete_list`                   | Delete a custom Alexa list.                             |
 
 `alexa_media.update_last_called` waits for a direct history refresh attempt for
 each selected account. An active rate-limit cooldown skips the attempt. Amazon
@@ -97,6 +105,39 @@ may still return the previous voice interaction because the latest record is
 not yet available in Alexa Voice History. Home Assistant can deliver state and
 event updates after the action returns. An unchanged result emits no Last Called
 change event.
+
+## Editing an active alarm
+
+Use the alarm's ID or notification index from the next-alarm sensor's
+`sorted_all` attribute. The service checks control permission on the selected
+Echo and preserves the alarm's tone or music asset, including radio stations.
+
+```yaml
+action: alexa_media.update_alarm
+data:
+  entity_id: media_player.kitchen_echo
+  alarm_id: "<id from sorted_all>"
+  time: "08:30:00"
+```
+
+Omitting `days` or setting `days: null` keeps the existing recurrence and a future one-off date.
+If the requested time has passed on the original date, Alexa uses the next
+occurrence of that time, which can move the alarm to a later date.
+Setting `days: []` schedules the next one-off occurrence of the requested time.
+This can move a future alarm to today.
+Converting a repeating alarm to a one-off this way also removes its Home
+Assistant alarm switch, so automations that use that switch stop working.
+Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
+`everyday` presets work as for `create_alarm`. Use each preset alone.
+
+Amazon turns alarms on when it changes their schedule. This action only
+edits active alarms. It requires the Echo's timezone and a stable alarm ID.
+Monthly alarms are unsupported. The action checks the alarm with Alexa
+before writing. An overlapping action on the same alarm is rejected while a
+change is in progress. Wait for it to finish before retrying. Alexa can
+return cached data, so wait for the alarm list to
+refresh after changes. If a request times out, check the alarm in Alexa
+before retrying.
 
 ## Smart-home groups and devices
 
@@ -131,6 +172,33 @@ Alexa does not accept device names with an underscore.
 `discover_smart_home_devices` works like the device search in the Alexa app:
 Echo devices with a Zigbee hub search as well, so it can add new devices to the
 account.
+
+## Lists
+
+The list services change the Alexa account too, with the same rules: a call
+made by a user needs an administrator, and `email` chooses the account when
+more than one is set up. `rename_list`, `archive_list` and `delete_list` take
+either the `entity_id` of a list's to-do entity or a `list_id` from
+`get_lists`; a list that was archived before Home Assistant read it has no
+entity, so restore it by `list_id`. Alexa does not let the shopping list and
+the to-do list be renamed, archived or deleted. Each change reads the list
+first and sends its current version, so a list changed in the Alexa app in the
+meantime is not overwritten.
+
+`archive_list` archives by default; set `archived: false` to restore a list.
+The entity of an archived list is unavailable until the list is restored.
+`delete_list` deletes the list and its items and removes its entity; it cannot
+be undone.
+
+The list actions are refused for an account that has **Include Alexa shopping
+and to-do lists** turned off.
+
+```yaml
+action: alexa_media.create_list
+data:
+  name: Hardware store
+response_variable: new_list
+```
 
 # Events
 

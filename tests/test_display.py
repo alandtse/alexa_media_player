@@ -1172,7 +1172,7 @@ async def test_switch_setup_creates_display_entities():
     }
     hass = MagicMock()
     hass.config.as_dict.return_value = {"components": set()}
-    install_account(hass, EMAIL, account_dict)
+    account_dict = install_account(hass, EMAIL, account_dict)
 
     add = MagicMock()
     with patch(
@@ -1235,7 +1235,7 @@ async def test_switch_setup_skips_unsupported_display(device_type):
     }
     hass = MagicMock()
     hass.config.as_dict.return_value = {"components": set()}
-    install_account(hass, EMAIL, account_dict)
+    account_dict = install_account(hass, EMAIL, account_dict)
 
     with (
         patch(
@@ -1363,7 +1363,7 @@ async def test_number_setup_creates_display_brightness():
         "login_obj": MagicMock(),
     }
     hass = MagicMock()
-    install_account(hass, EMAIL, account_dict)
+    account_dict = install_account(hass, EMAIL, account_dict)
     callback = MagicMock()
     submitted = []
 
@@ -1423,7 +1423,7 @@ async def test_number_setup_skips_unsupported_display():
         "login_obj": MagicMock(),
     }
     hass = MagicMock()
-    install_account(hass, EMAIL, account_dict)
+    account_dict = install_account(hass, EMAIL, account_dict)
 
     with (
         patch(
@@ -1481,7 +1481,7 @@ async def test_number_setup_skips_missing_client_without_blocking_volumes():
         "login_obj": MagicMock(),
     }
     hass = MagicMock()
-    install_account(hass, EMAIL, account_dict)
+    account_dict = install_account(hass, EMAIL, account_dict)
     submitted = []
 
     async def _add(_account, entities, add_callback, *_args):
@@ -1533,7 +1533,7 @@ async def test_number_setup_ignores_retired_display_state():
         "display_states": {},
     }
     hass = MagicMock()
-    install_account(hass, EMAIL, account_dict)
+    account_dict = install_account(hass, EMAIL, account_dict)
     state = DisplayState(
         MagicMock(),
         MagicMock(),

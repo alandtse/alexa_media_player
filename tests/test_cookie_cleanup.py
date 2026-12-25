@@ -33,6 +33,7 @@ def removal_context(tmp_path):
         # calls this helper when an entry is removed.
         "_pop_relogin_listeners": lambda *_: None,
         "_retire_runtime_account": AsyncMock(),
+        "async_remove_order": AsyncMock(),
         "AlexaRuntimeData": dict,
         "_DISPLAY_RELOAD_BUDGET": {"entry": 1},
         "_DISPLAY_PENDING": {"entry": {"SERIAL"}},
@@ -53,7 +54,7 @@ def removal_context(tmp_path):
     hass = SimpleNamespace(
         config=SimpleNamespace(path=lambda path: str(tmp_path / path))
     )
-    entry = SimpleNamespace(data={"email": "test@example.com"})
+    entry = SimpleNamespace(data={"email": "test@example.com"}, entry_id="entry")
     cookie = tmp_path / ".storage/alexa_media.test@example.com.cookies"
     cookie.parent.mkdir()
     cookie.write_text('{"format": "alexapy.cookies", "version": 1, "cookies": []}')
@@ -69,6 +70,7 @@ async def test_remove_delegates_to_alexapy(removal_context, caplog):
     with caplog.at_level(logging.DEBUG):
         assert await namespace["async_remove_entry"](hass, entry)
     delete.assert_awaited_once_with()
+    namespace["async_remove_order"].assert_awaited_once_with(hass, entry.entry_id)
     assert not cookie.exists()
     assert ".cookies" in caplog.text
     assert all(
@@ -76,6 +78,21 @@ async def test_remove_delegates_to_alexapy(removal_context, caplog):
         for record in caplog.records
         if record.name == "cookie_removal_test"
     )
+
+
+@pytest.mark.asyncio
+async def test_order_cleanup_failure_does_not_skip_cookie_cleanup(
+    removal_context, caplog
+):
+    """A storage removal failure must not prevent other entry cleanup."""
+    namespace, hass, entry, cookie = removal_context
+    namespace["async_remove_order"].side_effect = OSError("denied")
+    namespace["AlexaLogin"].return_value.delete_cookiefile.side_effect = (
+        lambda: cookie.unlink()
+    )
+    assert await namespace["async_remove_entry"](hass, entry)
+    assert not cookie.exists()
+    assert "Unable to remove the local Alexa list order" in caplog.text
 
 
 @pytest.mark.asyncio

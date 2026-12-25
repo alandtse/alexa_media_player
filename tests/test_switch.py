@@ -92,7 +92,7 @@ class TestHueEmulatedEnabledVariable:
         hue_emulated_enabled was used but never defined.
         """
         email = "test@example.com"  # noqa: S105
-        install_account(mock_hass, email, mock_account_dict)
+        mock_account_dict = install_account(mock_hass, email, mock_account_dict)
 
         # This should not raise NameError: name 'hue_emulated_enabled' is not defined
         config = {"email": email}
@@ -120,7 +120,9 @@ class TestSmartSwitchCreation:
         mock_account_dict["devices"]["smart_switch"] = [
             {"id": "switch1", "name": "Smart Plug 1", "is_hue_v1": False}
         ]
-        install_account(mock_hass_with_emulated_hue, email, mock_account_dict)
+        mock_account_dict = install_account(
+            mock_hass_with_emulated_hue, email, mock_account_dict
+        )
 
         config = {"email": email}
         await switch_platform.async_setup_platform(
@@ -145,7 +147,9 @@ class TestSmartSwitchCreation:
         mock_account_dict["devices"]["smart_switch"] = [
             {"id": "switch2", "name": "Hue Plug", "is_hue_v1": True}
         ]
-        install_account(mock_hass_with_emulated_hue, email, mock_account_dict)
+        mock_account_dict = install_account(
+            mock_hass_with_emulated_hue, email, mock_account_dict
+        )
 
         config = {"email": email}
         await switch_platform.async_setup_platform(
@@ -169,7 +173,7 @@ class TestSmartSwitchCreation:
         mock_account_dict["devices"]["smart_switch"] = [
             {"id": "switch2", "name": "Hue Plug", "is_hue_v1": True}
         ]
-        install_account(mock_hass, email, mock_account_dict)
+        mock_account_dict = install_account(mock_hass, email, mock_account_dict)
 
         config = {"email": email}
         await switch_platform.async_setup_platform(
@@ -190,7 +194,7 @@ class TestSmartSwitchCreation:
         """
         email = "test@example.com"  # noqa: S105
         mock_account_dict["options"][CONF_EXTENDED_ENTITY_DISCOVERY] = False
-        install_account(mock_hass, email, mock_account_dict)
+        mock_account_dict = install_account(mock_hass, email, mock_account_dict)
 
         config = {"email": email}
         await switch_platform.async_setup_platform(
@@ -209,12 +213,20 @@ async def test_unload_removes_every_switch(mock_hass):
     dnd.async_remove = AsyncMock()
     shuffle = MagicMock()
     shuffle.async_remove = AsyncMock()
+    bluetooth = MagicMock()
+    bluetooth.async_remove = AsyncMock()
     install_account(
         mock_hass,
         email,
         {
             "entities": {
-                "switch": {"serial-1": {"dnd": dnd, "shuffle": shuffle}},
+                "switch": {
+                    "serial-1": {
+                        "dnd": dnd,
+                        "shuffle": shuffle,
+                        "bluetooth": bluetooth,
+                    }
+                },
                 "amazon_kids_switch": [],
             }
         },
@@ -228,6 +240,7 @@ async def test_unload_removes_every_switch(mock_hass):
     assert await async_unload_entry(mock_hass, entry)
     dnd.async_remove.assert_awaited_once()
     shuffle.async_remove.assert_awaited_once()
+    bluetooth.async_remove.assert_awaited_once()
 
 
 class TestHueEmulatedDetection:
@@ -284,7 +297,7 @@ def switch_setup(monkeypatch, mock_hass, mock_account_dict):
     ]
     client = SimpleNamespace(device_serial_number="echo")
     account["entities"]["media_player"] = {"echo": client}
-    install_account(mock_hass, "test@example.com", account)
+    account = install_account(mock_hass, "test@example.com", account)
     entry = SimpleNamespace(
         data={"email": "test@example.com"}, options={}, async_on_unload=MagicMock()
     )

@@ -1063,7 +1063,7 @@ class AlexaMediaServices:
                 raise ServiceValidationError(message)
             raise HomeAssistantError(message)
 
-    def _resolve_alarm_device(self, entity_id):
+    def _resolve_alarm_device(self, entity_id, *, require_valid_zone=False):
         """Resolve a media_player entity_id to (login_obj, serial, device_type, time_zone)."""
         login_obj, serial, device_type = self._resolve_device(entity_id)
         if not login_obj:
@@ -1075,12 +1075,21 @@ class AlexaMediaServices:
             account,
             ["devices", "media_player", serial, "timeZoneId"],
         )
-        time_zone = dt_util.get_time_zone(time_zone_id) if time_zone_id else None
+        time_zone = None
+        if isinstance(time_zone_id, str) and time_zone_id:
+            try:
+                time_zone = dt_util.get_time_zone(time_zone_id)
+            except ValueError:
+                _LOGGER.debug("Invalid alarm timezone for %s", entity_id)
+        if require_valid_zone and time_zone_id not in (None, "") and time_zone is None:
+            raise ServiceValidationError("The Echo's timezone is invalid")
         return login_obj, serial, device_type, time_zone
 
-    def _resolve_alarm(self, entity_id, alarm_id):
+    def _resolve_alarm(self, entity_id, alarm_id, *, require_valid_zone=False):
         """Resolve a media_player entity_id and alarm id to (login_obj, serial, alarm, time_zone)."""
-        login_obj, serial, _, time_zone = self._resolve_alarm_device(entity_id)
+        login_obj, serial, _, time_zone = self._resolve_alarm_device(
+            entity_id, require_valid_zone=require_valid_zone
+        )
         account = get_account_or_none(
             self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
@@ -1104,6 +1113,17 @@ class AlexaMediaServices:
         finally:
             self._alarm_writes.remove(key)
 
+    def _alarm_login_current(self, login) -> bool:
+        """Reauthentication can replace the login on the same account."""
+        account = get_account_or_none(self.hass, login.email, login.url)
+        return account is not None and account.get("login_obj") is login
+
+    async def _report_alarm_login_error(self, login) -> None:
+        """Do not probe or reset a superseded session."""
+        if self._alarm_login_current(login) and not await login.test_loggedin():
+            if self._alarm_login_current(login):
+                report_relogin_required(self.hass, login, login.email)
+
     async def _change_alarm(
         self, request, login_obj, serial, entity_id, service
     ) -> bool:
@@ -1114,8 +1134,7 @@ class AlexaMediaServices:
             success = await request
         except AlexapyLoginError as err:
             refresh_on_failure = False
-            if not await login_obj.test_loggedin():
-                report_relogin_required(self.hass, login_obj, login_obj.email)
+            await self._report_alarm_login_error(login_obj)
             raise HomeAssistantError(
                 f"Alexa login failed during {service} for {entity_id}"
             ) from err
@@ -1214,7 +1233,7 @@ class AlexaMediaServices:
                 "send alarm extensions. No alarm created."
             )
         login_obj, serial, device_type, time_zone = self._resolve_alarm_device(
-            entity_id
+            entity_id, require_valid_zone=True
         )
         alarm_when, alarm_repeat = resolve_alarm_schedule(
             call.data.get(ATTR_TIME), days, time_zone
@@ -1367,10 +1386,13 @@ class AlexaMediaServices:
             rows = await AlexaAPI.get_notifications(login)
             if rows is None:
                 await asyncio.sleep(ALEXAPY_NOTIFICATION_COOLDOWN)
+                if not self._alarm_login_current(login):
+                    raise HomeAssistantError(
+                        "Alexa login changed. Retry the alarm edit."
+                    )
                 rows = await AlexaAPI.get_notifications(login)
         except AlexapyLoginError as err:
-            if not await login.test_loggedin():
-                report_relogin_required(self.hass, login, login.email)
+            await self._report_alarm_login_error(login)
             raise HomeAssistantError(
                 "Alexa login failed while checking the alarm"
             ) from err
@@ -1392,6 +1414,7 @@ class AlexaMediaServices:
         if (
             current is not account
             or current is None
+            or current.get("login_obj") is not login
             or {serial, "*"}.intersection(current.get("notifications_pending", set()))
             or safe_get(current, ["notifications", serial, "Alarm", index]) is not alarm
             or device_zone != str(zone)
@@ -1445,7 +1468,7 @@ class AlexaMediaServices:
         entity_id = call.data.get(ATTR_ENTITY_ID)
         await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
         login_obj, serial, alarm, time_zone = self._resolve_alarm(
-            entity_id, call.data.get(ATTR_ALARM_ID)
+            entity_id, call.data.get(ATTR_ALARM_ID), require_valid_zone=True
         )
         try:
             alarm_time = datetime.time.fromisoformat(alarm["originalTime"][:8])

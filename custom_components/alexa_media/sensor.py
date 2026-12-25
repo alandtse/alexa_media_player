@@ -757,6 +757,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._pending_timer_notifications: dict[object, tuple[object, dict]] = {}
         # Version of canceled runs, kept so a stale snapshot cannot reschedule them.
         self._cancelled_timer_runs: dict[object, str | None] = {}
+        self._cancelled_timer_aliases: dict[object, object] = {}
         # Version of the last run that fired, by timer id.
         self._fired_timer_runs: dict[str, str] = {}
         self._prior_amz_id: Optional[str] = None
@@ -950,18 +951,27 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._tracker = cancel
 
     @staticmethod
-    def _timer_run_key(timer, item_key=None):
-        """Return a stable identity for a timer's id or notification index."""
+    def _timer_run_keys(timer, item_key=None):
+        """Return every stable identity for a timer's id or notification index."""
+        keys = []
         if timer:
             timer_id = timer.get("id")
             if timer_id is not None:
-                return timer_id
+                keys.append(timer_id)
             notification_index = timer.get("notificationIndex")
             if notification_index is not None:
-                return f"index:{notification_index}"
+                keys.append(f"index:{notification_index}")
         if item_key is not None:
-            return f"index:{item_key}"
-        return None
+            index_key = f"index:{item_key}"
+            if index_key not in keys:
+                keys.append(index_key)
+        return keys
+
+    @classmethod
+    def _timer_run_key(cls, timer, item_key=None):
+        """Return the primary stable identity for a timer run."""
+        keys = cls._timer_run_keys(timer, item_key)
+        return keys[0] if keys else None
 
     @staticmethod
     def _notification_matches(notification_id, timer, item_key, pending_key=None):
@@ -978,7 +988,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
 
         A plain omission from the notifications snapshot cannot distinguish a
         canceled timer from one that completed; keep the due event in that case
-        and use the DELETE push, when available, to cancel it.
+        and use the DELETE push, when available, to cancel it. DELETE payloads
+        carry no run version, so versionless restarts or a delayed DELETE from
+        a prior run sharing the same id stay conservatively treated as canceled.
         """
         if self._type != "Timer" or not notification_id:
             return
@@ -1036,29 +1048,84 @@ class AlexaMediaNotificationSensor(SensorEntity):
             ):
                 self._pending_timer_notifications.pop(pending_key, None)
 
+    @staticmethod
+    def _merge_cancelled_version(versions) -> str | None:
+        """Return the most conservative canceled version from candidates."""
+        numeric = []
+        for version in versions:
+            if version is None:
+                continue
+            try:
+                numeric.append((int(version), version))
+            except (TypeError, ValueError):
+                return version
+        return max(numeric)[1] if numeric else None
+
     def _remember_cancelled_timer(self, timer, item_key=None) -> None:
         """Store a bounded cancellation marker for the deleted timer run."""
-        run_key = self._timer_run_key(timer, item_key)
-        if run_key is None:
+        run_keys = self._timer_run_keys(timer, item_key)
+        if not run_keys:
             return
-        self._cancelled_timer_runs.pop(run_key, None)
-        self._cancelled_timer_runs[run_key] = timer.get("version")
+        matched = {}
+        alias_keys = set(run_keys[1:])
+        for key in run_keys:
+            canonical = (
+                key
+                if key in self._cancelled_timer_runs
+                else self._cancelled_timer_aliases.get(key)
+            )
+            if canonical in self._cancelled_timer_runs:
+                matched[canonical] = self._cancelled_timer_runs[canonical]
+                alias_keys.add(canonical)
+                alias_keys.update(
+                    alias
+                    for alias, target in self._cancelled_timer_aliases.items()
+                    if target == canonical
+                )
+        versions = [timer.get("version"), *matched.values()]
+        for run_key in matched:
+            alias_keys.add(run_key)
+            alias_keys.update(
+                alias
+                for alias, target in self._cancelled_timer_aliases.items()
+                if target == run_key
+            )
+            self._forget_cancelled_timer(run_key)
+        primary_key = run_keys[0]
+        alias_keys.discard(primary_key)
+        self._cancelled_timer_runs[primary_key] = self._merge_cancelled_version(
+            versions
+        )
+        for alias in alias_keys:
+            self._cancelled_timer_aliases[alias] = primary_key
         if len(self._cancelled_timer_runs) > _MAX_FIRED_TIMER_RUNS:
-            del self._cancelled_timer_runs[next(iter(self._cancelled_timer_runs))]
+            self._forget_cancelled_timer(next(iter(self._cancelled_timer_runs)))
+
+    def _forget_cancelled_timer(self, run_key) -> None:
+        """Remove a cancellation marker and all aliases pointing to it."""
+        self._cancelled_timer_runs.pop(run_key, None)
+        self._cancelled_timer_aliases.pop(run_key, None)
+        for alias, target in list(self._cancelled_timer_aliases.items()):
+            if target == run_key:
+                self._cancelled_timer_aliases.pop(alias, None)
 
     @staticmethod
     def _version_is_newer(cancelled_version, version) -> bool:
         """Return whether a numeric run version is strictly newer.
 
-        Unknown or nonnumeric versions never count as newer, so they keep the
-        cancellation marker active rather than risk re-arming a deleted run.
+        Incoming versions are validated as numeric before a versionless marker
+        is cleared; unknown or nonnumeric versions keep the marker active.
         """
         if version is None:
+            return False
+        try:
+            incoming = int(version)
+        except (TypeError, ValueError):
             return False
         if cancelled_version is None:
             return True
         try:
-            return int(version) > int(cancelled_version)
+            return incoming > int(cancelled_version)
         except (TypeError, ValueError):
             return False
 
@@ -1066,12 +1133,24 @@ class AlexaMediaNotificationSensor(SensorEntity):
         """Return whether this timer run still matches a DELETE cancellation."""
         if self._type != "Timer" or not timer:
             return False
-        run_key = self._timer_run_key(timer, item_key)
-        if run_key not in self._cancelled_timer_runs:
+        matched = {}
+        for key in self._timer_run_keys(timer, item_key):
+            run_key = (
+                key
+                if key in self._cancelled_timer_runs
+                else self._cancelled_timer_aliases.get(key)
+            )
+            if run_key is not None and run_key in self._cancelled_timer_runs:
+                matched[run_key] = self._cancelled_timer_runs[run_key]
+        if not matched:
             return False
-        cancelled_version = self._cancelled_timer_runs[run_key]
-        if self._version_is_newer(cancelled_version, timer.get("version")):
-            self._cancelled_timer_runs.pop(run_key, None)
+        version = timer.get("version")
+        if all(
+            self._version_is_newer(cancelled_version, version)
+            for cancelled_version in matched.values()
+        ):
+            for run_key in matched:
+                self._forget_cancelled_timer(run_key)
             return False
         return True
 
@@ -1459,6 +1538,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._expired_timer_versions.clear()
         self._pending_timer_notifications.clear()
         self._cancelled_timer_runs.clear()
+        self._cancelled_timer_aliases.clear()
 
     def _handle_event(self, event):
         """Handle events.

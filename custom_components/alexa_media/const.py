@@ -66,6 +66,7 @@ CONF_QUEUE_DELAY = "queue_delay"
 CONF_PUBLIC_URL = "public_url"
 CONF_LEGACY_TTS_WWW = "legacy_tts_www"
 CONF_EXTENDED_ENTITY_DISCOVERY = "extended_entity_discovery"
+CONF_INCLUDE_ALEXA_LISTS = "include_alexa_lists"
 CONF_SECURITYCODE = "securitycode"
 CONF_OTPSECRET = "otp_secret"
 CONF_OTPSECRET_REMOVE = "remove_otp_secret"
@@ -86,6 +87,7 @@ CONFIG_ENTRY_OPTION_KEYS = (
     CONF_SCAN_INTERVAL,
     CONF_QUEUE_DELAY,
     CONF_EXTENDED_ENTITY_DISCOVERY,
+    CONF_INCLUDE_ALEXA_LISTS,
     CONF_DEBUG,
     CONF_LEGACY_TTS_WWW,
 )
@@ -94,6 +96,7 @@ EXCEPTION_TEMPLATE = "An exception of type {0} occurred. Arguments:\n{1!r}"
 
 DEFAULT_DEBUG = False
 DEFAULT_EXTENDED_ENTITY_DISCOVERY = False
+DEFAULT_INCLUDE_ALEXA_LISTS = True
 DEFAULT_HASS_URL = "http://homeassistant.local:8123"
 DEFAULT_LEGACY_TTS_WWW = False
 DEFAULT_PUBLIC_URL = ""
@@ -125,6 +128,11 @@ SERVICE_RENAME_SMART_HOME_DEVICE = "rename_smart_home_device"
 SERVICE_SET_SMART_HOME_DEVICE_ENABLED = "set_smart_home_device_enabled"
 SERVICE_FORGET_SMART_HOME_DEVICE = "forget_smart_home_device"
 SERVICE_DISCOVER_SMART_HOME_DEVICES = "discover_smart_home_devices"
+SERVICE_GET_LISTS = "get_lists"
+SERVICE_CREATE_LIST = "create_list"
+SERVICE_RENAME_LIST = "rename_list"
+SERVICE_ARCHIVE_LIST = "archive_list"
+SERVICE_DELETE_LIST = "delete_list"
 
 # Backoff durations for the last-called probe worker
 LAST_CALLED_429_BACKOFF_INITIAL_S = 30.0
@@ -206,6 +214,8 @@ ATTR_GROUP_ID = "group_id"
 ATTR_APPLIANCE_IDS = "appliance_ids"
 ATTR_ENDPOINT_ID = "endpoint_id"
 ATTR_ENABLED = "enabled"
+ATTR_LIST_ID = "list_id"
+ATTR_ARCHIVED = "archived"
 COMMON_BUCKET_COUNTS = (
     "accounts",
     "devices",

@@ -616,8 +616,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         elif "bluetooth_change" in event:
             if event_serial == self.device_serial_number:
                 self._bluetooth_state = event["bluetooth_change"]
-                self._source = self._get_source()
                 self._source_list = self._get_source_list()
+                self._source = self._get_source()
                 self._connected_bluetooth = self._get_connected_bluetooth()
                 self._bluetooth_list = self._get_bluetooth_list()
                 streaming_state = self._bluetooth_state.get("streamingState")
@@ -953,8 +953,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             )
             self._assumed_state = False
             if "PAIR_BT_SOURCE" in self._capabilities:
-                self._source = self._get_source()
                 self._source_list = self._get_source_list()
+                self._source = self._get_source()
                 self._connected_bluetooth = self._get_connected_bluetooth()
                 self._bluetooth_list = self._get_bluetooth_list()
             new_last_called = self._get_last_called()
@@ -1040,6 +1040,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                             #     self if device is None else self._device_name,
                             # )
                             return
+        # Polled transport flags for shuffle/repeat are unreliable (see below), so a
+        # poll keeps the last push-derived shuffle/repeat feature bits. Capture them
+        # before _clear_media_details() resets supported_features.
+        previous_features = self._attr_supported_features
         self._clear_media_details()
         # update the session if it exists
         self._session = session.get("playerInfo") if session else None
@@ -1089,7 +1093,14 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 self._attr_supported_features = SUPPORT_ALEXA
                 for transport_key, feature in TRANSPORT_FEATURES.items():
                     if api_call and transport_key in ("shuffle", "repeat"):
-                        # API calls do not return correct values for "shuffle" and "repeat"
+                        # API calls do not return correct values for "shuffle" and
+                        # "repeat": keep the last known bit instead of re-advertising
+                        # it. Re-adding it here and dropping it on the next push made
+                        # supported_features flap every poll, and HA rewrites the
+                        # whole entity registry on each change.
+                        self._attr_supported_features = (
+                            self._attr_supported_features & ~feature
+                        ) | (previous_features & feature)
                         continue
                     if _transport.get(transport_key) in (
                         "DISABLED",
@@ -1160,15 +1171,27 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 await self.alexa_api.disconnect_bluetooth()
             self._source = "Local Speaker"
         elif self._bluetooth_state.get("pairedDeviceList"):
-            for devices in self._bluetooth_state["pairedDeviceList"]:
-                if devices["friendlyName"] == source:
-                    if self.hass:
-                        self.hass.async_create_task(
-                            self.alexa_api.set_bluetooth(devices["address"])
-                        )
-                    else:
-                        await self.alexa_api.set_bluetooth(devices["address"])
-                    self._source = source
+            matches = [
+                device
+                for device in self._bluetooth_state["pairedDeviceList"]
+                if device["friendlyName"] == source
+            ]
+            if matches:
+                device = next(
+                    (
+                        item
+                        for item in matches
+                        if "A2DP-SOURCE" in (item.get("profiles") or [])
+                    ),
+                    matches[0],
+                )
+                if self.hass:
+                    self.hass.async_create_task(
+                        self.alexa_api.set_bluetooth(device["address"])
+                    )
+                else:
+                    await self.alexa_api.set_bluetooth(device["address"])
+                self._source = source
         # Safely access 'http2' setting
         if not is_http2_enabled(
             self.hass, self._login.email, getattr(self._login, "url", None)

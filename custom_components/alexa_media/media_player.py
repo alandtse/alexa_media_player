@@ -9,6 +9,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 
 import asyncio
 import contextlib
+import hashlib
 import itertools
 import logging
 import os
@@ -1222,30 +1223,50 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         return "A2DP-SOURCE" in (device.get("profiles") or [])
 
     @staticmethod
+    def _normalize_bluetooth_address(address):
+        """Return a normalized Bluetooth address for comparisons and tokens."""
+        if not address:
+            return None
+        return str(address).strip().upper()
+
+    @staticmethod
+    def _bluetooth_display_token(address):
+        """Return an opaque, stable token for a Bluetooth address."""
+        normalized = AlexaClient._normalize_bluetooth_address(address)
+        if not normalized:
+            return None
+        return hashlib.sha256(normalized.encode()).hexdigest()[:12]
+
+    @staticmethod
     def _bluetooth_labels(device):
         """Yield the labels that can name a paired device, shortest first."""
         label = name = device["friendlyName"]
         yield label
-        if address := device.get("address"):
-            label = f"{name} ({address})"
-            while True:
-                yield label
-                label += f" [{address}]"
+        if token := AlexaClient._bluetooth_display_token(device.get("address")):
+            label = f"{name} ({token})"
+            yield label
+            yield f"{label} [{token}]"
         for number in itertools.count(1):
             yield f"{name} #{number}"
 
     @staticmethod
     def _owns_bluetooth_label(device, label):
-        """Return whether label is a device's name, alone or with its address."""
+        """Return whether label names a device or one of its saved aliases."""
         name = device["friendlyName"]
         if label == name:
             return True
         address = device.get("address")
         if not address:
             return False
-        while label.endswith(f" [{address}]"):
-            label = label.removesuffix(f" [{address}]")
-        return label == f"{name} ({address})"
+        token = AlexaClient._bluetooth_display_token(address)
+        normalized = AlexaClient._normalize_bluetooth_address(address)
+        for identifier in (token, address, normalized):
+            candidate = label
+            while candidate.endswith(f" [{identifier}]"):
+                candidate = candidate.removesuffix(f" [{identifier}]")
+            if candidate == f"{name} ({identifier})":
+                return True
+        return False
 
     def _bluetooth_source_entries(self):
         """Return paired devices with distinct source labels.
@@ -1271,13 +1292,15 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             name = device["friendlyName"]
             address = device.get("address")
             is_source = self._is_bluetooth_source(device)
+            normalized_address = AlexaClient._normalize_bluetooth_address(address)
             others = [
                 other
                 for other in paired
                 if other is not device
                 and not (
-                    address
-                    and other.get("address") == address
+                    normalized_address
+                    and AlexaClient._normalize_bluetooth_address(other.get("address"))
+                    == normalized_address
                     and other["friendlyName"] == name
                 )
             ]
@@ -1317,7 +1340,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         offered = [pair for pair in owners if self._is_bluetooth_source(pair[1])]
         by_address = [pair for pair in offered if pair not in named]
         if by_address and any(
-            device.get("address") != by_address[0][1]["address"]
+            AlexaClient._normalize_bluetooth_address(device.get("address"))
+            != AlexaClient._normalize_bluetooth_address(by_address[0][1].get("address"))
             for _label, device in named
         ):
             options = ", ".join(sorted(label for label, _device in by_address + named))

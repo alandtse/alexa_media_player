@@ -551,9 +551,12 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         other than the refused one: the read is retried with it at once. A
         renewed token that the list API refuses again within the same episode
         is not renewed again while it has not run out; that ends in a relogin.
+        After a reported relogin only a token that has run out is renewed,
+        without another report: one refused list must not stop the others.
         Returns whether the read should be retried with a renewed token.
         """
-        if self._relogin_reported:
+        already_reported = self._relogin_reported
+        if already_reported and (login is None or _access_token_usable(login)):
             return False
         if login is not None:
             rejected = getattr(login, "access_token", None)
@@ -589,8 +592,9 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     err,
                 )
                 logged_in = False
-            if self._relogin_reported:
-                # Another read reported it while this one was testing the login.
+            if self._relogin_reported and not (already_reported and replaced):
+                # Reported before and not renewed now, or another read reported
+                # it while this one was testing the login.
                 return False
             if logged_in and replaced:
                 self._renewed_token = getattr(login, "access_token", None)

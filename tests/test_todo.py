@@ -971,6 +971,88 @@ async def test_an_item_failure_for_another_reason_ends_the_relogin_episode(
         assert report.call_count == 2
 
 
+def _one_list_refused(api):
+    """Refuse the items of one list on login while every other read works."""
+
+    async def _page(login, list_id, **kwargs):
+        if list_id == "shop-1":
+            raise AlexapyLoginError("401")
+        return {"itemInfoList": deepcopy(api.items[list_id])}
+
+    api.get_list_items_page.side_effect = _page
+
+
+async def test_a_token_that_runs_out_after_a_reported_relogin_is_renewed(
+    hass, api, entry, account
+):
+    """One refused list does not stop the other lists once the token runs out."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = _expired_login(account, True)
+    login.test_loggedin = AsyncMock(return_value=True)
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+    _one_list_refused(api)
+    custom = _entity_id(hass, entry, "custom-1")
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        await coordinator.async_refresh()
+        assert report.call_count == 1
+        assert login.refresh_access_token.await_count == 1
+
+        # The token still works: it is not renewed for the refused list.
+        login.test_loggedin.reset_mock()
+        await coordinator.async_refresh()
+        assert coordinator.last_update_success
+        login.test_loggedin.assert_not_awaited()
+        assert login.refresh_access_token.await_count == 1
+
+        for renewals in (2, 3):
+            login.access_token = "ran out"  # nosec B105
+            login.expires_in = time.time() - 60
+            api.items["custom-1"].append(
+                {
+                    "itemId": f"new-{renewals}",
+                    "itemName": "new",
+                    "itemStatus": "ACTIVE",
+                    "version": 1,
+                }
+            )
+            await coordinator.async_refresh()
+            assert login.refresh_access_token.await_count == renewals
+            assert coordinator.last_update_success
+            # One item more on each poll, as on Alexa.
+            assert hass.states.get(custom).state == str(renewals)
+            assert coordinator.data["shop-1"].confirmed is False
+        assert report.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("logged_in", "renewal"),
+    [(False, True), (True, False), (True, AlexapyConnectionError("down"))],
+    ids=["logged-out", "refused", "error"],
+)
+async def test_a_failed_renewal_after_a_reported_relogin_reports_nothing(
+    hass, api, entry, account, logged_in, renewal
+):
+    """An expired token that can't be renewed does not report a second relogin."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = _expired_login(account, renewal)
+    login.test_loggedin = AsyncMock(return_value=logged_in)
+    api.get_lists.side_effect = _lists_with_a_usable_token(login)
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required",
+        return_value=True,
+    ) as report:
+        await coordinator.async_refresh()
+        await coordinator.async_refresh()
+        assert login.test_loggedin.await_count == 2
+        assert coordinator.last_update_success is False
+        assert report.call_count == 1
+
+
 async def test_a_refused_token_is_retried_with_the_renewed_token(
     hass, api, entry, account
 ):

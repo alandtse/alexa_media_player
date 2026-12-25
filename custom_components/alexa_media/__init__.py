@@ -2343,6 +2343,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 "event": after,
             },
         )
+        if superseded:
+            # The snapshot that shows this dismissal is not published.
+            async_dispatcher_send(
+                hass,
+                f"{DOMAIN}_{hide_email(email)}"[0:32],
+                {"alarm_dismissed": after},
+            )
 
     @_catch_login_errors
     async def process_notifications(

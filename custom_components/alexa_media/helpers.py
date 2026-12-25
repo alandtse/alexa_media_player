@@ -601,20 +601,26 @@ async def async_recover_login(hass, login) -> bool:
 async def _async_test_failed_login(hass, account, login) -> bool:
     """Test the login and request a relogin if it's lost."""
     was_failed = not login.status.get("login_successful")
-    logged_in = False
-    try:
-        logged_in = bool(await login.test_loggedin())
-    except Exception as ex:  # pylint: disable=broad-except
-        # AlexaPy does not wrap every failure; see async_recover_login.
-        _LOGGER.debug("%s: Unable to test the login: %s", hide_email(login.email), ex)
-    if account.get("login_obj") is not login or account.get("login_in_progress"):
-        # A relogin that started meanwhile replaced the session being tested.
-        return False
-    if not logged_in and was_failed and login.status.get("login_successful"):
-        return True  # That relogin has already restored the login.
-    if not logged_in:
-        report_relogin_required(hass, login, login.email, require_status=False)
-    return logged_in
+    for _attempt in range(2):
+        logged_in = False
+        try:
+            logged_in = bool(await login.test_loggedin())
+        except Exception as ex:  # pylint: disable=broad-except
+            # AlexaPy does not wrap every failure; see async_recover_login.
+            _LOGGER.debug(
+                "%s: Unable to test the login: %s", hide_email(login.email), ex
+            )
+        if account.get("login_obj") is not login or account.get("login_in_progress"):
+            # A relogin that started meanwhile replaced the session being tested.
+            return False
+        if login.status.get("login_successful") and (logged_in or was_failed):
+            return True  # The test or a finished relogin restored the login.
+        if not logged_in:
+            break
+        # The login passed, but another read marked it failed before the test
+        # returned. Nothing polls in that state, so test it once more.
+    report_relogin_required(hass, login, login.email, require_status=False)
+    return False
 
 
 def _existing_serials(hass, login_obj) -> list:

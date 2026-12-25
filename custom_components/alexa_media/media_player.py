@@ -1224,10 +1224,19 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             if "A2DP-SOURCE" in (device.get("profiles") or [])
         ]
         labels = {}
+        # A saved label can still name a device by its address after the device
+        # with the same name is gone, so no other device may show that label.
+        names = [paired[index]["friendlyName"] for index in source_indices]
+        aliases = {
+            f"{name} ({paired[index]['address']})"
+            for index, name in zip(source_indices, names)
+            if paired[index].get("address") and names.count(name) == 1
+        }
         if source_indices:
             source_labels = self._allocate_bluetooth_labels(
                 [paired[index] for index in source_indices],
                 reserved={LOCAL_SPEAKER},
+                aliases=aliases,
             )
             labels.update(zip(source_indices, source_labels))
         other_indices = [index for index in range(len(paired)) if index not in labels]
@@ -1236,12 +1245,18 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 [paired[index] for index in other_indices],
                 reserved={LOCAL_SPEAKER, *labels.values()},
                 qualify_reserved=True,
+                aliases=aliases,
             )
             labels.update(zip(other_indices, other_labels))
         return [(labels[index], device) for index, device in enumerate(paired)]
 
-    def _allocate_bluetooth_labels(self, devices, *, reserved, qualify_reserved=False):
+    def _allocate_bluetooth_labels(
+        self, devices, *, reserved, qualify_reserved=False, aliases=frozenset()
+    ):
         """Return stable, distinct labels for the given paired devices.
+
+        A device named like one of aliases, the address labels of other
+        devices, gets its own address added.
 
         Addressless duplicates are numbered by profile when distinguishable;
         identical addressless records have no stable key and follow snapshot
@@ -1255,11 +1270,22 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         numeric_names = {}
         for index, device in enumerate(devices):
             name = device["friendlyName"]
-            qualified = name_counts[name] > 1 or (qualify_reserved and name in reserved)
+            qualified = (
+                name_counts[name] > 1
+                or name in aliases
+                or (qualify_reserved and name in reserved)
+            )
             base = name
             if qualified and not device.get("address"):
                 numeric_names.setdefault(name, []).append(index)
-            candidates.append({"device": device, "base": base, "index": index})
+            candidates.append(
+                {
+                    "device": device,
+                    "base": base,
+                    "index": index,
+                    "qualified": qualified,
+                }
+            )
         for name, indices in numeric_names.items():
             ordered = sorted(
                 indices,
@@ -1272,9 +1298,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         for item in candidates:
             device = item["device"]
             name = device["friendlyName"]
-            if item["base"] == name and (
-                name_counts[name] > 1 or (qualify_reserved and name in reserved)
-            ):
+            if item["base"] == name and item["qualified"]:
                 item["base"] = f"{name} ({device['address']})"
         base_counts = {}
         for item in candidates:
@@ -1345,6 +1369,15 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         for label, device in entries:
             if label == source and "A2DP-SOURCE" in (device.get("profiles") or []):
                 return label, device
+        aliased = [
+            (label, device)
+            for label, device in entries
+            if device.get("address")
+            and source == f"{device['friendlyName']} ({device['address']})"
+        ]
+        for label, device in aliased:
+            if "A2DP-SOURCE" in (device.get("profiles") or []):
+                return label, device
         matches = [
             (label, device)
             for label, device in entries
@@ -1359,10 +1392,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 ),
                 matches[0],
             )
-        for label, device in entries:
-            address = device.get("address")
-            if address and source == f"{device['friendlyName']} ({address})":
-                return label, device
+        if aliased:
+            return aliased[0]
         bracket = re.search(r"\[([^\]]+)\](?: \d+)?$", source)
         if bracket is not None:
             address = bracket.group(1)

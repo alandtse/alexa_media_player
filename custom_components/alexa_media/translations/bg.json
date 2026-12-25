@@ -54,6 +54,7 @@
           "exclude_devices": "or Exclude these devices from all (comma separated)",
           "extended_entity_discovery": "Include additional sensors, switches and lights",
           "hass_url": "Local network URL to access Home Assistant",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "Only include these devices (comma separated)",
           "otp_secret": "52-character Authenticator App Key for Amazon 2SV",
           "password": "Password",
@@ -70,6 +71,7 @@
           "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
           "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
           "hass_url": "Local URL Home Assistant uses to reach the Alexa login proxy. Leave empty to detect it automatically.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
           "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
           "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
           "password": "Amazon account password.",
@@ -100,6 +102,9 @@
     "select": {
       "alarm_sound": {
         "name": "Alarm sound"
+      },
+      "bluetooth_source": {
+        "name": "Bluetooth source"
       }
     },
     "sensor": {
@@ -144,6 +149,9 @@
       "ascending_alarm": {
         "name": "Ascending alarm"
       },
+      "bluetooth": {
+        "name": "Bluetooth"
+      },
       "display_power": {
         "name": "Display"
       },
@@ -179,6 +187,7 @@
           "debug": "Advanced debug",
           "exclude_devices": "or Exclude these devices from all (comma separated)",
           "extended_entity_discovery": "Include additional sensors, switches and lights",
+          "include_alexa_lists": "Include Alexa shopping and to-do lists",
           "include_devices": "Only include these devices (comma separated)",
           "otp_secret": "52-character Authenticator App Key for Amazon 2SV",
           "public_url": "Public URL shared with external hosted services",
@@ -189,6 +198,7 @@
           "debug": "Enables very verbose, trace-level logging for advanced troubleshooting.\nNot recommended for normal operation due to increased log volume.\nEnsure logger levels are set to DEBUG for full output.",
           "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
           "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
           "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
           "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
           "public_url": "External URL shared with external services. Leave empty to keep it unset.",
@@ -225,6 +235,28 @@
       },
       "name": "Enable Amazon Kids"
     },
+    "archive_list": {
+      "description": "Archives a custom Alexa list, or restores an archived one. The to-do list entity of an archived list is unavailable.",
+      "fields": {
+        "archived": {
+          "description": "Archive the list, or restore it when off.",
+          "name": "Archived"
+        },
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "entity_id": {
+          "description": "To-do list entity of the Alexa list. Set this or the list ID.",
+          "name": "List entity"
+        },
+        "list_id": {
+          "description": "ID of the Alexa list, from get_lists. Set this or the list entity; a list archived before Home Assistant read it has no entity.",
+          "name": "List ID"
+        }
+      },
+      "name": "Archive list"
+    },
     "create_alarm": {
       "description": "Creates an alarm on an Echo.",
       "fields": {
@@ -252,6 +284,20 @@
         }
       },
       "name": "Create alarm"
+    },
+    "create_list": {
+      "description": "Creates a custom Alexa list. It appears as a to-do list entity.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "name": {
+          "description": "Name of the new list.",
+          "name": "Name"
+        }
+      },
+      "name": "Create list"
     },
     "create_smart_home_group": {
       "description": "Creates a smart-home group (room) and returns its ID.",
@@ -284,6 +330,24 @@
         }
       },
       "name": "Delete alarm"
+    },
+    "delete_list": {
+      "description": "Deletes a custom Alexa list and its items, and removes its to-do list entity. This cannot be undone.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "entity_id": {
+          "description": "To-do list entity of the Alexa list. Set this or the list ID.",
+          "name": "List entity"
+        },
+        "list_id": {
+          "description": "ID of the Alexa list, from get_lists. Set this or the list entity; a list archived before Home Assistant read it has no entity.",
+          "name": "List ID"
+        }
+      },
+      "name": "Delete list"
     },
     "delete_smart_home_group": {
       "description": "Deletes a smart-home group. Its devices stay in the account.",
@@ -385,6 +449,16 @@
       },
       "name": "Get History Records"
     },
+    "get_lists": {
+      "description": "Returns the lists of the Alexa account, archived lists included, with their IDs and to-do list entities.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        }
+      },
+      "name": "Get lists"
+    },
     "get_smart_home_groups": {
       "description": "Returns the smart-home groups (rooms) of an Alexa account and its smart-home devices with their endpoint and appliance IDs.",
       "fields": {
@@ -403,6 +477,28 @@
         }
       },
       "name": "List alarms (experimental)"
+    },
+    "rename_list": {
+      "description": "Renames a custom Alexa list. The shopping list and the to-do list cannot be renamed.",
+      "fields": {
+        "email": {
+          "description": "Alexa account to use. Required when more than one account is set up.",
+          "name": "Account email"
+        },
+        "entity_id": {
+          "description": "To-do list entity of the Alexa list. Set this or the list ID.",
+          "name": "List entity"
+        },
+        "list_id": {
+          "description": "ID of the Alexa list, from get_lists. Set this or the list entity; a list archived before Home Assistant read it has no entity.",
+          "name": "List ID"
+        },
+        "name": {
+          "description": "New name of the list.",
+          "name": "Name"
+        }
+      },
+      "name": "Rename list"
     },
     "rename_smart_home_device": {
       "description": "Renames a smart-home device in the Alexa account. Alexa does not accept names with an underscore.",
@@ -509,6 +605,28 @@
         }
       },
       "name": "Skip next alarm"
+    },
+    "update_alarm": {
+      "description": "Change an active Echo alarm's time or recurrence, keeping its tone, music or radio selection. Disabled alarms cannot be edited.",
+      "fields": {
+        "alarm_id": {
+          "description": "Alarm ID or notification index from sorted_all on the next alarm sensor.",
+          "name": "Alarm ID"
+        },
+        "days": {
+          "description": "Omit or set to null to keep the current recurrence and a future one-off date. A time already past on the original date rolls forward to the next occurrence. An empty list selects the next one-off occurrence, which may move a future alarm to today. Presets must be used alone. Monthly alarms cannot be edited. All edits require the Echo's timezone.",
+          "name": "Alarm days"
+        },
+        "entity_id": {
+          "description": "Alexa Media Player device the alarm belongs to.",
+          "name": "Entity"
+        },
+        "time": {
+          "description": "New alarm time in the Echo's timezone.",
+          "name": "Time"
+        }
+      },
+      "name": "Update alarm"
     },
     "update_last_called": {
       "description": "Forces update of last_called echo device for each Alexa account.",

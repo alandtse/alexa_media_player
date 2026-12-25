@@ -10,5 +10,5 @@
   "loggers": ["alexapy", "authcaptureproxy"],
   "quality_scale": "bronze",
   "requirements": ["alexapy==1.40.2", "wrapt>=1.14.0", "dictor>=0.1.12,<0.2"],
-  "version": "5.24.2"
+  "version": "5.27.0"
 }

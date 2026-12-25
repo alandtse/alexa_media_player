@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import shlex
 import tomllib
 
 import pytest
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PYPROJECT = REPO_ROOT / "pyproject.toml"
@@ -109,3 +111,47 @@ def test_matches_release_branch(pattern, expected):
 def test_no_dead_keys_remain():
     """Keys PSR 10 dropped must not linger and look like they still work."""
     assert DEAD_KEYS & set(semantic_release_config()) == set()
+
+
+def test_ci_enforces_coverage_floor():
+    """The workflow's pytest command must fail below the project coverage floor."""
+    workflow = yaml.safe_load(
+        (REPO_ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8")
+    )
+    run_steps = [
+        step["run"]
+        for step in workflow["jobs"]["tests"]["steps"]
+        if step.get("name") == "Run tests"
+    ]
+    assert len(run_steps) == 1
+
+    commands = []
+    pending = ""
+    for line in run_steps[0].splitlines():
+        stripped = line.strip()
+        if stripped.endswith("\\"):
+            pending += stripped[:-1] + " "
+            continue
+        commands.append((pending + stripped).strip())
+        pending = ""
+    assert not pending
+
+    pytest_tokens = [
+        tokens
+        for command in commands
+        if (tokens := shlex.split(command, comments=True))[:3]
+        == ["poetry", "run", "pytest"]
+    ]
+    measured = []
+    for tokens in pytest_tokens:
+        for index, token in enumerate(tokens[3:], start=3):
+            if token.startswith("--cov-fail-under="):
+                measured.append(token.partition("=")[2])
+            elif token == "--cov-fail-under":  # nosec B105
+                assert index + 1 < len(tokens)
+                measured.append(tokens[index + 1])
+    assert measured, "the test workflow has no coverage floor"
+    assert all(
+        re.fullmatch(r"\d+(?:\.\d+)?", floor) and float(floor) >= 95
+        for floor in measured
+    )

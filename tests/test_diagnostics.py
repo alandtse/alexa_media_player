@@ -101,6 +101,7 @@ def test_find_coordinators_finds_nested_coordinator(mock_hass):
         logger=logging.getLogger(__name__),
         name="test",
         update_interval=timedelta(seconds=30),
+        config_entry=None,
     )
 
     tree = {"a": [{"b": coordinator}], "c": {"d": "nope"}}
@@ -116,6 +117,7 @@ def test_summarize_coordinator_error_handling(mock_hass):
         logger=logging.getLogger(__name__),
         name="test",
         update_interval=timedelta(seconds=30),
+        config_entry=None,
     )
 
     with patch(

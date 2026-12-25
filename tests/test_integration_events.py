@@ -22,6 +22,7 @@ from integration_test_helpers import (
     intercept_last_called_setup,
 )
 import pytest
+from pytest_homeassistant_custom_component.common import async_capture_events
 
 import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media.const import (
@@ -547,6 +548,107 @@ async def test_http2_push_notifications_and_dnd(hass):
                 )
         get_dnd.assert_awaited_once_with(captured.login)
     await captured.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("still_logged_in", [False, True])
+async def test_bluetooth_login_error_asks_for_a_login_only_when_needed(
+    hass, still_logged_in
+):
+    """A Bluetooth read that loses the login reports it once, or restores it."""
+    captured, account, _trigger, msg = await _push_setup(hass)
+    login = captured.login
+    del login._login  # Only entities have one; a mock would invent it.
+    relogins = async_capture_events(hass, "alexa_media_relogin_required")
+    connected = _message(
+        "PUSH_BLUETOOTH_STATE_CHANGE",
+        {
+            "dopplerId": {"deviceSerialNumber": ECHO},
+            "bluetoothEvent": "DEVICE_CONNECTED",
+            "bluetoothEventSuccess": True,
+        },
+    )
+    cached = {"deviceSerialNumber": ECHO, "pairedDeviceList": []}
+    account["devices"]["media_player"][ECHO]["bluetooth_state"] = cached
+
+    async def _signed_out(_login):
+        login.status = {"login_successful": False}
+        raise AlexapyLoginError("sign-in page")
+
+    async def _test_loggedin():
+        if still_logged_in:
+            login.status = {"login_successful": True}
+        return still_logged_in
+
+    login.test_loggedin = AsyncMock(side_effect=_test_loggedin)
+    with (
+        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+        patch.object(
+            AlexaAPI, "get_bluetooth", AsyncMock(side_effect=_signed_out)
+        ) as get_bluetooth,
+    ):
+        await msg(connected)
+        await hass.async_block_till_done()
+        login.test_loggedin.assert_awaited_once_with()
+        assert len(relogins) == (0 if still_logged_in else 1)
+        assert _dispatched(dispatch, "bluetooth_change") == []
+        assert account["devices"]["media_player"][ECHO]["bluetooth_state"] is cached
+
+        # Without a login nothing is read or reported again; with it, reads work.
+        state = {"deviceSerialNumber": ECHO, "pairedDeviceList": [{"address": "AA"}]}
+        get_bluetooth.reset_mock(side_effect=True)
+        get_bluetooth.return_value = {"bluetoothStates": [state]}
+        await msg(connected)
+        await hass.async_block_till_done()
+        assert get_bluetooth.await_count == int(still_logged_in)
+        assert len(relogins) == (0 if still_logged_in else 1)
+
+        login.status = {"login_successful": True}
+        await msg(connected)
+        assert _dispatched(dispatch, "bluetooth_change")[-1] == state
+    await captured.close()
+
+
+@pytest.mark.asyncio
+async def test_bluetooth_response_from_replaced_login_is_not_published(hass):
+    """A response from an old login cannot overwrite current device metadata."""
+    captured, account, _trigger, msg = await _push_setup(hass)
+    login = captured.login
+    cached = {"deviceSerialNumber": ECHO, "pairedDeviceList": []}
+    account["devices"]["media_player"][ECHO]["bluetooth_state"] = cached
+    response = {
+        "bluetoothStates": [
+            {"deviceSerialNumber": ECHO, "pairedDeviceList": [{"address": "AA"}]}
+        ]
+    }
+
+    async def _replaced_login(_login):
+        account["login_obj"] = object()
+        return response
+
+    try:
+        with (
+            patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+            patch.object(
+                AlexaAPI, "get_bluetooth", AsyncMock(side_effect=_replaced_login)
+            ) as get_bluetooth,
+        ):
+            await msg(
+                _message(
+                    "PUSH_BLUETOOTH_STATE_CHANGE",
+                    {
+                        "dopplerId": {"deviceSerialNumber": ECHO},
+                        "bluetoothEvent": "DEVICE_CONNECTED",
+                        "bluetoothEventSuccess": True,
+                    },
+                )
+            )
+            get_bluetooth.assert_awaited_once_with(login)
+            assert account["devices"]["media_player"][ECHO]["bluetooth_state"] is cached
+            assert _dispatched(dispatch, "bluetooth_change") == []
+    finally:
+        account["login_obj"] = login
+        await captured.close()
 
 
 @pytest.mark.asyncio

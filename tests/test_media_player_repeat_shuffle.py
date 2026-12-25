@@ -84,6 +84,7 @@ async def test_switch_none_return_requests_refresh(client, switch_type, api_meth
     """AlexaPy 1.34.0 returns None; do not invent a success acknowledgement."""
     client.async_update = AsyncMock()
     switch = switch_type(client)
+    switch._attr_name = api_method
     switch.alexa_api = MagicMock()
     command = AsyncMock(return_value=None)
     setattr(switch.alexa_api, api_method, command)
@@ -425,3 +426,221 @@ async def test_bluetooth_restriction_survives_skip_api_and_empty_poll(client):
     client._api_get_state = AsyncMock(return_value={"playerInfo": {"state": None}})
     await client.refresh(no_throttle=True)
     assert not (client.supported_features & restricted)
+
+
+@pytest.mark.parametrize(
+    ("switch_type", "api_method", "state"),
+    [(ShuffleSwitch, "shuffle", True), (RepeatSwitch, "repeat", True)],
+)
+async def test_group_switch_routes_to_parent_and_updates_view(
+    client, switch_type, api_method, state
+):
+    """A grouped member switch targets the parent and updates its own view."""
+    parent = AlexaClient(None, client._login)
+    parent.alexa_api = MagicMock()
+    command = AsyncMock(return_value=True)
+    setattr(parent.alexa_api, api_method, command)
+    parent.schedule_update_ha_state = MagicMock()
+    client._playing_parent = parent
+    switch = switch_type(client)
+    switch._attr_name = api_method
+    switch.alexa_api = MagicMock()
+    own_command = AsyncMock(return_value=True)
+    setattr(switch.alexa_api, api_method, own_command)
+    switch.schedule_update_ha_state = MagicMock()
+
+    await switch.async_turn_on() if state else await switch.async_turn_off()
+
+    command.assert_awaited_once_with(state)
+    own_command.assert_not_awaited()
+    if api_method == "shuffle":
+        assert parent.shuffle is state
+        assert client.shuffle is state
+        assert client._native_shuffle is None
+    else:
+        assert parent.repeat_state is state
+        assert client.repeat_state is state
+        assert client.repeat == RepeatMode.ALL
+        assert client._native_repeat is None
+
+
+async def test_group_switch_without_ack_refreshes_parent_and_member(client):
+    """An unacknowledged grouped switch command refreshes both players."""
+    parent = AlexaClient(None, client._login)
+    parent.alexa_api = MagicMock()
+    parent.alexa_api.repeat = AsyncMock(return_value=None)
+    parent.schedule_update_ha_state = MagicMock()
+    parent.async_update = AsyncMock()
+    client._playing_parent = parent
+    client.async_update = AsyncMock()
+    switch = RepeatSwitch(client)
+    switch._attr_name = "repeat"
+    switch.alexa_api = MagicMock()
+    switch.alexa_api.repeat = AsyncMock(return_value=None)
+
+    await switch.async_turn_on()
+
+    parent.async_update.assert_awaited_once()
+    client.async_update.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "parent_method", "parent_state"),
+    [
+        ("async_set_shuffle", True, "shuffle", "_shuffle"),
+        ("async_set_repeat", RepeatMode.ALL, "repeat", "_repeat"),
+    ],
+)
+async def test_group_media_player_mode_commands_target_parent(
+    client, method, args, parent_method, parent_state
+):
+    """Media player shuffle/repeat commands follow the group session owner."""
+    parent = AlexaClient(None, client._login)
+    parent.alexa_api = MagicMock()
+    command = AsyncMock(return_value=None)
+    setattr(parent.alexa_api, parent_method, command)
+    parent.schedule_update_ha_state = MagicMock()
+    client._playing_parent = parent
+
+    await getattr(client, method)(args)
+
+    command.assert_awaited_once_with(True)
+    client.alexa_api.shuffle.assert_not_awaited()
+    client.alexa_api.repeat.assert_not_awaited()
+    assert getattr(parent, parent_state) is True
+    assert getattr(client, parent_state) is True
+
+
+async def test_nested_group_switch_uses_root_group_and_updates_chain(client):
+    """A nested group switch targets the root owner and refreshes member views."""
+    parent = AlexaClient(None, client._login)
+    parent.alexa_api = MagicMock()
+    parent.alexa_api.repeat = AsyncMock(return_value=True)
+    parent.schedule_update_ha_state = MagicMock()
+    root = AlexaClient(None, client._login)
+    root.alexa_api = MagicMock()
+    root.alexa_api.repeat = AsyncMock(return_value=True)
+    root.schedule_update_ha_state = MagicMock()
+    parent._playing_parent = root
+    client._playing_parent = parent
+    client._native_repeat = False
+    client._native_attr_repeat = RepeatMode.OFF
+    switch = RepeatSwitch(client)
+    switch._attr_name = "repeat"
+    switch.alexa_api = MagicMock()
+    switch.alexa_api.repeat = AsyncMock(return_value=True)
+    switch.schedule_update_ha_state = MagicMock()
+
+    await switch.async_turn_on()
+
+    root.alexa_api.repeat.assert_awaited_once_with(True)
+    parent.alexa_api.repeat.assert_not_awaited()
+    switch.alexa_api.repeat.assert_not_awaited()
+    assert root.repeat_state is True
+    assert parent.repeat_state is True
+    assert client.repeat_state is True
+    assert client.repeat == RepeatMode.ALL
+    assert parent._native_repeat is None
+    assert client._native_repeat is False
+    root.schedule_update_ha_state.assert_called_once()
+    parent.schedule_update_ha_state.assert_called_once()
+    client.schedule_update_ha_state.assert_called()
+
+
+async def test_nested_group_switch_none_ack_refreshes_root_to_member(client):
+    """A failed acknowledgement refreshes the root first, then every member."""
+    calls = []
+    parent = AlexaClient(None, client._login)
+    parent.alexa_api = MagicMock()
+    parent.alexa_api.repeat = AsyncMock(return_value=None)
+    parent.schedule_update_ha_state = MagicMock()
+    parent.async_update = AsyncMock(side_effect=lambda: calls.append("parent"))
+    root = AlexaClient(None, client._login)
+    root.alexa_api = MagicMock()
+    root.alexa_api.repeat = AsyncMock(return_value=None)
+    root.schedule_update_ha_state = MagicMock()
+    root.async_update = AsyncMock(side_effect=lambda: calls.append("root"))
+    parent._playing_parent = root
+    client._playing_parent = parent
+    client.async_update = AsyncMock(side_effect=lambda: calls.append("client"))
+    switch = RepeatSwitch(client)
+    switch._attr_name = "repeat"
+    switch.alexa_api = MagicMock()
+    switch.schedule_update_ha_state = MagicMock()
+
+    await switch.async_turn_on()
+
+    assert calls == ["root", "parent", "client"]
+
+
+@pytest.mark.parametrize(
+    ("method", "argument", "api_method", "parent_state", "child_state"),
+    [
+        (
+            "async_set_shuffle",
+            True,
+            "shuffle",
+            "_shuffle",
+            "_shuffle",
+        ),
+        (
+            "async_set_repeat",
+            RepeatMode.ALL,
+            "repeat",
+            "_repeat",
+            "_repeat",
+        ),
+    ],
+)
+async def test_group_media_command_with_hass_schedules_owner_task(
+    client, method, argument, api_method, parent_state, child_state
+):
+    """A grouped media command uses hass to schedule the owner's API task."""
+    parent = AlexaClient(None, client._login)
+    parent.hass = MagicMock()
+    parent.hass.async_create_task = MagicMock(
+        side_effect=lambda coroutine: coroutine.close()
+    )
+    parent.alexa_api = MagicMock()
+    command = AsyncMock(return_value=None)
+    setattr(parent.alexa_api, api_method, command)
+    parent.schedule_update_ha_state = MagicMock()
+    client._playing_parent = parent
+    client.schedule_update_ha_state = MagicMock()
+
+    await getattr(client, method)(argument)
+
+    parent.hass.async_create_task.assert_called_once()
+    assert command.call_count == 1
+    assert getattr(parent, parent_state) is True
+    assert getattr(client, child_state) is True
+    if api_method == "repeat":
+        assert parent.repeat_state is True
+        assert client.repeat == RepeatMode.ALL
+        assert client._attr_repeat == RepeatMode.ALL
+
+
+def test_group_command_targets_guard_parent_cycles(client):
+    """Nested target resolution terminates when parents point back to a child."""
+    parent = AlexaClient(None, client._login)
+    client._playing_parent = parent
+    parent._playing_parent = client
+
+    assert client._get_group_command_targets() == [client, parent]
+
+
+async def test_bluetooth_session_only_restriction_without_connected_source(client):
+    """A Bluetooth fallback session hides controls without a connected state."""
+    client.hass = MagicMock()
+    client._get_last_called = MagicMock(return_value=False)
+    client._attr_supported_features = SUPPORT_ALEXA
+    client._session = {"mediaId": "BluetoothMediaId"}
+
+    await client.refresh(skip_api=True)
+
+    restricted = (
+        MediaPlayerEntityFeature.SEEK
+        | MediaPlayerEntityFeature.SHUFFLE_SET
+        | MediaPlayerEntityFeature.REPEAT_SET
+    )
+    assert not client.supported_features & restricted

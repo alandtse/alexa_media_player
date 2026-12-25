@@ -494,14 +494,31 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
                 return
         except AttributeError:
             pass
-        success = await getattr(self.alexa_api, self._switch_function)(state)
+        chain = None
+        if self._switch_function in ("shuffle", "repeat"):
+            targets = getattr(self._client, "_get_group_command_targets", None)
+            if callable(targets):
+                resolved = targets()
+                if isinstance(resolved, list) and resolved:
+                    chain = resolved
+        if not chain:
+            chain = [self._client]
+        target = chain[-1]
+        api = target.alexa_api if len(chain) > 1 else self.alexa_api
+        success = await getattr(api, self._switch_function)(state)
         # if function returns success, make immediate state change
         if success:
-            setattr(self._client, self._switch_property, state)
+            if len(chain) == 1:
+                setattr(self._client, self._switch_property, state)
+            else:
+                setattr(target, self._switch_property, state)
+                for member in chain[:-1]:
+                    member._set_grouped_mode_state(self._switch_function, state)
+                    member.schedule_update_ha_state()
             _LOGGER.debug(
                 "Setting %s to %s",
                 self.name,
-                getattr(self._client, self._switch_property),
+                getattr(target, self._switch_property),
             )
             self.schedule_update_ha_state()
         elif self.should_poll:
@@ -512,7 +529,11 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
                 self._unique_id_suffix,
                 state,
             )
-            await self._client.async_update()
+            if len(chain) > 1:
+                for node in reversed(chain):
+                    await node.async_update()
+            else:
+                await self._client.async_update()
 
     @property
     def is_on(self):

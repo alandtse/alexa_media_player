@@ -48,6 +48,7 @@ from custom_components.alexa_media.media_player import (
     async_unload_entry,
     create_www_directory,
 )
+from custom_components.alexa_media.switch import RepeatSwitch
 
 EMAIL = "test@example.com"
 SERIAL = "SERIAL"
@@ -1094,6 +1095,57 @@ async def test_handle_event_now_playing_waiting_media_and_cluster_dispatch():
 
 
 @pytest.mark.asyncio
+async def test_grouped_queue_state_updates_group_view_without_native_overwrite():
+    """Queue pushes while grouped keep member-native modes and features separate."""
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    client._push_shuffle_repeat_features = MediaPlayerEntityFeature.REPEAT_SET
+    client._shuffle = False
+    client._repeat = False
+    client._attr_repeat = RepeatMode.OFF
+    client._remember_native_modes()
+    client._group_shuffle_repeat_features = MediaPlayerEntityFeature(0)
+    client._attr_supported_features = SUPPORT_ALEXA
+
+    async def _send(queue_state):
+        await client._handle_event(
+            {
+                "queue_state": {
+                    "dopplerId": {"deviceSerialNumber": SERIAL},
+                    **queue_state,
+                }
+            }
+        )
+
+    await _send({"trackOrderChanged": False, "loopMode": "LOOP_QUEUE"})
+    await _send({"playBackOrder": "SHUFFLE_ALL"})
+    assert client._push_shuffle_repeat_features == MediaPlayerEntityFeature.REPEAT_SET
+    assert client._group_shuffle_repeat_features == (
+        MediaPlayerEntityFeature.REPEAT_SET | MediaPlayerEntityFeature.SHUFFLE_SET
+    )
+    assert client._repeat is True
+    assert client._attr_repeat == RepeatMode.ALL
+    assert client._shuffle is True
+    assert client._native_repeat is False
+    assert client._native_attr_repeat == RepeatMode.OFF
+    assert client._native_shuffle is False
+
+    client._group_shuffle_repeat_features = None
+    client._playing_parent = MagicMock()
+    client._push_shuffle_repeat_features = MediaPlayerEntityFeature(0)
+    await _send({"trackOrderChanged": False, "loopMode": "LOOP_QUEUE"})
+    assert client._group_shuffle_repeat_features == MediaPlayerEntityFeature.REPEAT_SET
+    assert client._push_shuffle_repeat_features == MediaPlayerEntityFeature(0)
+    assert client._native_repeat is False
+    client._group_shuffle_repeat_features = None
+    await _send({"playBackOrder": "SHUFFLE_ALL"})
+    assert client._group_shuffle_repeat_features == MediaPlayerEntityFeature.SHUFFLE_SET
+    assert client._push_shuffle_repeat_features == MediaPlayerEntityFeature(0)
+    assert client._native_shuffle is False
+
+
+@pytest.mark.asyncio
 async def test_handle_event_parent_state_sets_and_clears_playing_parent():
     hass, runtime = _hass_with_account()
     client = _client(hass=hass)
@@ -1322,10 +1374,15 @@ async def test_refresh_playing_parent_session_and_lemur_volume():
 
 @pytest.mark.asyncio
 async def test_refresh_parent_session_propagates_native_capabilities():
-    """Copying a parent session keeps its push-derived capability snapshot."""
+    """A group view inherits the parent but keeps and restores its own state."""
     hass, runtime = _hass_with_account()
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
+    client._push_shuffle_repeat_features = MediaPlayerEntityFeature.REPEAT_SET
+    client._shuffle = False
+    client._repeat = True
+    client._attr_repeat = RepeatMode.ALL
+    client._remember_native_modes()
     parent = _client(serial="PARENT", hass=hass)
     parent._available = True
     parent._media_player_state = "PLAYING"
@@ -1344,19 +1401,375 @@ async def test_refresh_parent_session_propagates_native_capabilities():
 
     await client.refresh(device, skip_api=False)
 
-    assert client._push_shuffle_repeat_features == MediaPlayerEntityFeature.SHUFFLE_SET
+    assert client._push_shuffle_repeat_features == MediaPlayerEntityFeature.REPEAT_SET
+    assert client._group_shuffle_repeat_features == MediaPlayerEntityFeature.SHUFFLE_SET
     assert client.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET
     assert not client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
     assert client._shuffle is True
     assert client._repeat is True
     assert client._attr_repeat == RepeatMode.ALL
+    assert client._native_shuffle is False
+    assert client._native_repeat is True
+    assert client._native_attr_repeat == RepeatMode.ALL
+
+    parent._shuffle = False
+    parent._repeat = False
+    parent._attr_repeat = RepeatMode.OFF
+    await client.refresh(device, skip_api=False)
+    assert client._group_shuffle_repeat_features == MediaPlayerEntityFeature.SHUFFLE_SET
+    assert client._shuffle is False
+    assert client._repeat is False
+    assert client._attr_repeat == RepeatMode.OFF
+    assert client._native_shuffle is False
+    assert client._native_repeat is True
+    assert client._native_attr_repeat == RepeatMode.ALL
 
     parent._media_player_state = "IDLE"
     client._player_info = {"state": "IDLE"}
     await client.refresh(device, skip_api=False)
-    assert client._push_shuffle_repeat_features == MediaPlayerEntityFeature.SHUFFLE_SET
+    assert client._push_shuffle_repeat_features == MediaPlayerEntityFeature.REPEAT_SET
+    assert client._group_shuffle_repeat_features is None
+    assert not client.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET
+    assert client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
+    assert client._shuffle is False
+    assert client._repeat is True
+    assert client._attr_repeat == RepeatMode.ALL
+
+
+@pytest.mark.asyncio
+async def test_group_command_before_first_refresh_keeps_native_modes():
+    """A command after parent_state but before the first group refresh cannot corrupt native state."""
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    client._push_shuffle_repeat_features = MediaPlayerEntityFeature.REPEAT_SET
+    client._shuffle = False
+    client._repeat = False
+    client._attr_repeat = RepeatMode.OFF
+    client._remember_native_modes()
+    parent = _client(serial="PARENT", hass=hass)
+    parent._available = True
+    parent._media_player_state = "PLAYING"
+    parent._push_shuffle_repeat_features = MediaPlayerEntityFeature.SHUFFLE_SET
+    parent._shuffle = True
+    parent._repeat = True
+    parent._attr_repeat = RepeatMode.ALL
+    parent.alexa_api.repeat = AsyncMock(return_value=True)
+    parent._session = {
+        "mediaId": "queue:1",
+        "state": "PLAYING",
+        "transport": {"repeat": "HIDDEN", "shuffle": "HIDDEN"},
+    }
+    runtime["entities"]["media_player"]["PARENT"] = parent
+    client._parent_clusters = ["PARENT"]
+    device = _device(parentClusters=["PARENT"])
+
+    await client._handle_event(
+        {
+            "parent_state": {
+                "dopplerId": {
+                    "deviceSerialNumber": SERIAL,
+                    "parentSerialNumber": "PARENT",
+                },
+                "state": "PLAYING",
+            }
+        }
+    )
+    assert client._playing_parent is parent
+    switch = RepeatSwitch(client)
+    switch._attr_name = "repeat"
+    switch.alexa_api = MagicMock()
+    switch.schedule_update_ha_state = MagicMock()
+    await switch.async_turn_on()
+    assert parent._repeat is True
+    assert client._repeat is True
+    assert client._native_repeat is False
+    assert client._attr_repeat == RepeatMode.ALL
+    assert client._native_attr_repeat == RepeatMode.OFF
+    parent.schedule_update_ha_state.assert_called()
+    client.schedule_update_ha_state.assert_called()
+
+    await client.refresh(device, skip_api=False)
+    assert client._group_shuffle_repeat_features == MediaPlayerEntityFeature.SHUFFLE_SET
+    assert client._repeat is True
+    assert client._attr_repeat == RepeatMode.ALL
+    assert client._native_repeat is False
+    assert client._native_attr_repeat == RepeatMode.OFF
+
+    parent._media_player_state = "IDLE"
+    client._player_info = {"state": "IDLE"}
+    await client.refresh(device, skip_api=False)
+    assert client._group_shuffle_repeat_features is None
+    assert client._repeat is False
+    assert client._attr_repeat == RepeatMode.OFF
+    assert client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_transport", [False, True])
+@pytest.mark.parametrize("nested", [False, True])
+async def test_refresh_paused_parent_copy_preserves_native_state(
+    with_transport, nested
+):
+    """A paused/nested parent copy renders its view without touching native state."""
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    client._push_shuffle_repeat_features = MediaPlayerEntityFeature.REPEAT_SET
+    client._shuffle = False
+    client._repeat = True
+    client._attr_repeat = RepeatMode.ALL
+    client._remember_native_modes()
+    parent = _client(serial="PARENT", hass=hass)
+    parent._available = True
+    parent._media_player_state = "PAUSED"
+    if nested:
+        parent._push_shuffle_repeat_features = MediaPlayerEntityFeature.REPEAT_SET
+        parent._group_shuffle_repeat_features = MediaPlayerEntityFeature.SHUFFLE_SET
+    else:
+        parent._push_shuffle_repeat_features = MediaPlayerEntityFeature.SHUFFLE_SET
+    parent._shuffle = True
+    parent._repeat = False
+    parent._attr_repeat = RepeatMode.OFF
+    parent._session = {
+        "mediaId": "queue:1",
+        "state": "PAUSED",
+        "transport": {"repeat": "SELECTED", "shuffle": "SELECTED"},
+    }
+    runtime["entities"]["media_player"]["PARENT"] = parent
+    client._parent_clusters = ["PARENT"]
+    client._player_info = {
+        "state": "PAUSED",
+        "dopplerId": {
+            "deviceSerialNumber": SERIAL,
+            "parentSerialNumber": "PARENT",
+        },
+    }
+    if with_transport:
+        client._player_info["transport"] = {
+            "repeat": "SELECTED",
+            "shuffle": "SELECTED",
+            "next": "ENABLED",
+            "previous": "ENABLED",
+            "seekForward": "ENABLED",
+            "seekBackward": "ENABLED",
+        }
+    device = _device(parentClusters=["PARENT"])
+
+    await client.refresh(device, skip_api=False)
+
+    assert client._push_shuffle_repeat_features == MediaPlayerEntityFeature.REPEAT_SET
+    assert client._group_shuffle_repeat_features == MediaPlayerEntityFeature.SHUFFLE_SET
     assert client.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET
     assert not client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
+    assert client._shuffle is True
+    assert client._repeat is False
+    assert client._attr_repeat == RepeatMode.OFF
+    assert client._native_shuffle is False
+    assert client._native_repeat is True
+    assert client._native_attr_repeat == RepeatMode.ALL
+
+    parent._media_player_state = "IDLE"
+    client._player_info = {"state": "IDLE"}
+    await client.refresh(device, skip_api=False)
+    assert client._group_shuffle_repeat_features is None
+    assert client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
+    assert not client.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET
+    assert client._shuffle is False
+    assert client._repeat is True
+    assert client._attr_repeat == RepeatMode.ALL
+
+
+@pytest.mark.asyncio
+async def test_interrupted_bluetooth_early_return_hides_restricted_features():
+    """INTERRUPTED hides Bluetooth-restricted controls before an early return."""
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {
+                "friendlyName": "Phone",
+                "address": "AA:BB",
+                "profiles": ["A2DP-SOURCE"],
+                "connected": True,
+            }
+        ],
+        "streamingState": "MUSIC",
+    }
+    client._push_shuffle_repeat_features = (
+        MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
+    )
+    client._attr_supported_features = SUPPORT_ALEXA
+
+    async def _cancel_wait(_delay):
+        client._waiting_media_id = "changed"
+
+    with patch.object(mp.asyncio, "sleep", side_effect=_cancel_wait):
+        await client._handle_event(
+            {
+                "player_state": {
+                    "dopplerId": {"deviceSerialNumber": SERIAL},
+                    "audioPlayerState": "INTERRUPTED",
+                    "mediaReferenceId": "stale",
+                }
+            }
+        )
+
+    restricted = (
+        MediaPlayerEntityFeature.SEEK
+        | MediaPlayerEntityFeature.SHUFFLE_SET
+        | MediaPlayerEntityFeature.REPEAT_SET
+    )
+    assert not client.supported_features & restricted
+    client.async_update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_queue_state_during_bluetooth_keeps_restricted_features_hidden():
+    """Queue pushes while Bluetooth plays cannot re-advertise hidden controls."""
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    client._attr_supported_features = SUPPORT_ALEXA
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {
+                "friendlyName": "Phone",
+                "address": "AA:BB",
+                "profiles": ["A2DP-SOURCE"],
+                "connected": True,
+            }
+        ],
+        "streamingState": "MUSIC",
+    }
+
+    await client._handle_event(
+        {
+            "queue_state": {
+                "dopplerId": {"deviceSerialNumber": SERIAL},
+                "trackOrderChanged": False,
+                "loopMode": "LOOP_QUEUE",
+            }
+        }
+    )
+    await client._handle_event(
+        {
+            "queue_state": {
+                "dopplerId": {"deviceSerialNumber": SERIAL},
+                "playBackOrder": "SHUFFLE_ALL",
+            }
+        }
+    )
+
+    restricted = (
+        MediaPlayerEntityFeature.SEEK
+        | MediaPlayerEntityFeature.SHUFFLE_SET
+        | MediaPlayerEntityFeature.REPEAT_SET
+    )
+    assert not client.supported_features & restricted
+
+
+@pytest.mark.asyncio
+async def test_bluetooth_disconnect_restores_snapshot_on_empty_api_poll():
+    """A disconnect cleanup preserves the snapshot before an early API return."""
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    client._push_shuffle_repeat_features = MediaPlayerEntityFeature.REPEAT_SET
+    client._session = {
+        "mediaId": "BluetoothMediaId",
+        "_bluetooth_fallback": True,
+    }
+    client._api_get_state = AsyncMock(return_value={"playerInfo": {"state": None}})
+
+    await client._handle_event(
+        {
+            "bluetooth_change": {
+                "deviceSerialNumber": SERIAL,
+                "pairedDeviceList": [],
+                "streamingState": "NONE",
+            }
+        }
+    )
+
+    assert client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
+    assert client.supported_features & MediaPlayerEntityFeature.SEEK
+    assert not client.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET
+
+
+@pytest.mark.asyncio
+async def test_empty_api_poll_after_bluetooth_restriction_restores_snapshot():
+    """An early API return restores snapshot bits after Bluetooth ends."""
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    client._push_shuffle_repeat_features = MediaPlayerEntityFeature.REPEAT_SET
+    restricted = (
+        MediaPlayerEntityFeature.SEEK
+        | MediaPlayerEntityFeature.SHUFFLE_SET
+        | MediaPlayerEntityFeature.REPEAT_SET
+    )
+    client._attr_supported_features = SUPPORT_ALEXA & ~restricted
+    client._api_get_state = AsyncMock(return_value={"playerInfo": {"state": None}})
+
+    await client.refresh(_device(), skip_api=False, no_throttle=True)
+
+    assert client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
+    assert client.supported_features & MediaPlayerEntityFeature.SEEK
+    assert not client.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET
+
+
+@pytest.mark.asyncio
+async def test_paused_group_queue_state_keeps_native_snapshot_separate():
+    """Queue pushes for a paused group update its view, not native state."""
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    parent = _client(serial="PARENT", hass=hass)
+    parent._media_player_state = "PAUSED"
+    runtime["entities"]["media_player"]["PARENT"] = parent
+    client._parent_clusters = ["PARENT"]
+    client._player_info = {"dopplerId": {"parentSerialNumber": "PARENT"}}
+    client._push_shuffle_repeat_features = MediaPlayerEntityFeature.REPEAT_SET
+    client._shuffle = False
+    client._remember_native_modes()
+
+    await client._handle_event(
+        {
+            "queue_state": {
+                "dopplerId": {"deviceSerialNumber": SERIAL},
+                "playBackOrder": "SHUFFLE_ALL",
+            }
+        }
+    )
+
+    assert client._group_shuffle_repeat_features == MediaPlayerEntityFeature.SHUFFLE_SET
+    assert client._push_shuffle_repeat_features == MediaPlayerEntityFeature.REPEAT_SET
+    assert client._shuffle is True
+    assert client._native_shuffle is False
+
+
+def test_group_modes_for_session_guards():
+    """Missing hass or an unavailable/idle parent yields no inherited modes."""
+    session = {
+        "playerInfo": {
+            "dopplerId": {"parentSerialNumber": "PARENT"},
+        }
+    }
+    client = _client(hass=None)
+    client._parent_clusters = ["PARENT"]
+    assert client._get_group_modes_for_session(session) is None
+
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    client._parent_clusters = ["PARENT"]
+    assert client._get_group_modes_for_session(session) is None
+    parent = _client(serial="PARENT", hass=hass)
+    parent._media_player_state = "IDLE"
+    runtime["entities"]["media_player"]["PARENT"] = parent
+    assert client._get_group_modes_for_session(session) is None
 
 
 @pytest.mark.asyncio

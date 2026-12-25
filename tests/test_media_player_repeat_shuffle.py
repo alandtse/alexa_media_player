@@ -497,7 +497,7 @@ async def test_group_media_player_mode_commands_target_parent(
     """Media player shuffle/repeat commands follow the group session owner."""
     parent = AlexaClient(None, client._login)
     parent.alexa_api = MagicMock()
-    command = AsyncMock(return_value=None)
+    command = AsyncMock(return_value=True)
     setattr(parent.alexa_api, parent_method, command)
     parent.schedule_update_ha_state = MagicMock()
     client._playing_parent = parent
@@ -594,17 +594,15 @@ async def test_nested_group_switch_none_ack_refreshes_root_to_member(client):
         ),
     ],
 )
-async def test_group_media_command_with_hass_schedules_owner_task(
+async def test_group_media_command_awaits_owner_before_commit(
     client, method, argument, api_method, parent_state, child_state
 ):
-    """A grouped media command uses hass to schedule the owner's API task."""
+    """A grouped media command awaits and checks the owner acknowledgement."""
     parent = AlexaClient(None, client._login)
     parent.hass = MagicMock()
-    parent.hass.async_create_task = MagicMock(
-        side_effect=lambda coroutine: coroutine.close()
-    )
+    parent.hass.async_create_task = MagicMock()
     parent.alexa_api = MagicMock()
-    command = AsyncMock(return_value=None)
+    command = AsyncMock(return_value=True)
     setattr(parent.alexa_api, api_method, command)
     parent.schedule_update_ha_state = MagicMock()
     parent.check_login_changes = MagicMock()
@@ -614,8 +612,10 @@ async def test_group_media_command_with_hass_schedules_owner_task(
     await getattr(client, method)(argument)
 
     parent.check_login_changes.assert_called_once()
-    parent.hass.async_create_task.assert_called_once()
-    assert command.call_count == 1
+    parent.hass.async_create_task.assert_not_called()
+    command.assert_awaited_once_with(
+        argument if api_method == "shuffle" else argument == RepeatMode.ALL
+    )
     assert getattr(parent, parent_state) is True
     assert getattr(client, child_state) is True
     if api_method == "repeat":
@@ -662,7 +662,10 @@ def test_apply_owner_mode_preserves_inherited_owner_view(client):
     client.schedule_update_ha_state = MagicMock()
 
     client._apply_owner_mode("shuffle", True)
+    assert client._group_view_active is True
+    client._group_view_active = False
     client._apply_owner_mode("repeat", False)
+    assert client._group_view_active is True
 
     assert client._shuffle is True
     assert client._repeat is True
@@ -707,3 +710,62 @@ async def test_late_group_switch_ack_does_not_update_departed_member(client):
     assert client._attr_repeat == RepeatMode.OFF
     assert parent._repeat is True
     root.check_login_changes.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("method", "argument", "api_method"),
+    [
+        ("async_set_shuffle", True, "shuffle"),
+        ("async_set_repeat", RepeatMode.ALL, "repeat"),
+    ],
+)
+async def test_group_media_command_unacknowledged_refreshes_chain(
+    client, method, argument, api_method
+):
+    """An unacknowledged grouped media command refreshes owner to member."""
+    calls = []
+    parent = AlexaClient(None, client._login)
+    parent.alexa_api = MagicMock()
+    parent.check_login_changes = MagicMock()
+    parent.async_update = AsyncMock(side_effect=lambda: calls.append("parent"))
+    root = AlexaClient(None, client._login)
+    root.alexa_api = MagicMock()
+    command = AsyncMock(return_value=None)
+    setattr(root.alexa_api, api_method, command)
+    root.check_login_changes = MagicMock()
+    root.async_update = AsyncMock(side_effect=lambda: calls.append("root"))
+    root.schedule_update_ha_state = MagicMock()
+    parent._playing_parent = root
+    client._playing_parent = parent
+    client.async_update = AsyncMock(side_effect=lambda: calls.append("client"))
+    client._repeat = False
+    _attr = RepeatMode.OFF if api_method == "repeat" else None
+    if _attr is not None:
+        client._attr_repeat = _attr
+
+    await getattr(client, method)(argument)
+
+    assert calls == ["root", "parent", "client"]
+    if api_method == "repeat":
+        assert client._repeat is False
+        assert client._attr_repeat == RepeatMode.OFF
+
+
+def test_group_mode_event_refreshes_matching_switch(client):
+    """Grouped mode notifications refresh only matching switches."""
+    switch = RepeatSwitch(client)
+    switch._attr_name = "repeat"
+    switch.schedule_update_ha_state = MagicMock()
+
+    switch._handle_event(
+        {"group_mode_change": {"function": "repeat", "serials": ["SERIAL"]}}
+    )
+    switch.schedule_update_ha_state.assert_called_once()
+    switch.schedule_update_ha_state.reset_mock()
+    switch._handle_event(
+        {"group_mode_change": {"function": "shuffle", "serials": ["SERIAL"]}}
+    )
+    switch._handle_event(
+        {"group_mode_change": {"function": "repeat", "serials": ["OTHER"]}}
+    )
+    switch.schedule_update_ha_state.assert_not_called()

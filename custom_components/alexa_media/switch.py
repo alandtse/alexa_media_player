@@ -485,6 +485,14 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
                 == self._client.device_serial_number
             ):
                 self.schedule_update_ha_state()
+        elif "group_mode_change" in event:
+            change = event["group_mode_change"]
+            if change.get(
+                "function"
+            ) == self._switch_function and self._client.device_serial_number in change.get(
+                "serials", ()
+            ):
+                self.schedule_update_ha_state()
 
     @_catch_login_errors
     async def _set_switch(self, state, **kwargs):
@@ -516,9 +524,15 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
                 setattr(self._client, self._switch_property, state)
             else:
                 target._apply_owner_mode(self._switch_function, state)
-                for member in target._get_current_group_members(target, chain[:-1]):
+                members = target._get_current_group_members(target, chain[:-1])
+                for member in members:
                     member._set_grouped_mode_state(self._switch_function, state)
                     member.schedule_update_ha_state()
+                target._dispatch_group_mode_change(
+                    self._switch_function,
+                    [target.device_serial_number]
+                    + [member.device_serial_number for member in members],
+                )
             _LOGGER.debug(
                 "Setting %s to %s",
                 self.name,
@@ -534,7 +548,8 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
                 state,
             )
             if len(chain) > 1:
-                for node in reversed(chain):
+                members = target._get_current_group_members(target, chain[:-1])
+                for node in [target, *reversed(members)]:
                     await node.async_update()
             else:
                 await self._client.async_update()

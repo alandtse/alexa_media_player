@@ -1933,12 +1933,19 @@ async def test_group_switch_updates_all_current_members_and_syncs_login():
     switch.alexa_api = MagicMock()
     switch.schedule_update_ha_state = MagicMock()
 
-    await switch.async_turn_on()
+    with patch.object(mp, "async_dispatcher_send") as dispatch:
+        await switch.async_turn_on()
 
     root.check_login_changes.assert_called_once()
     assert root.repeat_state is True
     assert member.repeat_state is True
     assert sibling.repeat_state is True
+    assert dispatch.call_args.args[2] == {
+        "group_mode_change": {
+            "function": "repeat",
+            "serials": ["GROUP", "MEMBER", "SIBLING"],
+        }
+    }
     assert member.repeat == RepeatMode.ALL
     assert sibling.repeat == RepeatMode.ALL
     sibling.schedule_update_ha_state.assert_called()

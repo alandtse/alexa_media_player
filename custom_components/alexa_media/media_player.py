@@ -1002,13 +1002,32 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._native_shuffle = state
             if self._get_session_parent() is None:
                 self._shuffle = state
+            else:
+                self._group_view_active = True
         else:
             self._native_repeat = state
             self._native_attr_repeat = RepeatMode.ALL if state else RepeatMode.OFF
             if self._get_session_parent() is None:
                 self._repeat = state
                 self._attr_repeat = self._native_attr_repeat
+            else:
+                self._group_view_active = True
         self.schedule_update_ha_state()
+
+    def _dispatch_group_mode_change(self, switch_property: str, serials) -> None:
+        """Tell switch entities that grouped shuffle/repeat state changed."""
+        if not self.hass:
+            return
+        async_dispatcher_send(
+            self.hass,
+            f"{ALEXA_DOMAIN}_{hide_email(self._login.email)}"[0:32],
+            {
+                "group_mode_change": {
+                    "function": switch_property,
+                    "serials": serials,
+                }
+            },
+        )
 
     def _clear_group_view(self) -> None:
         """Drop an inherited group view and restore the native modes."""
@@ -2042,14 +2061,21 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         if len(chain) > 1:
             owner = chain[-1]
             owner.check_login_changes()
-            if owner.hass:
-                owner.hass.async_create_task(owner.alexa_api.shuffle(shuffle))
+            success = await owner.alexa_api.shuffle(shuffle)
+            members = owner._get_current_group_members(owner, chain[:-1])
+            if success:
+                owner._apply_owner_mode("shuffle", shuffle)
+                for member in members:
+                    member._set_grouped_mode_state("shuffle", shuffle)
+                    member.schedule_update_ha_state()
+                owner._dispatch_group_mode_change(
+                    "shuffle",
+                    [owner.device_serial_number]
+                    + [member.device_serial_number for member in members],
+                )
             else:
-                await owner.alexa_api.shuffle(shuffle)
-            owner._apply_owner_mode("shuffle", shuffle)
-            for member in owner._get_current_group_members(owner, chain[:-1]):
-                member._set_grouped_mode_state("shuffle", shuffle)
-                member.schedule_update_ha_state()
+                for node in [owner, *reversed(members)]:
+                    await node.async_update()
             return
         if self.hass:
             self.hass.async_create_task(self.alexa_api.shuffle(shuffle))
@@ -2078,14 +2104,21 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         if len(chain) > 1:
             owner = chain[-1]
             owner.check_login_changes()
-            if owner.hass:
-                owner.hass.async_create_task(owner.alexa_api.repeat(repeat_state))
+            success = await owner.alexa_api.repeat(repeat_state)
+            members = owner._get_current_group_members(owner, chain[:-1])
+            if success:
+                owner._apply_owner_mode("repeat", repeat_state)
+                for member in members:
+                    member._set_grouped_mode_state("repeat", repeat_state)
+                    member.schedule_update_ha_state()
+                owner._dispatch_group_mode_change(
+                    "repeat",
+                    [owner.device_serial_number]
+                    + [member.device_serial_number for member in members],
+                )
             else:
-                await owner.alexa_api.repeat(repeat_state)
-            owner._apply_owner_mode("repeat", repeat_state)
-            for member in owner._get_current_group_members(owner, chain[:-1]):
-                member._set_grouped_mode_state("repeat", repeat_state)
-                member.schedule_update_ha_state()
+                for node in [owner, *reversed(members)]:
+                    await node.async_update()
             return
         if self.hass:
             self.hass.async_create_task(self.alexa_api.repeat(repeat_state))

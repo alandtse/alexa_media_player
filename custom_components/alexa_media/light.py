@@ -214,7 +214,7 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         self._observed_brightness = None
         self._observed_hs = None
         self._observed_kelvin = None
-        # Readback used in GraphQL colour payloads has a stricter cutoff than display.
+        # GraphQL colour payloads and display share the same readback cutoff.
         self._brightness_before_request = ()
         self._brightness_requested_monotonic = None
         self._color_brightness = None
@@ -281,32 +281,32 @@ class AlexaLight(CoordinatorEntity, LightEntity):
     def brightness(self):
         """Return brightness."""
         self._sync_control_owner()
-        bright = alexa_brightness_to_ha(
-            parse_brightness_from_coordinator(
-                self.coordinator, self.alexa_entity_id, self._requested_brightness_at
+        account = (
+            get_account_or_none(
+                self.hass, self._login.email, getattr(self._login, "url", None)
             )
+            if self.hass is not None
+            else None
         )
-        if bright is None:
-            account = (
-                get_account_or_none(
-                    self.hass, self._login.email, getattr(self._login, "url", None)
-                )
-                if self.hass is not None
-                else None
+        if (
+            ColorMode.HS in self._attr_supported_color_modes
+            and account is not None
+            and any(
+                row["legacyAppliance"]["entityId"] == self.alexa_entity_id
+                for row in (account.get("control_endpoint_snapshot") or (None, []))[1]
             )
-            if (
-                self._brightness_sample() is None
-                and account is not None
-                and any(
-                    row["legacyAppliance"]["entityId"] == self.alexa_entity_id
-                    for row in (account.get("control_endpoint_snapshot") or (None, []))[
-                        1
-                    ]
+        ):
+            _, level = self._color_brightness_sample()
+            bright = round(level * 255) if level is not None else None
+        else:
+            bright = alexa_brightness_to_ha(
+                parse_brightness_from_coordinator(
+                    self.coordinator,
+                    self.alexa_entity_id,
+                    self._requested_brightness_at,
                 )
-            ):
-                observation, level = self._color_brightness_sample()
-                if observation is not None and level is not None:
-                    return round(level * 255)
+            )
+        if bright is None:
             if self._observed_brightness is not None:
                 return self._observed_brightness
             return self._requested_ha_brightness
@@ -608,16 +608,22 @@ class AlexaLight(CoordinatorEntity, LightEntity):
         dispatch_started = monotonic()
 
         def record_accepted_state(
-            requested_at: datetime.datetime, color_before=None
+            requested_at: datetime.datetime, color_before=None, transmitted_level=None
         ) -> None:
             self._requested_power = power_on
-            if brightness is not None:
+            if brightness is not None or transmitted_level is not None:
                 self._observed_brightness = None
-                self._requested_ha_brightness = brightness
+                self._requested_ha_brightness = (
+                    brightness
+                    if brightness is not None
+                    else round(transmitted_level * 255)
+                )
                 self._requested_brightness_at = requested_at
                 self._brightness_before_request = brightness_before
                 self._brightness_requested_monotonic = dispatch_started
-                self._color_brightness = brightness / 255
+                self._color_brightness = (
+                    brightness / 255 if brightness is not None else transmitted_level
+                )
                 self._accepted_color_brightness = self._color_brightness
                 self._color_brightness_observation = None
             elif _sample_after_request(
@@ -674,7 +680,9 @@ class AlexaLight(CoordinatorEntity, LightEntity):
             if await async_control_gql(
                 self,
                 power_on,
-                on_accepted=lambda: record_accepted_state(requested_at, color_before),
+                on_accepted=lambda: record_accepted_state(
+                    requested_at, color_before, color[2] if color is not None else None
+                ),
                 confirmation=confirmation,
                 brightness=round(percent) if percent is not None else None,
                 color=color,

@@ -546,10 +546,15 @@ async def test_light_requested_state_after_write(
             ColorMode.COLOR_TEMP if expected_hs is None else ColorMode.HS
         )
         assert entity._requested_state_at > old_request
-        assert entity._requested_brightness_at == (
-            entity._requested_state_at if "brightness" in kwargs else old_request
+        writes_brightness = "brightness" in kwargs or (
+            "hs_color" in kwargs and not use_phoenix
         )
-        assert entity._requested_ha_brightness == kwargs.get("brightness", 51)
+        assert entity._requested_brightness_at == (
+            entity._requested_state_at if writes_brightness else old_request
+        )
+        assert entity._requested_ha_brightness == kwargs.get(
+            "brightness", 128 if writes_brightness else 51
+        )
         publish.assert_called_once_with()
 
     async def refresh():
@@ -1033,21 +1038,14 @@ async def test_nested_brightness_survives_mode_pruning(graph_ql_light, level):
             await light.async_turn_on(hs_color=(120, 100), brightness=204)
             assert setter.await_args.kwargs["color"][2] == 0.8
         else:
+            # An accepted colour command sent zero; preserve it beyond raw
+            # observation expiry just as for an explicit brightness write.
             clock.tick(_RETAINED_SAMPLE_TTL + timedelta(seconds=1))
-            setter.reset_mock()
-            with pytest.raises(
-                HomeAssistantError, match="known or explicit brightness"
-            ):
-                await light.async_turn_on(hs_color=(120, 100))
-            setter.assert_not_awaited()
             _publish_brightness_poll(light, [], 2, light_module.monotonic())
             assert light.coordinator.light_brightness_observations == {}
-            setter.reset_mock()
-            with pytest.raises(
-                HomeAssistantError, match="known or explicit brightness"
-            ):
-                await light.async_turn_on(hs_color=(120, 100))
-            setter.assert_not_awaited()
+            assert light.brightness == 0
+            await light.async_turn_on(hs_color=(120, 100))
+            assert setter.await_args.kwargs["color"][2] == 0
 
 
 @pytest.mark.asyncio
@@ -1069,6 +1067,7 @@ async def test_brightness_candidates_cannot_eliminate_a_fresher_candidate(
             _publish_brightness_poll(
                 light, [polls[sequence]], sequence, start + sequence
             )
+        assert light.brightness == 153
         await light.async_turn_on(hs_color=(120, 100))
         assert setter.await_args.kwargs["color"][2] == 0.6
         data = light.coordinator.data
@@ -1079,10 +1078,31 @@ async def test_brightness_candidates_cannot_eliminate_a_fresher_candidate(
         assert setter.await_args.kwargs["color"][2] == 0.6
         light.coordinator.data = data
         light.coordinator.light_brightness_observations = observations
-        # Poll 1 expires first. Its timestamp must no longer disqualify poll 3.
+        # Neither an older retained reading nor expiry can undo the accepted
+        # colour command's transmitted brightness.
         clock.tick(_RETAINED_SAMPLE_TTL + timedelta(seconds=2))
         await light.async_turn_on(hs_color=(120, 100))
-        assert setter.await_args.kwargs["color"][2] == 0.2
+        assert setter.await_args.kwargs["color"][2] == 0.6
+
+
+@pytest.mark.asyncio
+async def test_expiring_unaccepted_brightness_reselects_remaining_candidate(
+    graph_ql_light,
+):
+    light, _ = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        dedicated = _light_sample("Brightness", "brightness", 20)
+        clock.tick(timedelta(seconds=1))
+        confirmed = _light_sample("Color", "color", {"brightness": 0.5})
+        _publish_brightness_poll(light, [confirmed], 1, light_module.monotonic())
+        clock.tick(timedelta(seconds=1))
+        nested = _light_sample("Color", "color", {"brightness": 0.6}, timestamped=False)
+        _publish_brightness_poll(light, [nested], 2, light_module.monotonic())
+        clock.tick(timedelta(seconds=1))
+        _publish_brightness_poll(light, [dedicated], 3, light_module.monotonic())
+        assert light.brightness == 153
+        clock.tick(_RETAINED_SAMPLE_TTL - timedelta(seconds=1))
+        assert light.brightness == 51
 
 
 @pytest.mark.asyncio
@@ -1099,9 +1119,10 @@ async def test_postwrite_untimestamped_brightness_supersedes_during_display_ttl(
         _publish_brightness_poll(light, [delayed], 1, started)
         await light.async_turn_on(hs_color=(120, 100))
         assert setter.await_args.kwargs["color"][2] == 0.8
+        clock.tick(timedelta(seconds=1))
         fresh = _light_sample("Color", "color", {"brightness": 0.6}, timestamped=False)
         _publish_brightness_poll(light, [fresh], 2, light_module.monotonic())
-        assert light.brightness == 204
+        assert light.brightness == 153
         await light.async_turn_on(hs_color=(120, 100))
         assert setter.await_args.kwargs["color"][2] == 0.6
 
@@ -1183,6 +1204,7 @@ async def test_color_brightness_reconciles_poll_observations(
             samples = {dedicated_poll: dedicated, nested_poll: nested}
             _publish_brightness_poll(light, [samples[2]], 2, started + 1)
             _publish_brightness_poll(light, [samples[1]], 1, started)
+        assert light.brightness == round(expected * 255)
         await light.async_turn_on(hs_color=(120, 100))
         assert setter.await_args.kwargs["color"][2] == expected
         light.coordinator.data = {}
@@ -1205,6 +1227,7 @@ async def test_color_brightness_rejects_late_prewrite_observations(graph_ql_ligh
         _publish_brightness_poll(light, [stale], 2, light_module.monotonic())
         await light.async_turn_on(hs_color=(120, 100))
         assert setter.await_args.kwargs["color"][2] == 0.8
+        clock.tick(timedelta(seconds=1))
         newer = _light_sample("Color", "color", {"brightness": 0.6}, timestamped=False)
         _publish_brightness_poll(light, [newer], 3, light_module.monotonic())
         await light.async_turn_on(hs_color=(120, 100))
@@ -1212,6 +1235,91 @@ async def test_color_brightness_rejects_late_prewrite_observations(graph_ql_ligh
         light.coordinator.data = {"bulb": [stale]}
         await light.async_turn_on(hs_color=(120, 100))
         assert setter.await_args.kwargs["color"][2] == 0.6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timestamped", [True, False])
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_inferred_color_brightness_establishes_cutoff(
+    graph_ql_light, timestamped, accepted
+):
+    light, setter = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        initial = _light_sample("Brightness", "brightness", 20)
+        _publish_brightness_poll(light, [initial], 1, light_module.monotonic())
+        clock.tick(timedelta(seconds=1))
+        started = light_module.monotonic()
+        delayed = _light_sample("Brightness", "brightness", 80, timestamped=timestamped)
+        clock.tick(timedelta(seconds=1))
+        setter.return_value = accepted
+        if accepted:
+            await light.async_turn_on(hs_color=(120, 100))
+            assert light._requested_brightness_at is not None
+            assert light._requested_ha_brightness == 51
+        else:
+            with pytest.raises(HomeAssistantError, match="confirm every"):
+                await light.async_turn_on(hs_color=(120, 100))
+            assert light._requested_brightness_at is None
+            assert light._requested_ha_brightness is None
+        assert setter.await_args.kwargs["color"][2] == 0.2
+        clock.tick(timedelta(seconds=1))
+        _publish_brightness_poll(light, [delayed], 2, started)
+        expected = 0.2 if accepted else 0.8
+        assert light.brightness == round(expected * 255)
+        setter.return_value = True
+        await light.async_turn_on(hs_color=(240, 100))
+        assert setter.await_args.kwargs["color"][2] == expected
+        clock.tick(timedelta(seconds=1))
+        fresh = _light_sample(
+            "Color", "color", {"brightness": 0.6}, timestamped=timestamped
+        )
+        _publish_brightness_poll(light, [fresh], 3, light_module.monotonic())
+        assert light.brightness == 153
+        await light.async_turn_on(hs_color=(120, 100))
+        assert setter.await_args.kwargs["color"][2] == 0.6
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timestamped", [True, False])
+async def test_inferred_color_brightness_accepts_poll_during_write(
+    graph_ql_light, timestamped
+):
+    light, setter = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        initial = _light_sample("Brightness", "brightness", 20)
+        _publish_brightness_poll(light, [initial], 1, light_module.monotonic())
+        clock.tick(timedelta(seconds=1))
+
+        async def dispatch(*args, **kwargs):
+            clock.tick(timedelta(seconds=1))
+            fresh = _light_sample(
+                "Brightness", "brightness", 60, timestamped=timestamped
+            )
+            _publish_brightness_poll(light, [fresh], 2, light_module.monotonic())
+            return True
+
+        setter.side_effect = dispatch
+        await light.async_turn_on(hs_color=(120, 100))
+        assert setter.await_args.kwargs["color"][2] == 0.2
+        assert light.brightness == 153
+        setter.side_effect = None
+        await light.async_turn_on(hs_color=(240, 100))
+        assert setter.await_args.kwargs["color"][2] == 0.6
+
+
+@pytest.mark.asyncio
+async def test_unaccepted_nested_brightness_expires(graph_ql_light):
+    light, setter = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        nested = _light_sample("Color", "color", {"brightness": 0})
+        _publish_brightness_poll(light, [nested], 1, light_module.monotonic())
+        assert light.brightness == 0
+        clock.tick(_RETAINED_SAMPLE_TTL + timedelta(seconds=1))
+        _publish_brightness_poll(light, [], 2, light_module.monotonic())
+        assert light.brightness is None
+        with pytest.raises(HomeAssistantError, match="known or explicit brightness"):
+            await light.async_turn_on(hs_color=(120, 100))
+        setter.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1502,12 +1610,13 @@ async def test_color_command_brightness_outlives_display_ttl(
         await light.async_turn_on(brightness=204)
         await assert_color_level(0.8)
         clock.tick(timedelta(seconds=16))
-        assert light.brightness == 51
+        assert light.brightness == 204
         await assert_color_level(0.8)
         await assert_color_level(0.8)
         light.coordinator.data = {}
         await assert_color_level(0.8)
 
+        clock.tick(timedelta(seconds=1))
         newer = _light_sample("Brightness", "brightness", 60, timestamped=timestamped)
         _publish_brightness_poll(light, [newer], 2, light_module.monotonic())
         light.coordinator.data = {}
@@ -2024,9 +2133,13 @@ async def test_graphql_poll_keeps_valid_light_candidates(
         light.coordinator.entity_sample_observations.clear()
         light.coordinator.light_brightness_observations.clear()
         light.coordinator.light_color_observations.clear()
+        # Make the second poll genuinely newer than the accepted colour write.
+        clock.tick(timedelta(seconds=1))
         state.return_value = {
             "bulb": [
-                sample for sample in samples if sample not in (dedicated, untimestamped)
+                {**sample, "timeOfSample": datetime.now(timezone.utc).isoformat()}
+                for sample in samples
+                if sample not in (dedicated, untimestamped)
             ]
         }
         raw = await get_entity_data(

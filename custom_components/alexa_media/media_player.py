@@ -118,6 +118,7 @@ TRANSPORT_FEATURES: dict[str, MediaPlayerEntityFeature] = {
     "seekForward": MediaPlayerEntityFeature.SEEK,
     "seekBackward": MediaPlayerEntityFeature.SEEK,
 }
+_MAX_TIED_TOKEN_ATTEMPTS = 8
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1227,7 +1228,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         """Return a normalized Bluetooth address for comparisons and tokens."""
         if not address:
             return None
-        return str(address).strip().upper()
+        normalized = str(address).strip().upper()
+        return normalized or None
 
     @staticmethod
     def _bluetooth_display_token(address):
@@ -1238,14 +1240,45 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         return hashlib.sha256(normalized.encode()).hexdigest()[:12]
 
     @staticmethod
-    def _bluetooth_labels(device):
+    def _bluetooth_collision_token(address):
+        """Return a second opaque token used only for a primary collision."""
+        normalized = AlexaClient._normalize_bluetooth_address(address)
+        if not normalized:
+            return None
+        return hashlib.sha256(f"collision:{normalized}".encode()).hexdigest()[:12]
+
+    @staticmethod
+    def _bluetooth_tied_token(address, attempt):
+        """Return a unique opaque tied token for the given collision attempt."""
+        normalized = AlexaClient._normalize_bluetooth_address(address)
+        if not normalized:
+            return None
+        if attempt == 1:
+            return AlexaClient._bluetooth_collision_token(normalized)
+        return hashlib.sha256(f"collision:{attempt}:{normalized}".encode()).hexdigest()[
+            :12
+        ]
+
+    @staticmethod
+    def _terminal_bluetooth_token(address):
+        """Return a full opaque digest for an exhausted token collision."""
+        normalized = AlexaClient._normalize_bluetooth_address(address)
+        if not normalized:
+            return None
+        return hashlib.sha256(f"terminal:{normalized}".encode()).hexdigest()
+
+    @staticmethod
+    def _bluetooth_labels(device, token=None):
         """Yield the labels that can name a paired device, shortest first."""
         label = name = device["friendlyName"]
         yield label
-        if token := AlexaClient._bluetooth_display_token(device.get("address")):
+        if token is None:
+            token = AlexaClient._bluetooth_display_token(device.get("address"))
+        if token:
             label = f"{name} ({token})"
-            yield label
-            yield f"{label} [{token}]"
+            while True:
+                yield label
+                label += f" [{token}]"
         for number in itertools.count(1):
             yield f"{name} #{number}"
 
@@ -1256,17 +1289,51 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         if label == name:
             return True
         address = device.get("address")
-        if not address:
+        normalized = AlexaClient._normalize_bluetooth_address(address)
+        if not normalized:
             return False
         token = AlexaClient._bluetooth_display_token(address)
-        normalized = AlexaClient._normalize_bluetooth_address(address)
-        for identifier in (token, address, normalized):
+        identifiers = [token] if token else []
+        if token:
+            for attempt in range(1, _MAX_TIED_TOKEN_ATTEMPTS + 1):
+                suffix = AlexaClient._bluetooth_tied_token(normalized, attempt)
+                identifiers.append(
+                    f"{token}-{suffix}"
+                    if attempt == 1
+                    else f"{token}-{attempt}-{suffix}"
+                )
+            identifiers.append(
+                f"{token}-terminal-{AlexaClient._terminal_bluetooth_token(address)}"
+            )
+        for identifier in identifiers:
             candidate = label
             while candidate.endswith(f" [{identifier}]"):
                 candidate = candidate.removesuffix(f" [{identifier}]")
             if candidate == f"{name} ({identifier})":
                 return True
-        return False
+        prefix = f"{name} ("
+        candidate = label
+        while True:
+            if (
+                candidate.startswith(prefix)
+                and candidate.endswith(")")
+                and AlexaClient._normalize_bluetooth_address(
+                    candidate[len(prefix) : -1]
+                )
+                == normalized
+            ):
+                return True
+            if not candidate.endswith("]"):
+                return False
+            suffix_start = candidate.rfind(" [")
+            if suffix_start == -1 or (
+                AlexaClient._normalize_bluetooth_address(
+                    candidate[suffix_start + 2 : -1]
+                )
+                != normalized
+            ):
+                return False
+            candidate = candidate[:suffix_start]
 
     def _bluetooth_source_entries(self):
         """Return paired devices with distinct source labels.
@@ -1279,20 +1346,70 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         name; identical ones have no stable key and follow snapshot order.
         """
         paired = (self._bluetooth_state or {}).get("pairedDeviceList") or []
+        tokens = {}
+        base_tokens = {}
+        attempts = {}
+        normalized_addresses = {}
+        for device in paired:
+            normalized = AlexaClient._normalize_bluetooth_address(device.get("address"))
+            normalized_addresses[id(device)] = normalized
+            token = (
+                AlexaClient._bluetooth_display_token(normalized) if normalized else None
+            )
+            if token is None:
+                continue
+            tokens[id(device)] = base_tokens[id(device)] = token
+            attempts[id(device)] = 0
+        while True:
+            token_groups = {}
+            for device in paired:
+                token = tokens.get(id(device))
+                normalized = normalized_addresses[id(device)]
+                if token is None or normalized is None:
+                    continue
+                token_groups.setdefault((device["friendlyName"], token), []).append(
+                    (device, normalized)
+                )
+            collisions = [
+                group
+                for group in token_groups.values()
+                if len({normalized for _device, normalized in group}) > 1
+            ]
+            if not collisions:
+                break
+            for group in collisions:
+                for device, normalized in group:
+                    device_id = id(device)
+                    attempt = attempts[device_id]
+                    base = base_tokens[device_id]
+                    if attempt < _MAX_TIED_TOKEN_ATTEMPTS:
+                        attempt += 1
+                        attempts[device_id] = attempt
+                        suffix = AlexaClient._bluetooth_tied_token(normalized, attempt)
+                        tokens[device_id] = (
+                            f"{base}-{suffix}"
+                            if attempt == 1
+                            else f"{base}-{attempt}-{suffix}"
+                        )
+                    else:
+                        tokens[device_id] = (
+                            f"{base}-terminal-"
+                            f"{AlexaClient._terminal_bluetooth_token(normalized)}"
+                        )
         labels = {}
         used = {LOCAL_SPEAKER}
         for index, device in sorted(
             enumerate(paired),
             key=lambda item: (
                 not self._is_bluetooth_source(item[1]),
-                not item[1].get("address"),
+                not normalized_addresses.get(id(item[1])),
                 sorted(item[1].get("profiles") or []),
             ),
         ):
             name = device["friendlyName"]
             address = device.get("address")
             is_source = self._is_bluetooth_source(device)
-            normalized_address = AlexaClient._normalize_bluetooth_address(address)
+            normalized_address = normalized_addresses[id(device)]
             others = [
                 other
                 for other in paired
@@ -1306,7 +1423,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             ]
             labels[index] = next(
                 label
-                for label in self._bluetooth_labels(device)
+                for label in self._bluetooth_labels(device, tokens.get(id(device)))
                 if label not in used
                 and not any(
                     self._owns_bluetooth_label(other, label)
@@ -1323,8 +1440,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     def _find_bluetooth_source(self, source):
         """Return the label and device selected by a source option or name.
 
-        Raise ServiceValidationError when source is one device's name and an
-        audio source's name with its address.
+        Raise ServiceValidationError when source is ambiguous between devices.
         """
         entries = self._bluetooth_source_entries()
         # Only audio sources are offered as options, so they come first.
@@ -1339,12 +1455,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         named = [pair for pair in owners if pair[1]["friendlyName"] == source]
         offered = [pair for pair in owners if self._is_bluetooth_source(pair[1])]
         by_address = [pair for pair in offered if pair not in named]
-        if by_address and any(
+        owner_addresses = {
             AlexaClient._normalize_bluetooth_address(device.get("address"))
-            != AlexaClient._normalize_bluetooth_address(by_address[0][1].get("address"))
-            for _label, device in named
-        ):
-            options = ", ".join(sorted(label for label, _device in by_address + named))
+            for _label, device in owners
+        }
+        if by_address and len(owner_addresses) > 1:
+            options = ", ".join(sorted(label for label, _device in owners))
             raise ServiceValidationError(
                 f"Bluetooth source {source} matches more than one device paired with "
                 f"{self._device_name}. Choose one of: {options}"

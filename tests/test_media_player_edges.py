@@ -3494,8 +3494,9 @@ def test_bluetooth_case_variant_addresses_do_not_hang():
     assert labels == ["Phone", f"Phone ({_bt_token('AA:BB')})"]
 
 
-def test_bluetooth_token_collision_falls_back_to_numbered_labels(monkeypatch):
-    """Two tokens that collide fall back without looping forever."""
+def test_bluetooth_token_collision_uses_tied_labels(monkeypatch):
+    """Two tokens that collide stay distinct and finite without raw addresses."""
+    assert AlexaClient._bluetooth_collision_token(None) is None
     client = _client()
     client._bluetooth_state = {
         "pairedDeviceList": [
@@ -3509,4 +3510,222 @@ def test_bluetooth_token_collision_falls_back_to_numbered_labels(monkeypatch):
         staticmethod(lambda _address: "deadbeef0000"),
     )
     labels = [label for label, _device in client._bluetooth_source_entries()]
-    assert labels == ["Phone #1", "Phone #2"]
+    expected = [
+        f"Phone (deadbeef0000-{AlexaClient._bluetooth_collision_token(address)})"
+        for address in ("AA:BB", "CC:DD")
+    ]
+    assert labels == expected
+    assert len(set(labels)) == 2
+    for label, address in zip(labels, ("AA:BB", "CC:DD")):
+        assert client._find_bluetooth_source(label)[1]["address"] == address
+
+    client._bluetooth_state["pairedDeviceList"].pop()
+    assert client._find_bluetooth_source(expected[0])[1]["address"] == "AA:BB"
+
+
+def test_bluetooth_token_lookalikes_keep_bracket_labels_tied():
+    """A peer named like a numbered fallback cannot take an addressed label."""
+    client = _client()
+    token = _bt_token("AA:BB")
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {
+                "friendlyName": LOCAL_SPEAKER,
+                "address": "AA:BB",
+                "profiles": ["A2DP-SOURCE"],
+            },
+            {
+                "friendlyName": f"{LOCAL_SPEAKER} ({token})",
+                "address": "CC:DD",
+                "profiles": ["A2DP-SOURCE"],
+            },
+            {
+                "friendlyName": f"{LOCAL_SPEAKER} ({token}) [{token}]",
+                "address": "EE:FF",
+                "profiles": ["A2DP-SOURCE"],
+            },
+            {
+                "friendlyName": f"{LOCAL_SPEAKER} #1",
+                "address": "11:22",
+                "profiles": ["A2DP-SOURCE"],
+            },
+        ]
+    }
+    entries = client._bluetooth_source_entries()
+    labels = [label for label, _device in entries]
+    assert labels[0] == f"{LOCAL_SPEAKER} ({token}) [{token}] [{token}]"
+    assert labels[-1] == f"{LOCAL_SPEAKER} #1"
+    assert len(set(labels)) == len(labels)
+    assert client._find_bluetooth_source(labels[0])[1]["address"] == "AA:BB"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ambiguous_colliding_token_alias_is_rejected(monkeypatch, reverse):
+    """An untied shared token alias must not guess between colliding peers."""
+    client = _client()
+    devices = [
+        {"friendlyName": "Phone", "address": "AA:BB", "profiles": ["A2DP-SOURCE"]},
+        {"friendlyName": "Phone", "address": "CC:DD", "profiles": ["A2DP-SOURCE"]},
+    ]
+    client._bluetooth_state = {
+        "pairedDeviceList": devices[::-1] if reverse else devices
+    }
+    monkeypatch.setattr(
+        AlexaClient,
+        "_bluetooth_display_token",
+        staticmethod(lambda _address: "deadbeef0000"),
+    )
+
+    with pytest.raises(ServiceValidationError, match="more than one device") as error:
+        client._find_bluetooth_source("Phone (deadbeef0000)")
+    assert str(error.value).endswith(
+        f"Choose one of: Phone (deadbeef0000-{AlexaClient._bluetooth_collision_token('AA:BB')}), "
+        f"Phone (deadbeef0000-{AlexaClient._bluetooth_collision_token('CC:DD')})"
+    )
+    for label, device in client._bluetooth_source_entries():
+        assert client._find_bluetooth_source(label)[1] is device
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_double_token_collision_still_terminates(monkeypatch, reverse):
+    """Even colliding primary and secondary tokens resolve to distinct labels."""
+    client = _client()
+    devices = [
+        {"friendlyName": "Phone", "address": "AA:BB", "profiles": ["A2DP-SOURCE"]},
+        {"friendlyName": "Phone", "address": "CC:DD", "profiles": ["A2DP-SOURCE"]},
+    ]
+    client._bluetooth_state = {
+        "pairedDeviceList": devices[::-1] if reverse else devices
+    }
+    monkeypatch.setattr(
+        AlexaClient,
+        "_bluetooth_display_token",
+        staticmethod(lambda _address: "deadbeef0000"),
+    )
+    monkeypatch.setattr(
+        AlexaClient,
+        "_bluetooth_collision_token",
+        staticmethod(lambda _address: "cafebabe0000"),
+    )
+
+    entries = client._bluetooth_source_entries()
+    labels = [
+        f"Phone (deadbeef0000-2-{AlexaClient._bluetooth_tied_token(device['address'], 2)})"
+        for _label, device in entries
+    ]
+    assert [label for label, _device in entries] == labels
+    assert len(set(labels)) == 2
+    for label, device in entries:
+        assert client._find_bluetooth_source(label)[1] is device
+
+
+@pytest.mark.parametrize(
+    ("address", "saved_label"),
+    [
+        ("AA:BB", "Phone (aa:bb)"),
+        ("aa:bb", "Phone (AA:BB)"),
+        ("AA:BB", "Phone (aa:bb) [AA:BB]"),
+        ("aa:bb", "Phone (AA:BB) [aa:bb]"),
+    ],
+)
+def test_legacy_address_aliases_match_address_case_insensitively(address, saved_label):
+    """Saved address labels stay resolvable when address casing changes."""
+    client = _client()
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {
+                "friendlyName": "Phone",
+                "address": address,
+                "profiles": ["A2DP-SOURCE"],
+            }
+        ]
+    }
+
+    assert client._find_bluetooth_source(saved_label)[1]["address"] == address
+    assert not client._owns_bluetooth_label(
+        client._bluetooth_state["pairedDeviceList"][0], "Phone (AA:BB) [CC:DD]"
+    )
+    assert not client._owns_bluetooth_label(
+        client._bluetooth_state["pairedDeviceList"][0], "Phone]"
+    )
+
+
+def test_whitespace_bluetooth_address_is_treated_as_missing():
+    """A blank address must not create token labels or bogus None aliases."""
+    assert AlexaClient._normalize_bluetooth_address("   ") is None
+    assert AlexaClient._bluetooth_tied_token("   ", 2) is None
+    client = _client()
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {
+                "friendlyName": "Phone",
+                "address": "   ",
+                "profiles": ["A2DP-SOURCE"],
+            }
+        ]
+    }
+
+    assert client._get_source_list() == [LOCAL_SPEAKER, "Phone"]
+    assert not client._owns_bluetooth_label(
+        client._bluetooth_state["pairedDeviceList"][0], "Phone (None)"
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_colliding_token_alias_with_lookalike_is_still_ambiguous(monkeypatch, reverse):
+    """A colliding token alias plus a literal lookalike must not be guessed."""
+    client = _client()
+    devices = [
+        {"friendlyName": "Phone", "address": "AA:BB", "profiles": ["A2DP-SOURCE"]},
+        {"friendlyName": "Phone", "address": "CC:DD", "profiles": ["A2DP-SOURCE"]},
+        {
+            "friendlyName": "Phone (deadbeef0000)",
+            "address": "AA:BB",
+            "profiles": ["A2DP-SOURCE"],
+        },
+    ]
+    client._bluetooth_state = {
+        "pairedDeviceList": devices[::-1] if reverse else devices
+    }
+    monkeypatch.setattr(
+        AlexaClient,
+        "_bluetooth_display_token",
+        staticmethod(lambda _address: "deadbeef0000"),
+    )
+
+    with pytest.raises(ServiceValidationError, match="more than one device"):
+        client._find_bluetooth_source("Phone (deadbeef0000)")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_tied_token_collisions_exhaust_to_terminal_labels(monkeypatch, reverse):
+    """Persistent tied-token collisions exhaust attempts and stay distinct."""
+    assert AlexaClient._terminal_bluetooth_token("   ") is None
+    client = _client()
+    devices = [
+        {"friendlyName": "Phone", "address": "AA:BB", "profiles": ["A2DP-SOURCE"]},
+        {"friendlyName": "Phone", "address": "CC:DD", "profiles": ["A2DP-SOURCE"]},
+    ]
+    client._bluetooth_state = {
+        "pairedDeviceList": devices[::-1] if reverse else devices
+    }
+    monkeypatch.setattr(
+        AlexaClient,
+        "_bluetooth_display_token",
+        staticmethod(lambda _address: "deadbeef0000"),
+    )
+    monkeypatch.setattr(
+        AlexaClient,
+        "_bluetooth_tied_token",
+        staticmethod(lambda _address, _attempt: "cafebabe0000"),
+    )
+
+    entries = client._bluetooth_source_entries()
+    labels = [label for label, _device in entries]
+    assert labels == [
+        f"Phone (deadbeef0000-terminal-{AlexaClient._terminal_bluetooth_token(device['address'])})"
+        for _label, device in entries
+    ]
+    assert len(set(labels)) == 2
+    for label, device in entries:
+        assert client._find_bluetooth_source(label)[1] is device

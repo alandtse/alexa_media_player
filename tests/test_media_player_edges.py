@@ -3115,6 +3115,45 @@ async def test_select_source_accepts_address_label_after_duplicate_removed():
     assert client.source == "Phone"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_saved_address_label_keeps_its_device_next_to_a_lookalike_name(reverse):
+    """Another device named like the saved label must not be connected instead."""
+    hass, runtime = _hass_with_account()
+    tasks = _track_tasks(hass)
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    devices = [
+        {"friendlyName": "Phone", "address": "AA:BB", "profiles": ["A2DP-SOURCE"]},
+        {
+            "friendlyName": "Phone (AA:BB)",
+            "address": "EE:FF",
+            "profiles": ["A2DP-SOURCE"],
+        },
+    ]
+    client._bluetooth_state = {
+        "pairedDeviceList": devices[::-1] if reverse else devices
+    }
+    client._source_list = client._get_source_list()
+    assert sorted(client.source_list) == [
+        LOCAL_SPEAKER,
+        "Phone",
+        "Phone (AA:BB) (EE:FF)",
+    ]
+
+    for source, address in (
+        ("Phone (AA:BB)", "AA:BB"),
+        ("Phone", "AA:BB"),
+        ("Phone (AA:BB) (EE:FF)", "EE:FF"),
+    ):
+        with patch.object(mp, "is_http2_enabled", return_value=True):
+            await client.async_select_source(source)
+        await asyncio.gather(*tasks)
+        client.alexa_api.set_bluetooth.assert_awaited_once_with(address)
+        client.alexa_api.set_bluetooth.reset_mock()
+        tasks.clear()
+
+
 def test_bluetooth_collision_labels_are_order_independent():
     client = _client()
     devices = [

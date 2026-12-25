@@ -146,6 +146,120 @@ def edit(**data):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["read", "cooldown"])
+async def test_update_rejects_replaced_login(phase):
+    """Reauthentication can replace just the login on the same runtime."""
+    alarm = {
+        **RECURRING_ALARM,
+        "type": "MusicAlarm",
+        "musicEntity": "Radio Bielefeld",
+        "musicAlarmId": "00000000-0000-4000-8000-000000000001",
+        "version": "3613",
+    }
+    services, login, refresh = services_with_timezone(alarm)
+    del services._resolve_device
+    account = get_account(services.hass, login.email, login.url)
+    account["entities"]["media_player"][SERIAL] = MagicMock(unique_id=SERIAL)
+    replacement = MagicMock(email=login.email, url=login.url)
+    await services.register()
+    handler, schema = next(
+        (args[2], kwargs["schema"])
+        for args, kwargs in services.hass.services.async_register.call_args_list
+        if args[1] == "update_alarm"
+    )
+    data = schema(call(alarm_id=alarm["id"], time="08:30:00").data)
+    service_call = MagicMock(context=call().context, data=data)
+
+    async def read(session):
+        if fetch.await_count == 1 and phase == "cooldown":
+            return None
+        if session is login and phase == "read":
+            account["login_obj"] = replacement
+        return [alarm.copy()]
+
+    async def cooldown(_):
+        account["login_obj"] = replacement
+
+    with (
+        patch("custom_components.alexa_media.services.er.async_get") as registry,
+        patch("custom_components.alexa_media.services.asyncio.sleep", cooldown),
+        patch.object(AlexaAPI, "get_notifications", side_effect=read) as fetch,
+        patch.object(
+            AlexaAPI,
+            "_alarm_request",
+            new=AsyncMock(return_value=MagicMock(status=204)),
+        ) as request,
+    ):
+        registry.return_value.async_get.return_value = MagicMock(
+            platform="alexa_media", unique_id=SERIAL
+        )
+        with pytest.raises(HomeAssistantError, match="changed"):
+            await handler(service_call)
+        fetch.assert_awaited_once_with(login)
+        request.assert_not_awaited()
+        refresh.assert_not_called()
+
+        # A deliberate retry resolves the replacement and preserves the radio.
+        assert await handler(service_call)
+        fetch.assert_awaited_with(replacement)
+        request.assert_awaited_once()
+        assert request.await_args.args[:3] == ("put", replacement, "/idx-1")
+        payload = request.await_args.args[3]
+        assert payload["assets"] == [
+            {"type": "TONE", "assetId": "MUSIC-" + alarm["musicAlarmId"]}
+        ]
+        assert payload["trigger"]["recurrence"]["byDay"] == [
+            "MO",
+            "TU",
+            "WE",
+            "TH",
+            "FR",
+        ]
+        refresh.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["read", "write", "login_check"])
+async def test_failed_alarm_request_does_not_reset_new_login(stage):
+    """An old session's error must not trigger reauthentication of its replacement."""
+    services, login, refresh = services_with_timezone(RECURRING_ALARM)
+    account = get_account(services.hass, login.email, login.url)
+    replacement = MagicMock(email=login.email, url=login.url)
+
+    async def read(_):
+        if stage == "read":
+            account["login_obj"] = replacement
+            raise AlexapyLoginError
+        return [RECURRING_ALARM.copy()]
+
+    async def write(*args):
+        if stage == "write":
+            account["login_obj"] = replacement
+        raise AlexapyLoginError
+
+    async def check():
+        if stage == "login_check":
+            account["login_obj"] = replacement
+        return False
+
+    login.test_loggedin = AsyncMock(side_effect=check)
+    with (
+        patch.object(AlexaAPI, "get_notifications", side_effect=read),
+        patch.object(AlexaAPI, "update_alarm", side_effect=write) as update,
+        patch(
+            "custom_components.alexa_media.services.report_relogin_required"
+        ) as report,
+        pytest.raises(HomeAssistantError, match="login failed"),
+    ):
+        await services.update_alarm(edit())
+    assert account["login_obj"] is replacement
+    assert update.await_count == (0 if stage == "read" else 1)
+    report.assert_not_called()
+    assert login.test_loggedin.await_count == (1 if stage == "login_check" else 0)
+    refresh.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "changes",
     [

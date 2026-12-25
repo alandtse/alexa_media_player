@@ -25,6 +25,7 @@ from integration_test_helpers import (
     capture_setup,
 )
 import pytest
+from pytest_homeassistant_custom_component.common import async_capture_events
 from runtime_test_helpers import install_account
 
 import custom_components.alexa_media as alexa_media
@@ -1124,6 +1125,54 @@ async def test_refresh_dnd_handles_timeout_error_and_missing_payload(hass):
     ):
         await hook(login, payload)
     get_dnd.assert_not_awaited()
+    await captured.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("still_logged_in", [False, True])
+async def test_dnd_login_error_asks_for_a_login_only_when_needed(hass, still_logged_in):
+    """A DND read that loses the login reports it once, or restores the login."""
+    captured = await capture_setup(hass)
+    login = captured.login
+    hook = captured.account["refresh_dnd_for_last_called"]
+    payload = {"summary": "turn off do not disturb", "response": ""}
+    relogins = async_capture_events(hass, "alexa_media_relogin_required")
+
+    async def _signed_out(_login):
+        login.status = {"login_successful": False}
+        raise AlexapyLoginError("sign-in page")
+
+    async def _test_loggedin():
+        if still_logged_in:
+            login.status = {"login_successful": True}
+        return still_logged_in
+
+    login.test_loggedin = AsyncMock(side_effect=_test_loggedin)
+    with (
+        patch.object(alexa_media, "MIN_TIME_BETWEEN_SCANS", timedelta(0)),
+        patch.object(
+            alexa_media.AlexaAPI, "get_dnd_state", AsyncMock(side_effect=_signed_out)
+        ) as get_dnd,
+        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+    ):
+        await hook(login, payload)
+        await hass.async_block_till_done()
+        login.test_loggedin.assert_awaited_once_with()
+        assert len(relogins) == (0 if still_logged_in else 1)
+        dispatch.assert_not_called()
+
+        # Without a login nothing is read or reported again; with it, DND works.
+        get_dnd.reset_mock(side_effect=True)
+        get_dnd.return_value = {"doNotDisturbDeviceStatusList": []}
+        await hook(login, payload)
+        await hass.async_block_till_done()
+        assert get_dnd.await_count == dispatch.call_count == int(still_logged_in)
+        assert len(relogins) == (0 if still_logged_in else 1)
+
+        login.status = {"login_successful": True}
+        dispatch.reset_mock()
+        await hook(login, payload)
+        dispatch.assert_called_once()
     await captured.close()
 
 

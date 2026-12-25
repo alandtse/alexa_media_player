@@ -563,6 +563,60 @@ def report_relogin_required(hass, login, email, *, require_status: bool = True) 
     return True
 
 
+async def async_recover_login(hass, login) -> bool:
+    """Return whether the login still works after a read failed on login.
+
+    AlexaPy marks the login failed when Amazon answers a read with 401 or its
+    sign-in page, and polling pauses until that is resolved. Testing the login
+    restores it if it still works; if not, a relogin is requested. Reads that
+    fail together share one test and request one relogin, and a login that
+    reauthentication replaced is left alone.
+
+    AlexaPy also returns False when the network fails during the test, so that
+    can't be told from a lost login. It is reported too: nothing polls while
+    the login is marked failed, so staying quiet would stop all updates.
+    """
+    account = get_account_or_none(hass, login.email, login.url)
+    if (
+        account is None
+        or account.get("login_obj") is not login
+        or account.get("login_in_progress")
+    ):
+        return False
+    running = account.get("failed_login_test")
+    if running is not None and running[0] is login:
+        return await asyncio.shield(running[1])
+    running = (login, asyncio.get_running_loop().create_future())
+    account["failed_login_test"] = running
+    recovered = False
+    try:
+        recovered = await _async_test_failed_login(hass, account, login)
+    finally:
+        if account.get("failed_login_test") is running:
+            account.pop("failed_login_test")
+        running[1].set_result(recovered)
+    return recovered
+
+
+async def _async_test_failed_login(hass, account, login) -> bool:
+    """Test the login and request a relogin if it's lost."""
+    was_failed = not login.status.get("login_successful")
+    logged_in = False
+    try:
+        logged_in = bool(await login.test_loggedin())
+    except Exception as ex:  # pylint: disable=broad-except
+        # AlexaPy does not wrap every failure; see async_recover_login.
+        _LOGGER.debug("%s: Unable to test the login: %s", hide_email(login.email), ex)
+    if account.get("login_obj") is not login or account.get("login_in_progress"):
+        # A relogin that started meanwhile replaced the session being tested.
+        return False
+    if not logged_in and was_failed and login.status.get("login_successful"):
+        return True  # That relogin has already restored the login.
+    if not logged_in:
+        report_relogin_required(hass, login, login.email, require_status=False)
+    return logged_in
+
+
 def _existing_serials(hass, login_obj) -> list:
     """Retrieve existing serial numbers for a given login object."""
     email: str = login_obj.email

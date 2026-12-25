@@ -122,6 +122,7 @@ from .helpers import (
     _catch_login_errors,
     _existing_serials,
     alarm_just_dismissed,
+    async_recover_login,
     calculate_uuid,
     config_entry_option,
     get_account_for_entry_or_email,
@@ -2964,7 +2965,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     @_catch_login_errors
     async def update_bluetooth_state(login_obj, device_serial):
         """Update the bluetooth state on ws bluetooth event."""
-        bluetooth = await AlexaAPI.get_bluetooth(login_obj)
+        if not _network_allowed(login_obj):
+            return None
+        try:
+            bluetooth = await AlexaAPI.get_bluetooth(login_obj)
+        except AlexapyLoginError:
+            _LOGGER.debug(
+                "%s: Login error while fetching bluetooth state", hide_email(email)
+            )
+            await async_recover_login(hass, login_obj)
+            return None
         device = account_data["devices"]["media_player"][device_serial]
 
         if bluetooth is not None and "bluetoothStates" in bluetooth:
@@ -3003,7 +3013,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     @_catch_login_errors
     async def update_dnd_state(login_obj) -> None:
         """Update the DND state on websocket DND combo event."""
-        if account_data.get("dnd_updates_stopped"):
+        if account_data.get("dnd_updates_stopped") or not _network_allowed(login_obj):
             return
         email = login_obj.email
         now = datetime.utcnow()
@@ -3046,6 +3056,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 "%s: Timeout occurred while fetching DND state",
                 hide_email(email),
             )
+            return
+        except AlexapyLoginError:
+            _LOGGER.debug("%s: Login error while fetching DND state", hide_email(email))
+            await async_recover_login(hass, login_obj)
             return
         except Exception as err:  # pylint: disable=broad-except
             _LOGGER.error(

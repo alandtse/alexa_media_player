@@ -17,6 +17,7 @@ from custom_components.alexa_media.config_flow import (
     OptionsFlowHandler,
 )
 from custom_components.alexa_media.const import (
+    CONF_LEGACY_TTS_WWW,
     CONF_OTPSECRET,
     CONFIG_ENTRY_OPTION_KEYS,
     DATA_ALEXAMEDIA,
@@ -191,7 +192,15 @@ def _reauth_flow(data, options):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("options", [{}, {"debug": False}, {**SETTINGS, "future": 7}])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"debug": False},
+        {**SETTINGS, "future": 7},
+        {CONF_LEGACY_TTS_WWW: True},
+    ],
+)
 async def test_reauth_shows_effective_options_and_saves_edits(options):
     """Reauth reconciles legacy, partial and full options without stale copies."""
     legacy = {
@@ -212,7 +221,8 @@ async def test_reauth_shows_effective_options_and_saves_edits(options):
         }  # nosec B105: dummy form input
     )
     for key in CONFIG_ENTRY_OPTION_KEYS:
-        if key == CONF_SCAN_INTERVAL:
+        # Options that the setup and reauth forms don't show.
+        if key in (CONF_SCAN_INTERVAL, CONF_LEGACY_TTS_WWW):
             assert key not in form_defaults
             continue
         assert form_defaults[key] == options.get(key, legacy[key])
@@ -375,6 +385,8 @@ async def test_options_form_uses_precedence_and_returns_normalized_settings():
     form = await flow.async_step_init()
     defaults = form["data_schema"]({})
     expected = {k: v for k, v in SETTINGS.items() if k != "scan_interval"}
+    # legacy_tts_www lives only in options (it is not a setup-form setting).
+    expected["legacy_tts_www"] = False
     assert defaults == {**expected, "include_devices": "Office"}
     result = await flow.async_step_init(
         {

@@ -1,6 +1,7 @@
 {
   "domain": "alexa_media",
   "name": "Alexa Media Player",
+  "after_dependencies": ["media_source"],
   "codeowners": ["@alandtse", "@keatontaylor"],
   "config_flow": true,
   "dependencies": ["persistent_notification", "http"],

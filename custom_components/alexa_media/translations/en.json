@@ -192,6 +192,7 @@
           "otp_secret": "52-character Authenticator App Key for Amazon 2SV",
           "public_url": "Public URL shared with external hosted services",
           "queue_delay": "Delay to queue multiple commands together (seconds)",
+          "legacy_tts_www": "Keep TTS audio in www/alexa_tts (deprecated)",
           "should_get_network": "Discover Alexa network"
         },
         "data_description": {
@@ -200,6 +201,7 @@
           "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
           "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
           "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
+          "legacy_tts_www": "Announcements are cached in the media folder and sent to Amazon as a signed link that expires after 5 minutes. If no writable media folder is available, they are kept in www/alexa_tts instead and sent as an unsigned /local/alexa_tts link, which works without login and does not expire. Turn this on to always use that folder, only if your reverse proxy exposes just /local/alexa_tts to the internet. This option will be removed in a future release.",
           "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
           "public_url": "External URL shared with external services. Leave empty to keep it unset.",
           "queue_delay": "Seconds to wait before sending a queued command, so consecutive commands are combined.",

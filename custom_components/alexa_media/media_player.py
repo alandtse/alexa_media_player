@@ -60,6 +60,8 @@ from . import (
 )
 from .alexa_media import AlexaMedia
 from .const import (
+    CONF_LEGACY_TTS_WWW,
+    DEFAULT_LEGACY_TTS_WWW,
     DEPENDENT_ALEXA_COMPONENTS,
     MIN_TIME_BETWEEN_FORCED_SCANS,
     MIN_TIME_BETWEEN_SCANS,
@@ -67,7 +69,6 @@ from .const import (
     PLAY_SCAN_INTERVAL,
     PUBLIC_URL_ERROR_MESSAGE,
     STREAMING_ERROR_MESSAGE,
-    UPLOAD_PATH,
 )
 from .exceptions import TimeoutException
 from .helpers import (
@@ -82,6 +83,12 @@ from .helpers import (
     last_called_target_key,
     report_relogin_required,
     safe_get,
+)
+from .tts_cache import (
+    async_prepare_cache_location,
+    legacy_cache_in_use,
+    remove_legacy_cache,
+    tts_audio_url,
 )
 
 SUPPORT_ALEXA = (
@@ -115,30 +122,37 @@ _LOGGER = logging.getLogger(__name__)
 DEPENDENCIES = [ALEXA_DOMAIN]
 
 
-async def create_www_directory(hass: HomeAssistant):
-    """Create www directory."""
-    paths = [
-        hass.config.path("www"),  # http://homeassistant.local:8123/local
-        hass.config.path(
-            UPLOAD_PATH
-        ),  # http://homeassistant.local:8123/local/alexa_tts
-    ]
+def _remove_file(path: str) -> None:
+    """Delete a file if it exists. Run in the executor."""
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError as err:
+        _LOGGER.debug("Could not remove %s: %s", path, err)
 
-    def mkdir() -> None:
-        """Create a directory."""
-        for path in paths:
-            if not os.path.exists(path):
-                _LOGGER.debug("Creating directory: %s", path)
-                os.makedirs(path, exist_ok=True)
 
-    await hass.async_add_executor_job(mkdir)
+async def prepare_tts_cache(hass: HomeAssistant, account: Any) -> None:
+    """Create the cloud_say audio cache, and clear the old public one.
+
+    Never raises: without a cache only announcements fail, so the media players
+    must still be set up.
+    """
+    options = account.get("options") or {}
+    try:
+        location = await async_prepare_cache_location(
+            hass, options.get(CONF_LEGACY_TTS_WWW, DEFAULT_LEGACY_TTS_WWW)
+        )
+    except OSError as err:
+        _LOGGER.warning("Could not create the Alexa TTS cache: %s", err)
+        return
+    if location.signed and not legacy_cache_in_use(hass):
+        await hass.async_add_executor_job(remove_legacy_cache, hass)
 
 
 # @retry_async(limit=5, delay=2, catch_exceptions=True)
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
     """Set up the Alexa media player platform."""
-    await create_www_directory(hass)
-
     devices = []  # type: List[AlexaClient]
     account = None
     if config:
@@ -151,6 +165,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if not account_url and discovery_info:
         account_url = safe_get(discovery_info, ["config", CONF_URL])
     account_dict = get_account(hass, account, account_url)
+    await prepare_tts_cache(hass, account_dict)
     entry_setup = len(account_dict["entities"]["media_player"])
     media_players = account_dict["devices"]["media_player"]
     alexa_client = None
@@ -2089,52 +2104,73 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             media_id = async_process_play_media_url(self.hass, media.url)
 
         if kwargs.get(ATTR_MEDIA_ANNOUNCE):
-            input_file_path = self.hass.config.path(
-                f"{UPLOAD_PATH}{file_name}_input.mp3"
+            options = get_account(
+                self.hass,
+                self.email,
+                getattr(getattr(self, "_login", None), "url", None),
+            )["options"]
+            location = await async_prepare_cache_location(
+                self.hass,
+                options.get(CONF_LEGACY_TTS_WWW, DEFAULT_LEGACY_TTS_WWW),
             )
+            file_name = file_name.lstrip("/")
+            input_file_path = str(location.directory / f"{file_name}_input.mp3")
             output_file_name = f"{file_name}_output.mp3"
-            output_file_path = self.hass.config.path(f"{UPLOAD_PATH}{output_file_name}")
+            output_file_path = str(location.directory / output_file_name)
 
             # file might already exist -> the same tts is cached from previous calls
             if not os.path.exists(output_file_path):
-                await self.hass.async_add_executor_job(
-                    urllib.request.urlretrieve, media_id, input_file_path
-                )
-                command = [
-                    "ffmpeg",
-                    "-i",
-                    input_file_path,
-                    "-ac",
-                    "2",
-                    "-codec:a",
-                    "libmp3lame",
-                    "-b:a",
-                    "48k",
-                    "-ar",
-                    "24000",
-                    "-write_xing",
-                    "0",
-                    output_file_path,
-                ]
-                if subprocess.run(command, check=True).returncode != 0:
-                    _LOGGER.error(
-                        "%s: %s:ffmpeg command FAILED converting %s to %s",
-                        hide_email(self._login.email),
-                        self,
-                        input_file_path,
-                        output_file_path,
+                converted = False
+                try:
+                    await self.hass.async_add_executor_job(
+                        urllib.request.urlretrieve, media_id, input_file_path
                     )
+                    command = [
+                        "ffmpeg",
+                        "-i",
+                        input_file_path,
+                        "-ac",
+                        "2",
+                        "-codec:a",
+                        "libmp3lame",
+                        "-b:a",
+                        "48k",
+                        "-ar",
+                        "24000",
+                        "-write_xing",
+                        "0",
+                        output_file_path,
+                    ]
+                    if subprocess.run(command, check=True).returncode != 0:
+                        _LOGGER.error(
+                            "%s: %s:ffmpeg command FAILED converting %s to %s",
+                            hide_email(self._login.email),
+                            self,
+                            input_file_path,
+                            output_file_path,
+                        )
+                    converted = True
+                finally:
+                    # Only the converted file is served; don't keep the download.
+                    await self.hass.async_add_executor_job(
+                        _remove_file, input_file_path
+                    )
+                    if not converted:
+                        # A partial file would be replayed as a cached one.
+                        await self.hass.async_add_executor_job(
+                            _remove_file, output_file_path
+                        )
 
+            audio_url = tts_audio_url(self.hass, public_url, location, output_file_name)
             _LOGGER.debug(
-                "%s: %s:Playing %slocal/alexa_tts%s",
+                "%s: %s:Playing %s%s/%s",
                 hide_email(self._login.email),
                 self,
-                public_url,
+                public_url.rstrip("/"),
+                location.url_path,
                 output_file_name,
             )
-            await self.async_send_tts(
-                f"<audio src='{public_url}local/alexa_tts{output_file_name}' />"
-            )
+            await self.async_send_tts(f"<audio src='{audio_url}' />")
         else:
             await self.async_send_tts(STREAMING_ERROR_MESSAGE)
             _LOGGER.warning(STREAMING_ERROR_MESSAGE)

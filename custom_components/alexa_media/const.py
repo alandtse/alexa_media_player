@@ -64,6 +64,7 @@ CONF_INCLUDE_DEVICES = "include_devices"
 CONF_EXCLUDE_DEVICES = "exclude_devices"
 CONF_QUEUE_DELAY = "queue_delay"
 CONF_PUBLIC_URL = "public_url"
+CONF_LEGACY_TTS_WWW = "legacy_tts_www"
 CONF_EXTENDED_ENTITY_DISCOVERY = "extended_entity_discovery"
 CONF_INCLUDE_ALEXA_LISTS = "include_alexa_lists"
 CONF_SECURITYCODE = "securitycode"
@@ -88,6 +89,7 @@ CONFIG_ENTRY_OPTION_KEYS = (
     CONF_EXTENDED_ENTITY_DISCOVERY,
     CONF_INCLUDE_ALEXA_LISTS,
     CONF_DEBUG,
+    CONF_LEGACY_TTS_WWW,
 )
 
 EXCEPTION_TEMPLATE = "An exception of type {0} occurred. Arguments:\n{1!r}"
@@ -96,6 +98,7 @@ DEFAULT_DEBUG = False
 DEFAULT_EXTENDED_ENTITY_DISCOVERY = False
 DEFAULT_INCLUDE_ALEXA_LISTS = True
 DEFAULT_HASS_URL = "http://homeassistant.local:8123"
+DEFAULT_LEGACY_TTS_WWW = False
 DEFAULT_PUBLIC_URL = ""
 DEFAULT_QUEUE_DELAY = 1.5
 DEFAULT_SCAN_INTERVAL = 60
@@ -320,7 +323,15 @@ AMAZON_DOMAINS = {
     "US": "amazon.com",
 }
 
+# Converted cloud_say audio is cached in the local media directory and handed to
+# Amazon as a short-lived signed URL. UPLOAD_PATH is the old location under
+# www/, which Home Assistant serves at /local/ without authentication; it is
+# only used when the legacy_tts_www option is on or no media directory is
+# usable, and will be removed.
+TTS_CACHE_SUBDIR = "alexa_tts"
+TTS_SIGNED_URL_TTL = timedelta(minutes=5)
 UPLOAD_PATH = "www/alexa_tts"
+LEGACY_TTS_URL_PATH = "/local/alexa_tts"
 
 # Note: Some of these are likely wrong
 MODEL_IDS = {

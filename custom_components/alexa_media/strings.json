@@ -622,6 +622,15 @@
       },
       "next_reminder": {
         "name": "Next reminder"
+      },
+      "shopping_list_last_read": {
+        "name": "Shopping list last read"
+      },
+      "to_do_list_last_read": {
+        "name": "To-do list last read"
+      },
+      "last_read": {
+        "name": "{list} last read"
       }
     },
     "todo": {

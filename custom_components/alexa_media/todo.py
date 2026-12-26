@@ -1019,10 +1019,8 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
 class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity):
     """When the items of one Alexa list were last read completely.
 
-    A failed read keeps the cached items of the list, so its to-do entity
-    cannot tell old items from fresh ones; this sensor can. It changes with
-    every poll, so it is a separate, diagnostic sensor that is disabled by
-    default, and the to-do entity stays unchanged while its items do.
+    Kept separate and disabled by default because a failed read leaves the
+    to-do entity with cached items.
     """
 
     _attr_has_entity_name = True
@@ -1044,15 +1042,25 @@ class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity
         )
         description = LIST_DESCRIPTIONS.get(alexa_list.list_type)
         self._custom = description is None
-        list_name = description.name if description else alexa_list.name
-        self._attr_name = f"{list_name or 'List'} last read"
+        if self._custom:
+            self._attr_translation_key = "last_read"
+            self._list_name = alexa_list.name
+            self._set_custom_list_placeholder()
+        else:
+            self._attr_translation_key = f"{description.translation_key}_last_read"
+
+    def _set_custom_list_placeholder(self) -> None:
+        """Set the custom list name in the name translation and clear its cache."""
+        self._attr_translation_placeholders = {"list": self._list_name or "List"}
+        self.__dict__.pop("name", None)
 
     @callback
     def _handle_coordinator_update(self) -> None:
         """Follow a new name of a custom list from Alexa."""
         alexa_list = self._list
         if self._custom and alexa_list is not None and alexa_list.name:
-            self._attr_name = f"{alexa_list.name} last read"
+            self._list_name = alexa_list.name
+            self._set_custom_list_placeholder()
         super()._handle_coordinator_update()
 
     @property

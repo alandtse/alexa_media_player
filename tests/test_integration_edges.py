@@ -1420,7 +1420,10 @@ async def _overlap_notification_reads(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("late", ["poll", "push"])
-async def test_late_notifications_response_does_not_replace_a_newer_one(hass, late):
+@pytest.mark.parametrize("mobile", [False, True])
+async def test_late_notifications_response_does_not_replace_a_newer_one(
+    hass, late, mobile
+):
     """The poll and the push refresh can overlap; the newest request wins."""
     captured = await capture_setup(hass)
 
@@ -1434,12 +1437,23 @@ async def test_late_notifications_response_does_not_replace_a_newer_one(hass, la
             "remainingTime": remaining,
         }
 
-    await _overlap_notification_reads(
-        hass, captured, late, [[_timer("2", 0)], [_timer("5", 60000)]]
-    )
-
+    if mobile:
+        captured.account["devices"]["media_player"][OTHER_SERIAL] = {
+            alexa_media.MOBILE_APP: True
+        }
+    with patch.object(
+        alexa_media.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), create=True
+    ) as get_alarms:
+        await _overlap_notification_reads(
+            hass, captured, late, [[_timer("2", 0)], [_timer("5", 60000)]]
+        )
     timer = captured.account["notifications"][ECHO]["Timer"]["tea"]
     assert (timer["version"], timer["remainingTime"]) == ("5", 60000)
+    if mobile:
+        get_alarms.assert_awaited()
+        assert captured.account["legacy_notification_rows"][0]["version"] == "5"
+    else:
+        get_alarms.assert_not_awaited()
     await captured.close()
 
 

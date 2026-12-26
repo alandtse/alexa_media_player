@@ -16,6 +16,7 @@ import voluptuous as vol
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.helpers import get_account
+from custom_components.alexa_media.mobile_app import MOBILE_ALARM_SOURCE, MOBILE_APP
 from custom_components.alexa_media.services import (
     CREATE_ALARM_SCHEMA,
     AlexaMediaServices,
@@ -860,3 +861,44 @@ async def test_music_cache_ignores_corrupted_notification_entries():
     }
     result = services._cached_music_assets(login)
     assert result == {services._music_key("Amazon Music", "Enya"): MUSIC_ID}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("service", "api"),
+    [
+        ("enable_alarm", "enable_alarm"),
+        ("disable_alarm", "disable_alarm"),
+        ("skip_next_alarm", "skip_next_alarm"),
+        ("delete_alarm", "delete_notification"),
+        ("update_alarm", "update_alarm"),
+    ],
+)
+async def test_projected_mobile_alarm_is_read_only(service, api):
+    services, _, schedule = make_services(
+        {**RECURRING_ALARM, MOBILE_ALARM_SOURCE: True}
+    )
+    with (
+        patch.object(AlexaAPI, api, autospec=True) as write,
+        pytest.raises(ServiceValidationError, match="read-only"),
+    ):
+        await getattr(services, service)(call(alarm_id="idx-1"))
+    write.assert_not_called()
+    schedule.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_promoted_mobile_alarm_creation_is_unsupported_but_list_is_readable():
+    services, _, schedule = make_services({**ALARM, MOBILE_ALARM_SOURCE: True})
+    account = get_account(services.hass, EMAIL)
+    account["devices"] = {"media_player": {SERIAL: {MOBILE_APP: True}}}
+    with (
+        patch.object(AlexaAPI, "create_alarm", autospec=True) as create,
+        pytest.raises(ServiceValidationError, match="Alarm writes are not supported"),
+    ):
+        await services.create_alarm(call(time=datetime.time(6, 30), days=[]))
+    create.assert_not_called()
+    schedule.assert_not_called()
+    result = await services.list_alarms(call())
+    assert result["count"] == 1
+    assert result["alarms"][0]["status"] == "OFF"

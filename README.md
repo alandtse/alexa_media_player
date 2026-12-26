@@ -63,6 +63,42 @@ Allows for control of Amazon Echo products as home assistant media devices with 
   app. New and reopened items are appended.
 - Button for each enabled Alexa routine.
 
+## Alexa mobile app notifications
+
+The independently addressable Android Alexa app endpoints support push
+notifications via `notify.alexa_media` with `data.type: push`.
+
+Spoken notifications (`tts` and `announce`) and `dropin_notification` are
+not supported for Alexa mobile app endpoints (Android or iOS). Android TTS
+was observed only when Alexa was in the foreground on an unlocked phone;
+AMP cannot reliably determine those conditions. Amazon's Alexa app also
+does not offer the mobile endpoint as a routine announcement destination.
+iOS endpoint discovery and push delivery have not been validated.
+
+Use push explicitly instead. AMP does not automatically convert spoken
+messages to push, and exclusive delivery to one mobile app on a shared
+Amazon account has not been established. The legacy notification action
+shares its target list across notification types; selecting a mobile app
+for an unsupported type raises an error, including in mixed-device calls.
+Mobile endpoints remain eligible for Last Called.
+
+Android alarm sensors and the cached alarm list are read-only: legacy alarm
+write actions are not supported for promoted mobile endpoints or projected
+alarm records. Use the Alexa app to change those alarms.
+
+Android playback state comes from device-addressed events. Account-scoped
+track metadata is correlated by matching media ID and a pinned metadata
+session; Amazon does not supply a verified endpoint/session mapping in the
+observed payloads. Delayed metadata for another run of the same track can
+therefore be misattributed.
+
+Mobile timer reads depend on notification push hints. New hints are retried
+within a bounded 120-second window; sustained throttling can prevent discovery
+until another push arrives. Persisted IDs are revalidated after restart, but
+timers created while AMP is offline cannot be enumerated. Expiry events are
+based on last verified runs; cancellation confirmed before expiry suppresses
+the event, but a delayed or failed confirmation can leave the result uncertain.
+
 # Services
 
 | Service                                     | Description                                             |

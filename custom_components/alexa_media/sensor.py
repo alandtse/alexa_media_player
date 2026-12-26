@@ -998,13 +998,17 @@ class AlexaMediaNotificationSensor(SensorEntity):
             if item[1].get("id") in was_running and self._timer_ran_out(item[1]):
                 self._trigger_timer_event(dt.utcnow(), item)
 
-    def _published_timers(self) -> list:
-        """Return this device's timers in the published snapshot."""
-        notifications = get_account(
+    def _runtime_data(self):
+        """Return the runtime data of the account that owns this sensor."""
+        return get_account(
             self.hass,
             self._account,
             getattr(getattr(self._client, "_login", None), "url", None),
-        ).get("notifications", {})
+        )
+
+    def _published_timers(self) -> list:
+        """Return this device's timers in the published snapshot."""
+        notifications = self._runtime_data().get("notifications", {})
         serial = self._client.device_serial_number
         return list(safe_get(notifications, [serial, "Timer"], {}).values())
 
@@ -1397,7 +1401,11 @@ class AlexaMediaNotificationSensor(SensorEntity):
             return
 
         if "superseded_notifications" in event:
-            if self._type == "Timer":
+            if self._type != "Timer":
+                return
+            # Entries with the same email listen on the same signal.
+            entry = self._runtime_data().get("config_entry")
+            if entry is not None and event.get("config_entry_id") == entry.entry_id:
                 self._fire_timers_from_superseded(event["superseded_notifications"])
             return
 

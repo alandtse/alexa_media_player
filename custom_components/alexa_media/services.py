@@ -156,9 +156,18 @@ SMART_ALARM_WINDOW_STEP = 5
 
 def _smart_alarm_window(value: Any) -> int:
     # Coerce through float so 45.5 is rejected instead of truncated to 45.
-    number = vol.All(
-        vol.Coerce(float), vol.Range(SMART_ALARM_WINDOW_MIN, SMART_ALARM_WINDOW_MAX)
-    )(value)
+    # vol.Coerce only catches ValueError/TypeError; an int too large for a
+    # float (e.g. 10**400) raises OverflowError, so report it as invalid too.
+    try:
+        number = vol.All(
+            vol.Coerce(float),
+            vol.Range(SMART_ALARM_WINDOW_MIN, SMART_ALARM_WINDOW_MAX),
+        )(value)
+    except OverflowError as err:
+        raise vol.Invalid(
+            f"smart_alarm_window must be between {SMART_ALARM_WINDOW_MIN} and "
+            f"{SMART_ALARM_WINDOW_MAX} minutes"
+        ) from err
     if not number.is_integer():
         raise vol.Invalid("smart_alarm_window must be a whole number of minutes")
     minutes = int(number)

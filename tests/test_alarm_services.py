@@ -889,6 +889,17 @@ def test_create_schema_smart_alarm_fields():
             )
 
 
+def test_create_schema_smart_alarm_window_overflow():
+    # An int too large for a float raises OverflowError inside float(); the
+    # validator must report it as vol.Invalid instead of leaking the error.
+    with pytest.raises(OverflowError):
+        float(10**400)
+    with pytest.raises(vol.Invalid, match="between 10 and 60"):
+        CREATE_ALARM_SCHEMA(
+            {"entity_id": ENTITY_ID, "time": "06:30", "smart_alarm_window": 10**400}
+        )
+
+
 async def _extension_create(**data):
     """Create an alarm and return the call AlexaPy received."""
     calls = []

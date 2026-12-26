@@ -37,6 +37,12 @@ def _login():
 LOGIN = _login()
 
 
+def _bt_label(name, address):
+    """Return a duplicate Bluetooth label with its stable address suffix."""
+    suffix = AlexaClient._bluetooth_suffix({"address": address})
+    return f"{name} ({suffix})"
+
+
 def _client(
     *, source=LOCAL_SPEAKER, connected=False, available=True, sync_connection=True
 ):
@@ -424,7 +430,7 @@ async def test_select_service_rejects_a_renamed_option():
     entity = _select(client)
 
     with pytest.raises(ServiceValidationError):
-        await entity.async_handle_select_option("Phone (AA:BB)")
+        await entity.async_handle_select_option("Phone #1")
 
     client.async_select_source.assert_not_awaited()
     entity.async_write_ha_state.assert_not_called()
@@ -455,19 +461,28 @@ def test_switch_ignores_unconfirmed_source_change():
     assert entity.extra_state_attributes["connected_device"] == "Tablet"
 
 
+def test_bluetooth_suffix_is_stable_and_blank_addresses_have_none():
+    """Addresses normalize for the stable suffix and blank addresses are ignored."""
+    assert AlexaClient._bluetooth_suffix({"address": " aa:bb "}) == (
+        AlexaClient._bluetooth_suffix({"address": "AA:BB"})
+    )
+    assert AlexaClient._bluetooth_suffix({"address": "  "}) is None
+    assert AlexaClient._bluetooth_suffix({}) is None
+
+
 def test_duplicate_bluetooth_names_have_distinct_source_labels():
-    client = _client(source="Phone (AA:BB)", connected=True)
-    client.source_list = [LOCAL_SPEAKER, "Phone (AA:BB)", "Phone (CC:DD)"]
+    client = _client(source="Phone #1", connected=True)
+    client.source_list = [LOCAL_SPEAKER, "Phone #1", "Phone #2"]
     select = _select(client)
     switch = _switch(client)
 
-    assert select.options == ["Phone (AA:BB)", "Phone (CC:DD)"]
-    assert select.current_option == "Phone (AA:BB)"
+    assert select.options == ["Phone #1", "Phone #2"]
+    assert select.current_option == "Phone #1"
     assert select.extra_state_attributes["paired_devices"] == [
-        "Phone (AA:BB)",
-        "Phone (CC:DD)",
+        "Phone #1",
+        "Phone #2",
     ]
-    assert switch.extra_state_attributes["connected_device"] == "Phone (AA:BB)"
+    assert switch.extra_state_attributes["connected_device"] == "Phone #1"
 
 
 def test_real_client_entities_wait_for_confirmed_source():
@@ -536,8 +551,9 @@ def test_real_client_connected_sink_is_not_a_source_option(sink_first):
     assert select.current_option is None
     assert select.extra_state_attributes["connected_device"] is None
     assert switch.extra_state_attributes["connected_device"] is None
-    assert client._get_connected_bluetooth() == "Phone (CC:DD)"
-    assert sorted(client._get_bluetooth_list()) == ["Phone", "Phone (CC:DD)"]
+    sink_label = _bt_label("Phone", "CC:DD")
+    assert client._get_connected_bluetooth() == sink_label
+    assert sorted(client._get_bluetooth_list()) == ["Phone", sink_label]
 
 
 def test_duplicate_names_from_real_client_reach_select_and_switch():
@@ -565,9 +581,58 @@ def test_duplicate_names_from_real_client_reach_select_and_switch():
     select = _select(client)
     switch = _switch(client)
 
-    assert select.options == ["Phone (AA:BB)", "Phone (CC:DD)"]
-    assert select.current_option == "Phone (CC:DD)"
-    assert switch.extra_state_attributes["connected_device"] == "Phone (CC:DD)"
+    aa_label = _bt_label("Phone", "AA:BB")
+    cc_label = _bt_label("Phone", "CC:DD")
+    assert select.options == [aa_label, cc_label]
+    assert select.current_option == cc_label
+    assert switch.extra_state_attributes["connected_device"] == cc_label
+
+
+def test_duplicate_source_labels_do_not_expose_hardware_addresses():
+    """Duplicate source labels stay distinct without publishing addresses."""
+    login = _login()
+    client = AlexaClient(None, login)
+    client._available = True
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {
+                "friendlyName": "Phone",
+                "address": "AA:BB",
+                "profiles": ["A2DP-SOURCE"],
+                "connected": False,
+            },
+            {
+                "friendlyName": "Phone",
+                "address": "CC:DD",
+                "profiles": ["A2DP-SOURCE"],
+                "connected": True,
+            },
+        ]
+    }
+    client._source_list = client._get_source_list()
+    client._source = client._get_source()
+    client._connected_bluetooth = client._get_connected_bluetooth()
+    client._bluetooth_list = client._get_bluetooth_list()
+    select = _select(client)
+    switch = _switch(client)
+
+    aa_label = _bt_label("Phone", "AA:BB")
+    cc_label = _bt_label("Phone", "CC:DD")
+    assert select.options == [aa_label, cc_label]
+    assert select.current_option == cc_label
+    assert switch.extra_state_attributes["connected_device"] == cc_label
+    exposed = repr(
+        [
+            select.options,
+            select.extra_state_attributes,
+            switch.extra_state_attributes,
+            client.source,
+            client._connected_bluetooth,
+            client._bluetooth_list,
+        ]
+    )
+    for address in ("AA:BB", "CC:DD"):
+        assert address not in exposed
 
 
 @pytest.mark.asyncio

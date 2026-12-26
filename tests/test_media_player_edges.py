@@ -53,6 +53,12 @@ EMAIL = "test@example.com"
 SERIAL = "SERIAL"
 
 
+def _bt_label(name, address):
+    """Return a duplicate Bluetooth label with its stable address suffix."""
+    suffix = AlexaClient._bluetooth_suffix({"address": address})
+    return f"{name} ({suffix})"
+
+
 def _login(email: str = EMAIL, url: str = "amazon.com"):
     login = MagicMock()
     login.email = email
@@ -2929,10 +2935,9 @@ async def test_group_members_nested_and_edge_paths():
 
 
 @pytest.mark.asyncio
-async def test_select_source_connects_one_of_two_devices_with_one_name():
-    """Devices sharing a name must not all be sent a connect request."""
+async def test_select_source_rejects_ambiguous_duplicate_bluetooth_name():
+    """A bare name shared by two audio sources is rejected."""
     hass, runtime = _hass_with_account()
-    tasks = _track_tasks(hass)
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
     client._bluetooth_state = {
@@ -2942,11 +2947,14 @@ async def test_select_source_connects_one_of_two_devices_with_one_name():
             {"friendlyName": "Phone", "address": "EE:FF", "profiles": ["A2DP-SOURCE"]},
         ]
     }
-    with patch.object(mp, "is_http2_enabled", return_value=True):
+    with (
+        patch.object(mp, "is_http2_enabled", return_value=True),
+        pytest.raises(ServiceValidationError, match="more than one device") as error,
+    ):
         await client.async_select_source("Phone")
-    await asyncio.gather(*tasks)
-
-    client.alexa_api.set_bluetooth.assert_awaited_once_with("CC:DD")
+    assert _bt_label("Phone", "CC:DD") in str(error.value)
+    assert _bt_label("Phone", "EE:FF") in str(error.value)
+    client.alexa_api.set_bluetooth.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -2964,37 +2972,39 @@ async def test_select_source_uses_distinct_labels_for_duplicate_bluetooth_names(
     }
     client._source_list = client._get_source_list()
 
+    cc_label = _bt_label("Phone", "CC:DD")
+    ee_label = _bt_label("Phone", "EE:FF")
     assert client.source_list == [
         LOCAL_SPEAKER,
-        "Phone (CC:DD)",
-        "Phone (EE:FF)",
+        cc_label,
+        ee_label,
     ]
     assert client._get_bluetooth_list() == [
         "Phone",
-        "Phone (CC:DD)",
-        "Phone (EE:FF)",
+        cc_label,
+        ee_label,
     ]
 
     with patch.object(mp, "is_http2_enabled", return_value=True):
-        await client.async_select_source("Phone (CC:DD)")
+        await client.async_select_source(cc_label)
     await asyncio.gather(*tasks)
     tasks.clear()
     client.alexa_api.set_bluetooth.assert_awaited_once_with("CC:DD")
-    assert client.source == "Phone (CC:DD)"
+    assert client.source == cc_label
 
     client.alexa_api.set_bluetooth.reset_mock()
     with patch.object(mp, "is_http2_enabled", return_value=True):
-        await client.async_select_source("Phone (EE:FF)")
+        await client.async_select_source(ee_label)
     await asyncio.gather(*tasks)
     tasks.clear()
     client.alexa_api.set_bluetooth.assert_awaited_once_with("EE:FF")
-    assert client.source == "Phone (EE:FF)"
+    assert client.source == ee_label
 
     client._bluetooth_state["pairedDeviceList"][2]["connected"] = True
     client._source_list = client._get_source_list()
     client._source = client._get_source()
-    assert client.source == "Phone (EE:FF)"
-    assert client._get_connected_bluetooth() == "Phone (EE:FF)"
+    assert client.source == ee_label
+    assert client._get_connected_bluetooth() == ee_label
 
 
 def test_bluetooth_source_labels_are_unique_for_collisions_and_missing_addresses():
@@ -3025,9 +3035,9 @@ def test_bluetooth_source_labels_are_unique_for_collisions_and_missing_addresses
     labels = client._get_source_list()[1:]
     assert len(set(labels)) == 3
     expected = [
-        "Phone (AA:BB) [AA:BB]",
-        "Phone (CC:DD)",
-        "Phone (AA:BB) (EE:FF)",
+        _bt_label("Phone", "AA:BB"),
+        _bt_label("Phone", "CC:DD"),
+        "Phone (AA:BB)",
     ]
     assert labels == expected
     paired = client._bluetooth_state["pairedDeviceList"]
@@ -3051,6 +3061,9 @@ async def test_bluetooth_source_labels_select_collisions_and_child_indexes():
     first, second = client._bluetooth_state["pairedDeviceList"]
     assert client._find_bluetooth_source("Phone #1")[1] is first
     assert client._find_bluetooth_source("Phone #2")[1] is second
+    with pytest.raises(ServiceValidationError, match="more than one device") as error:
+        client._find_bluetooth_source("Phone")
+    assert str(error.value).endswith("Choose one of: Phone #1, Phone #2")
     with patch.object(mp, "is_http2_enabled", return_value=True):
         with pytest.raises(HomeAssistantError, match="has no address"):
             await client.async_select_source("Phone #2")
@@ -3068,10 +3081,10 @@ async def test_bluetooth_source_labels_select_collisions_and_child_indexes():
         ]
     }
     with patch.object(mp, "is_http2_enabled", return_value=True):
-        await client.async_select_source("Phone (AA:BB) (EE:FF)")
+        await client.async_select_source("Phone (AA:BB)")
     await asyncio.gather(*tasks)
     client.alexa_api.set_bluetooth.assert_awaited_once_with("EE:FF")
-    assert client.source == "Phone (AA:BB) (EE:FF)"
+    assert client.source == "Phone (AA:BB)"
 
 
 def test_bluetooth_peer_named_local_speaker_gets_distinct_label():
@@ -3087,13 +3100,14 @@ def test_bluetooth_peer_named_local_speaker_gets_distinct_label():
         ]
     }
     client._source_list = client._get_source_list()
-    assert client.source_list == [LOCAL_SPEAKER, f"{LOCAL_SPEAKER} (AA:BB)"]
-    assert client._get_source() == f"{LOCAL_SPEAKER} (AA:BB)"
-    assert client._get_connected_bluetooth() == f"{LOCAL_SPEAKER} (AA:BB)"
+    label = _bt_label(LOCAL_SPEAKER, "AA:BB")
+    assert client.source_list == [LOCAL_SPEAKER, label]
+    assert client._get_source() == label
+    assert client._get_connected_bluetooth() == label
 
 
 @pytest.mark.asyncio
-async def test_select_source_accepts_address_label_after_duplicate_removed():
+async def test_address_label_is_not_accepted_after_duplicate_removed():
     hass, runtime = _hass_with_account()
     tasks = _track_tasks(hass)
     client = _client(hass=hass)
@@ -3111,14 +3125,19 @@ async def test_select_source_accepts_address_label_after_duplicate_removed():
     with patch.object(mp, "is_http2_enabled", return_value=True):
         await client.async_select_source("Phone (AA:BB)")
     await asyncio.gather(*tasks)
+    client.alexa_api.set_bluetooth.assert_not_awaited()
+
+    with patch.object(mp, "is_http2_enabled", return_value=True):
+        await client.async_select_source("Phone")
+    await asyncio.gather(*tasks)
     client.alexa_api.set_bluetooth.assert_awaited_once_with("AA:BB")
     assert client.source == "Phone"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reverse", [False, True])
-async def test_saved_choice_that_fits_two_devices_is_rejected(reverse):
-    """A name that is also another device's address label must not be guessed."""
+async def test_literal_address_like_name_selects_its_own_device(reverse):
+    """A friendly name resembling an old address label stays usable."""
     hass, runtime = _hass_with_account()
     tasks = _track_tasks(hass)
     client = _client(hass=hass)
@@ -3138,21 +3157,10 @@ async def test_saved_choice_that_fits_two_devices_is_rejected(reverse):
     assert sorted(client.source_list) == [
         LOCAL_SPEAKER,
         "Phone",
-        "Phone (AA:BB) (EE:FF)",
+        "Phone (AA:BB)",
     ]
 
-    client._source = LOCAL_SPEAKER
-    with (
-        patch.object(mp, "is_http2_enabled", return_value=True),
-        pytest.raises(ServiceValidationError, match="more than one device") as error,
-    ):
-        await client.async_select_source("Phone (AA:BB)")
-    assert str(error.value).endswith("Choose one of: Phone, Phone (AA:BB) (EE:FF)")
-    assert not tasks
-    client.alexa_api.set_bluetooth.assert_not_called()
-    assert client.source == LOCAL_SPEAKER
-
-    for source, address in (("Phone", "AA:BB"), ("Phone (AA:BB) (EE:FF)", "EE:FF")):
+    for source, address in (("Phone", "AA:BB"), ("Phone (AA:BB)", "EE:FF")):
         with patch.object(mp, "is_http2_enabled", return_value=True):
             await client.async_select_source(source)
         await asyncio.gather(*tasks)
@@ -3162,29 +3170,19 @@ async def test_saved_choice_that_fits_two_devices_is_rejected(reverse):
 
 
 @pytest.mark.parametrize(
-    ("before", "after", "address"),
+    ("before", "after", "expected"),
     [
         pytest.param(
             [(LOCAL_SPEAKER, "AA:BB")],
             [(LOCAL_SPEAKER, "AA:BB"), (f"{LOCAL_SPEAKER} 2", "CC:DD")],
             "AA:BB",
-            id="numbered-lookalike-paired",
+            id="reserved-name-stays-stable",
         ),
         pytest.param(
             [("Phone", "AA:BB"), ("Phone", "CC:DD")],
             [("Phone", "AA:BB"), ("Phone (AA:BB)", "EE:FF")],
-            None,
-            id="lookalike-replaces-duplicate",
-        ),
-        pytest.param(
-            [(f"{LOCAL_SPEAKER} (AA:BB)", "CC:DD")],
-            [
-                (LOCAL_SPEAKER, "AA:BB"),
-                (f"{LOCAL_SPEAKER} (AA:BB)", "CC:DD"),
-                (f"{LOCAL_SPEAKER} (AA:BB)", "EE:FF"),
-            ],
-            None,
-            id="two-lookalikes-of-a-label",
+            "AA:BB",
+            id="suffix-label-stays-after-rename",
         ),
         pytest.param(
             [("Phone (AA:BB) (CC:DD)", "EE:FF")],
@@ -3193,14 +3191,24 @@ async def test_saved_choice_that_fits_two_devices_is_rejected(reverse):
                 ("Phone (AA:BB)", "CC:DD"),
                 ("Phone (AA:BB) (CC:DD)", "EE:FF"),
             ],
-            None,
-            id="lookalike-of-a-lookalike",
+            "EE:FF",
+            id="literal-name-stays-on-its-device",
+        ),
+        pytest.param(
+            [(f"{LOCAL_SPEAKER} (AA:BB)", "CC:DD")],
+            [
+                (LOCAL_SPEAKER, "AA:BB"),
+                (f"{LOCAL_SPEAKER} (AA:BB)", "CC:DD"),
+                (f"{LOCAL_SPEAKER} (AA:BB)", "EE:FF"),
+            ],
+            "raise",
+            id="duplicate-literal-names-are-ambiguous",
         ),
     ],
 )
 @pytest.mark.parametrize("reverse", [False, True])
-def test_saved_choice_never_moves_to_another_device(before, after, address, reverse):
-    """The first device's saved choice connects it, or is rejected (None)."""
+def test_saved_choice_never_moves_to_another_device(before, after, expected, reverse):
+    """The saved choice keeps its device, is rejected, or no longer matches."""
     client = _client()
 
     def pair(devices):
@@ -3221,11 +3229,38 @@ def test_saved_choice_never_moves_to_another_device(before, after, address, reve
     assert len(set(labels.values())) == len(after)
     for addr, label in labels.items():
         assert client._find_bluetooth_source(label)[1]["address"] == addr
-    if address is None:
+    if expected == "raise":
         with pytest.raises(ServiceValidationError, match="more than one device"):
             client._find_bluetooth_source(saved)
+    elif expected is None:
+        assert client._find_bluetooth_source(saved)[1] is None
     else:
-        assert client._find_bluetooth_source(saved)[1]["address"] == address
+        assert client._find_bluetooth_source(saved)[1]["address"] == expected
+
+
+def test_stable_suffix_stays_bound_to_its_device_when_peers_change():
+    """A saved suffix stays on the same address as duplicates change."""
+    client = _client()
+
+    def pair(devices):
+        client._bluetooth_state = {
+            "pairedDeviceList": [
+                {"friendlyName": name, "address": addr, "profiles": ["A2DP-SOURCE"]}
+                for name, addr in devices
+            ]
+        }
+        return {
+            device["address"]: label
+            for label, device in client._bluetooth_source_entries()
+        }
+
+    before = pair([("Phone", "AA:BB"), ("Phone", "CC:DD")])
+    saved = before["CC:DD"]
+    after = pair([("Phone", "CC:DD"), ("Phone", "DD:EE")])
+
+    assert after["CC:DD"] == saved
+    assert after["DD:EE"] != saved
+    assert client._find_bluetooth_source(saved)[1]["address"] == "CC:DD"
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -3244,11 +3279,10 @@ def test_speaker_named_like_a_source_label_is_not_mistaken_for_it(reverse):
         "pairedDeviceList": devices[::-1] if reverse else devices
     }
     assert client._get_source_list() == [LOCAL_SPEAKER, "Phone"]
-    assert sorted(client._get_bluetooth_list()) == ["Phone", "Phone (AA:BB) (CC:DD)"]
-    selected = client._find_bluetooth_source("Phone (AA:BB) (CC:DD)")
+    assert sorted(client._get_bluetooth_list()) == ["Phone", "Phone (AA:BB)"]
+    selected = client._find_bluetooth_source("Phone (AA:BB)")
     assert selected[1]["address"] == "CC:DD"
-    with pytest.raises(ServiceValidationError, match="more than one device"):
-        client._find_bluetooth_source("Phone (AA:BB)")
+    assert client._find_bluetooth_source("Phone")[1]["address"] == "AA:BB"
 
 
 def test_source_label_never_takes_over_a_speaker_name():
@@ -3271,8 +3305,7 @@ def test_source_label_never_takes_over_a_speaker_name():
         ]
     }
     assert speaker not in client._get_source_list()
-    with pytest.raises(ServiceValidationError, match="more than one device"):
-        client._find_bluetooth_source(speaker)
+    assert client._find_bluetooth_source(speaker)[1]["address"] == "EE:FF"
     for label, device in client._bluetooth_source_entries():
         assert client._find_bluetooth_source(label)[1] is device
 
@@ -3286,7 +3319,7 @@ def test_device_listed_twice_keeps_distinct_labels():
         ]
     }
     labels = [label for label, _device in client._bluetooth_source_entries()]
-    assert labels == ["Phone", "Phone (AA:BB)"]
+    assert labels == ["Phone", _bt_label("Phone", "AA:BB")]
     for label in labels:
         assert client._find_bluetooth_source(label)[1]["address"] == "AA:BB"
 
@@ -3310,7 +3343,7 @@ def test_bluetooth_collision_labels_are_order_independent():
         device["address"]: label for label, device in client._bluetooth_source_entries()
     }
     assert labels == {
-        "AA:BB": f"{LOCAL_SPEAKER} (AA:BB)",
+        "AA:BB": _bt_label(LOCAL_SPEAKER, "AA:BB"),
         "CC:DD": f"{LOCAL_SPEAKER} 2",
     }
 
@@ -3322,7 +3355,7 @@ def test_bluetooth_collision_labels_are_order_independent():
 
 
 @pytest.mark.asyncio
-async def test_raw_name_preferred_over_retained_alias_and_stale_bracket_alias():
+async def test_duplicate_literal_names_are_ambiguous_but_suffixed_labels_select():
     hass, runtime = _hass_with_account()
     tasks = _track_tasks(hass)
     client = _client(hass=hass)
@@ -3346,25 +3379,29 @@ async def test_raw_name_preferred_over_retained_alias_and_stale_bracket_alias():
             },
         ]
     }
-    with patch.object(mp, "is_http2_enabled", return_value=True):
-        await client.async_select_source("Phone (AA:BB)")
-    await asyncio.gather(*tasks)
-    client.alexa_api.set_bluetooth.assert_awaited_once_with("CC:DD")
-
-    client.alexa_api.set_bluetooth.reset_mock()
-    tasks.clear()
-    client._bluetooth_state = {
-        "pairedDeviceList": [
-            {"friendlyName": "Phone", "address": "AA:BB", "profiles": ["A2DP-SOURCE"]},
-            {"friendlyName": "Phone", "address": "CC:DD", "profiles": ["A2DP-SOURCE"]},
-        ]
-    }
     client._source_list = client._get_source_list()
-    assert client._source_list == [LOCAL_SPEAKER, "Phone (AA:BB)", "Phone (CC:DD)"]
-    with patch.object(mp, "is_http2_enabled", return_value=True):
-        await client.async_select_source("Phone (AA:BB) [AA:BB]")
-    await asyncio.gather(*tasks)
-    client.alexa_api.set_bluetooth.assert_awaited_once_with("AA:BB")
+    cc_label = _bt_label("Phone (AA:BB)", "CC:DD")
+    ee_label = _bt_label("Phone (AA:BB)", "EE:FF")
+    assert client._source_list == [
+        LOCAL_SPEAKER,
+        cc_label,
+        ee_label,
+    ]
+    with pytest.raises(ServiceValidationError, match="more than one device") as error:
+        client._find_bluetooth_source("Phone (AA:BB)")
+    assert str(error.value).endswith(f"Choose one of: {cc_label}, {ee_label}")
+    assert client._find_bluetooth_source("Phone (AA:BB) [AA:BB]")[1] is None
+
+    for source, address in (
+        (cc_label, "CC:DD"),
+        (ee_label, "EE:FF"),
+    ):
+        with patch.object(mp, "is_http2_enabled", return_value=True):
+            await client.async_select_source(source)
+        await asyncio.gather(*tasks)
+        client.alexa_api.set_bluetooth.assert_awaited_once_with(address)
+        client.alexa_api.set_bluetooth.reset_mock()
+        tasks.clear()
 
 
 @pytest.mark.parametrize("sink_first", [False, True])
@@ -3413,7 +3450,7 @@ def test_bluetooth_mixed_address_duplicate_labels_are_order_independent():
         "profiles": ["A2DP-SOURCE"],
     }
     addressless = {"friendlyName": "Phone", "profiles": ["A2DP-SOURCE"]}
-    expected = {"AA:BB": "Phone (AA:BB)", None: "Phone #1"}
+    expected = {"AA:BB": _bt_label("Phone", "AA:BB"), None: "Phone #1"}
     for devices in ([addressed, addressless], [addressless, addressed]):
         client._bluetooth_state = {"pairedDeviceList": devices}
         labels = {

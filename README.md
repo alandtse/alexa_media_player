@@ -36,9 +36,10 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 - A switch for each repeating alarm.
 - Do Not Disturb, shuffle, repeat and Bluetooth switches; a Bluetooth source
   select; alarm and notification volume. Duplicate Bluetooth source names are
-  disambiguated by address, non-source paired entries never share a source
-  label, and a label changes when a duplicate is added or removed. Addressless
-  duplicates with no distinguishing data follow the snapshot order.
+  disambiguated by a short stable suffix derived from the address without
+  exposing the address; non-source paired entries never share a source label,
+  and a label changes when a duplicate is added or removed. Addressless
+  duplicates fall back to numbered suffixes.
 - Ascending alarm switch and alarm sound select.
 - Echo temperature, Amazon Indoor Air Quality Monitor sensors and Alexa Guard.
 - Amazon Kids child-mode switch, select and binary sensor.

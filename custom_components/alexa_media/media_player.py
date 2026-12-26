@@ -9,6 +9,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 
 import asyncio
 import contextlib
+import hashlib
 import itertools
 import logging
 import os
@@ -1222,30 +1223,32 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         return "A2DP-SOURCE" in (device.get("profiles") or [])
 
     @staticmethod
+    def _bluetooth_suffix(device):
+        """Return a stable short suffix for a paired device's address."""
+        address = str(device.get("address") or "").strip().upper()
+        if not address:
+            return None
+        return hashlib.sha256(address.encode()).hexdigest()[:6]
+
+    @staticmethod
     def _bluetooth_labels(device):
         """Yield the labels that can name a paired device, shortest first."""
-        label = name = device["friendlyName"]
-        yield label
-        if address := device.get("address"):
-            label = f"{name} ({address})"
-            while True:
-                yield label
-                label += f" [{address}]"
+        name = device["friendlyName"]
+        yield name
+        suffix = AlexaClient._bluetooth_suffix(device)
+        if suffix:
+            yield f"{name} ({suffix})"
         for number in itertools.count(1):
             yield f"{name} #{number}"
 
     @staticmethod
     def _owns_bluetooth_label(device, label):
-        """Return whether label is a device's name, alone or with its address."""
+        """Return whether label names a device or its stable suffix."""
         name = device["friendlyName"]
         if label == name:
             return True
-        address = device.get("address")
-        if not address:
-            return False
-        while label.endswith(f" [{address}]"):
-            label = label.removesuffix(f" [{address}]")
-        return label == f"{name} ({address})"
+        suffix = AlexaClient._bluetooth_suffix(device)
+        return suffix is not None and label == f"{name} ({suffix})"
 
     def _bluetooth_source_entries(self):
         """Return paired devices with distinct source labels.
@@ -1254,8 +1257,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         label can't come to mean another device when the pairing changes.
         Audio sources are labeled first because only they are offered. A source
         and another device can both go by the same plain name.
-        Devices without an address are numbered by profile when they share a
-        name; identical ones have no stable key and follow snapshot order.
+        Duplicate names receive a short stable suffix derived from the address
+        (or a numbered fallback without one), so labels stay bound to the same
+        device when the pairing changes without publishing the address.
+        Identical records have no stable key and follow snapshot order.
         """
         paired = (self._bluetooth_state or {}).get("pairedDeviceList") or []
         labels = {}
@@ -1265,6 +1270,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             key=lambda item: (
                 not self._is_bluetooth_source(item[1]),
                 not item[1].get("address"),
+                str(item[1].get("address") or "").strip().upper(),
+                item[1]["friendlyName"],
                 sorted(item[1].get("profiles") or []),
             ),
         ):
@@ -1300,8 +1307,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     def _find_bluetooth_source(self, source):
         """Return the label and device selected by a source option or name.
 
-        Raise ServiceValidationError when source is one device's name and an
-        audio source's name with its address.
+        Raise ServiceValidationError when a bare name matches more than one
+        paired audio source.
         """
         entries = self._bluetooth_source_entries()
         # Only audio sources are offered as options, so they come first.
@@ -1315,12 +1322,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         ]
         named = [pair for pair in owners if pair[1]["friendlyName"] == source]
         offered = [pair for pair in owners if self._is_bluetooth_source(pair[1])]
-        by_address = [pair for pair in offered if pair not in named]
-        if by_address and any(
-            device.get("address") != by_address[0][1]["address"]
-            for _label, device in named
-        ):
-            options = ", ".join(sorted(label for label, _device in by_address + named))
+        if len(offered) > 1:
+            options = ", ".join(sorted({label for label, _device in offered}))
             raise ServiceValidationError(
                 f"Bluetooth source {source} matches more than one device paired with "
                 f"{self._device_name}. Choose one of: {options}"

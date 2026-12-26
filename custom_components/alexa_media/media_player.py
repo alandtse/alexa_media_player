@@ -67,6 +67,7 @@ from . import (
 )
 from .alexa_media import AlexaMedia
 from .const import (
+    ATTR_SPEAKER_GROUP_MEMBERS,
     DEPENDENT_ALEXA_COMPONENTS,
     LOCAL_SPEAKER,
     MIN_TIME_BETWEEN_FORCED_SCANS,
@@ -337,6 +338,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._assumed_state = False
         self._capabilities = []
         self._cluster_members = []
+        self._removed = False
         self._locale = None
         # Media
         self._session = None
@@ -420,6 +422,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         coordinator = account.get("coordinator") if account is not None else None
         if coordinator:
             coordinator.async_add_listener(self.update)
+        # Groups added before this speaker left it out of their speaker list.
+        self._update_parent_groups()
 
     async def async_will_remove_from_hass(self):
         """Prepare to remove entity."""
@@ -432,6 +436,31 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 coordinator.async_remove_listener(self.update)
             except AttributeError:
                 pass  # ignore missing listener
+        # A disabled or removed speaker must drop out of its groups' lists.
+        # Home Assistant keeps hass and entity_id set, so flag it first.
+        self._removed = True
+        self._update_parent_groups()
+
+    def _update_parent_groups(self) -> None:
+        """Rewrite the state of every group that contains this player."""
+        serial = getattr(self, "_device_serial_number", None)
+        if not self.hass or not serial:
+            return
+        if (account := self._account_record()) is None:
+            return
+        players = safe_get(account, ["entities", "media_player"], {})
+        seen = {serial}
+        pending = [serial]
+        # A pair inside a group lists its speakers in the group too.
+        for serial in pending:
+            for player in list(players.values()):
+                parent = player.device_serial_number
+                if parent in seen or serial not in player.cluster_members:
+                    continue
+                seen.add(parent)
+                pending.append(parent)
+                if player._is_listable():
+                    player.schedule_update_ha_state()
 
     async def _handle_event(self, event):
         # pylint: disable=too-many-branches,too-many-statements
@@ -1512,10 +1541,41 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 pending.extend((child, player) for child in player.cluster_members)
         return [group.entity_id, *members] if members else None
 
+    @property
+    def speaker_group_members(self) -> list[str] | None:
+        """Return every speaker in this speaker group or pair, playing or not.
+
+        Unlike group_members, which only lists a group while it plays or is
+        paused, this lists a group's speakers at all times, so automations can
+        act on each speaker of an idle group, for example to change their
+        volumes one by one. A stereo/subwoofer pair inside a group is listed
+        as its speakers, not as the pair. Speakers without an enabled entity
+        are left out.
+        """
+        if not self.hass or not self._cluster_members:
+            return None
+        account_data = get_account(
+            self.hass, self._login.email, getattr(self._login, "url", None)
+        )
+        players = safe_get(account_data, ["entities", "media_player"], {})
+        members: list[str] = []
+        visited = {self.device_serial_number}
+        pending = list(self._cluster_members)
+        # Nested pairs append their speakers while the list is being walked.
+        for serial in pending:
+            if serial in visited or not (player := players.get(serial)):
+                continue
+            visited.add(serial)
+            if player.cluster_members:
+                pending.extend(player.cluster_members)
+            elif player._is_listable():
+                members.append(player.entity_id)
+        return members or None
+
     def _is_listable(self) -> bool:
         """Return whether this player can appear in group_members."""
         # A disabled entity keeps its entity_id, so check hass and enabled too.
-        return bool(self.hass and self.enabled and self.entity_id)
+        return bool(self.hass and self.enabled and self.entity_id and not self._removed)
 
     def _is_active_group(self) -> bool:
         """Return whether this group can lead a group_members list."""
@@ -2455,6 +2515,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         # join/unjoin, which Alexa groups cannot do, so report it here.
         if group_members := self.group_members:
             attr[ATTR_GROUP_MEMBERS] = group_members
+        if speaker_group_members := self.speaker_group_members:
+            attr[ATTR_SPEAKER_GROUP_MEMBERS] = speaker_group_members
         return attr
 
     @property

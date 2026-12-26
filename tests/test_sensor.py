@@ -1014,6 +1014,107 @@ def test_fired_timer_event_survives_refresh_without_the_timer(snapshot) -> None:
     assert _fired_timer_ids(sensor) == ["tea"]
 
 
+def _superseded_timers(sensor, timers, version="1", published=None):
+    """Deliver the timers of a response that was not published."""
+    snapshot = {"SERIAL123": {"Timer": _timer_notifications(timers, version=version)}}
+    with patch(
+        "custom_components.alexa_media.sensor.get_account",
+        return_value={"notifications": {"SERIAL123": {"Timer": published or {}}}},
+    ):
+        sensor._handle_event({"superseded_notifications": snapshot})
+
+
+@pytest.mark.parametrize(
+    ("restarted_status", "version", "events"),
+    [
+        (None, "1", ["tea"]),
+        ("ON", "1", []),
+        ("OFF", "1", []),
+        ("ON", "2", ["tea"]),
+    ],
+)
+def test_superseded_completion_needs_the_run_last_seen_running(
+    restarted_status, version, events
+) -> None:
+    """A later restart or cancel retires the older run, even once it is omitted."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 30000}, scheduler)
+    if restarted_status:
+        _refresh_timers(
+            sensor, {"tea": TEA_MS}, scheduler, status=restarted_status, version="2"
+        )
+    _refresh_timers(sensor, {"pasta": 30000}, scheduler)
+
+    _superseded_timers(sensor, {"tea": 0}, version=version)
+    _superseded_timers(sensor, {"tea": 0}, version=version)
+
+    assert _fired_timer_ids(sensor) == events
+
+
+@pytest.mark.parametrize(
+    ("status", "version", "remaining", "events"),
+    [
+        ("ON", "1", 0, ["tea"]),
+        ("ON", "2", 0, []),
+        ("OFF", "1", 0, []),
+        ("ON", "1", TEA_MS, []),
+    ],
+)
+def test_superseded_completion_yields_to_the_published_snapshot(
+    status, version, remaining, events
+) -> None:
+    """A published record the sensor has not processed yet still wins."""
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 30000})
+    published = _timer_notifications({"tea": remaining}, status, version)
+
+    _superseded_timers(sensor, {"tea": 0}, published=published)
+
+    assert _fired_timer_ids(sensor) == events
+
+
+@pytest.mark.parametrize("remaining", [None, "missing"])
+def test_superseded_completion_needs_an_explicit_zero(remaining) -> None:
+    """A record without a remaining time does not show that the timer finished."""
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 30000})
+    timers = _timer_notifications({"tea": remaining})
+    if remaining == "missing":
+        del timers["tea"]["remainingTime"]
+
+    with patch("custom_components.alexa_media.sensor.get_account", return_value={}):
+        sensor._handle_event(
+            {"superseded_notifications": {"SERIAL123": {"Timer": timers}}}
+        )
+
+    assert _fired_timer_ids(sensor) == []
+
+
+@pytest.mark.parametrize(
+    ("status", "version", "remaining", "late_version", "events"),
+    [
+        ("ON", "2", TEA_MS, "1", []),
+        ("OFF", "2", 0, "1", []),
+        ("PAUSED", "1", TEA_MS, "1", []),
+        ("ON", "2", TEA_MS, "2", ["tea"]),
+    ],
+)
+def test_superseded_completion_sees_snapshots_not_processed_yet(
+    status, version, remaining, late_version, events
+) -> None:
+    """A published change counts even if the next snapshot omits the timer."""
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 30000})
+    sensor.schedule_update_ha_state = MagicMock()
+    for timers in (_timer_notifications({"tea": remaining}, status, version), {}):
+        with patch(
+            "custom_components.alexa_media.sensor.get_account",
+            return_value={"notifications": {"SERIAL123": {"Timer": timers}}},
+        ):
+            sensor._handle_event({"notifications_refreshed": True})
+
+    _superseded_timers(sensor, {"tea": 0}, version=late_version)
+
+    assert _fired_timer_ids(sensor) == events
+
+
 def test_timer_without_version_fires_every_run() -> None:
     """Without a version a restart cannot be told from a stale reading."""
     scheduler = _FakeScheduler()

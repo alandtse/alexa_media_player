@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import subprocess
+import time
 from typing import Any, Optional
 import urllib.request
 import uuid
@@ -119,6 +120,11 @@ TRANSPORT_FEATURES: dict[str, MediaPlayerEntityFeature] = {
 }
 
 _LOGGER = logging.getLogger(__name__)
+
+# How long a volume set by Home Assistant is trusted over reports that
+# disagree with it. Amazon's push confirming a change can take several
+# seconds, and the push for an earlier change can arrive after a later one.
+PENDING_VOLUME_SECONDS = 10
 
 DEPENDENCIES = [ALEXA_DOMAIN]
 
@@ -349,6 +355,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._media_player_state = None
         self._media_is_muted = False
         self._media_vol_level = None
+        self._pending_volume: float | None = None
+        self._pending_volume_until = 0.0
         self._previous_volume = None
         self._saved_volume = None
         self._source = None
@@ -782,6 +790,16 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     )
                     await self.async_update()
                     already_refreshed = True
+                elif "volumeSetting" in player_state and self._is_stale_volume(
+                    player_state["volumeSetting"] / 100
+                ):
+                    _LOGGER.debug(
+                        "%s: %s ignoring stale volume push %s, waiting for %s",
+                        hide_email(self._login.email),
+                        self.device_name,
+                        player_state["volumeSetting"],
+                        self._pending_volume,
+                    )
                 elif "volumeSetting" in player_state:
                     _LOGGER.debug(
                         "%s: %s volume updated: %s",
@@ -1418,9 +1436,27 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._media_is_muted = muted
         if volume is not None and isinstance(volume, (int, float)):
             if isinstance(volume, int) or volume > 1:
-                self._media_vol_level = volume / 100
+                level = volume / 100
             else:
-                self._media_vol_level = float(volume)
+                level = float(volume)
+            if not self._is_stale_volume(level):
+                self._media_vol_level = level
+
+    def _is_stale_volume(self, level: float) -> bool:
+        """Return whether a reported volume predates the last one we set.
+
+        After async_set_volume_level, reports that disagree with the level we
+        set are ignored until one confirms it or PENDING_VOLUME_SECONDS pass.
+        """
+        if self._pending_volume is None:
+            return False
+        if (
+            time.monotonic() >= self._pending_volume_until
+            or abs(level - self._pending_volume) < 0.005
+        ):
+            self._pending_volume = None
+            return False
+        return True
 
     @property
     def available(self):
@@ -1841,6 +1877,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         else:
             await self.alexa_api.set_volume(volume)
         self._media_vol_level = volume
+        # Show the new level at once rather than after Amazon's push, and
+        # don't let a late report of an earlier level overwrite it.
+        self._pending_volume = volume
+        self._pending_volume_until = time.monotonic() + PENDING_VOLUME_SECONDS
+        if self.hass:
+            self.async_schedule_update_ha_state()
 
         # Let http2push update the new volume level
         if not is_http2_enabled(

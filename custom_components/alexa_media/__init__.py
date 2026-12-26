@@ -1226,6 +1226,9 @@ async def async_setup_entry(hass, config_entry):
     # A failed probe is remembered only for one setup attempt. The runtime data
     # survives a setup retry, so clear the memo to let it probe again.
     account_data.pop("display_probe_failed", None)
+    # A previous unload may have stopped HTTP2 reconnects on runtime data that
+    # survives a setup retry; this attempt owns the entry again.
+    account_data.pop("http2_reconnect_stopped", None)
     # Keep a previous attempt's relogin listeners active until this attempt
     # installs its own pair, so force_logout always has a handler.
     previous_unsubs = account_data.get("relogin_unsubs", ())
@@ -1439,6 +1442,11 @@ async def _async_get_devices(hass, login):
         if sum(1 for email, _ in iter_accounts(hass) if email == login.email) > 1:
             AlexaAPI.devices.pop(login.email, None)
         return await AlexaAPI.get_devices(login)
+
+
+async def _retry_sleep(delay: float) -> None:
+    """Wait before an HTTP2 reconnect retry (patched by tests)."""
+    await asyncio.sleep(delay)
 
 
 async def _run_deferred_dnd_update(
@@ -3242,16 +3250,32 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     hide_email(email),
                 )
                 return
+
+            async def _client_close_callback():
+                await _schedule_http2_close_handler(http2)
+
             http2 = HTTP2EchoClient(
                 login_obj,
                 msg_callback=http2_handler,
                 open_callback=http2_open_handler,
-                close_callback=http2_close_handler,
+                close_callback=_client_close_callback,
                 error_callback=http2_error_handler,
                 loop=hass.loop,
             )
             _LOGGER.debug("%s: Starting HTTP2: %s", hide_email(email), http2)
             await http2.async_run()
+        except asyncio.CancelledError:
+            if http2 is not None:
+                # AlexaPy's async_run() only cancels its open waiter, so its
+                # stream task, ping task and independent httpx client would
+                # survive the cancellation. Close the client before
+                # propagating; on_close() is idempotent and its close
+                # callback is stopped by the unload/ownership checks.
+                # Suppress cleanup errors (e.g. a closing loop) so they
+                # cannot mask the cancellation being propagated.
+                with contextlib.suppress(Exception):
+                    http2.on_close()
+            raise
         except AlexapyLoginError as exception_:
             _LOGGER.debug(
                 "%s: Login Error detected from http2: %s",
@@ -3720,18 +3744,48 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         account_data["http2error"] = 0  # set errors to 0
         account_data["http2_lastattempt"] = time.time()
 
+    def _reconnect_allowed() -> bool:
+        """Return whether HTTP2 reconnect retries may proceed for this entry."""
+        if account_data.get("http2_reconnect_stopped"):
+            return False
+        if login_obj.close_requested:
+            return False
+        if account_data.get("login_obj") is not login_obj:
+            return False
+        if getattr(config_entry, "runtime_data", None) is not account_data:
+            return False
+        return True
+
+    def _log_reconnect_stopped(email: str, reason: str) -> None:
+        """Log why reconnect retries are stopping."""
+        _LOGGER.debug("%s: Stopping http2 reconnect; %s", hide_email(email), reason)
+
     @callback
-    async def http2_close_handler():
+    async def http2_close_handler(closing_client):
         """Handle http2 close.
 
         This should attempt to reconnect up to 5 times
         """
         email: str = login_obj.email
-        account_data["http2"] = None
+        if (
+            account_data.get("login_obj") is login_obj
+            and account_data.get("http2") is closing_client
+        ):
+            # Only the owning login may clear the shared slot, and only
+            # when it still holds the client that closed. After a reauth,
+            # a rejected attempt from the replaced login can close while
+            # the replacement client is already stored; likewise a delayed
+            # callback for an earlier client must not clear a newer client
+            # stored by a concurrent handler for the same login. Clearing
+            # either would drop the live client's only reference.
+            account_data["http2"] = None
         if login_obj.close_requested:
             _LOGGER.debug(
                 "%s: Close requested; will not reconnect http2", hide_email(email)
             )
+            return
+        if not _reconnect_allowed():
+            _log_reconnect_stopped(email, "owning login or runtime detached")
             return
         if not login_obj.status.get("login_successful"):
             _LOGGER.debug(
@@ -3750,6 +3804,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         http2_client = account_data["http2"]
         http2_enabled = bool(http2_client)
         while errors < 5 and not (http2_enabled):
+            if not _reconnect_allowed():
+                _log_reconnect_stopped(email, "owning login or runtime detached")
+                return
             _LOGGER.debug(
                 "%s: HTTP2 push closed; reconnect #%i in %is",
                 hide_email(email),
@@ -3757,7 +3814,19 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 delay,
             )
             account_data["http2_lastattempt"] = time.time()
+            if not _reconnect_allowed():
+                _log_reconnect_stopped(email, "owning login or runtime detached")
+                return
             http2_client = await http2_connect()
+            if not _reconnect_allowed():
+                if http2_client is not None:
+                    # The connect succeeded while ownership changed: close
+                    # the live client instead of dropping it (its tasks and
+                    # httpx client would otherwise leak). Its close callback
+                    # is stopped by the ownership checks above.
+                    http2_client.on_close()
+                _log_reconnect_stopped(email, "owning login or runtime detached")
+                return
             account_data["http2"] = http2_client
             http2_enabled = bool(http2_client)
             if http2_enabled:
@@ -3765,7 +3834,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             errors = account_data["http2error"] = account_data["http2error"] + 1
             delay = 5 * 2**errors
             errors = account_data["http2error"]
-            await asyncio.sleep(delay)
+            await _retry_sleep(delay)
+            if not _reconnect_allowed():
+                _log_reconnect_stopped(email, "owning login or runtime detached")
+                return
         if not http2_enabled:
             _LOGGER.debug(
                 "%s: HTTP2Push connection closed; retries exceeded; polling",
@@ -3773,6 +3845,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             )
         coordinator = account_data.get("coordinator")
         if coordinator:
+            if not _reconnect_allowed():
+                _log_reconnect_stopped(email, "owning login or runtime detached")
+                return
             coordinator.update_interval = timedelta(
                 seconds=scan_interval * 10 if http2_enabled else scan_interval
             )
@@ -3781,7 +3856,41 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 http2_enabled,
                 coordinator.update_interval,
             )
+            if not _reconnect_allowed():
+                _log_reconnect_stopped(email, "owning login or runtime detached")
+                return
             await coordinator.async_request_refresh()
+
+    def _clear_http2_reconnect_task(done_task: asyncio.Task) -> None:
+        """Forget a finished HTTP2 reconnect task."""
+        tasks = account_data.get("http2_reconnect_tasks")
+        if isinstance(tasks, set):
+            tasks.discard(done_task)
+
+    async def _schedule_http2_close_handler(closing_client):
+        """Schedule the HTTP2 close handler as a tracked task.
+
+        AlexaPy calls ``close_callback()`` expecting a coroutine and
+        schedules it itself, so this wrapper is async; it registers the
+        real handler task on the runtime record so unload can cancel the
+        backoff wait instead of leaving it running after unload.
+
+        Every handler is tracked in a set, never ignored merely because
+        another handler is unfinished: a failed attempt schedules a second
+        close callback while the first handler is still in its retry loop,
+        and a stream can drop while a successful handler still awaits the
+        coordinator refresh. A single slot would lose the running task when
+        the second (cooldown-guarded) task finishes and clears the slot.
+        """
+        if account_data.get("http2_reconnect_stopped"):
+            _LOGGER.debug(
+                "%s: HTTP2 reconnect stopped; ignoring close callback",
+                hide_email(login_obj.email),
+            )
+            return
+        task = hass.async_create_task(http2_close_handler(closing_client))
+        account_data.setdefault("http2_reconnect_tasks", set()).add(task)
+        task.add_done_callback(_clear_http2_reconnect_task)
 
     @callback
     async def http2_error_handler(message):
@@ -3799,6 +3908,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             message,
             type(message),
         )
+        if account_data.get("login_obj") is not login_obj:
+            # A replaced login's late error must not clear the replacement
+            # login's client slot, corrupt its error count, or fire a
+            # spurious relogin for the current entry.
+            _LOGGER.debug(
+                "%s: Ignoring http2push error from replaced login",
+                hide_email(email),
+            )
+            return
         account_data["http2"] = None
         if not login_obj.close_requested and (
             login_obj.session.closed or isinstance(message, AlexapyLoginError)
@@ -3952,6 +4070,11 @@ async def async_unload_entry(hass, entry) -> bool:
             )
             return False
         account.pop("todo_forwarded", None)
+    # The entry is committed to unloading from here. Block new HTTP2
+    # reconnect handlers before the task snapshot below so a close callback
+    # racing with the platform unload cannot start a handler that outlives
+    # this function. A failed list unload returned above and keeps reconnects.
+    account["http2_reconnect_stopped"] = True
     account["last_called_service_unloading"] = True
     _pop_relogin_listeners(hass, email, account)
     # Cancel the display retry before the first await so it cannot queue a
@@ -3995,6 +4118,19 @@ async def async_unload_entry(hass, entry) -> bool:
                 # Expected during unload/shutdown
                 pass
         account[task_key] = None
+    # Snapshot before cancelling: done callbacks discard tasks from the set.
+    http2_reconnect_tasks = list(account.get("http2_reconnect_tasks") or set())
+    for task in http2_reconnect_tasks:
+        if task and not task.done():
+            task.cancel()
+    for task in http2_reconnect_tasks:
+        if task:
+            try:
+                await task
+            except asyncio.CancelledError:
+                # Expected during unload/shutdown
+                pass
+    account["http2_reconnect_tasks"] = set()
     last_called_task = account.get("last_called_probe_task")
     if last_called_task and not last_called_task.done():
         last_called_task.cancel()
@@ -4126,6 +4262,22 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
             await task
     account["deferred_dnd_tasks"] = set()
     entry.runtime_data = None
+    # Block new HTTP2 reconnect handlers before the snapshot below, as
+    # async_unload_entry does, so a close callback racing with the awaits
+    # here cannot start a handler that is absent from the snapshot.
+    account["http2_reconnect_stopped"] = True
+    # Home Assistant also skips unload here, so cancel every pending HTTP2
+    # reconnect task instead of leaving its closure alive after removal.
+    # Snapshot before cancelling: done callbacks discard tasks from the set.
+    reconnect_tasks = list(account.get("http2_reconnect_tasks") or set())
+    for task in reconnect_tasks:
+        if task is not None and not task.done():
+            task.cancel()
+    for task in reconnect_tasks:
+        if task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    account["http2_reconnect_tasks"] = set()
     login_obj = account.get("login_obj")
     if login_obj is not None:
         try:

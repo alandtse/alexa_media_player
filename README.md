@@ -35,7 +35,10 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 - Next alarm, timer and reminder sensors with dismissal events.
 - A switch for each repeating alarm.
 - Do Not Disturb, shuffle, repeat and Bluetooth switches; a Bluetooth source
-  select; alarm and notification volume.
+  select; alarm and notification volume. Duplicate Bluetooth source names are
+  disambiguated by address, non-source paired entries never share a source
+  label, and a label changes when a duplicate is added or removed. Addressless
+  duplicates with no distinguishing data follow the snapshot order.
 - Ascending alarm switch and alarm sound select.
 - Echo temperature, Amazon Indoor Air Quality Monitor sensors and Alexa Guard.
 - Amazon Kids child-mode switch, select and binary sensor.
@@ -127,8 +130,11 @@ by device serial and customer ID. A record must be at most ten seconds older
 than the hint. A non-wake record newer than the device watermark (initially 30
 seconds before the page is processed) advances that watermark and retires its
 hint. Newly discovered meaningful records older than a warm watermark can
-still publish individual events within the live hint and initial age bounds. An unresolved queue uses the same captured interval between reads. The shared miss counter resets on a match and clears the queue on
-the third ordinary miss or sixth wake-only miss.
+still publish individual events within the live hint and initial age bounds. An unresolved queue uses the same captured interval between reads. The shared
+miss counter resets on a match and retires only hints covered by the exhausted
+read on the third ordinary miss or sixth wake-only miss. Later arrivals can
+match the current page or receive their own probe. Hints received during timing
+persistence begin a new acquisition cycle.
 
 The default acquisition interval is 3.00 seconds. Five clean first-read
 successes reduce the interval by 0.25 seconds. Clean second- and third-read
@@ -143,7 +149,7 @@ diagnostic sensor is disabled. The first-probe success streak, hints, and
 outstanding requests are not restored. Invalid or missing data falls back to
 the default interval.
 
-AlexaPy 1.40.2 supplies the RVH customer ID and masks both customer identifiers
+AlexaPy 1.41.0 supplies the RVH customer ID and masks both customer identifiers
 in debug payloads. A missing customer ID cannot match a push hint. The HA
 consumer provisionally classifies GENERAL, CIF and NO_TEXT_OR_AUDIO_STORED
 as voice only when a meaningful transcript is present. ROUTINES_3P counts
@@ -243,8 +249,9 @@ Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 Amazon turns alarms on when it changes their schedule. This action only
 edits active alarms. It requires the Echo's timezone and a stable alarm ID.
 Monthly alarms are unsupported. The action checks the alarm with Alexa
-before writing. An overlapping action on the same alarm is rejected while a
-change is in progress. Wait for it to finish before retrying. Alexa can
+before writing. If the Alexa login changes during this check, refresh the
+alarm list and retry the edit. An overlapping action on the same alarm is
+rejected while a change is in progress. Wait for it to finish before retrying. Alexa can
 return cached data, so wait for the alarm list to
 refresh after changes. If a request times out, check the alarm in Alexa
 before retrying.

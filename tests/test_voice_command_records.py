@@ -1468,3 +1468,58 @@ async def test_history_type_error_retires_cycle_and_later_hint_recovers(runtime)
     queue(runtime.worker, ECHO, NOW + 20_000)
     await runtime.worker.task
     assert [item["summary"] for item in voice(runtime)] == ["recovered"]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_wake_only_cannot_override_successful_match(runtime, reverse):
+    worker = runtime.worker
+    worker.misses = 5
+    queue(worker, ECHO, NOW)
+    queue(worker, SONOS, NOW)
+    hints = tuple(worker.pending)
+    if reverse:
+        worker.pending.reverse()
+    worker.misses = 5
+    worker.match(
+        [record(ECHO, NOW, "spoken"), record(SONOS, NOW, "", "WAKE_WORD_ONLY")],
+        hints,
+    )
+    assert worker.misses == 0
+    assert [hint.serial for hint in worker.pending] == [SONOS]
+    worker.stop()
+    await asyncio.gather(worker.task, return_exceptions=True)
+
+
+async def test_hint_during_final_miss_gets_own_read(runtime):
+    worker = runtime.worker
+
+    async def history(*args, **kwargs):
+        if runtime.history.await_count == 3:
+            queue(worker, SONOS, NOW + 1000)
+        if runtime.history.await_count == 4:
+            return [record(SONOS, NOW + 1000, "new command")]
+        return []
+
+    runtime.history.side_effect = history
+    queue(worker, ECHO, NOW)
+    await worker.task
+    assert runtime.history.await_count == 4
+    assert [event["summary"] for event in voice(runtime)] == ["new command"]
+
+
+async def test_hint_during_timing_save_gets_read(runtime, adaptive_clock):
+    worker = runtime.worker
+    worker.timing.first_probe_successes = 4
+
+    async def save(_data):
+        queue(worker, SONOS, NOW + 1000)
+        runtime.history.return_value = [record(SONOS, NOW + 1000, "second")]
+
+    runtime.account["activity_timing_store"] = SimpleNamespace(
+        async_save=AsyncMock(side_effect=save)
+    )
+    runtime.history.return_value = [record(ECHO, NOW, "first")]
+    queue(worker, ECHO, NOW)
+    await worker.task
+    assert runtime.history.await_count == 2
+    assert [event["summary"] for event in voice(runtime)] == ["first", "second"]

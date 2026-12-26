@@ -32,7 +32,7 @@ jobs:
 
       - name: Run focused three-device replay
         run: |
-          poetry run python -m pytest -q -p no:sugar tests/test_voice_command_records.py::test_request_during_a_long_probe_is_published_by_the_next_read
+          poetry run python -m pytest -q --timeout=9 -p no:sugar tests/test_voice_command_records.py::test_request_during_a_long_probe_is_published_by_the_next_read
       - name: Run tests
         run: |
           poetry run pytest \

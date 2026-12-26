@@ -461,7 +461,7 @@ class ActivityWorker:
             len(self.pending),
         )
 
-    def match(self, records: list) -> list[dict]:
+    def match(self, records: list, covered: tuple[ActivityHint, ...]) -> list[dict]:
         """Match the live queue; retire non-wake matches after traversal."""
         oldest_first = sorted(
             (
@@ -504,7 +504,7 @@ class ActivityWorker:
                 if record.get("utteranceType") == "WAKE_WORD_ONLY":
                     if index == 0 and self.misses and len(found) > 1:
                         continue
-                    if not resolved:
+                    if not resolved and outcome != "matched":
                         outcome = "wake only"
                 else:
                     self.watermarks[hint.serial] = timestamp
@@ -518,7 +518,7 @@ class ActivityWorker:
         self.pending[:] = unresolved
         if outcome == "matched":
             self.misses = 0
-        else:
+        elif any(hint in covered for hint in self.pending):
             self.misses += 1
             limit = (
                 LAST_CALLED_WAKE_ONLY_RETRY_LIMIT
@@ -531,10 +531,10 @@ class ActivityWorker:
                     self.email,
                     outcome,
                     self.misses,
-                    len(self.pending),
+                    sum(hint in covered for hint in self.pending),
                 )
                 self.cycle_clean = False
-                self.pending.clear()
+                self.pending[:] = [hint for hint in self.pending if hint not in covered]
                 self.misses = 0
         _LOGGER.debug(
             "%s: Activity match: records=%d matched=%d unresolved=%d (%s)",
@@ -573,54 +573,76 @@ class ActivityWorker:
             len(self.pending),
         )
         try:
-            while self.pending:
-                deadline = self.deadline
-                if deadline is not None:
-                    await asyncio.sleep(max(0, deadline - time.monotonic()))
-                    if self.deadline != deadline:
-                        # A distinct hint postponed the read while we slept.
-                        continue
-                self.deadline = None
-                records = await self.read_page()
-                attempts += 1
-                if (
-                    records is None
-                    or self.stopped
-                    or self.account.get("last_called_unloading")
-                    or self.account.get("login_obj") is not self.login
-                    or get_account_or_none(
-                        self.hass, self.login.email, getattr(self.login, "url", None)
+            while True:
+                while self.pending:
+                    deadline = self.deadline
+                    if deadline is not None:
+                        await asyncio.sleep(max(0, deadline - time.monotonic()))
+                        if self.deadline != deadline:
+                            # A distinct hint postponed the read while we slept.
+                            continue
+                    self.deadline = None
+                    covered = tuple(self.pending)
+                    records = await self.read_page()
+                    attempts += 1
+                    if (
+                        records is None
+                        or self.stopped
+                        or self.account.get("last_called_unloading")
+                        or self.account.get("login_obj") is not self.login
+                        or get_account_or_none(
+                            self.hass,
+                            self.login.email,
+                            getattr(self.login, "url", None),
+                        )
+                        is not self.account
+                    ):
+                        return
+                    matched = self.match(records, covered)
+                    # A completed read owns the next retry, including when a push
+                    # proposed a deadline while the request was in flight.
+                    self.deadline = (
+                        time.monotonic() + self.cycle_interval if self.pending else None
                     )
-                    is not self.account
-                ):
-                    return
-                matched = self.match(records)
-                # A completed read owns the next retry, including when a push
-                # proposed a deadline while the request was in flight.
-                self.deadline = (
-                    time.monotonic() + self.cycle_interval if self.pending else None
+                    if (
+                        matched
+                        and await self.publish(matched)
+                        and first_success is None
+                    ):
+                        first_success = attempts
+                if self.cycle_clean and first_success in (1, 2, 3):
+                    learned = True
+                    if self.timing.record_success(first_success):
+                        _LOGGER.info(
+                            "%s: Activity acquisition interval %.2f -> %.2f s (%s)",
+                            self.email,
+                            self.timing.previous_interval,
+                            self.timing.interval,
+                            self.timing.last_adjustment_reason,
+                        )
+                        if store := self.account.get("activity_timing_store"):
+                            try:
+                                await store.async_save(self.timing.storage_data())
+                            except (HomeAssistantError, OSError):
+                                _LOGGER.warning("Unable to save Alexa activity timing")
+                    for listener in tuple(
+                        self.account.get("activity_timing_listeners", ())
+                    ):
+                        listener()
+                if not self.pending:
+                    break
+                # A push accepted during timing persistence belongs to a new cycle.
+                attempts = 0
+                first_success = None
+                learned = False
+                self.misses = 0
+                self.cycle_interval = self.timing.interval
+                self.cycle_key = (self.pending[0].serial, self.pending[0].customer)
+                self.cycle_clean = all(
+                    (hint.serial, hint.customer) == self.cycle_key
+                    for hint in self.pending
                 )
-                if matched and await self.publish(matched) and first_success is None:
-                    first_success = attempts
-            if self.cycle_clean and first_success in (1, 2, 3):
-                learned = True
-                if self.timing.record_success(first_success):
-                    _LOGGER.info(
-                        "%s: Activity acquisition interval %.2f -> %.2f s (%s)",
-                        self.email,
-                        self.timing.previous_interval,
-                        self.timing.interval,
-                        self.timing.last_adjustment_reason,
-                    )
-                    if store := self.account.get("activity_timing_store"):
-                        try:
-                            await store.async_save(self.timing.storage_data())
-                        except (HomeAssistantError, OSError):
-                            _LOGGER.warning("Unable to save Alexa activity timing")
-                for listener in tuple(
-                    self.account.get("activity_timing_listeners", ())
-                ):
-                    listener()
+                self.deadline = time.monotonic() + self.cycle_interval
             finished = True
         except Exception as error:
             _LOGGER.debug(

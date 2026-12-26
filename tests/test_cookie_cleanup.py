@@ -213,3 +213,19 @@ async def test_remove_clears_display_recovery_state(removal_context):
     assert "entry" not in namespace["_DISPLAY_RELOAD_BUDGET"]
     assert "entry" not in namespace["_DISPLAY_PENDING"]
     assert "entry" not in namespace["_DISPLAY_RELOGIN_REPORTED"]
+
+
+@pytest.mark.asyncio
+async def test_timing_cleanup_failure_does_not_skip_cookie_cleanup(
+    removal_context, caplog
+):
+    namespace, hass, entry, cookie = removal_context
+    namespace["activity_timing_store"].return_value.async_remove.side_effect = (
+        PermissionError("denied")
+    )
+    namespace["AlexaLogin"].return_value.delete_cookiefile.side_effect = (
+        lambda: cookie.unlink()
+    )
+    assert await namespace["async_remove_entry"](hass, entry)
+    assert not cookie.exists()
+    assert "Unable to remove Alexa activity timing for entry" in caplog.text

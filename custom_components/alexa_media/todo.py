@@ -301,6 +301,8 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 )
                 self.unsupported = True
                 return {}
+            # Before the read, so a failed read also sets the next poll.
+            self._set_interval()
             if self.data is None:
                 await self._async_renew_expired_token(login)
             try:
@@ -346,7 +348,6 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                     confirmed=confirmed,
                     read_at=read_at,
                 )
-        self._set_interval()
         return lists
 
     async def _async_renew_expired_token(self, login) -> None:
@@ -592,6 +593,17 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             )
             else LISTS_SCAN_INTERVAL_WITHOUT_PUSH
         )
+
+    @callback
+    def async_push_closed(self) -> None:
+        """Poll at the interval without push from now on, without reading."""
+        previous = self.update_interval
+        self._set_interval()
+        # The scheduled poll still uses the interval with push; schedule it
+        # again, as Home Assistant does only while entities listen. An
+        # unchanged interval keeps its poll, so a flapping push can't delay it.
+        if self.update_interval != previous and self._listeners:
+            self._schedule_refresh()
 
     async def async_refresh_list(self, list_id: str) -> None:
         """Read the items of one list again after a change from Home Assistant."""
@@ -965,10 +977,8 @@ class AlexaTodoList(CoordinatorEntity[AlexaListsCoordinator], TodoListEntity):
 class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity):
     """When the items of one Alexa list were last read completely.
 
-    A failed read keeps the cached items of the list, so its to-do entity
-    cannot tell old items from fresh ones; this sensor can. It changes with
-    every poll, so it is a separate, diagnostic sensor that is disabled by
-    default, and the to-do entity stays unchanged while its items do.
+    Kept separate and disabled by default because a failed read leaves the
+    to-do entity with cached items.
     """
 
     _attr_has_entity_name = True
@@ -990,15 +1000,25 @@ class AlexaListReadSensor(CoordinatorEntity[AlexaListsCoordinator], SensorEntity
         )
         description = LIST_DESCRIPTIONS.get(alexa_list.list_type)
         self._custom = description is None
-        list_name = description.name if description else alexa_list.name
-        self._attr_name = f"{list_name or 'List'} last read"
+        if self._custom:
+            self._attr_translation_key = "last_read"
+            self._list_name = alexa_list.name
+            self._set_custom_list_placeholder()
+        else:
+            self._attr_translation_key = f"{description.translation_key}_last_read"
+
+    def _set_custom_list_placeholder(self) -> None:
+        """Set the custom list name in the name translation and clear its cache."""
+        self._attr_translation_placeholders = {"list": self._list_name or "List"}
+        self.__dict__.pop("name", None)
 
     @callback
     def _handle_coordinator_update(self) -> None:
         """Follow a new name of a custom list from Alexa."""
         alexa_list = self._list
         if self._custom and alexa_list is not None and alexa_list.name:
-            self._attr_name = f"{alexa_list.name} last read"
+            self._list_name = alexa_list.name
+            self._set_custom_list_placeholder()
         super()._handle_coordinator_update()
 
     @property

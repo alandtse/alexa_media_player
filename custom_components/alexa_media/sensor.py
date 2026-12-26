@@ -9,6 +9,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 
 import datetime
 import logging
+import math
 from typing import Callable, ClassVar, Optional
 
 from homeassistant.components.sensor import (
@@ -1037,7 +1038,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 version is None
                 or self._running_timer_runs.get(timer_id) != version
                 or item[1].get("status") != "ON"
+                or isinstance(remaining, bool)
                 or not isinstance(remaining, int | float)
+                or not math.isfinite(remaining)
                 or remaining > 0
             ):
                 continue

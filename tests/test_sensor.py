@@ -1088,6 +1088,21 @@ def test_superseded_completion_needs_an_explicit_zero(remaining) -> None:
     assert _fired_timer_ids(sensor) == []
 
 
+@pytest.mark.parametrize("remaining", [False, float("nan"), float("-inf")])
+def test_superseded_completion_rejects_malformed_remaining_time(remaining) -> None:
+    """A malformed remaining time neither fires nor consumes the run."""
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 30000})
+
+    _superseded_timers(sensor, {"tea": remaining})
+
+    assert _fired_timer_ids(sensor) == []
+
+    _superseded_timers(sensor, {"tea": 0})
+    _superseded_timers(sensor, {"tea": 0})
+
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
 @pytest.mark.parametrize(
     ("status", "version", "remaining", "late_version", "events"),
     [

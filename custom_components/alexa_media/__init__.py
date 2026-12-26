@@ -3096,9 +3096,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         _LOGGER.debug("%s: get_dnd_state failed: dnd:%s", hide_email(email), dnd)
 
-    # A set alone cannot distinguish a second request for the same Echo.
-    refresh_revision = 0
-
     def _schedule_notifications_refresh(
         hass,
         email: str,
@@ -3111,12 +3108,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         we always refresh the full notifications payload once.
         """
 
-        nonlocal refresh_revision
         account = _owned_account()
         if not account:
             return
 
-        refresh_revision += 1
+        # The pending set alone cannot show a second request for the same Echo.
+        account["notifications_requested"].set()
         if device_serial:
             account["notifications_pending"].add(device_serial)
         else:
@@ -3146,19 +3143,27 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         - Uses alexapy.AlexaAPI.get_notifications(login)
         - Retries a few times if we only get None (cooldown/throttle)
+        - Reads again if a newer read was published before this one answered
         - Clears notifications_pending when successful or when we give up
         """
         account = _owned_account()
         if not account:
             return
-        login = account.get("login_obj")
-        if not login:
+        if not account.get("login_obj"):
             return
 
+        # A relogin keeps this worker but replaces the function that wakes it.
+        requested = account["notifications_requested"]
         try:
             retries = 0
-            while account.get("notifications_pending"):
-                revision = refresh_revision
+            reread_after = 0.0
+            while (
+                account.get("notifications_pending")
+                or account.get("notifications_read_started", 0.0) < reread_after
+            ):
+                requested.clear()
+                # A relogin can replace it while this worker waits.
+                login = account["login_obj"]
                 read_started = time.monotonic()
                 known = account.get("notifications", {})
                 try:
@@ -3171,22 +3176,40 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     )
                     data = None
 
+                published = False
                 if data is not None:
                     # A later read may no longer contain this dismissal.
-                    await process_notifications(
+                    published = await process_notifications(
                         login,
                         raw_notifications=data,
                         read_started=read_started,
                         known=known,
                     )
 
-                if revision != refresh_revision:
+                if requested.is_set():
                     # Publish usable data but keep the newer request pending.
                     retries = 0
                     continue
                 if data is not None:
                     account["notifications_retry_count"] = 0
                     account["notifications_pending"].clear()
+
+                    if not published:
+                        # The published read started after the push, but it can
+                        # still miss a change that only this response showed.
+                        retries = 0
+                        reread_after = time.monotonic()
+                        _LOGGER.debug(
+                            "%s: Notifications refresh was superseded; "
+                            "reading again in at most %.1fs",
+                            hide_email(email),
+                            NOTIFY_REFRESH_BACKOFF,
+                        )
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(
+                                requested.wait(), NOTIFY_REFRESH_BACKOFF
+                            )
+                        continue
 
                     _LOGGER.debug(
                         "%s: Refreshed notifications snapshot (pending cleared)",
@@ -3206,7 +3229,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     )
                     account["notifications_pending"].clear()
                     return
-                if not account["notifications_pending"]:
+                if not account["notifications_pending"] and not reread_after:
                     # Nothing to do anymore, bail early
                     break
 
@@ -3221,7 +3244,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 )
                 await asyncio.sleep(NOTIFY_REFRESH_BACKOFF)
 
-                if revision != refresh_revision:
+                if requested.is_set():
                     retries = 0
 
         finally:

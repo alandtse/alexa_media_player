@@ -1108,6 +1108,7 @@ def test_superseded_completion_accepts_a_huge_negative_integer() -> None:
     sensor = _timer_sensor({"tea": TEA_MS, "pasta": 30000})
 
     _superseded_timers(sensor, {"tea": -(10**309)})
+    assert _fired_timer_ids(sensor) == ["tea"]
     _superseded_timers(sensor, {"tea": 0})
 
     assert _fired_timer_ids(sensor) == ["tea"]

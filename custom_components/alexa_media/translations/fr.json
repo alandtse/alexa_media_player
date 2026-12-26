@@ -129,6 +129,9 @@
       "battery": {
         "name": "Battery"
       },
+      "last_read": {
+        "name": "{list} last read"
+      },
       "next_alarm": {
         "name": "Prochaine alarme"
       },
@@ -138,8 +141,14 @@
       "next_timer": {
         "name": "Prochain minuteur"
       },
+      "shopping_list_last_read": {
+        "name": "Shopping list last read"
+      },
       "temperature": {
         "name": "Température"
+      },
+      "to_do_list_last_read": {
+        "name": "To-do list last read"
       }
     },
     "switch": {

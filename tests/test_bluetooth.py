@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 import pytest
 from runtime_test_helpers import install_account
 
@@ -11,6 +11,8 @@ from custom_components.alexa_media import (
     select as select_platform,
     switch as switch_platform,
 )
+from custom_components.alexa_media.const import LOCAL_SPEAKER
+from custom_components.alexa_media.media_player import AlexaClient
 from custom_components.alexa_media.select import BluetoothSourceSelect
 from custom_components.alexa_media.switch import BluetoothSwitch
 
@@ -36,7 +38,7 @@ LOGIN = _login()
 
 
 def _client(
-    *, source="Local Speaker", connected=False, available=True, sync_connection=True
+    *, source=LOCAL_SPEAKER, connected=False, available=True, sync_connection=True
 ):
     """Return a media player client with a paired phone and tablet."""
     client = SimpleNamespace(
@@ -47,10 +49,10 @@ def _client(
         assumed_state=False,
         _login=LOGIN,
         source=source,
-        source_list=["Local Speaker", "Phone", "Tablet"],
+        source_list=[LOCAL_SPEAKER, "Phone", "Tablet"],
         _has_connected_bluetooth_source=connected,
         _connected_bluetooth=(
-            source if connected and source != "Local Speaker" else None
+            source if connected and source != LOCAL_SPEAKER else None
         ),
         _sync_connection=sync_connection,
         schedule_update_ha_state=MagicMock(),
@@ -61,10 +63,24 @@ def _client(
         client.source = selected
         if not client._sync_connection:
             return
-        client._has_connected_bluetooth_source = selected != "Local Speaker"
-        client._connected_bluetooth = selected if selected != "Local Speaker" else None
+        client._has_connected_bluetooth_source = selected != LOCAL_SPEAKER
+        client._connected_bluetooth = selected if selected != LOCAL_SPEAKER else None
 
     client.async_select_source = AsyncMock(side_effect=_select)
+
+    def _find_bluetooth_source(source):
+        if source in client.source_list and source != LOCAL_SPEAKER:
+            return source, object()
+        return None, None
+
+    client._find_bluetooth_source = _find_bluetooth_source
+
+    def _get_source():
+        if client._has_connected_bluetooth_source and client._connected_bluetooth:
+            return client._connected_bluetooth
+        return LOCAL_SPEAKER
+
+    client._get_source = _get_source
     return client
 
 
@@ -127,11 +143,6 @@ def _entry():
     )
 
 
-# ---------------------------------------------------------------------------
-# Switch
-# ---------------------------------------------------------------------------
-
-
 def test_switch_state_follows_the_bluetooth_connection():
     client = _client(source="Phone", connected=True)
     entity = _switch(client)
@@ -144,7 +155,7 @@ def test_switch_state_follows_the_bluetooth_connection():
         "paired_devices": ["Phone", "Tablet"],
     }
 
-    client.source = "Local Speaker"
+    client.source = LOCAL_SPEAKER
     client._has_connected_bluetooth_source = False
     client._connected_bluetooth = None
     assert entity.is_on is False
@@ -153,7 +164,7 @@ def test_switch_state_follows_the_bluetooth_connection():
 
 
 def test_switch_uses_the_connection_snapshot_for_a_newly_paired_source():
-    client = _client(source="Local Speaker", connected=True)
+    client = _client(source=LOCAL_SPEAKER, connected=True)
     client._connected_bluetooth = "Phone"
     entity = _switch(client)
 
@@ -164,6 +175,19 @@ def test_switch_uses_the_connection_snapshot_for_a_newly_paired_source():
 def test_switch_unavailable_with_the_echo():
     client = _client(available=False)
     entity = _switch(client)
+    assert entity.available is False
+
+
+def test_switch_available_only_with_a_paired_bluetooth_source():
+    client = _client()
+    entity = _switch(client)
+
+    assert entity.available is True
+    client.source_list = [LOCAL_SPEAKER]
+    assert entity.available is False
+    client.source_list = [LOCAL_SPEAKER, "Phone"]
+    assert entity.available is True
+    client.available = False
     assert entity.available is False
 
 
@@ -205,7 +229,7 @@ async def test_switch_turns_off_the_current_source():
 
     await entity.async_turn_off()
 
-    client.async_select_source.assert_awaited_once_with("Local Speaker")
+    client.async_select_source.assert_awaited_once_with(LOCAL_SPEAKER)
     assert entity.is_on is False
     entity.schedule_update_ha_state.assert_called_once()
 
@@ -223,14 +247,14 @@ async def test_switch_disconnects_before_the_connection_snapshot_updates():
 
     assert [call.args[0] for call in client.async_select_source.await_args_list] == [
         "Phone",
-        "Local Speaker",
+        LOCAL_SPEAKER,
     ]
 
 
 @pytest.mark.asyncio
 async def test_switch_connects_before_the_connection_snapshot_updates():
     client = _client(source="Phone", connected=True, sync_connection=False)
-    client.source = "Local Speaker"
+    client.source = LOCAL_SPEAKER
     entity = _switch(client)
 
     await entity.async_turn_on()
@@ -262,13 +286,13 @@ async def test_switch_retries_a_disconnect_that_did_not_take_effect():
     await entity.async_turn_off()
 
     assert [call.args[0] for call in client.async_select_source.await_args_list] == [
-        "Local Speaker",
-        "Local Speaker",
+        LOCAL_SPEAKER,
+        LOCAL_SPEAKER,
     ]
 
 
 def test_switch_does_not_report_a_connected_peer_that_is_not_a_source():
-    client = _client(source="Local Speaker", connected=True)
+    client = _client(source=LOCAL_SPEAKER, connected=True)
     client._connected_bluetooth = "Headset"
     entity = _switch(client)
 
@@ -290,9 +314,10 @@ async def test_switch_turn_off_is_a_noop_when_off():
 @pytest.mark.asyncio
 async def test_switch_without_paired_sources_raises():
     client = _client()
-    client.source_list = ["Local Speaker"]
+    client.source_list = [LOCAL_SPEAKER]
     entity = _switch(client)
 
+    assert entity.available is False
     with pytest.raises(HomeAssistantError, match="No paired Bluetooth"):
         await entity.async_turn_on()
 
@@ -317,11 +342,6 @@ async def test_switch_update_before_entity_id_is_harmless():
     await entity.async_update()
 
 
-# ---------------------------------------------------------------------------
-# Select
-# ---------------------------------------------------------------------------
-
-
 def test_select_options_and_current_option_follow_the_player():
     client = _client(source="Phone", connected=True)
     entity = _select(client)
@@ -334,7 +354,7 @@ def test_select_options_and_current_option_follow_the_player():
     client._connected_bluetooth = "Tablet"
     assert entity.current_option == "Tablet"
 
-    client.source = "Local Speaker"
+    client.source = LOCAL_SPEAKER
     client._has_connected_bluetooth_source = False
     client._connected_bluetooth = None
     assert entity.current_option is None
@@ -353,7 +373,7 @@ def test_select_is_unavailable_while_bluetooth_is_off():
 
 
 def test_select_uses_the_connection_snapshot_for_a_newly_paired_source():
-    client = _client(source="Local Speaker", connected=True)
+    client = _client(source=LOCAL_SPEAKER, connected=True)
     client._connected_bluetooth = "Phone"
     entity = _select(client)
 
@@ -363,7 +383,7 @@ def test_select_uses_the_connection_snapshot_for_a_newly_paired_source():
 
 
 def test_select_ignores_a_connected_peer_that_is_not_paired():
-    client = _client(source="Local Speaker", connected=True)
+    client = _client(source=LOCAL_SPEAKER, connected=True)
     client._connected_bluetooth = "Headset"
     entity = _select(client)
 
@@ -399,15 +419,155 @@ async def test_select_option_connects_the_chosen_source():
 
 
 @pytest.mark.asyncio
-async def test_select_unknown_option_raises():
+async def test_select_service_rejects_a_renamed_option():
     client = _client(source="Phone", connected=True)
     entity = _select(client)
 
-    with pytest.raises(HomeAssistantError, match="Unknown Bluetooth source"):
-        await entity.async_select_option("Missing")
+    with pytest.raises(ServiceValidationError):
+        await entity.async_handle_select_option("Phone (AA:BB)")
 
     client.async_select_source.assert_not_awaited()
     entity.async_write_ha_state.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_select_waits_for_confirmed_source_after_requesting_a_change():
+    client = _client(source="Phone", connected=True, sync_connection=False)
+    entity = _select(client)
+
+    await entity.async_select_option("Tablet")
+
+    assert client.source == "Tablet"
+    assert entity.current_option == "Phone"
+
+    client._connected_bluetooth = "Tablet"
+    assert entity.current_option == "Tablet"
+
+
+def test_switch_ignores_unconfirmed_source_change():
+    client = _client(source="Phone", connected=True, sync_connection=False)
+    entity = _switch(client)
+
+    client.source = "Tablet"
+    assert entity.extra_state_attributes["connected_device"] == "Phone"
+
+    client._connected_bluetooth = "Tablet"
+    assert entity.extra_state_attributes["connected_device"] == "Tablet"
+
+
+def test_duplicate_bluetooth_names_have_distinct_source_labels():
+    client = _client(source="Phone (AA:BB)", connected=True)
+    client.source_list = [LOCAL_SPEAKER, "Phone (AA:BB)", "Phone (CC:DD)"]
+    select = _select(client)
+    switch = _switch(client)
+
+    assert select.options == ["Phone (AA:BB)", "Phone (CC:DD)"]
+    assert select.current_option == "Phone (AA:BB)"
+    assert select.extra_state_attributes["paired_devices"] == [
+        "Phone (AA:BB)",
+        "Phone (CC:DD)",
+    ]
+    assert switch.extra_state_attributes["connected_device"] == "Phone (AA:BB)"
+
+
+def test_real_client_entities_wait_for_confirmed_source():
+    login = _login()
+    client = AlexaClient(None, login)
+    client._available = True
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {
+                "friendlyName": "Phone",
+                "address": "AA:BB",
+                "profiles": ["A2DP-SOURCE"],
+                "connected": True,
+            },
+            {
+                "friendlyName": "Tablet",
+                "address": "CC:DD",
+                "profiles": ["A2DP-SOURCE"],
+                "connected": False,
+            },
+        ]
+    }
+    client._source_list = client._get_source_list()
+    client._source = client._get_source()
+    select = _select(client)
+    switch = _switch(client)
+
+    client._source = "Tablet"
+    assert select.current_option == "Phone"
+    assert switch.extra_state_attributes["connected_device"] == "Phone"
+
+    client._bluetooth_state["pairedDeviceList"][0]["connected"] = False
+    client._bluetooth_state["pairedDeviceList"][1]["connected"] = True
+    client._source_list = client._get_source_list()
+    client._source = client._get_source()
+    assert select.current_option == "Tablet"
+    assert switch.extra_state_attributes["connected_device"] == "Tablet"
+
+
+@pytest.mark.parametrize("sink_first", [False, True])
+def test_real_client_connected_sink_is_not_a_source_option(sink_first):
+    login = _login()
+    client = AlexaClient(None, login)
+    client._available = True
+    source = {
+        "friendlyName": "Phone",
+        "address": "AA:BB",
+        "profiles": ["A2DP-SOURCE"],
+        "connected": False,
+    }
+    sink = {
+        "friendlyName": "Phone",
+        "address": "CC:DD",
+        "profiles": ["A2DP-SINK"],
+        "connected": True,
+    }
+    client._bluetooth_state = {
+        "pairedDeviceList": [sink, source] if sink_first else [source, sink]
+    }
+    client._source_list = client._get_source_list()
+    client._source = client._get_source()
+    select = _select(client)
+    switch = _switch(client)
+
+    assert select.options == ["Phone"]
+    assert select.current_option is None
+    assert select.extra_state_attributes["connected_device"] is None
+    assert switch.extra_state_attributes["connected_device"] is None
+    assert client._get_connected_bluetooth() == "Phone (CC:DD)"
+    assert sorted(client._get_bluetooth_list()) == ["Phone", "Phone (CC:DD)"]
+
+
+def test_duplicate_names_from_real_client_reach_select_and_switch():
+    login = _login()
+    client = AlexaClient(None, login)
+    client._available = True
+    client._bluetooth_state = {
+        "pairedDeviceList": [
+            {
+                "friendlyName": "Phone",
+                "address": "AA:BB",
+                "profiles": ["A2DP-SOURCE"],
+                "connected": False,
+            },
+            {
+                "friendlyName": "Phone",
+                "address": "CC:DD",
+                "profiles": ["A2DP-SOURCE"],
+                "connected": True,
+            },
+        ]
+    }
+    client._source_list = client._get_source_list()
+    client._source = client._get_source()
+    select = _select(client)
+    switch = _switch(client)
+
+    assert select.options == ["Phone (AA:BB)", "Phone (CC:DD)"]
+    assert select.current_option == "Phone (CC:DD)"
+    assert switch.extra_state_attributes["connected_device"] == "Phone (CC:DD)"
 
 
 @pytest.mark.asyncio
@@ -428,6 +588,7 @@ async def test_select_added_to_hass_subscribes_and_cleans_up():
 
     assert connect.call_args.args[0] is entity.hass
     assert connect.call_args.args[1] == SIGNAL
+    assert connect.call_args.args[2] == entity._handle_event
     unsub.assert_not_called()
     entity._call_on_remove_callbacks()
     unsub.assert_called_once()
@@ -446,17 +607,16 @@ def test_select_event_filter_schedules_only_media_events():
     )
     entity.schedule_update_ha_state.assert_called_once()
 
+    entity.schedule_update_ha_state.reset_mock()
+    entity._handle_event({"bluetooth_change": {"deviceSerialNumber": SERIAL}})
+    entity.schedule_update_ha_state.assert_called_once()
+
 
 def test_select_event_before_entity_id_is_harmless():
     entity = _select(_client())
     entity.schedule_update_ha_state.side_effect = select_platform.NoEntitySpecifiedError
 
     entity._handle_event({"bluetooth_change": {"deviceSerialNumber": SERIAL}})
-
-
-# ---------------------------------------------------------------------------
-# Setup, metadata and unload
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -469,12 +629,11 @@ async def test_switch_setup_registers_and_deduplicates(mock_hass, account):
 
     assert await switch_platform.async_setup_entry(mock_hass, _entry(), callback)
     registered = account["entities"]["switch"][SERIAL]["bluetooth"]
-    assert registered in scheduled
     assert registered.unique_id == f"{SERIAL}_bluetooth"
+    assert scheduled == [registered]
 
-    count = len(scheduled)
     assert await switch_platform.async_setup_entry(mock_hass, _entry(), callback)
-    assert len(scheduled) == count
+    assert scheduled == [registered]
 
 
 @pytest.mark.asyncio
@@ -506,9 +665,11 @@ async def test_select_setup_registers_and_deduplicates(mock_hass, account):
         if entity.unique_id == f"{SERIAL}_bluetooth_source"
     ]
     assert len(registered) == 1
-    assert registered[0] in scheduled
+    assert scheduled == registered
+    assert [entity.unique_id for entity in scheduled] == [f"{SERIAL}_bluetooth_source"]
 
     assert await select_platform.async_setup_entry(mock_hass, _entry(), callback)
+    assert scheduled == registered
     assert (
         len(
             [
@@ -576,6 +737,7 @@ async def test_switch_added_to_hass_subscribes_and_cleans_up():
 
     assert connect.call_args.args[0] is entity.hass
     assert connect.call_args.args[1] == SIGNAL
+    assert connect.call_args.args[2] == entity._handle_event
     unsub.assert_not_called()
     entity._call_on_remove_callbacks()
     unsub.assert_called_once()
@@ -617,7 +779,7 @@ async def test_media_player_reports_newly_connected_source_after_bluetooth_event
     client._device_name = "Kitchen Echo"
     client._available = True
     client._capabilities = ["PAIR_BT_SOURCE"]
-    client._source_list = ["Local Speaker", "Phone"]
+    client._source_list = [LOCAL_SPEAKER, "Phone"]
     client._bluetooth_state = {"pairedDeviceList": []}
     client.schedule_update_ha_state = MagicMock()
     get_account(hass, EMAIL)["entities"]["media_player"][SERIAL] = client
@@ -644,5 +806,5 @@ async def test_media_player_reports_newly_connected_source_after_bluetooth_event
             }
         )
 
-    assert client.source_list == ["Local Speaker", "Phone", "Tablet"]
+    assert client.source_list == [LOCAL_SPEAKER, "Phone", "Tablet"]
     assert client.source == "Tablet"

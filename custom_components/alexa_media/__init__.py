@@ -1749,17 +1749,20 @@ async def async_merge_mobile_notifications(
                             )
                     except AlexapyLoginError:
                         raise
+                    except AlexapyTooManyRequestsError:
+                        # Host discovery can raise instead of returning HTTP 429.
+                        status, payload = 429, None
                     except Exception as exc:
                         _LOGGER.debug(
                             "Mobile timer lookup failed: %s", type(exc).__name__
                         )
                         continue
-                    if hints.get(key) != hint:
-                        # A newer event arrived while reading.
-                        continue
                     if status in (401, 429):
                         account_dict["mobile_timer_retry_at"] = time.monotonic() + 60
                         break
+                    if hints.get(key) != hint:
+                        # A newer event arrived while reading.
+                        continue
                     row = mobile_timer_row(serial, timer_id, payload)
                     if row is not None:
                         ready.add(serial)

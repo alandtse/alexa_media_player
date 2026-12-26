@@ -64,7 +64,12 @@ async def test_alarm_snapshot_retained_and_recovered(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_timer_recovery_backoff_and_removal(monkeypatch):
+@pytest.mark.parametrize(
+    "throttled",
+    [(429, None), amp.AlexapyTooManyRequestsError("discovery throttled")],
+    ids=["timer-response", "host-discovery"],
+)
+async def test_timer_recovery_backoff_and_removal(monkeypatch, throttled):
     state = account()
     login = SimpleNamespace(email="test@example.com")
     deadline = (amp.dt.utcnow() + timedelta(minutes=10)).isoformat()
@@ -77,7 +82,7 @@ async def test_timer_recovery_backoff_and_removal(monkeypatch):
     )
     get_timer = AsyncMock(
         side_effect=[
-            (429, None),
+            throttled,
             (
                 200,
                 {
@@ -152,7 +157,12 @@ async def test_timer_storage_failure_and_retry(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_live_hint_retries_and_callback_uses_owner(monkeypatch):
+@pytest.mark.parametrize(
+    "throttled",
+    [(429, None), amp.AlexapyTooManyRequestsError("discovery throttled")],
+    ids=["timer-response", "host-discovery"],
+)
+async def test_live_hint_retries_and_callback_uses_owner(monkeypatch, throttled):
     state = account()
     login = SimpleNamespace(email="test@example.com")
     clock = SimpleNamespace(now=100.0)
@@ -164,7 +174,7 @@ async def test_live_hint_retries_and_callback_uses_owner(monkeypatch):
     )
     timer = AsyncMock(
         side_effect=[
-            (429, None),
+            throttled,
             (
                 200,
                 {
@@ -197,6 +207,68 @@ async def test_live_hint_retries_and_callback_uses_owner(monkeypatch):
     assert timer.await_count == 1
     clock.now += 6
     assert (await refresh())[0]["deviceSerialNumber"] == "phone"
+    assert state["mobile_timer_hints"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raises", [False, True], ids=["timer-response", "host-discovery"]
+)
+async def test_timer_throttle_stops_batch_even_if_hint_changes(monkeypatch, raises):
+    state = account()
+    login = SimpleNamespace(email="test@example.com")
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(amp, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    other_id = "12345678-1234-1234-1234-123456789abd_TIMER"
+    other_key = ("phone", other_id)
+    deadline = (amp.dt.utcnow() + timedelta(minutes=10)).isoformat()
+    state["mobile_timer_hints"] = {KEY: (clock.now, "CREATE")}
+    monkeypatch.setattr(
+        amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
+    )
+    monkeypatch.setattr(amp, "async_call_later", Mock(return_value=Mock()))
+
+    def payload(timer_id):
+        return {"id": timer_id, "status": "ON", "triggerTime": deadline}
+
+    async def refresh():
+        return await amp.async_merge_mobile_notifications(
+            None, state, login, [], lambda: True
+        )
+
+    timer = AsyncMock(return_value=(200, payload(TIMER_ID)))
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", timer, raising=False)
+    assert [row["id"] for row in await refresh()] == [TIMER_ID]
+    confirmed = state["mobile_timer_rows"][KEY].copy()
+    state["mobile_timer_hints"] = {
+        KEY: (clock.now, "UPDATE"),
+        other_key: (clock.now, "CREATE"),
+    }
+
+    async def throttled(_login, timer_id):
+        assert timer_id == other_id
+        # A push changes the hint while the network request is outstanding.
+        state["mobile_timer_hints"][other_key] = (clock.now, "UPDATE")
+        if raises:
+            raise amp.AlexapyTooManyRequestsError("discovery throttled")
+        return 429, None
+
+    timer.reset_mock()
+    timer.side_effect = throttled
+    assert [row["id"] for row in await refresh()] == [TIMER_ID]
+    timer.assert_awaited_once_with(login, other_id)
+    assert state["mobile_timer_retry_at"] == 160.0
+    assert state["mobile_timer_rows"] == {KEY: confirmed}
+    assert state["mobile_timer_known"] == {KEY: deadline}
+    assert set(state["mobile_timer_hints"]) == {KEY, other_key}
+    clock.now += 59
+    assert [row["id"] for row in await refresh()] == [TIMER_ID]
+    assert timer.await_count == 1
+
+    clock.now += 1
+    timer.side_effect = [(200, payload(other_id)), (200, payload(TIMER_ID))]
+    assert {row["id"] for row in await refresh()} == {TIMER_ID, other_id}
+    assert timer.await_count == 3
     assert state["mobile_timer_hints"] == {}
 
 

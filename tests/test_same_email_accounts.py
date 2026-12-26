@@ -138,7 +138,11 @@ async def test_device_fallback_does_not_cross_sites(shared, monkeypatch) -> None
 
     await alexa_media._async_get_devices(hass, MagicMock(email=EMAIL))
 
-    assert seen == [None if shared else ["sibling device"]]
+    # An empty identity marker distinguishes AlexaPy's fallback from a fresh
+    # empty response without making the sibling account's devices visible.
+    assert seen == [[] if shared else ["sibling device"]]
+    if shared:
+        assert EMAIL not in cache
 
 
 @pytest.mark.asyncio

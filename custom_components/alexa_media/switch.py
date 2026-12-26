@@ -10,9 +10,11 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 """
 
 import asyncio
+from contextlib import AsyncExitStack
 import datetime
 from functools import partial
 import logging
+from time import monotonic
 
 from alexapy import AlexaAPI
 from homeassistant.core import callback
@@ -52,6 +54,7 @@ from .const import (
     SERVICE_DISABLE_ALARM,
     SERVICE_ENABLE_ALARM,
 )
+from .discovery_routing import discovery_routing
 from .display import (
     DISPLAY_REGISTRATION_ATTEMPTS,
     DISPLAY_REGISTRATION_RETRY_DELAY,
@@ -75,6 +78,13 @@ from .helpers import (
     safe_get,
 )
 from .services import alarm_days
+from .smart_home_control import (
+    async_control_gql,
+    control_endpoint_pending,
+    control_owner,
+    refresh_after_refusal,
+    verify_legacy_control_owner,
+)
 
 try:
     from homeassistant.components.switch import SwitchEntity as SwitchDevice
@@ -494,9 +504,30 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
                 return
         except AttributeError:
             pass
+        account = None
+        routing = None
+        if self._switch_property == "dnd_state" and self.hass is not None:
+            account = get_account_or_none(
+                self.hass, self.email, getattr(self._login, "url", None)
+            )
+            if account is not None:
+                routing = discovery_routing(account)
+        owner = routing.owner if routing is not None else None
         success = await getattr(self.alexa_api, self._switch_function)(state)
         # if function returns success, make immediate state change
         if success:
+            if routing is not None:
+                if (
+                    get_account_or_none(
+                        self.hass, self.email, getattr(self._login, "url", None)
+                    )
+                    is not account
+                    or discovery_routing(account).owner is not owner
+                ):
+                    return
+                routing.device_metadata.accept_dnd(
+                    self._client.device_serial_number, state
+                )
             setattr(self._client, self._switch_property, state)
             _LOGGER.debug(
                 "Setting %s to %s",
@@ -819,6 +850,10 @@ class AscendingAlarmSwitch(SwitchDevice, AlexaMedia):
     @_catch_login_errors
     async def _set_ascending_alarm(self, enabled: bool) -> None:
         device = self._device
+        account = get_account(self.hass, self.email, getattr(self._login, "url", None))
+        routing = discovery_routing(account)
+        owner = routing.owner
+        serial = self._client.device_serial_number
         if not await AlexaAPI.set_ascending_alarm(
             self._login,
             self._client.device_serial_number,
@@ -828,7 +863,16 @@ class AscendingAlarmSwitch(SwitchDevice, AlexaMedia):
             raise HomeAssistantError(
                 f"Could not set ascending alarm on {self._client.device_name}"
             )
-        device["ascending_alarm"] = enabled
+        if (
+            get_account_or_none(
+                self.hass, self.email, getattr(self._login, "url", None)
+            )
+            is not account
+            or discovery_routing(account).owner is not owner
+        ):
+            return
+        routing.device_metadata.accept_ascending_alarm(serial, enabled)
+        self._device["ascending_alarm"] = enabled
         self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs):
@@ -858,6 +902,10 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
         # That delay(1-5s in practice) causes the UI controls to jump all over the place after _set_state
         self._requested_state_at = None  # When was state last set in UTC
         self._requested_power = None
+        self._power_dispatched_at = None
+        self._command_lock = asyncio.Lock()
+        self._control_owner = None
+        self._power_owner_changed = False
 
     @property
     def device_name(self):
@@ -880,29 +928,88 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
     @property
     def available(self) -> bool:
         """Return whether switch is available."""
-        return super().available and parse_availability_from_coordinator(
-            self.coordinator, self.alexa_entity_id
+        return (
+            super().available
+            and not control_endpoint_pending(self)
+            and parse_availability_from_coordinator(
+                self.coordinator, self.alexa_entity_id
+            )
         )
+
+    def _sync_control_owner(self):
+        owner = control_owner(self)
+        if owner is None:
+            return
+        if self._control_owner is not None and owner != self._control_owner:
+            self._requested_power = None
+            # Routing retires old samples at publication, independently of
+            # device timestamps. A local cutoff would reject valid replacement
+            # samples (including untimestamped values) until the command TTL.
+            self._requested_state_at = None
+            self._power_dispatched_at = None
+            self._power_owner_changed = True
+        self._control_owner = owner
 
     @property
     def is_on(self):
         """Return whether on."""
+        self._sync_control_owner()
         power = parse_power_from_coordinator(
-            self.coordinator, self.alexa_entity_id, self._requested_state_at
+            self.coordinator,
+            self.alexa_entity_id,
+            self._requested_state_at,
+            retained_before=self._power_dispatched_at,
         )
         if power is None:
-            return self._requested_power if self._requested_power is not None else False
+            if self._requested_power is not None:
+                return self._requested_power
+            return None if self._power_owner_changed else False
         return power == "ON"
 
     @property
     def assumed_state(self) -> bool:
         """Return whether state is assumed."""
+        self._sync_control_owner()
+        if self._power_owner_changed or self._power_dispatched_at is not None:
+            return (
+                parse_power_from_coordinator(
+                    self.coordinator,
+                    self.alexa_entity_id,
+                    self._requested_state_at,
+                    retained_before=self._power_dispatched_at,
+                )
+                is None
+            )
         last_refresh_success = (
             self.coordinator.data and self.alexa_entity_id in self.coordinator.data
         )
         return not last_refresh_success
 
     async def _set_state(self, power_on: bool) -> None:
+        async with AsyncExitStack() as confirmation, self._command_lock:
+            await self._write_state(power_on, confirmation)
+
+    async def _write_state(self, power_on: bool, confirmation: AsyncExitStack) -> None:
+        self._sync_control_owner()
+
+        def record_accepted_power(
+            requested_at: datetime.datetime, dispatched: float | None = None
+        ) -> None:
+            self._requested_power = power_on
+            self._requested_state_at = requested_at
+            self._power_dispatched_at = dispatched
+            self.schedule_update_ha_state()
+
+        dispatched_at = datetime.datetime.now(datetime.timezone.utc)
+        dispatched = monotonic()
+        if await async_control_gql(
+            self,
+            power_on,
+            on_accepted=lambda: record_accepted_power(dispatched_at, dispatched),
+            confirmation=confirmation,
+        ):
+            return
+        dispatched_owner = control_owner(self)
         response = await AlexaAPI.set_light_state(
             self._login,
             self.alexa_entity_id,
@@ -911,16 +1018,13 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
 
         if control_refused(response):
             # If something failed any state is possible, fallback to a full refresh
-            await self.coordinator.async_request_refresh()
+            confirmation.push_async_exit(partial(refresh_after_refusal, self))
             raise HomeAssistantError(
                 f"Alexa did not accept the switch command for {self._name}"
             )
 
-        self._requested_power = power_on
-        self._requested_state_at = datetime.datetime.now(
-            datetime.timezone.utc
-        )  # must be set last so that previous getters work properly
-        self.schedule_update_ha_state()
+        verify_legacy_control_owner(self, dispatched_owner, confirmation)
+        record_accepted_power(datetime.datetime.now(datetime.timezone.utc))
 
         # Confirm quickly, but debounce to avoid spamming across multiple entities.
         account = get_account_or_none(
@@ -929,7 +1033,7 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
         if account:
             debouncer = account.get("confirm_refresh_debouncer")
             if debouncer:
-                await debouncer.async_call()
+                confirmation.push_async_callback(debouncer.async_call)
 
     async def async_turn_on(self, **kwargs):
         """Turn on."""

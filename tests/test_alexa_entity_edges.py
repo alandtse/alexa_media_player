@@ -11,7 +11,7 @@ import pytest
 
 from custom_components.alexa_media import alexa_entity
 from custom_components.alexa_media.alexa_entity import (
-    _sample_time,
+    capability_sample_time,
     control_refused,
     get_device_bridge,
     get_device_serial,
@@ -688,11 +688,13 @@ async def test_get_entity_data_legacy_fallback_when_graphql_unavailable(monkeypa
 
 
 def test_sample_time_variants():
-    assert _sample_time({"timeOfSample": 123}) is None
-    assert _sample_time({"timeOfSample": "not-a-date"}) is None
-    assert _sample_time({"timeOfSample": "2026-01-01T00:00:00"}) is None
+    assert capability_sample_time({"timeOfSample": 123}) is None
+    assert capability_sample_time({"timeOfSample": "not-a-date"}) is None
+    assert capability_sample_time({"timeOfSample": "2026-01-01T00:00:00"}) is None
     aware = "2026-01-01T00:00:00+00:00"
-    assert _sample_time({"timeOfSample": aware}) == datetime.fromisoformat(aware)
+    assert capability_sample_time({"timeOfSample": aware}) == datetime.fromisoformat(
+        aware
+    )
 
 
 def _reading(value, time_of_sample=None):

@@ -167,6 +167,8 @@ async def _push_setup(hass):
     account = captured.account
     account["entities"]["media_player"][ECHO] = MagicMock(entity_id="media_player.edge")
     account["devices"]["media_player"][ECHO] = _device(ECHO, "Edge")
+    metadata = alexa_media.discovery_routing(account).device_metadata
+    metadata.inventory(metadata.begin(), [_device(ECHO, "Edge")])
     trigger = MagicMock()
     account["last_called_probe_trigger"] = trigger
     return captured, account, trigger, account["http2"].msg_callback
@@ -608,6 +610,48 @@ async def test_bluetooth_login_error_asks_for_a_login_only_when_needed(
 
 
 @pytest.mark.asyncio
+async def test_bluetooth_response_from_replaced_login_is_not_published(hass):
+    """A response from an old login cannot overwrite current device metadata."""
+    captured, account, _trigger, msg = await _push_setup(hass)
+    login = captured.login
+    cached = {"deviceSerialNumber": ECHO, "pairedDeviceList": []}
+    account["devices"]["media_player"][ECHO]["bluetooth_state"] = cached
+    response = {
+        "bluetoothStates": [
+            {"deviceSerialNumber": ECHO, "pairedDeviceList": [{"address": "AA"}]}
+        ]
+    }
+
+    async def _replaced_login(_login):
+        account["login_obj"] = object()
+        return response
+
+    try:
+        with (
+            patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+            patch.object(
+                AlexaAPI, "get_bluetooth", AsyncMock(side_effect=_replaced_login)
+            ) as get_bluetooth,
+        ):
+            await msg(
+                _message(
+                    "PUSH_BLUETOOTH_STATE_CHANGE",
+                    {
+                        "dopplerId": {"deviceSerialNumber": ECHO},
+                        "bluetoothEvent": "DEVICE_CONNECTED",
+                        "bluetoothEventSuccess": True,
+                    },
+                )
+            )
+            get_bluetooth.assert_awaited_once_with(login)
+            assert account["devices"]["media_player"][ECHO]["bluetooth_state"] is cached
+            assert _dispatched(dispatch, "bluetooth_change") == []
+    finally:
+        account["login_obj"] = login
+        await captured.close()
+
+
+@pytest.mark.asyncio
 async def test_http2_push_new_device_discovery_and_exclusion(hass):
     captured, account, _trigger, msg = await _push_setup(hass)
     with (
@@ -858,8 +902,9 @@ async def test_update_data_account_auth_and_cancel_preconditions(hass):
 @pytest.mark.asyncio
 async def test_update_data_cached_devices_enrichment_and_timeout_fallback(hass):
     metrics = MagicMock()
-    cached = _device(ECHO, "Kitchen", ("MUSIC_SKILL", "TIMERS_AND_ALARMS"))
-    metrics.api_cache.get.return_value = [cached]
+    cached = _device(
+        ECHO, "Kitchen", ("MUSIC_SKILL", "TIMERS_AND_ALARMS", "ASCENDING_ALARM_VOLUME")
+    )
     captured = await capture_setup(
         hass,
         metrics=metrics,
@@ -871,6 +916,15 @@ async def test_update_data_cached_devices_enrichment_and_timeout_fallback(hass):
     entity.refresh = AsyncMock()
     account["entities"]["media_player"][ECHO] = entity
     account["devices"]["media_player"][ECHO] = {"ascending_alarm": True}
+    routing = alexa_media.discovery_routing(account)
+    metadata = routing.device_metadata
+    metadata.inventory(metadata.begin(), [cached])
+    metadata.publish(
+        "ascending_alarm",
+        metadata.begin(),
+        [{"deviceSerialNumber": ECHO, "ascendingAlarmEnabled": True}],
+    )
+    metrics.api_cache.get.return_value = (routing.owner, [cached])
     account["auth_info"] = {"authenticated": True}
 
     async def _blocking_bluetooth(*_args, **_kwargs):
@@ -936,7 +990,8 @@ async def test_update_data_cached_devices_enrichment_and_timeout_fallback(hass):
     assert stored["auth_info"] == {"authenticated": True}
     assert account["devices"]["switch"][ECHO]["dnd"] is True
     assert account["devices"]["number"][ECHO]["notification_volume"] is True
-    entity.refresh.assert_awaited_once_with(cached, skip_api=True)
+    entity.refresh.assert_awaited_once_with(stored, skip_api=True)
+    assert "locale" not in cached
     assert account["first_run"] is False
     await captured.close()
 

@@ -345,7 +345,7 @@ def test_light_coordinator_properties_and_requested_fallbacks(monkeypatch):
         lambda *args: (0, 0, 1),
     )
     assert light.is_on is True
-    assert light.brightness == 127.5
+    assert light.brightness == 128
     assert light.color_temp_kelvin == 2700
     assert light.hs_color == (0.0, 0.0)
 
@@ -377,6 +377,7 @@ async def test_light_turn_on_with_kelvin(monkeypatch):
     light.schedule_update_ha_state = MagicMock()
     monkeypatch.setattr(light_platform, "get_account_or_none", lambda *args: None)
     set_state = AsyncMock(return_value={"controlResponses": [{"code": "SUCCESS"}]})
+    monkeypatch.setattr(light_platform.AlexaAPI, "set_light_state_gql", None)
     monkeypatch.setattr(light_platform.AlexaAPI, "set_light_state", set_state)
 
     light._requested_hs = (120.0, 100.0)
@@ -407,6 +408,7 @@ async def test_light_turn_on_with_hs_color_and_brightness(monkeypatch):
     light.schedule_update_ha_state = MagicMock()
     monkeypatch.setattr(light_platform, "get_account_or_none", lambda *args: None)
     set_state = AsyncMock(return_value={"controlResponses": [{"code": "SUCCESS"}]})
+    monkeypatch.setattr(light_platform.AlexaAPI, "set_light_state_gql", None)
     monkeypatch.setattr(light_platform.AlexaAPI, "set_light_state", set_state)
 
     await light.async_turn_on(**{ATTR_HS_COLOR: (120, 100), ATTR_BRIGHTNESS: 153})
@@ -450,7 +452,7 @@ def test_brightness_conversions():
     assert ha_brightness_to_alexa(None) is None
     assert ha_brightness_to_alexa(255) == 100
     assert alexa_brightness_to_ha(None) is None
-    assert alexa_brightness_to_ha(50) == 127.5
+    assert alexa_brightness_to_ha(50) == 128
 
 
 def test_color_helpers():

@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import time
+from typing import Literal
 
 from alexapy import (
     AlexaAPI,
@@ -80,7 +82,10 @@ async def publish_last_called(
 
         previous = account.get("last_called") or {}
         previous_ts = timestamp_ms(previous.get("timestamp"))
-        if ts <= previous_ts:
+        retry_publication = ts == previous_ts and account.get(
+            "last_called_notify_pending", False
+        )
+        if ts < previous_ts or (ts == previous_ts and not retry_publication):
             _LOGGER.debug(
                 "%s: Last Called unchanged: device=%s timestamp_ms=%d previous_ms=%d",
                 hide_email(email),
@@ -89,6 +94,11 @@ async def publish_last_called(
                 previous_ts,
             )
             return
+
+        if retry_publication:
+            # Equal timestamps retain the original selection, even on recovery.
+            payload = previous
+            serial = payload["serialNumber"]
 
         players = tuple(
             player
@@ -105,11 +115,28 @@ async def publish_last_called(
         for player in changed:
             player.async_write_ha_state()
 
-        if changed:
-            await async_refresh_notify_targets(hass)
+        needs_notify = (
+            bool(changed)
+            or retry_publication
+            or account.get("last_called_notify_pending", False)
+        )
+        if needs_notify:
+            account["last_called_notify_pending"] = True
+            try:
+                await async_refresh_notify_targets(hass)
+            except Exception as error:
+                # Keep the accepted selection, but defer its public event until
+                # notify registration succeeds. Last Active is independent.
+                _LOGGER.warning(
+                    "%s: Last Called notify refresh failed (%s); publication deferred",
+                    hide_email(email),
+                    type(error).__name__,
+                )
+                return
 
         if not account_is_live():
             return
+        account.pop("last_called_notify_pending", None)
         _LOGGER.debug(
             "%s: Last Called advanced: device=%s timestamp_ms=%d previous_ms=%d "
             "winner_ready=%s players_changed=%d",
@@ -120,7 +147,7 @@ async def publish_last_called(
             winner is not None and winner.last_called_ready,
             len(changed),
         )
-        if changed and winner is not None and winner.last_called_ready:
+        if needs_notify and winner is not None and winner.last_called_ready:
             hass.bus.async_fire(
                 "alexa_media_last_called_event",
                 {
@@ -150,7 +177,7 @@ async def publish_last_called(
         )
 
         # The polling fallback still refreshes playback on every ready player.
-        if changed and not is_http2_enabled(
+        if needs_notify and not is_http2_enabled(
             hass, email, getattr(login_obj, "url", None)
         ):
             for player in players:
@@ -232,19 +259,34 @@ async def publish_last_active(hass, account, login, payload) -> None:
         )
 
 
-async def refresh_last_called(hass, login_obj, email, last_called=None):
-    """Read historical Last Called directly, without consuming activity hints."""
+async def refresh_last_called(
+    hass, login_obj, email, last_called=None
+) -> Literal["throttled"] | None:
+    """Read directly without consuming hints; signal a throttle to startup only."""
     account = get_account_or_none(hass, email, getattr(login_obj, "url", None))
     if account is None or account.get("last_called_unloading"):
-        return
+        return None
     if last_called is None:
         try:
             async with history_request(hass, account, login_obj) as allowed:
                 if not allowed:
-                    return
+                    if (
+                        account.get("activity_backoff_reason") == "throttled"
+                        and account.get("activity_backoff_until", 0) > time.monotonic()
+                    ):
+                        return "throttled"
+                    return None
                 last_called = await AlexaAPI.get_last_device_serial(login_obj)
+                # AlexaPy returns None for both failure and no usable activity.
+                # Only clear the streak on a confirmed usable result.
+                if isinstance(last_called, dict) and valid_summary(
+                    last_called.get("summary")
+                ):
+                    account.pop("activity_429_backoff", None)
+        except AlexapyTooManyRequestsError:
+            _LOGGER.debug("%s: Historical Last Called throttled", hide_email(email))
+            return "throttled"
         except (
-            AlexapyTooManyRequestsError,
             AlexapyConnectionError,
             AlexapyLoginError,
             TypeError,
@@ -252,7 +294,7 @@ async def refresh_last_called(hass, login_obj, email, last_called=None):
             _LOGGER.debug(
                 "%s: Historical Last Called refresh failed", hide_email(email)
             )
-            return
+            return None
 
     if not isinstance(last_called, dict) or not valid_summary(
         last_called.get("summary")
@@ -260,7 +302,7 @@ async def refresh_last_called(hass, login_obj, email, last_called=None):
         _LOGGER.debug(
             "%s: Historical Last Called skipped: no usable summary", hide_email(email)
         )
-        return
+        return None
     _LOGGER.debug(
         "%s: Historical Last Called candidate: device=%s timestamp_ms=%d",
         hide_email(email),
@@ -281,6 +323,8 @@ async def refresh_last_called(hass, login_obj, email, last_called=None):
         and (refresh_dnd := account.get("refresh_dnd_for_last_called"))
     ):
         await refresh_dnd(login_obj, last_called)
+
+    return None
 
 
 async def publish_activity(hass, account, login, records, update_dnd_state) -> bool:

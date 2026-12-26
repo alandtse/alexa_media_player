@@ -97,6 +97,7 @@ from .const import (
     DOMAIN,
     HTTP2_ERROR_THRESHOLD,
     ISSUE_URL,
+    LAST_CALLED_RETRY_LIMIT,
     LAST_PING_MAX_AGE_SECONDS,
     LAST_PUSH_INACTIVITY_SECONDS,
     LOGIN_MAX_WAIT_S,
@@ -2542,6 +2543,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
     # Update last_called in background to avoid blocking
     _LOGGER.debug("%s: setup_alexa: Scheduling last_called update", hide_email(email))
+    previous_init = account_data.get("last_called_init_task")
+    if previous_init is not None and not previous_init.done():
+        previous_init.cancel()
+        await asyncio.gather(previous_init, return_exceptions=True)
     account_data["last_called_init_task"] = hass.async_create_background_task(
         _async_update_last_called_background(hass, login_obj, email),
         f"{DOMAIN}_last_called_init",
@@ -2555,7 +2560,27 @@ async def _async_update_last_called_background(
 ) -> None:
     """Update last_called in background to avoid blocking startup."""
     try:
-        await refresh_last_called(hass, login_obj, email)
+        for attempt in range(LAST_CALLED_RETRY_LIMIT + 1):
+            result = await refresh_last_called(hass, login_obj, email)
+            if result != "throttled" or attempt == LAST_CALLED_RETRY_LIMIT:
+                break
+            account = get_account_or_none(hass, email, getattr(login_obj, "url", None))
+            if (
+                account is None
+                or account.get("last_called_unloading")
+                or account.get("login_obj") is not login_obj
+                or not network_allowed(login_obj)
+            ):
+                return
+            delay = max(0, account.get("activity_backoff_until", 0) - time.monotonic())
+            await asyncio.sleep(delay)
+            if (
+                get_account_or_none(hass, email, getattr(login_obj, "url", None))
+                is not account
+                or account.get("last_called_unloading")
+                or account.get("login_obj") is not login_obj
+            ):
+                return
         _LOGGER.debug("%s: Background last_called update completed", hide_email(email))
 
         # Record metrics
@@ -2777,6 +2802,10 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
         worker.stop()
         if worker.task is not None:
             await asyncio.gather(worker.task, return_exceptions=True)
+    if init_task := account.pop("last_called_init_task", None):
+        if not init_task.done():
+            init_task.cancel()
+            await asyncio.gather(init_task, return_exceptions=True)
     login_obj = account.get("login_obj")
     if login_obj is not None:
         try:

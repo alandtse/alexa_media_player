@@ -365,3 +365,55 @@ async def test_last_active_writes_states_before_event_without_moving_notify(
     assert "Last Called unchanged: no eligible voice activity" in caplog.text
     assert "Published alexa_media_last_active_event:" in caplog.text
     assert "good night" not in caplog.text
+
+
+async def test_failed_notify_registration_defers_only_last_called(
+    hass, account, monkeypatch
+):
+    runtime, previous, current, notify = account
+    called = async_capture_events(hass, EVENT)
+    active = async_capture_events(hass, "alexa_media_last_active_event")
+    register = notify.async_register_services
+    attempt = AsyncMock(side_effect=RuntimeError("registration failed"))
+    monkeypatch.setattr(notify, "async_register_services", attempt)
+    records = [
+        {
+            "deviceSerialNumber": "PREVIOUS",
+            "creationTimestamp": TIMESTAMP,
+            "description": {"summary": "first command"},
+            "utteranceType": "GENERAL",
+        },
+        {
+            "deviceSerialNumber": "APP_CURRENT",
+            "creationTimestamp": TIMESTAMP + 1,
+            "description": {"summary": ""},
+            "utteranceType": "ROUTINES_3P",
+        },
+    ]
+    await publish_activity(hass, runtime, runtime["login_obj"], records, AsyncMock())
+    await hass.async_block_till_done()
+    attempt.assert_awaited_once()
+    assert not called
+    assert runtime["last_called_notify_pending"]
+    assert runtime["last_called"]["timestamp"] == TIMESTAMP
+    assert previous.extra_state_attributes["last_called"]
+    assert runtime["last_active"]["timestamp"] == TIMESTAMP + 1
+    assert current.extra_state_attributes["last_active"]
+    assert len(active) == 1
+    assert active[0].data["entity_id"] == current.entity_id
+
+    monkeypatch.setattr(notify, "async_register_services", register)
+    await publish(hass, runtime, "CURRENT", TIMESTAMP - 1)
+    assert not called
+    # Retry an equal timestamp: never replace the accepted device or summary.
+    await publish(hass, runtime, "CURRENT", TIMESTAMP, "revised")
+    await hass.async_block_till_done()
+    assert "last_called_notify_pending" not in runtime
+    assert notify.registered_targets["alexa_media_last_called"] == "PREVIOUS"
+    assert len(called) == 1
+    assert called[0].data["summary"] == "first command"
+    assert called[0].data["entity_id"] == previous.entity_id
+    await publish(hass, runtime, "PREVIOUS", TIMESTAMP)
+    await hass.async_block_till_done()
+    assert len(called) == 1
+    assert len(active) == 1

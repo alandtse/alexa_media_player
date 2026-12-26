@@ -10,7 +10,8 @@ from alexapy.errors import AlexapyConnectionError, AlexapyTooManyRequestsError
 import pytest
 from runtime_test_helpers import install_account, remove_account
 
-from custom_components.alexa_media import activity
+from custom_components import alexa_media
+from custom_components.alexa_media import activity, last_called
 from custom_components.alexa_media.activity import ActivityWorker
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.last_called import (
@@ -1456,13 +1457,27 @@ async def test_malformed_pages_retire_after_bounded_retries(runtime):
 
 
 @pytest.mark.asyncio
-async def test_history_type_error_retires_cycle_and_later_hint_recovers(runtime):
+async def test_history_type_error_retires_cycle_and_later_hint_recovers(
+    runtime, monkeypatch
+):
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = 100
+    monkeypatch.setattr(activity, "time", clock)
+
+    async def sleep(delay):
+        clock.monotonic.return_value += delay
+
+    monkeypatch.setattr(
+        activity, "asyncio", SimpleNamespace(sleep=sleep, Lock=asyncio.Lock)
+    )
     runtime.history.side_effect = TypeError("bad header")
     queue(runtime.worker, ECHO, NOW)
     await runtime.worker.task
     runtime.history.assert_awaited_once()
     assert not runtime.worker.pending
     assert not voice(runtime)
+    assert runtime.account["activity_backoff_until"] == 160
+    assert runtime.account["activity_backoff_reason"] == "serialization"
     runtime.history.side_effect = None
     runtime.history.return_value = [record(ECHO, NOW + 20_000, "recovered")]
     queue(runtime.worker, ECHO, NOW + 20_000)
@@ -1523,3 +1538,133 @@ async def test_hint_during_timing_save_gets_read(runtime, adaptive_clock):
     await worker.task
     assert runtime.history.await_count == 2
     assert [event["summary"] for event in voice(runtime)] == ["first", "second"]
+
+
+@pytest.mark.parametrize(
+    "result, retained", [(None, True), ({"malformed": True}, True), ([], False)]
+)
+async def test_worker_preserves_backoff_until_confirmed_page(runtime, result, retained):
+    runtime.account["activity_429_backoff"] = 50.0
+    runtime.history.return_value = result
+    queue(runtime.worker, ECHO, NOW)
+    await runtime.worker.task
+    assert ("activity_429_backoff" in runtime.account) is retained
+
+
+async def test_direct_ambiguous_no_result_preserves_backoff(runtime):
+    runtime.account["activity_429_backoff"] = 50.0
+    runtime.direct.return_value = None
+    await refresh_last_called(runtime.hass, runtime.login, EMAIL)
+    assert runtime.account["activity_429_backoff"] == 50.0
+    runtime.direct.return_value = {
+        "serialNumber": ECHO,
+        "timestamp": NOW,
+        "summary": "confirmed",
+    }
+    await refresh_last_called(runtime.hass, runtime.login, EMAIL)
+    assert "activity_429_backoff" not in runtime.account
+
+
+async def test_failed_page_does_not_restart_exponential_backoff(runtime, monkeypatch):
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = 100
+    monkeypatch.setattr(activity, "time", clock)
+
+    async def sleep(delay):
+        clock.monotonic.return_value += delay
+
+    monkeypatch.setattr(
+        activity, "asyncio", SimpleNamespace(sleep=sleep, Lock=asyncio.Lock)
+    )
+    monkeypatch.setattr(activity.random, "uniform", lambda low, high: low)
+    runtime.history.side_effect = [
+        AlexapyTooManyRequestsError,
+        None,
+        AlexapyTooManyRequestsError,
+    ]
+    queue(runtime.worker, ECHO, NOW)
+    await runtime.worker.task
+    assert runtime.history.await_count == 3
+    assert runtime.account["activity_429_backoff"] == 60.0
+
+
+@pytest.mark.parametrize(
+    "scenario, calls, delays",
+    [
+        ("recover", 2, [30.0]),
+        ("existing_cooldown", 1, [30.0]),
+        ("exhausted", 3, [30.0, 60.0]),
+        ("connection", 1, []),
+    ],
+)
+async def test_startup_throttle_recovery(runtime, monkeypatch, scenario, calls, delays):
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = 100
+    for module in (activity, last_called, alexa_media):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(activity.random, "uniform", lambda low, high: low)
+    waits = []
+
+    async def sleep(delay):
+        waits.append(delay)
+        clock.monotonic.return_value += delay
+
+    monkeypatch.setattr(
+        alexa_media,
+        "asyncio",
+        SimpleNamespace(sleep=sleep, CancelledError=asyncio.CancelledError),
+    )
+    confirmed = {"serialNumber": ECHO, "timestamp": NOW, "summary": "confirmed"}
+    if scenario == "recover":
+        runtime.direct.side_effect = [AlexapyTooManyRequestsError, confirmed]
+    elif scenario == "existing_cooldown":
+        runtime.account.update(
+            {
+                "activity_backoff_reason": "throttled",
+                "activity_backoff_until": 130,
+                "activity_429_backoff": 30,
+            }
+        )
+        runtime.direct.return_value = confirmed
+    elif scenario == "exhausted":
+        runtime.direct.side_effect = AlexapyTooManyRequestsError
+    else:
+        runtime.direct.side_effect = AlexapyConnectionError
+
+    await alexa_media._async_update_last_called_background(
+        runtime.hass, runtime.login, EMAIL
+    )
+    assert runtime.direct.await_count == calls
+    assert waits == delays
+    if scenario in ("recover", "existing_cooldown"):
+        assert runtime.account["last_called"]["summary"] == "confirmed"
+        assert "activity_429_backoff" not in runtime.account
+
+
+async def test_startup_retry_cancelled_during_cooldown(runtime, monkeypatch):
+    runtime.direct.side_effect = AlexapyTooManyRequestsError
+    sleeping = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def sleep(_delay):
+        sleeping.set()
+        await gate.wait()
+
+    monkeypatch.setattr(
+        alexa_media,
+        "asyncio",
+        SimpleNamespace(sleep=sleep, CancelledError=asyncio.CancelledError),
+    )
+    task = asyncio.create_task(
+        alexa_media._async_update_last_called_background(
+            runtime.hass, runtime.login, EMAIL
+        )
+    )
+    try:
+        await asyncio.wait_for(sleeping.wait(), timeout=2)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled()
+    runtime.direct.assert_awaited_once()
+    assert not runtime.account["last_called_api_lock"].locked()

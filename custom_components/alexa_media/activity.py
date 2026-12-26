@@ -37,6 +37,8 @@ from .helpers import get_account_or_none, report_relogin_required
 
 _LOGGER = logging.getLogger(__name__)
 _HISTORY_REQUEST_TIMEOUT = 10.0
+_HISTORY_429_INITIAL_JITTER_MAX_S = 63.0
+_HISTORY_TYPE_ERROR_BACKOFF_S = 60.0
 _MISSING = object()
 # Timestamp bounds used by alexa-remote2 8.1.1.
 _HINT_TOLERANCE_MS = 10_000
@@ -195,11 +197,15 @@ async def history_request(hass, account, login) -> AsyncIterator[bool]:
                 max(
                     previous * 2,
                     LAST_CALLED_429_BACKOFF_INITIAL_S,
-                    random.uniform(LAST_CALLED_429_BACKOFF_INITIAL_S, 63),  # nosec B311
+                    random.uniform(  # nosec B311
+                        LAST_CALLED_429_BACKOFF_INITIAL_S,
+                        _HISTORY_429_INITIAL_JITTER_MAX_S,
+                    ),
                 ),
                 LAST_CALLED_429_BACKOFF_MAX_S,
             )
             account["activity_429_backoff"] = backoff
+            account["activity_backoff_reason"] = "throttled"
             account["activity_backoff_until"] = (
                 time.monotonic()
                 + backoff
@@ -207,12 +213,20 @@ async def history_request(hass, account, login) -> AsyncIterator[bool]:
             )
             raise
         except AlexapyLoginError:
+            account["activity_backoff_reason"] = "login"
             account["activity_backoff_until"] = (
                 time.monotonic() + LAST_CALLED_LOGIN_BACKOFF_S
             )
             report_relogin_required(hass, login, login.email)
             raise
+        except TypeError:
+            account["activity_backoff_reason"] = "serialization"
+            account["activity_backoff_until"] = (
+                time.monotonic() + _HISTORY_TYPE_ERROR_BACKOFF_S
+            )
+            raise
         except (AlexapyConnectionError, TimeoutError) as error:
+            account["activity_backoff_reason"] = "connection"
             account["activity_backoff_until"] = (
                 time.monotonic() + LAST_CALLED_CONN_BACKOFF_S
             )
@@ -224,9 +238,6 @@ async def history_request(hass, account, login) -> AsyncIterator[bool]:
                     "Alexa history request timed out"
                 ) from error
             raise
-        else:
-            if allowed:
-                account.pop("activity_429_backoff", None)
 
 
 ACTIVITY_INITIAL_INTERVAL = 3.0
@@ -697,6 +708,7 @@ class ActivityWorker:
                             len(records) if isinstance(records, list) else 0,
                         )
                         if isinstance(records, list):
+                            self.account.pop("activity_429_backoff", None)
                             return records
                         self.cycle_clean = False
                         return []

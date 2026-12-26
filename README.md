@@ -107,7 +107,10 @@ event includes the selected player's `entity_id` and its existing
 The `alexa_media.update_last_called` action waits for each selected account's
 history refresh to finish. It reads directly even if a push probe is pending,
 and shares the account's API lock and rate-limit cooldown. During an active
-cooldown the action can return without a history read. The action uses
+cooldown the action can return without a history read. The background startup
+lookup retries a reported throttle up to twice, after the shared cooldown,
+without blocking setup. The throttle streak resets only on a confirmed history
+page or usable direct lookup result. The action uses
 AlexaPy's paginated Last Called lookup and stops at the first result AlexaPy
 considers eligible. Manual refresh and push activity
 submit independent selections. AMP advances Last Called only when the parent
@@ -125,7 +128,8 @@ restarts the debounce using the interval captured at the start of the cycle. The
 while that timer is armed.
 
 AMP reads one shared history page per probe, starting 60 seconds before the
-oldest hint. It matches the live queue, including hints received during a read,
+oldest hint. AlexaPy may perform transport retries within a single logical page
+read. It matches the live queue, including hints received during a read,
 by device serial and customer ID. A record must be at most ten seconds older
 than the hint. A non-wake record newer than the device watermark (initially 30
 seconds before the page is processed) advances that watermark and retires its

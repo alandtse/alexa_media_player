@@ -287,21 +287,27 @@ async def test_cancelled_last_called_task_preserves_replacement(replace_runtime)
     services = AlexaMediaServices(hass, functions={"update_last_called": callback})
     call = MagicMock(data={"email": [EMAIL]})
     old_call = asyncio.create_task(services.last_call_handler(call))
-    await started.wait()
-    old = acct["service_update_last_called_task"]
-    # Queue the new caller before cancellation lets the old worker clean up.
-    new_call = asyncio.create_task(services.last_call_handler(call))
-    if replace_runtime:
-        acct = install_account(hass, EMAIL, account())
-        old.cancel()
-    else:
-        acct["login_obj"] = account()["login_obj"]
+    callers = [old_call]
     try:
+        await asyncio.wait_for(started.wait(), 2)
+        old = acct["service_update_last_called_task"]
+        # Queue the new caller before cancellation lets the old worker clean up.
+        new_call = asyncio.create_task(services.last_call_handler(call))
+        callers.append(new_call)
+        if replace_runtime:
+            acct = install_account(hass, EMAIL, account())
+            old.cancel()
+        else:
+            acct["login_obj"] = account()["login_obj"]
         await asyncio.wait_for(old_call, 2)
         assert acct["service_update_last_called_task"] is not old
+    except BaseException:
+        for caller in callers:
+            caller.cancel()
+        raise
     finally:
         release.set()
-        await new_call
+        await asyncio.gather(*callers, return_exceptions=True)
     assert "service_update_last_called_task" not in acct
     assert "service_update_last_called_login" not in acct
 
@@ -788,19 +794,25 @@ async def test_overlapping_last_called_requests_share_work_after_caller_cancella
     call = MagicMock(data={"email": [EMAIL]})
 
     first = asyncio.create_task(services.last_call_handler(call))
-    await started.wait()
-    second = asyncio.create_task(services.last_call_handler(call))
-    await asyncio.sleep(0)
+    callers = [first]
     try:
+        await asyncio.wait_for(started.wait(), 2)
+        second = asyncio.create_task(services.last_call_handler(call))
+        callers.append(second)
+        await asyncio.sleep(0)
         assert not first.done()
         assert not second.done()
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first
         assert not account["service_update_last_called_task"].done()
+    except BaseException:
+        for caller in callers:
+            caller.cancel()
+        raise
     finally:
         release.set()
-        await asyncio.gather(first, second, return_exceptions=True)
+        await asyncio.gather(*callers, return_exceptions=True)
 
     callback.assert_awaited_once_with(login)
     assert "service_update_last_called_task" not in account

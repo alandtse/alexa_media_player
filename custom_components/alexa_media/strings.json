@@ -649,12 +649,11 @@
     },
     "stale_entities": {
       "title": "Stale entities",
-      "description": "Alexa Media Player found {count} entities in the entity registry that it no longer provides: {entities}.\nUse this repair to remove them from the entity registry, or delete them manually if you no longer need their old entity IDs or customizations.",
       "fix_flow": {
         "step": {
           "confirm": {
             "title": "Remove stale entities",
-            "description": "Remove the following entities from the entity registry?\n\n{entities}\n\nThis cannot be undone."
+            "description": "Alexa Media Player found {count} entities in the entity registry that it no longer provides:\n\n{entities}\n\nRemove these entities from the entity registry? This cannot be undone."
           }
         },
         "abort": {

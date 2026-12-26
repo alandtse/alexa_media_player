@@ -84,6 +84,7 @@ from .const import (
     ISSUE_URL,
 )
 from .helpers import calculate_uuid, config_entry_option, get_account_or_none
+from .registration import async_registration_app_name
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -401,6 +402,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                     oauth=self.config.get(CONF_OAUTH, {}),
                     uuid=uuid,
                     oauth_login=True,
+                    app_name=await async_registration_app_name(self.hass, uuid),
                 )
             else:
                 _LOGGER.debug("Using existing login")
@@ -670,6 +672,7 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
                     otp_secret=self.config.get(CONF_OTPSECRET, ""),
                     uuid=uuid,
                     oauth_login=True,
+                    app_name=await async_registration_app_name(self.hass, uuid),
                 )
             else:
                 _LOGGER.debug("Using existing login")

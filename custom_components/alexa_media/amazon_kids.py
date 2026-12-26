@@ -15,9 +15,11 @@ from collections.abc import Awaitable, Callable
 from datetime import timedelta
 import logging
 
-from alexapy import AlexaAPI, hide_email
+from alexapy import AlexaAPI, AlexapyLoginError, hide_email
 from homeassistant.core import callback
 from homeassistant.helpers.event import async_track_time_interval
+
+from .helpers import async_recover_login
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -220,9 +222,33 @@ class AmazonKidsState:
             await self._async_refresh(devices)
 
     async def _async_refresh(self, devices: dict[str, str] | None = None) -> None:
+        if not (self.login.status and self.login.status.get("login_successful")):
+            # Waiting for a new login; reading now would only fail again.
+            return
         await self._async_check_dashboard()
+        await self._async_read(devices)
+        self._async_notify()
+
+    async def _async_login_works(self, ex: AlexapyLoginError) -> bool:
+        """Test the login after a login error; asks for a new one if it is lost."""
+        _LOGGER.debug(
+            "%s: Login error while reading the Amazon Kids state: %s",
+            hide_email(self.login.email),
+            ex,
+        )
+        return await async_recover_login(self.hass, self.login)
+
+    async def _async_read(self, devices: dict[str, str] | None = None) -> None:
+        """Read the child profiles and device states; stops if the login is lost."""
+        # The profiles and assignments come from the parent dashboard, which can
+        # refuse a login that works elsewhere. Then it is asked once per poll.
+        dashboard_refused = False
         try:
             children = await AlexaAPI.get_child_profiles(self.login)
+        except AlexapyLoginError as ex:
+            if not await self._async_login_works(ex):
+                return
+            dashboard_refused = True
         except Exception as ex:  # noqa: BLE001  pylint: disable=broad-except
             # Keep the profiles from the last successful poll; a failed fetch
             # must not empty the select or drop the switch's fallback child.
@@ -241,6 +267,9 @@ class AmazonKidsState:
             kids = None
             try:
                 kids = await AlexaAPI.get_child_mode(self.login, serial, device_type)
+            except AlexapyLoginError as ex:
+                if not await self._async_login_works(ex):
+                    return
             except Exception as ex:  # noqa: BLE001  pylint: disable=broad-except
                 _LOGGER.debug("Amazon Kids refresh failed for a device: %s", ex)
             if kids is None:
@@ -251,9 +280,14 @@ class AmazonKidsState:
             # The assigned child is only meaningful while child mode is on.
             if kids:
                 try:
-                    child = await AlexaAPI.get_device_child(
-                        self.login, serial, device_type
-                    )
+                    if not dashboard_refused:
+                        child = await AlexaAPI.get_device_child(
+                            self.login, serial, device_type
+                        )
+                except AlexapyLoginError as ex:
+                    if not await self._async_login_works(ex):
+                        return
+                    dashboard_refused = True
                 except Exception as ex:  # noqa: BLE001  pylint: disable=broad-except
                     _LOGGER.debug("Amazon Kids child lookup failed: %s", ex)
                 if child is None:
@@ -266,7 +300,6 @@ class AmazonKidsState:
                 # Remember the last assignment so switching back on restores it.
                 "last_child": child or previous.get("last_child"),
             }
-        self._async_notify()
 
     async def _async_check_dashboard(self) -> None:
         """Look up the parent dashboard and add the entities waiting for it."""

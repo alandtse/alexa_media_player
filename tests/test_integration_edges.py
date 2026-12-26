@@ -36,7 +36,7 @@ from runtime_test_helpers import install_account
 import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media.const import CONF_DEBUG, DATA_ALEXAMEDIA, DOMAIN
 from custom_components.alexa_media.runtime_data import AlexaRuntimeData
-from custom_components.alexa_media.sensor import AlarmSensor
+from custom_components.alexa_media.sensor import AlarmSensor, TimerSensor
 
 OTHER_SERIAL = "G090EDGE00000002"
 
@@ -1707,6 +1707,75 @@ async def test_alarm_sensor_records_a_dismissal_from_a_late_response(
     assert {index: alarm["version"] for index, alarm in alarms.items()} == {
         index: version for index, version, _hours in newer
     }
+    await platform.async_reset()
+    await captured.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", ["poll", "push"])
+@pytest.mark.parametrize(
+    ("newer_tea", "expected"),
+    [
+        pytest.param(None, ["1"], id="omitted"),
+        pytest.param(("1", "ON", 0), ["1"], id="also-at-zero"),
+        pytest.param(("2", "ON", 900000), [], id="restarted"),
+        pytest.param(("2", "OFF", 0), [], id="canceled"),
+        pytest.param(("1", "PAUSED", 900000), [], id="paused"),
+    ],
+)
+async def test_timer_completion_from_a_late_response_fires_once(
+    hass, late, newer_tea, expected
+):
+    """A dropped response can be the only one showing an unselected timer at zero."""
+    captured = await capture_setup(hass)
+
+    def _timer(timer_id, version, status, remaining):
+        return {
+            "deviceSerialNumber": ECHO,
+            "type": "Timer",
+            "id": timer_id,
+            "notificationIndex": timer_id,
+            "status": status,
+            "version": version,
+            "remainingTime": remaining,
+        }
+
+    pasta = _timer("pasta", "1", "ON", 600000)
+    captured.account["notifications"] = {
+        "process_timestamp": dt_util.utcnow(),
+        ECHO: {
+            "Timer": {"pasta": pasta, "tea": _timer("tea", "1", "ON", 900000)},
+        },
+    }
+    client = SimpleNamespace(
+        unique_id=ECHO,
+        device_serial_number=ECHO,
+        assumed_state=False,
+        available=True,
+        _login=captured.login,
+    )
+    sensor = TimerSensor(
+        client, captured.account["notifications"][ECHO]["Timer"], EMAIL
+    )
+    sensor._timestamp = dt_util.utcnow()
+    platform = MockEntityPlatform(hass, domain="sensor", platform_name=DOMAIN)
+    await platform.async_add_entities([sensor])
+    await hass.async_block_till_done()
+    assert sensor._amz_id == "pasta"
+    events = async_capture_events(hass, "alexa_media_notification_event")
+    newer = [pasta] if newer_tea is None else [pasta, _timer("tea", *newer_tea)]
+
+    await _overlap_notification_reads(
+        hass,
+        captured,
+        late,
+        [[pasta, _timer("tea", "1", "ON", 0)], newer],
+    )
+
+    assert [event.data["event"][1]["version"] for event in events] == expected
+    assert [event.data["event"][1]["id"] for event in events] == ["tea"] * len(expected)
+    timers = captured.account["notifications"][ECHO]["Timer"]
+    assert set(timers) == {timer["id"] for timer in newer}
     await platform.async_reset()
     await captured.close()
 

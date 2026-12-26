@@ -9,6 +9,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 
 import asyncio
 import contextlib
+import itertools
 import logging
 import os
 import re
@@ -1230,161 +1231,116 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         ):
             await self.async_update()
 
+    @staticmethod
+    def _is_bluetooth_source(device):
+        """Return whether a paired device can play audio to the Echo."""
+        return "A2DP-SOURCE" in (device.get("profiles") or [])
+
+    @staticmethod
+    def _bluetooth_labels(device):
+        """Yield the labels that can name a paired device, shortest first."""
+        label = name = device["friendlyName"]
+        yield label
+        if address := device.get("address"):
+            label = f"{name} ({address})"
+            while True:
+                yield label
+                label += f" [{address}]"
+        for number in itertools.count(1):
+            yield f"{name} #{number}"
+
+    @staticmethod
+    def _owns_bluetooth_label(device, label):
+        """Return whether label is a device's name, alone or with its address."""
+        name = device["friendlyName"]
+        if label == name:
+            return True
+        address = device.get("address")
+        if not address:
+            return False
+        while label.endswith(f" [{address}]"):
+            label = label.removesuffix(f" [{address}]")
+        return label == f"{name} ({address})"
+
     def _bluetooth_source_entries(self):
-        """Return paired devices with stable, distinct source labels."""
-        paired = (self._bluetooth_state or {}).get("pairedDeviceList") or []
-        source_indices = [
-            index
-            for index, device in enumerate(paired)
-            if "A2DP-SOURCE" in (device.get("profiles") or [])
-        ]
-        labels = {}
-        if source_indices:
-            source_labels = self._allocate_bluetooth_labels(
-                [paired[index] for index in source_indices],
-                reserved={LOCAL_SPEAKER},
-            )
-            labels.update(zip(source_indices, source_labels))
-        other_indices = [index for index in range(len(paired)) if index not in labels]
-        if other_indices:
-            other_labels = self._allocate_bluetooth_labels(
-                [paired[index] for index in other_indices],
-                reserved={LOCAL_SPEAKER, *labels.values()},
-                qualify_reserved=True,
-            )
-            labels.update(zip(other_indices, other_labels))
-        return [(labels[index], device) for index, device in enumerate(paired)]
+        """Return paired devices with distinct source labels.
 
-    def _allocate_bluetooth_labels(self, devices, *, reserved, qualify_reserved=False):
-        """Return stable, distinct labels for the given paired devices.
-
-        Addressless duplicates are numbered by profile when distinguishable;
-        identical addressless records have no stable key and follow snapshot
-        order.
+        A device gets the shortest label that no other device owns, so a saved
+        label can't come to mean another device when the pairing changes.
+        Audio sources are labeled first because only they are offered. A source
+        and another device can both go by the same plain name.
+        Devices without an address are numbered by profile when they share a
+        name; identical ones have no stable key and follow snapshot order.
         """
-        name_counts = {}
-        for device in devices:
-            name = device["friendlyName"]
-            name_counts[name] = name_counts.get(name, 0) + 1
-        candidates = []
-        numeric_names = {}
-        for index, device in enumerate(devices):
-            name = device["friendlyName"]
-            qualified = name_counts[name] > 1 or (qualify_reserved and name in reserved)
-            base = name
-            if qualified and not device.get("address"):
-                numeric_names.setdefault(name, []).append(index)
-            candidates.append({"device": device, "base": base, "index": index})
-        for name, indices in numeric_names.items():
-            ordered = sorted(
-                indices,
-                key=lambda idx: tuple(
-                    sorted(candidates[idx]["device"].get("profiles") or [])
-                ),
-            )
-            for number, index in enumerate(ordered, start=1):
-                candidates[index]["base"] = f"{name} #{number}"
-        for item in candidates:
-            device = item["device"]
-            name = device["friendlyName"]
-            if item["base"] == name and (
-                name_counts[name] > 1 or (qualify_reserved and name in reserved)
-            ):
-                item["base"] = f"{name} ({device['address']})"
-        base_counts = {}
-        for item in candidates:
-            base_counts[item["base"]] = base_counts.get(item["base"], 0) + 1
-        numeric_bases = {}
-        for item in candidates:
-            base = item["base"]
-            if base_counts[base] > 1 and not item["device"].get("address"):
-                numeric_bases.setdefault(base, []).append(item)
-        for base, items in numeric_bases.items():
-            ordered = sorted(
-                items,
-                key=lambda item: (
-                    item["device"]["friendlyName"],
-                    tuple(sorted(item["device"].get("profiles") or [])),
-                ),
-            )
-            for number, item in enumerate(ordered, start=1):
-                item["numeric_preferred"] = number
-        preferred_counts = {}
-        for item in candidates:
-            base = item["base"]
-            device = item["device"]
-            if base_counts[base] > 1:
-                address = device.get("address")
-                preferred = (
-                    f"{base} [{address}]"
-                    if address
-                    else f"{base} #{item['numeric_preferred']}"
-                )
-            else:
-                preferred = base
-            item["preferred"] = preferred
-            preferred_counts[preferred] = preferred_counts.get(preferred, 0) + 1
-        protected = set(preferred_counts) | set(reserved)
-        assignments = {}
-        used = set(reserved)
-        conflicts = []
-        for item in candidates:
-            preferred = item["preferred"]
-            if preferred in used or preferred_counts[preferred] > 1:
-                conflicts.append(item)
-                continue
-            assignments[item["index"]] = preferred
-            used.add(preferred)
-        for item in sorted(
-            conflicts,
-            key=lambda entry: (
-                entry["device"].get("address") or "",
-                entry["device"]["friendlyName"],
-                tuple(sorted(entry["device"].get("profiles") or [])),
+        paired = (self._bluetooth_state or {}).get("pairedDeviceList") or []
+        labels = {}
+        used = {LOCAL_SPEAKER}
+        for index, device in sorted(
+            enumerate(paired),
+            key=lambda item: (
+                not self._is_bluetooth_source(item[1]),
+                not item[1].get("address"),
+                sorted(item[1].get("profiles") or []),
             ),
         ):
-            preferred = item["preferred"]
-            suffix = 2
-            while True:
-                label = f"{preferred} {suffix}"
-                if label not in protected and label not in used:
-                    break
-                suffix += 1
-            assignments[item["index"]] = label
-            used.add(label)
-        return [assignments[index] for index in range(len(devices))]
+            name = device["friendlyName"]
+            address = device.get("address")
+            is_source = self._is_bluetooth_source(device)
+            others = [
+                other
+                for other in paired
+                if other is not device
+                and not (
+                    address
+                    and other.get("address") == address
+                    and other["friendlyName"] == name
+                )
+            ]
+            labels[index] = next(
+                label
+                for label in self._bluetooth_labels(device)
+                if label not in used
+                and not any(
+                    self._owns_bluetooth_label(other, label)
+                    and (
+                        self._is_bluetooth_source(other) is is_source
+                        or not label == name == other["friendlyName"]
+                    )
+                    for other in others
+                )
+            )
+            used.add(labels[index])
+        return [(labels[index], device) for index, device in enumerate(paired)]
 
     def _find_bluetooth_source(self, source):
-        """Return the label and device selected by a source option or name."""
+        """Return the label and device selected by a source option or name.
+
+        Raise ServiceValidationError when source is one device's name and an
+        audio source's name with its address.
+        """
         entries = self._bluetooth_source_entries()
+        # Only audio sources are offered as options, so they come first.
         for label, device in entries:
-            if label == source and "A2DP-SOURCE" in (device.get("profiles") or []):
+            if label == source and self._is_bluetooth_source(device):
                 return label, device
-        matches = [
+        owners = [
             (label, device)
             for label, device in entries
-            if device["friendlyName"] == source
+            if label == source or self._owns_bluetooth_label(device, source)
         ]
-        if matches:
-            return next(
-                (
-                    pair
-                    for pair in matches
-                    if "A2DP-SOURCE" in (pair[1].get("profiles") or [])
-                ),
-                matches[0],
+        named = [pair for pair in owners if pair[1]["friendlyName"] == source]
+        offered = [pair for pair in owners if self._is_bluetooth_source(pair[1])]
+        by_address = [pair for pair in offered if pair not in named]
+        if by_address and any(
+            device.get("address") != by_address[0][1]["address"]
+            for _label, device in named
+        ):
+            options = ", ".join(sorted(label for label, _device in by_address + named))
+            raise ServiceValidationError(
+                f"Bluetooth source {source} matches more than one device paired with "
+                f"{self._device_name}. Choose one of: {options}"
             )
-        for label, device in entries:
-            address = device.get("address")
-            if address and source == f"{device['friendlyName']} ({address})":
-                return label, device
-        bracket = re.search(r"\[([^\]]+)\](?: \d+)?$", source)
-        if bracket is not None:
-            address = bracket.group(1)
-            for label, device in entries:
-                if device.get("address") == address:
-                    return label, device
-        return None, None
+        return next(iter(offered or named or owners), (None, None))
 
     def _get_source(self):
         for label, device in self._bluetooth_source_entries():

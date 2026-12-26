@@ -33,7 +33,7 @@ from homeassistant.exceptions import (
     UnknownUser,
 )
 from homeassistant.helpers import config_validation as cv, entity_registry as er
-from homeassistant.util import dt as dt_util, slugify
+from homeassistant.util import dt as dt_util
 import voluptuous as vol
 
 from .const import (
@@ -740,9 +740,8 @@ class AlexaMediaServices:
             email = getattr(account_dict, "email", "")
             if requested_emails and email not in requested_emails:
                 continue
-            if account_dict.get("last_called_service_unloading"):
+            if account_dict.get("last_called_unloading"):
                 continue
-
             login_obj = account_dict["login_obj"]
             existing_task = account_dict.get("service_update_last_called_task")
             if existing_task and not existing_task.done():
@@ -787,15 +786,18 @@ class AlexaMediaServices:
                 _run_update_last_called(email, login_obj),
                 name=f"alexa_media.update_last_called.{hide_email(email)}",
             )
-            account_dict["service_update_last_called_task"] = task
-            account_dict["service_update_last_called_login"] = login_obj
+            if not task.done():
+                account_dict["service_update_last_called_task"] = task
+                account_dict["service_update_last_called_login"] = login_obj
             tasks.append(task)
 
-        # Unload can cancel one account without ending the wait for the others.
-        # Cancelling this caller must leave work shared with other callers running.
-        await asyncio.gather(
-            *(asyncio.shield(task) for task in tasks), return_exceptions=True
-        )
+        if tasks:
+            # Waiting does not transfer cancellation to these account-owned tasks.
+            # Unloading one account can cancel its task while the others finish.
+            await asyncio.wait(tasks)
+            for task in tasks:
+                if not task.cancelled():
+                    task.result()
 
     async def _check_entity_permissions(
         self, call: ServiceCall, entity_ids: Sequence[str], permission: str

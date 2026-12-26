@@ -19,13 +19,8 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import slugify
 
-from . import (
-    CONF_EMAIL,
-    CONF_EXCLUDE_DEVICES,
-    CONF_INCLUDE_DEVICES,
-    _network_allowed,
-    hide_email,
-)
+from . import CONF_EMAIL, CONF_EXCLUDE_DEVICES, CONF_INCLUDE_DEVICES, hide_email
+from .activity import network_allowed
 from .alexa_entity import (
     parse_availability_from_coordinator,
     parse_detection_state_from_coordinator,
@@ -319,7 +314,7 @@ class EchoConnectivitySensor(BinarySensorEntity):
             self._connectivity.account_available
             and self.coordinator.last_update_success
             and login
-            and _network_allowed(login)
+            and network_allowed(login)
         )
 
     async def async_added_to_hass(self):

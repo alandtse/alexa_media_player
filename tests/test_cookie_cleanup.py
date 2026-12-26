@@ -33,6 +33,9 @@ def removal_context(tmp_path):
         # calls this helper when an entry is removed.
         "_pop_relogin_listeners": lambda *_: None,
         "_retire_runtime_account": AsyncMock(),
+        "activity_timing_store": Mock(
+            return_value=SimpleNamespace(async_remove=AsyncMock())
+        ),
         "async_remove_order": AsyncMock(),
         "AlexaRuntimeData": dict,
         "_DISPLAY_RELOAD_BUDGET": {"entry": 1},
@@ -70,6 +73,8 @@ async def test_remove_delegates_to_alexapy(removal_context, caplog):
     with caplog.at_level(logging.DEBUG):
         assert await namespace["async_remove_entry"](hass, entry)
     delete.assert_awaited_once_with()
+    namespace["activity_timing_store"].assert_called_once_with(hass, entry.entry_id)
+    namespace["activity_timing_store"].return_value.async_remove.assert_awaited_once()
     namespace["async_remove_order"].assert_awaited_once_with(hass, entry.entry_id)
     assert not cookie.exists()
     assert ".cookies" in caplog.text
@@ -208,3 +213,19 @@ async def test_remove_clears_display_recovery_state(removal_context):
     assert "entry" not in namespace["_DISPLAY_RELOAD_BUDGET"]
     assert "entry" not in namespace["_DISPLAY_PENDING"]
     assert "entry" not in namespace["_DISPLAY_RELOGIN_REPORTED"]
+
+
+@pytest.mark.asyncio
+async def test_timing_cleanup_failure_does_not_skip_cookie_cleanup(
+    removal_context, caplog
+):
+    namespace, hass, entry, cookie = removal_context
+    namespace["activity_timing_store"].return_value.async_remove.side_effect = (
+        PermissionError("denied")
+    )
+    namespace["AlexaLogin"].return_value.delete_cookiefile.side_effect = (
+        lambda: cookie.unlink()
+    )
+    assert await namespace["async_remove_entry"](hass, entry)
+    assert not cookie.exists()
+    assert "Unable to remove Alexa activity timing for entry" in caplog.text

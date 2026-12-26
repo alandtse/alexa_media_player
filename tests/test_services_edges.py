@@ -198,7 +198,7 @@ async def test_last_call_handler_skips_unloading_and_unrequested_accounts():
     install_account(
         hass,
         EMAIL,
-        _runtime(last_called_service_unloading=True),
+        _runtime(last_called_unloading=True),
     )
     install_account(hass, OTHER_EMAIL, _runtime(login=login_b), url="amazon.co.uk")
     update = AsyncMock()

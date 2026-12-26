@@ -20,6 +20,7 @@ from homeassistant.const import (
     CONF_URL,
     PERCENTAGE,
     UnitOfTemperature,
+    UnitOfTime,
     __version__ as HA_VERSION,
 )
 from homeassistant.core import callback
@@ -42,6 +43,7 @@ from . import (
     hide_serial,
 )
 from .account_auth import subscribe_authentication
+from .activity import ACTIVITY_INITIAL_INTERVAL
 from .alexa_entity import (
     parse_air_quality_from_coordinator,
     parse_temperature_from_coordinator,
@@ -198,7 +200,12 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
     account = get_account_for_entry_or_email(hass, config_entry)
     account["sensor_add_devices"] = async_add_devices
     if not account.get("account_sensor_forwarded"):
-        async_add_devices([AlexaAccountAuthenticationSensor(account, config_entry)])
+        async_add_devices(
+            [
+                AlexaAccountAuthenticationSensor(account, config_entry),
+                AlexaActivityAcquisitionIntervalSensor(account, config_entry),
+            ]
+        )
         account["account_sensor_forwarded"] = True
     return True
 
@@ -430,6 +437,48 @@ class AlexaAccountAuthenticationSensor(SensorEntity):
             if login is not None and login.status.get("login_successful")
             else "not authenticated"
         )
+
+
+class AlexaActivityAcquisitionIntervalSensor(SensorEntity):
+    """Show the learned interval for this account's push activity worker."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Activity Acquisition Interval"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_native_unit_of_measurement = UnitOfTime.SECONDS
+    _attr_suggested_display_precision = 2
+    _attr_should_poll = False
+
+    def __init__(self, account: dict, config_entry) -> None:
+        self._account = account
+        self._attr_unique_id = f"{config_entry.entry_id}_activity_acquisition_interval"
+        self._attr_device_info = dr.DeviceInfo(
+            identifiers={account_device_identifier(config_entry)},
+        )
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        listeners = self._account.setdefault("activity_timing_listeners", set())
+        listener = self.async_write_ha_state
+        listeners.add(listener)
+        self.async_on_remove(lambda: listeners.discard(listener))
+
+    @property
+    def native_value(self) -> float:
+        timing = self._account.get("activity_timing")
+        return timing.interval if timing is not None else ACTIVITY_INITIAL_INTERVAL
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        timing = self._account.get("activity_timing")
+        return {
+            "consecutive_first_probe_successes": (
+                timing.first_probe_successes if timing else 0
+            ),
+            "previous_interval": timing.previous_interval if timing else None,
+            "last_adjustment_reason": timing.last_adjustment_reason if timing else None,
+        }
 
 
 class TemperatureSensor(SensorEntity, CoordinatorEntity):

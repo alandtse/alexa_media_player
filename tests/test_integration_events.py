@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from alexapy import AlexaAPI, AlexapyConnectionError, AlexapyLoginError
-from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.exceptions import ConfigEntryNotReady
 from integration_test_helpers import (
     ECHO,
@@ -122,7 +121,7 @@ def _api_patches(**overrides):
         patch.object(AlexaAPI, "get_entity_state_gql", None, create=True),
         patch.object(alexa_media, "get_entity_data", AsyncMock(return_value={})),
         patch.object(alexa_media, "async_dispatcher_send"),
-        patch.object(alexa_media, "_async_update_last_called_global", AsyncMock()),
+        patch.object(alexa_media, "refresh_last_called", AsyncMock()),
         *[patch.object(AlexaAPI, name, mock) for name, mock in values.items()],
     ]
 
@@ -132,9 +131,6 @@ async def _run_update(captured, hass, *, extra=None):
     patches = _api_patches()
     if extra:
         patches.extend(extra)
-    trigger = captured.account.get("last_called_probe_trigger")
-    if not isinstance(trigger, MagicMock):
-        captured.account["last_called_probe_trigger"] = None
     created = []
     original_create = hass.async_create_background_task
 
@@ -167,9 +163,7 @@ async def _push_setup(hass):
     account = captured.account
     account["entities"]["media_player"][ECHO] = MagicMock(entity_id="media_player.edge")
     account["devices"]["media_player"][ECHO] = _device(ECHO, "Edge")
-    trigger = MagicMock()
-    account["last_called_probe_trigger"] = trigger
-    return captured, account, trigger, account["http2"].msg_callback
+    return captured, account, account["activity_worker"], account["http2"].msg_callback
 
 
 @pytest.mark.asyncio
@@ -262,8 +256,8 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
                 timestamp=100,
             )
         )
-        assert account["last_volumes"][ECHO]["volumeSetting"] == 5
-        trigger.assert_not_called()
+        assert trigger.volumes[ECHO][0] == (5, False)
+        assert len(trigger.pending) == 1
         assert _dispatched(dispatch, "player_state")[-1]["volumeSetting"] == 5
 
         eq_payload = {
@@ -274,12 +268,13 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
             "destinationUserId": CUSTOMER,
         }
         await msg(_message("PUSH_EQUALIZER_STATE_CHANGE", eq_payload, timestamp=101))
-        trigger.assert_called_once_with("PUSH_EQUALIZER_STATE_CHANGE", 101)
+        assert len(trigger.pending) == 1
+        assert trigger.equalizers[ECHO][0] == (1, 2, 3)
         assert _dispatched(dispatch, "player_state")[-1] == eq_payload
 
         dispatch.reset_mock()
         await msg(_message("PUSH_EQUALIZER_STATE_CHANGE", eq_payload, timestamp=102))
-        assert trigger.call_count == 2
+        assert len(trigger.pending) == 1
         assert _dispatched(dispatch, "player_state") == [eq_payload]
 
         await msg(
@@ -294,13 +289,10 @@ async def test_http2_push_media_volume_equalizer_activity(hass):
                 timestamp=103,
             )
         )
-        assert trigger.call_count == 3
-        assert trigger.call_args.args == ("PUSH_VOLUME_CHANGE", 103)
-        queued = account["last_called_activity_queue"]
-        assert queued[-1]["serial"] == ECHO
-        assert queued[-1]["activity_ts"] == 101
-        assert queued[-1]["latest_activity_ts"] == 103
-        assert len(account["http2_activity"]["serials"][ECHO]) >= 4
+        assert trigger.volumes[ECHO][0] == (6, False)
+        assert len(trigger.pending) == 1
+        assert trigger.pending[0].serial == ECHO
+        assert trigger.pending[0].customer == CUSTOMER
     await captured.close()
 
 
@@ -1098,9 +1090,7 @@ async def test_update_data_oauth_persistence_and_last_called_poll_fallback(hass)
     login.mac_dms = "mac"
     login.code_verifier = "verifier"
     login.authorization_code = "code"
-    trigger = account.get("last_called_probe_trigger")
-    account["last_called_probe_trigger"] = None
-    account["first_run"] = True
+    account["first_run"] = False
 
     created = []
     original_create = hass.async_create_background_task
@@ -1119,11 +1109,7 @@ async def test_update_data_oauth_persistence_and_last_called_poll_fallback(hass)
         await _run_update(
             captured,
             hass,
-            extra=[
-                patch.object(
-                    alexa_media, "_async_update_last_called_global", background
-                )
-            ],
+            extra=[patch.object(alexa_media, "refresh_last_called", background)],
         )
         for _name, task in created:
             await task
@@ -1141,25 +1127,19 @@ async def test_update_data_oauth_persistence_and_last_called_poll_fallback(hass)
     poll_names = [name for name, _ in created]
     assert any(name.startswith(f"{DOMAIN}_last_called_poll_") for name in poll_names)
 
-    # With a probe trigger, polling is routed through the trigger.
-    account["last_called_probe_trigger"] = trigger
-    account["first_run"] = True
-    trigger_mock = MagicMock()
-    account["last_called_probe_trigger"] = trigger_mock
-    await _run_update(captured, hass)
-    trigger_mock.assert_called_once_with("POLL_REFRESH", None)
-    assert account["first_run"] is False
-
     # A healthy push connection skips polling on incremental refreshes.
     account["http2"] = SimpleNamespace(
         client=SimpleNamespace(is_closed=False), _last_ping=None
     )
     account["http2error"] = 0
     account["last_push_activity"] = alexa_media.time.time()
-    account["first_run"] = False
-    trigger_mock.reset_mock()
-    await _run_update(captured, hass)
-    trigger_mock.assert_not_called()
+    background.reset_mock()
+    await _run_update(
+        captured,
+        hass,
+        extra=[patch.object(alexa_media, "refresh_last_called", background)],
+    )
+    background.assert_not_awaited()
     await captured.close()
 
 
@@ -1222,13 +1202,13 @@ async def test_update_data_background_notifications_retry_and_cooldown(hass):
 
 
 @pytest.mark.asyncio
-async def test_setup_alexa_reuses_existing_coordinator_and_probe_worker(hass):
+async def test_setup_alexa_reuses_existing_coordinator_and_activity_worker(hass):
     captured = await capture_setup(hass, http2_client=_FakeHTTP2)
     account = captured.account
     entry = captured.entry
     login = captured.login
     coordinator = account["coordinator"]
-    trigger = account["last_called_probe_trigger"]
+    trigger = account["activity_worker"]
 
     original_create = hass.async_create_background_task
 
@@ -1247,290 +1227,6 @@ async def test_setup_alexa_reuses_existing_coordinator_and_probe_worker(hass):
     ):
         await alexa_media.setup_alexa(hass, entry, login)
 
-    assert account["last_called_probe_trigger"] is trigger
+    assert account["activity_worker"] is trigger
     assert coordinator.update_interval == timedelta(seconds=600)
-    await captured.close()
-
-
-def _record(serial, ts, summary, response="okay", utterance="GENERAL"):
-    return {
-        "deviceSerialNumber": serial,
-        "creationTimestamp": ts,
-        "description": {"summary": summary},
-        "alexaResponse": response,
-        "utteranceType": utterance,
-    }
-
-
-async def _wait_for(condition, timeout=3.0):
-    async with asyncio.timeout(timeout):
-        while not condition():
-            await asyncio.sleep(0.01)
-
-
-async def _stop_worker(account):
-    task = account.get("last_called_probe_task")
-    if task is not None and not task.done():
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
-
-
-def _worker_patches(history, last_device):
-    return [
-        patch.object(AlexaAPI, "get_customer_history_records", history),
-        patch.object(AlexaAPI, "get_last_device_serial", last_device),
-        patch.object(alexa_media, "LAST_CALLED_DEBOUNCE_S", 0.0),
-        patch.object(alexa_media, "LAST_CALLED_RETRY_DELAY_S", 0.0),
-        patch.object(alexa_media, "LAST_CALLED_SUCCESS_PACE_S", 0.0),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_probe_worker_queued_activity_and_global_refresh(hass):
-    captured = await capture_setup(hass, debug=True)
-    account = captured.account
-    login = captured.login
-    trigger = account["last_called_probe_trigger"]
-    account["entities"]["media_player"][ECHO] = MagicMock(entity_id="media_player.edge")
-    account["devices"]["media_player"][ECHO] = _device(ECHO, "Edge")
-    events = []
-    hass.bus.async_listen(
-        "alexa_media_voice_command", lambda event: events.append(event)
-    )
-    history = AsyncMock(
-        return_value=[
-            _record(ECHO, 1_120_500, "what time is it", response="it is noon")
-        ]
-    )
-    last_device = AsyncMock(
-        return_value={
-            "serialNumber": ECHO,
-            "timestamp": 1_200_000,
-            "summary": "hello again",
-        }
-    )
-    alexa_media._queue_last_called_activity(
-        account,
-        device_serial=ECHO,
-        customer_id=CUSTOMER,
-        activity_ts=1_000_000,
-        command="PUSH_VOLUME_CHANGE",
-    )
-    with ExitStack() as stack:
-        for item in _worker_patches(history, last_device):
-            stack.enter_context(item)
-        try:
-            trigger("PUSH_VOLUME_CHANGE", 1_000_000)
-            await _wait_for(
-                lambda: account.get("last_called")
-                and account["last_called"]["summary"] == "what time is it"
-                and not account["last_called_activity_queue"]
-            )
-            await hass.async_block_till_done()
-            assert account["last_called"] == {
-                "serialNumber": ECHO,
-                "timestamp": 1_120_500_000,
-                "summary": "what time is it",
-                "response": "it is noon",
-            }
-            assert account["last_called_last_pushed_activity"][ECHO] == 1_120_500
-            assert account["last_called_probe_trigger_ts"] == 0
-            assert not account["last_called_probe_event"].is_set()
-            assert events and events[0].data["entity_id"] == "media_player.edge"
-            assert events[0].data["summary"] == "what time is it"
-            assert events[0].data["timestamp"] == 1_120_500
-
-            # A manual refresh with an empty queue reads the last device directly.
-            trigger("GLOBAL_REFRESH", None)
-            await _wait_for(
-                lambda: account.get("last_called")
-                and account["last_called"]["summary"] == "hello again"
-            )
-            last_device.assert_awaited_once_with(
-                login, items=alexa_media.LAST_CALLED_ITEMS
-            )
-            assert account["last_called_probe_trigger_ts"] == 0
-        finally:
-            await _stop_worker(account)
-    await captured.close()
-
-
-@pytest.mark.asyncio
-async def test_probe_worker_none_and_unexpected_history_results(hass):
-    captured = await capture_setup(hass, debug=True)
-    account = captured.account
-    trigger = account["last_called_probe_trigger"]
-    account["entities"]["media_player"][ECHO] = MagicMock()
-    history = AsyncMock(side_effect=[None, {"not": "a-list"}, []])
-    last_device = AsyncMock()
-    alexa_media._queue_last_called_activity(
-        account,
-        device_serial=ECHO,
-        customer_id=CUSTOMER,
-        activity_ts=1_000_000,
-        command="PUSH",
-    )
-    patches = _worker_patches(history, last_device)
-    with ExitStack() as stack:
-        for item in patches:
-            stack.enter_context(item)
-        try:
-            trigger("PUSH", 1_000_000)
-            await _wait_for(lambda: history.await_count >= 3)
-            await _wait_for(
-                lambda: account["last_called_probe_event"].is_set() is False
-            )
-            assert history.await_count == 3
-            assert [
-                item["serial"] for item in account["last_called_activity_queue"]
-            ] == [ECHO]
-            last_device.assert_not_awaited()
-        finally:
-            await _stop_worker(account)
-    await captured.close()
-
-
-@pytest.mark.asyncio
-async def test_probe_worker_type_error_backs_off_without_rearming(hass):
-    captured = await capture_setup(hass)
-    account = captured.account
-    trigger = account["last_called_probe_trigger"]
-    account["entities"]["media_player"][ECHO] = MagicMock()
-    history = AsyncMock(side_effect=TypeError("bad header"))
-    last_device = AsyncMock()
-    alexa_media._queue_last_called_activity(
-        account,
-        device_serial=ECHO,
-        customer_id=CUSTOMER,
-        activity_ts=1_000_000,
-        command="PUSH",
-    )
-    patches = _worker_patches(history, last_device)
-    with ExitStack() as stack:
-        for item in patches:
-            stack.enter_context(item)
-        try:
-            trigger("PUSH", 1_000_000)
-            await _wait_for(
-                lambda: account["last_called_probe_next_allowed"]
-                > alexa_media.time.monotonic()
-            )
-            assert history.await_count == 1
-            assert account["last_called_activity_queue"]
-            assert not account["last_called_probe_event"].is_set()
-        finally:
-            await _stop_worker(account)
-    await captured.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("error", "expects_relogin"),
-    [
-        (AlexapyTooManyRequestsError("rate"), False),
-        (AlexapyLoginError("login"), True),
-        (AlexapyConnectionError("down"), False),
-    ],
-)
-async def test_probe_worker_history_errors_set_backoff(hass, error, expects_relogin):
-    captured = await capture_setup(hass)
-    account = captured.account
-    trigger = account["last_called_probe_trigger"]
-    account["entities"]["media_player"][ECHO] = MagicMock()
-    history = AsyncMock(side_effect=error)
-    last_device = AsyncMock()
-    alexa_media._queue_last_called_activity(
-        account,
-        device_serial=ECHO,
-        customer_id=CUSTOMER,
-        activity_ts=1_000_000,
-        command="PUSH",
-    )
-    patches = _worker_patches(history, last_device)
-    with ExitStack() as stack:
-        for item in patches:
-            stack.enter_context(item)
-        report = stack.enter_context(
-            patch.object(alexa_media, "report_relogin_required")
-        )
-        try:
-            trigger("PUSH", 1_000_000)
-            await _wait_for(lambda: history.await_count >= 1)
-            await _wait_for(
-                lambda: account["last_called_probe_next_allowed"]
-                > alexa_media.time.monotonic()
-            )
-            if isinstance(error, AlexapyTooManyRequestsError):
-                assert account["last_called_probe_backoff_s"] > 0
-            else:
-                assert account["last_called_probe_backoff_s"] == 0
-            assert report.called is expects_relogin
-        finally:
-            await _stop_worker(account)
-    await captured.close()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "fallback_error",
-    [
-        None,
-        AlexapyLoginError("login"),
-        AlexapyConnectionError("down"),
-        AlexapyTooManyRequestsError("rate"),
-    ],
-)
-async def test_probe_worker_refresh_falls_back_to_last_device(hass, fallback_error):
-    captured = await capture_setup(hass)
-    account = captured.account
-    login = captured.login
-    trigger = account["last_called_probe_trigger"]
-    account["entities"]["media_player"][ECHO] = MagicMock()
-    history = AsyncMock(return_value=[])
-    fallback = {
-        "serialNumber": ECHO,
-        "timestamp": 1_500_000,
-        "summary": "fallback result",
-    }
-    if fallback_error is None:
-        last_device = AsyncMock(return_value=fallback)
-    else:
-        last_device = AsyncMock(side_effect=fallback_error)
-    alexa_media._queue_last_called_activity(
-        account,
-        device_serial=ECHO,
-        customer_id=CUSTOMER,
-        activity_ts=1_000_000,
-        command="PUSH",
-    )
-    patches = _worker_patches(history, last_device)
-    with ExitStack() as stack:
-        for item in patches:
-            stack.enter_context(item)
-        report = stack.enter_context(
-            patch.object(alexa_media, "report_relogin_required")
-        )
-        try:
-            trigger("GLOBAL_REFRESH", None)
-            await _wait_for(lambda: history.await_count >= 3)
-            if fallback_error is None:
-                await _wait_for(
-                    lambda: account.get("last_called")
-                    and account["last_called"]["summary"] == "fallback result"
-                )
-                assert account["last_called_activity_queue"] == []
-                last_device.assert_awaited_once_with(
-                    login, items=alexa_media.LAST_CALLED_ITEMS
-                )
-            else:
-                await _wait_for(
-                    lambda: account["last_called_probe_trigger_ts"] == 0
-                    and not account["last_called_probe_event"].is_set()
-                )
-                assert account["last_called"] is None
-                assert account["last_called_activity_queue"] == []
-                assert report.called is isinstance(fallback_error, AlexapyLoginError)
-        finally:
-            await _stop_worker(account)
     await captured.close()

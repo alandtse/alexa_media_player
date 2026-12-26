@@ -611,91 +611,6 @@ async def test_handle_event_disabled_and_empty_events():
 
 
 @pytest.mark.asyncio
-async def test_handle_event_last_called_change_variants():
-    hass, runtime = _hass_with_account()
-    client = _client(hass=hass)
-    runtime["login_obj"] = client._login
-    client._app_device_list = [
-        {"serialNumber": "APP"},
-        {"serialNumber": "OTHER_APP"},
-    ]
-    client._update_notify_targets = AsyncMock()
-    event = {
-        "last_called_change": {
-            "serialNumber": SERIAL,
-            "timestamp": 100,
-            "summary": "hello",
-            "response": "world",
-        }
-    }
-    with patch.object(mp, "is_http2_enabled", return_value=False):
-        await client._handle_event(event)
-
-    assert client._last_called is True
-    assert client._last_called_timestamp == 100
-    assert client._last_called_summary == "hello"
-    assert client._last_called_response == "world"
-    client._update_notify_targets.assert_awaited_once()
-    client.schedule_update_ha_state.assert_called()
-    client.async_schedule_update_ha_state.assert_called_with(force_refresh=True)
-
-    # An app device with a newer timestamp also becomes last called.
-    with patch.object(mp, "is_http2_enabled", return_value=True):
-        await client._handle_event(
-            {
-                "last_called_change": {
-                    "serialNumber": "APP",
-                    "timestamp": 101,
-                    "summary": "s2",
-                    "response": "r2",
-                }
-            }
-        )
-    assert client._last_called is True
-    assert client._last_called_timestamp == 101
-    assert client._update_notify_targets.await_count == 2
-    client.async_schedule_update_ha_state.assert_called_with(force_refresh=False)
-
-    # Same timestamp from an app device clears last_called.
-    await client._handle_event(
-        {
-            "last_called_change": {
-                "serialNumber": "APP",
-                "timestamp": 101,
-                "summary": "s2",
-                "response": "r2",
-            }
-        }
-    )
-    assert client._last_called is False
-    assert client._update_notify_targets.await_count == 2
-
-    await client._handle_event(
-        {
-            "last_called_change": {
-                "serialNumber": SERIAL,
-                "timestamp": 102,
-                "summary": "s3",
-                "response": "r3",
-            }
-        }
-    )
-    assert client._last_called is True
-
-    await client._handle_event(
-        {
-            "last_called_change": {
-                "serialNumber": "UNKNOWN",
-                "timestamp": 103,
-                "summary": "s4",
-                "response": "r4",
-            }
-        }
-    )
-    assert client._last_called is False
-
-
-@pytest.mark.asyncio
 async def test_handle_event_bluetooth_synthesizes_and_clears_session():
     hass, runtime = _hass_with_account()
     client = _client(hass=hass)
@@ -1237,30 +1152,6 @@ async def test_refresh_offline_clears_media_and_schedules():
 
 
 @pytest.mark.asyncio
-async def test_refresh_updates_last_called_and_notify_targets():
-    hass, runtime = _hass_with_account()
-    client = _client(hass=hass)
-    runtime["login_obj"] = client._login
-    runtime["last_called"] = {
-        "serialNumber": SERIAL,
-        "timestamp": 777,
-        "summary": "hello",
-        "response": "world",
-    }
-    client._update_notify_targets = AsyncMock()
-    await client.refresh(_device(), skip_api=True)
-    assert client._last_called is True
-    assert client._last_called_timestamp == 777
-    assert client._last_called_summary == "hello"
-    assert client._last_called_response == "world"
-    client._update_notify_targets.assert_awaited_once()
-
-    client._update_notify_targets.reset_mock()
-    await client.refresh(_device(), skip_api=True)
-    client._update_notify_targets.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_refresh_playing_parent_session_and_lemur_volume():
     hass, runtime = _hass_with_account()
     client = _client(hass=hass)
@@ -1501,21 +1392,12 @@ async def test_refresh_non_lemur_volume_forms():
     assert client.volume_level == pytest.approx(0.8)
 
 
-def test_get_last_called_variants():
-    hass, runtime = _hass_with_account()
-    client = _client(hass=hass)
-    runtime["login_obj"] = client._login
-    runtime["last_called"] = {"serialNumber": SERIAL}
-    assert client._get_last_called() is True
-    runtime["last_called"] = {"serialNumber": "APP"}
+def test_last_called_alias_resolution():
+    client = _client()
     client._app_device_list = [{"serialNumber": "APP"}]
-    assert client._get_last_called() is True
-    runtime["last_called"] = {"serialNumber": "OTHER"}
-    assert client._get_last_called() is False
-    runtime["last_called"] = None
-    assert client._get_last_called() is False
-    client.hass = None
-    assert client._get_last_called() is False
+    assert mp.last_called_player((client,), SERIAL) is client
+    assert mp.last_called_player((client,), "APP") is client
+    assert mp.last_called_player((client,), "OTHER") is None
 
 
 @pytest.mark.asyncio
@@ -2696,139 +2578,18 @@ def test_device_info_variants_and_should_poll():
 
 
 @pytest.mark.asyncio
-async def test_update_notify_targets_early_returns():
-    hass, runtime = _hass_with_account()
-    client = _client(hass=hass)
-    runtime["login_obj"] = client._login
-    hass.data = {DATA_ALEXAMEDIA: {}}
-    with patch.object(mp, "async_call_later") as call_later:
-        await client._update_notify_targets()
-        call_later.assert_not_called()
-
-        notify = object()  # lacks registered_targets
-        hass.data = {DATA_ALEXAMEDIA: {"notify_service": notify}}
-        await client._update_notify_targets()
-        call_later.assert_not_called()
-    hass.bus.fire.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_update_notify_targets_registers_and_fires_event():
-    hass, runtime = _hass_with_account()
-    client = _client(hass=hass)
-    runtime["login_obj"] = client._login
-    runtime["last_called"] = {
-        "serialNumber": SERIAL,
-        "timestamp": 999,
-        "summary": "s",
-        "response": "r",
-    }
-    client._last_called_timestamp = 999
-    client._last_called_summary = "s"
-    client._last_called_response = "r"
-    notify = MagicMock()
-    notify.registered_targets = {}
-    notify.targets = {}
-    notify.last_called = False
-    notify._target_service_name_prefix = "alexa_media"
-    notify.async_register_services = AsyncMock()
-    hass.data = {DATA_ALEXAMEDIA: {"notify_service": notify}}
-
-    with patch.object(mp, "async_call_later", MagicMock()) as call_later:
-        await client._update_notify_targets()
-
-    notify.async_register_services.assert_awaited_once()
-    call_later.assert_called_once()
-    assert call_later.call_args.args[1] == 0
-    callback = call_later.call_args.args[2]
-    callback(None)
-    hass.bus.fire.assert_called_once_with(
-        "alexa_media_last_called_event",
-        {
-            "last_called": SERIAL,
-            "name": "Living room",
-            "timestamp": 999,
-            "summary": "s",
-            "response": "r",
-        },
-    )
-
-
-@pytest.mark.asyncio
-async def test_update_notify_targets_mismatch_toggle_and_error():
-    hass, runtime = _hass_with_account()
-    client = _client(hass=hass)
-    runtime["login_obj"] = client._login
-    notify = MagicMock()
-    notify.registered_targets = {}
-    notify.targets = {"last_called": "some-uid"}
-    notify.last_called = True
-    notify._target_service_name_prefix = "alexa_media"
-    registered_flags = []
-
-    async def _register():
-        registered_flags.append(notify.last_called)
-
-    notify.async_register_services = AsyncMock(side_effect=_register)
-    hass.data = {DATA_ALEXAMEDIA: {"notify_service": notify}}
-
-    with patch.object(mp, "async_call_later", MagicMock()):
-        await client._update_notify_targets()
-
-    assert registered_flags == [True, False, True]
-    assert notify.last_called is True
-
-    registered_flags.clear()
-
-    async def _register_failing():
-        registered_flags.append(notify.last_called)
-        if len(registered_flags) == 2:
-            raise RuntimeError("boom")
-
-    notify.async_register_services = AsyncMock(side_effect=_register_failing)
-    notify.last_called = True
-    with (
-        patch.object(mp, "async_call_later", MagicMock()),
-        patch.object(mp._LOGGER, "exception") as exception_log,
-    ):
-        await client._update_notify_targets()
-    exception_log.assert_called_once()
-    assert registered_flags == [True, False]
-    assert notify.last_called is True
-
-
-@pytest.mark.asyncio
-async def test_update_notify_targets_duplicate_account_key_and_matching_mapping():
+async def test_refresh_notify_targets_before_platform_setup():
     hass = MagicMock()
     hass.data = {DATA_ALEXAMEDIA: {}}
-    runtime = install_account(hass, EMAIL, {"entities": {"media_player": {}}})
-    runtime2 = install_account(
-        hass, EMAIL, {"entities": {"media_player": {}}}, url="amazon.co.uk"
-    )
-    client = _client(hass=hass)
-    client._login = _login(url="amazon.co.uk")
-    client.entity_id = "media_player.echo_1"
-    runtime2["login_obj"] = client._login
+    await mp.async_refresh_notify_targets(hass)
+    hass.data[DATA_ALEXAMEDIA]["notify_service"] = object()
+    await mp.async_refresh_notify_targets(hass)
+    hass.bus.async_fire.assert_not_called()
     notify = MagicMock()
-    notify.registered_targets = {
-        "alexa_media_last_called_test_example_com_amazon_com": "com-client",
-        "alexa_media_last_called_test_example_com_amazon_co_uk": client.unique_id,
-    }
-    notify.targets = {
-        "last_called_test@example.com_amazon.com": "com-client",
-        "last_called_test@example.com_amazon.co.uk": client.unique_id,
-    }
-    notify.last_called = True
-    notify._target_service_name_prefix = "alexa_media"
     notify.async_register_services = AsyncMock()
-    hass.data = {DATA_ALEXAMEDIA: {"notify_service": notify}}
-
-    with patch.object(mp, "async_call_later", MagicMock()):
-        await client._update_notify_targets()
-
+    hass.data[DATA_ALEXAMEDIA]["notify_service"] = notify
+    await mp.async_refresh_notify_targets(hass)
     notify.async_register_services.assert_awaited_once()
-    assert client._account_record() is runtime2
-    assert runtime2 is not None
 
 
 def _group_fixture():

@@ -64,7 +64,10 @@ class _SetupCapture(SimpleNamespace):
     """Return the objects captured from one setup_alexa run."""
 
     async def close(self):
-        task = self.account.get("last_called_probe_task")
+        worker = self.account.get("activity_worker")
+        task = worker.task if worker else None
+        if worker:
+            worker.stop()
         if task is not None and not task.done():
             task.cancel()
             with pytest.raises(asyncio.CancelledError):

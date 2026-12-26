@@ -9,7 +9,6 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from alexapy import AlexapyConnectionError, AlexapyLoginError
-from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_URL
 from homeassistant.core import callback
@@ -33,11 +32,10 @@ from pytest_homeassistant_custom_component.common import (
 from runtime_test_helpers import install_account
 
 import custom_components.alexa_media as alexa_media
+from custom_components.alexa_media import activity, last_called
 from custom_components.alexa_media.const import CONF_DEBUG, DATA_ALEXAMEDIA, DOMAIN
 from custom_components.alexa_media.runtime_data import AlexaRuntimeData
 from custom_components.alexa_media.sensor import AlarmSensor, TimerSensor
-
-OTHER_SERIAL = "G090EDGE00000002"
 
 
 @pytest.fixture(autouse=True)
@@ -64,79 +62,6 @@ def _closure_value(func, name):
     """Return one free variable captured by a nested closure."""
     index = func.__code__.co_freevars.index(name)
     return func.__closure__[index].cell_contents
-
-
-def _captured_update_last_called(account):
-    trigger = account["last_called_probe_trigger"]
-    worker = _closure_value(trigger, "_last_called_probe_worker")
-    return _closure_value(worker, "update_last_called")
-
-
-def test_queue_activity_ignores_empty_serial_and_bad_timestamp():
-    account: dict = {}
-    alexa_media._queue_last_called_activity(
-        account,
-        device_serial="",
-        customer_id="CUSTOMER",
-        activity_ts=10,
-        command="PUSH",
-    )
-    assert "last_called_activity_queue" not in account
-
-    alexa_media._queue_last_called_activity(
-        account,
-        device_serial=ECHO,
-        customer_id="CUSTOMER",
-        activity_ts="not-a-number",
-        command="PUSH",
-    )
-    assert account["last_called_activity_queue"] == [
-        {
-            "serial": ECHO,
-            "customer_id": "CUSTOMER",
-            "activity_ts": 0,
-            "latest_activity_ts": 0,
-            "pushes": 1,
-            "command": "PUSH",
-        }
-    ]
-
-    alexa_media._queue_last_called_activity(
-        account,
-        device_serial=ECHO,
-        customer_id="CUSTOMER",
-        activity_ts=200,
-        command="PUSH_VOLUME_CHANGE",
-    )
-    item = account["last_called_activity_queue"][0]
-    assert item["activity_ts"] == 200
-    assert item["latest_activity_ts"] == 200
-    assert item["pushes"] == 2
-    assert item["command"] == "PUSH_VOLUME_CHANGE"
-
-    alexa_media._queue_last_called_activity(
-        account,
-        device_serial=ECHO,
-        customer_id="CUSTOMER",
-        activity_ts=100,
-        command="PUSH",
-    )
-    item = account["last_called_activity_queue"][0]
-    assert item["activity_ts"] == 100
-    assert item["latest_activity_ts"] == 200
-    assert item["pushes"] == 3
-
-    alexa_media._queue_last_called_activity(
-        account,
-        device_serial=ECHO,
-        customer_id="CUSTOMER",
-        activity_ts=None,
-        command="PUSH",
-    )
-    item = account["last_called_activity_queue"][0]
-    assert item["activity_ts"] == 100
-    assert item["latest_activity_ts"] == 0
-    assert item["pushes"] == 4
 
 
 def test_push_healthy_variants(monkeypatch):
@@ -243,145 +168,74 @@ def test_state_entity_ids_handles_single_sensor_and_alarm_panel():
     assert enabled == {"sensor.temp", "sensor.air", "guard-1"}
 
 
-def test_select_payload_filters_invalid_and_stale_records():
-    queue = [
-        {
-            "serial": ECHO,
-            "customer_id": "CUSTOMER",
-            "activity_ts": 200_000,
-            "latest_activity_ts": 200_000,
-        }
-    ]
-    records = [
-        # Invalid timestamp sorts last, then is rejected on the second parse.
-        {
-            "deviceSerialNumber": ECHO,
-            "creationTimestamp": "bad",
-            "description": {"summary": "bad timestamp"},
-        },
-        # Missing serial.
-        {"description": {"summary": "no serial"}, "creationTimestamp": 300_000},
-        # Unknown serial.
-        {
-            "deviceSerialNumber": OTHER_SERIAL,
-            "creationTimestamp": 300_000,
-            "description": {"summary": "other device"},
-        },
-        # Invalid utterance type.
-        {
-            "deviceSerialNumber": ECHO,
-            "creationTimestamp": 300_000,
-            "utteranceType": "WAKE_WORD_ONLY",
-            "description": {"summary": "wake word"},
-        },
-        # Invalid summary.
-        {
-            "deviceSerialNumber": ECHO,
-            "creationTimestamp": 300_000,
-            "description": {"summary": "!!!"},
-        },
-        # At or below the watermark.
-        {
-            "deviceSerialNumber": ECHO,
-            "creationTimestamp": 50_000,
-            "description": {"summary": "too old"},
-        },
-        # Newer than the watermark but older than the queued hint fudge window.
-        {
-            "deviceSerialNumber": ECHO,
-            "creationTimestamp": 100_000,
-            "description": {"summary": "stale hint"},
-        },
-    ]
-    account = {
-        "last_called_customer_history_ts": 50_000,
-        "last_called_last_pushed_activity": {},
-    }
-
-    payload, resolved = alexa_media._select_last_called_payload_from_records(
-        records, queue, account, {ECHO}
-    )
-    assert payload is None
-    assert resolved == set()
-
-    fresh = {
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"creationTimestamp": "bad"},
+        {"deviceSerialNumber": None},
+        {"utteranceType": "WAKE_WORD_ONLY"},
+        {"description": {"summary": "!!!"}},
+    ],
+)
+def test_activity_filters_invalid_records(overrides):
+    record = {
         "deviceSerialNumber": ECHO,
-        "creationTimestamp": 250_000,
+        "creationTimestamp": 1_780_000_000_000,
+        "utteranceType": "GENERAL",
         "description": {"summary": "  turn on the lights  "},
         "alexaResponse": "  okay  ",
     }
-    payload, resolved = alexa_media._select_last_called_payload_from_records(
-        [fresh], queue, account, {ECHO}
-    )
-    assert payload == {
+    assert activity.eligible_activity({**record, **overrides}) is None
+    assert activity.eligible_activity(record) == {
         "serialNumber": ECHO,
-        "timestamp": 250_000,
+        "timestamp": 1_780_000_000_000,
         "summary": "turn on the lights",
         "response": "okay",
+        "utterance_type": "GENERAL",
     }
-    assert resolved == {(ECHO, "CUSTOMER")}
-    assert alexa_media._select_last_called_payload_from_records(
-        [], queue, account, {ECHO}
-    ) == (None, set())
 
 
-def test_superseded_keys_ignore_invalid_activity_timestamps():
-    record = {
-        "deviceSerialNumber": ECHO,
-        "creationTimestamp": 1_000_000,
-        "description": {"summary": "hello"},
-    }
-    queue = [{"serial": ECHO, "latest_activity_ts": "invalid"}]
-    assert (
-        alexa_media._superseded_last_called_activity_keys([record], queue, {ECHO})
-        == set()
-    )
-
-
-def test_store_and_dispatch_converts_seconds_and_invalid_timestamp():
+@pytest.mark.asyncio
+async def test_publish_converts_seconds_and_rejects_invalid_timestamp():
     hass = MagicMock()
-    account = install_account(hass, EMAIL, {"last_called": None})
-    with patch.object(alexa_media, "async_dispatcher_send") as dispatch:
-        alexa_media._store_and_dispatch_last_called(
+    login = _make_login()
+    account = install_account(hass, EMAIL, {"login_obj": login})
+    with patch.object(last_called, "async_dispatcher_send") as dispatch:
+        await last_called.refresh_last_called(
             hass,
+            login,
             EMAIL,
             {"serialNumber": ECHO, "timestamp": 1_780_000_001, "summary": "hi"},
-            account=account,
         )
-
-    assert account["last_called"]["timestamp"] == 1_780_000_001_000
-    assert account["last_called_customer_history_ts"] == 1_780_000_001_000
-    dispatch.assert_called_once()
-    args = dispatch.call_args.args
-    assert args[1] == f"{DOMAIN}_{alexa_media.hide_email(EMAIL)}"[0:32]
-    assert args[2] == {"last_called_change": account["last_called"]}
-
-    # Invalid/non-numeric timestamps are left untouched and do not advance state.
-    with patch.object(alexa_media, "async_dispatcher_send") as dispatch:
-        alexa_media._store_and_dispatch_last_called(
+        assert account["last_called"]["timestamp"] == 1_780_000_001_000
+        dispatch.assert_called_once_with(
             hass,
+            f"{DOMAIN}_{alexa_media.hide_email(EMAIL)}"[:32],
+            {"last_called_change": account["last_called"]},
+        )
+        await last_called.refresh_last_called(
+            hass,
+            login,
             EMAIL,
             {"serialNumber": ECHO, "timestamp": "oops", "summary": "new"},
-            force=True,
-            account=account,
         )
-    assert account["last_called"]["timestamp"] == "oops"
-    assert account["last_called_customer_history_ts"] == 1_780_000_001_000
-    dispatch.assert_called_once()
+        assert account["last_called"]["timestamp"] == 1_780_000_001_000
+        dispatch.assert_called_once()
 
 
-def test_store_and_dispatch_skips_without_account():
+@pytest.mark.asyncio
+async def test_refresh_skips_without_account():
     hass = MagicMock()
-    with patch.object(alexa_media, "async_dispatcher_send") as dispatch:
-        alexa_media._store_and_dispatch_last_called(
-            hass, "missing@example.com", {"summary": "hi"}
-        )
+    with (
+        patch.object(last_called, "get_account_or_none", return_value=None),
+        patch.object(
+            alexa_media.AlexaAPI, "get_last_device_serial", AsyncMock()
+        ) as history,
+        patch.object(last_called, "async_dispatcher_send") as dispatch,
+    ):
+        await last_called.refresh_last_called(hass, _make_login(), EMAIL)
+    history.assert_not_awaited()
     dispatch.assert_not_called()
-
-
-def test_cooldown_helpers_handle_missing_account():
-    assert alexa_media._in_last_called_429_cooldown(None) is False
-    assert alexa_media._in_last_called_429_cooldown({}) is False
 
 
 @pytest.mark.asyncio
@@ -394,7 +248,6 @@ async def test_global_last_called_update_failure_paths():
         {
             "login_obj": login,
             "last_called_api_lock": asyncio.Lock(),
-            "last_called_probe_trigger": MagicMock(),
         },
     )
 
@@ -403,20 +256,18 @@ async def test_global_last_called_update_failure_paths():
     ) as history:
         # Network not allowed returns before any API call.
         login.close_requested = True
-        await alexa_media._async_update_last_called_global(hass, login, EMAIL)
+        await alexa_media.refresh_last_called(hass, login, EMAIL)
         login.close_requested = False
         history.assert_not_awaited()
 
         # Direct update with a replaced/mismatched login is ignored.
         other_login = _make_login()
-        await alexa_media._async_update_last_called_global(
-            hass, other_login, EMAIL, direct=True
-        )
+        await alexa_media.refresh_last_called(hass, other_login, EMAIL)
         history.assert_not_awaited()
 
     # Success clears a previous 429 backoff.
-    account["last_called_probe_backoff_s"] = 30.0
-    account["last_called_probe_next_allowed"] = 0.0
+    account["activity_429_backoff"] = 30.0
+    account["activity_backoff_until"] = 0.0
     valid = {
         "serialNumber": ECHO,
         "timestamp": 1_780_000_000_000,
@@ -428,13 +279,11 @@ async def test_global_last_called_update_failure_paths():
             "get_last_device_serial",
             AsyncMock(return_value=valid),
         ),
-        patch.object(alexa_media, "async_dispatcher_send"),
+        patch.object(last_called, "async_dispatcher_send"),
     ):
-        await alexa_media._async_update_last_called_global(
-            hass, login, EMAIL, direct=True
-        )
-    assert account["last_called_probe_backoff_s"] == 0.0
-    assert account["last_called_probe_next_allowed"] == 0.0
+        await alexa_media.refresh_last_called(hass, login, EMAIL)
+    assert account.get("activity_429_backoff", 0) == 0.0
+    assert account["activity_backoff_until"] == 0.0
     assert account["last_called"] == valid
 
 
@@ -459,7 +308,6 @@ async def test_global_last_called_update_handles_bad_results(effect, expected):
         {
             "login_obj": login,
             "last_called_api_lock": asyncio.Lock(),
-            "last_called_probe_trigger": MagicMock(),
         },
     )
     if isinstance(effect, BaseException):
@@ -468,12 +316,10 @@ async def test_global_last_called_update_handles_bad_results(effect, expected):
         history = AsyncMock(return_value=effect)
     with (
         patch.object(alexa_media.AlexaAPI, "get_last_device_serial", history),
-        patch.object(alexa_media, "report_relogin_required") as report,
-        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+        patch.object(activity, "report_relogin_required") as report,
+        patch.object(last_called, "async_dispatcher_send") as dispatch,
     ):
-        await alexa_media._async_update_last_called_global(
-            hass, login, EMAIL, direct=True
-        )
+        await alexa_media.refresh_last_called(hass, login, EMAIL)
 
     assert account.get("last_called") is None
     dispatch.assert_not_called()
@@ -493,7 +339,6 @@ async def test_global_last_called_update_propagates_cancellation():
         {
             "login_obj": login,
             "last_called_api_lock": asyncio.Lock(),
-            "last_called_probe_trigger": MagicMock(),
         },
     )
     with patch.object(
@@ -502,9 +347,7 @@ async def test_global_last_called_update_propagates_cancellation():
         AsyncMock(side_effect=asyncio.CancelledError),
     ):
         with pytest.raises(asyncio.CancelledError):
-            await alexa_media._async_update_last_called_global(
-                hass, login, EMAIL, direct=True
-            )
+            await alexa_media.refresh_last_called(hass, login, EMAIL)
 
 
 @pytest.mark.asyncio
@@ -791,7 +634,7 @@ async def test_background_last_called_metrics_cancel_and_error_paths():
     metrics = MagicMock()
 
     with (
-        patch.object(alexa_media, "_async_update_last_called_global", AsyncMock()),
+        patch.object(alexa_media, "refresh_last_called", AsyncMock()),
         patch.object(alexa_media, "get_metrics", return_value=metrics),
     ):
         await alexa_media._async_update_last_called_background(hass, login, EMAIL)
@@ -800,7 +643,7 @@ async def test_background_last_called_metrics_cancel_and_error_paths():
     with (
         patch.object(
             alexa_media,
-            "_async_update_last_called_global",
+            "refresh_last_called",
             AsyncMock(side_effect=asyncio.CancelledError),
         ),
         pytest.raises(asyncio.CancelledError),
@@ -810,7 +653,7 @@ async def test_background_last_called_metrics_cancel_and_error_paths():
     with (
         patch.object(
             alexa_media,
-            "_async_update_last_called_global",
+            "refresh_last_called",
             AsyncMock(side_effect=RuntimeError("boom")),
         ),
         patch.object(alexa_media, "get_metrics", return_value=None),
@@ -1006,85 +849,16 @@ async def test_login_status_handles_no_active_flow_after_reauth_start():
 
 
 @pytest.mark.asyncio
-async def test_update_last_called_closure_fetch_and_failure_paths(hass):
+async def test_direct_refresh_rejects_invalid_summary_and_cooldown(hass):
     captured = await capture_setup(hass)
-    account = captured.account
-    login = captured.login
-    update_last_called = _captured_update_last_called(account)
-    valid = {
-        "serialNumber": ECHO,
-        "timestamp": 1_780_000_000_000,
-        "summary": "turn on lights",
-        "response": "",
-    }
-
-    # Explicit invalid summary is ignored before any API call.
+    account, login = captured.account, captured.login
     with patch.object(
         alexa_media.AlexaAPI, "get_last_device_serial", AsyncMock()
     ) as history:
-        await update_last_called(login, {"summary": "!!!", "response": ""})
+        await last_called.refresh_last_called(hass, login, EMAIL, {"summary": "!!!"})
+        account["activity_backoff_until"] = 1e18
+        await last_called.refresh_last_called(hass, login, EMAIL)
         history.assert_not_awaited()
-
-    # No account record falls back to a direct API read.
-    with (
-        patch.object(alexa_media, "get_account_or_none", return_value=None),
-        patch.object(
-            alexa_media.AlexaAPI,
-            "get_last_device_serial",
-            AsyncMock(return_value=valid),
-        ) as history,
-        patch.object(alexa_media, "async_dispatcher_send"),
-    ):
-        await update_last_called(login)
-    history.assert_awaited_once_with(login)
-    assert account["last_called"] == valid
-
-    # Cooldown prevents the API call and returns early.
-    account["last_called_probe_backoff_s"] = 30.0
-    account["last_called_probe_next_allowed"] = 1e18
-    with patch.object(
-        alexa_media.AlexaAPI, "get_last_device_serial", AsyncMock()
-    ) as history:
-        await update_last_called(login)
-        history.assert_not_awaited()
-    account["last_called_probe_backoff_s"] = 0.0
-    account["last_called_probe_next_allowed"] = 0.0
-
-    error_cases = [
-        (AlexapyTooManyRequestsError("rate"), False),
-        (AlexapyLoginError("login"), True),
-        (AlexapyConnectionError("down"), False),
-        (TypeError("bad"), False),
-        ("not-a-dict", False),
-        ({"serialNumber": ECHO, "summary": "!!!"}, False),
-    ]
-    for effect, reports in error_cases:
-        account["last_called_probe_backoff_s"] = 0.0
-        account["last_called_probe_next_allowed"] = 0.0
-        history = (
-            AsyncMock(side_effect=effect)
-            if isinstance(effect, BaseException)
-            else AsyncMock(return_value=effect)
-        )
-        with (
-            patch.object(alexa_media.AlexaAPI, "get_last_device_serial", history),
-            patch.object(alexa_media, "report_relogin_required") as report,
-            patch.object(alexa_media, "async_dispatcher_send") as dispatch,
-        ):
-            await update_last_called(login)
-        assert report.called is reports
-        dispatch.assert_not_called()
-
-    # Cancellation is propagated unchanged.
-    account["last_called_probe_backoff_s"] = 0.0
-    account["last_called_probe_next_allowed"] = 0.0
-    with patch.object(
-        alexa_media.AlexaAPI,
-        "get_last_device_serial",
-        AsyncMock(side_effect=asyncio.CancelledError),
-    ):
-        with pytest.raises(asyncio.CancelledError):
-            await update_last_called(login)
     await captured.close()
 
 

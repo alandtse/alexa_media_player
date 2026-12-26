@@ -97,12 +97,134 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.archive_list`                  | Archive a custom Alexa list, or restore it.             |
 | `alexa_media.delete_list`                   | Delete a custom Alexa list.                             |
 
-`alexa_media.update_last_called` waits for a direct history refresh attempt for
-each selected account. An active rate-limit cooldown skips the attempt. Amazon
-may still return the previous voice interaction because the latest record is
-not yet available in Alexa Voice History. Home Assistant can deliver state and
-event updates after the action returns. An unchanged result emits no Last Called
-change event.
+## Last Called event
+
+AMP fires `alexa_media_last_called_event` after writing the affected media
+player states and refreshing the legacy notify targets when available. The
+event includes the selected player's `entity_id` and its existing
+`last_called` serial, `name`, `timestamp`, `summary`, and `response` fields.
+
+The `alexa_media.update_last_called` action waits for each selected account's
+history refresh to finish. It reads directly even if a push probe is pending,
+and shares the account's API lock and rate-limit cooldown. During an active
+cooldown the action can return without a history read. The background startup
+lookup retries a reported throttle up to twice, after the shared cooldown,
+without blocking setup. The throttle streak resets only on a confirmed history
+page or usable direct lookup result. The action uses
+AlexaPy's paginated Last Called lookup and stops at the first result AlexaPy
+considers eligible. Manual refresh and push activity
+submit independent selections. AMP advances Last Called only when the parent
+timestamp is newer than the current selection. Equal timestamps retain the
+current selection, including when a response has been revised. A state change
+writes player states, refreshes notify targets, and fires the public Last
+Called event. Alias changes can reconcile cached states and notify targets
+without replaying that event. Awaiting the action does not guarantee Amazon
+has made the latest voice interaction available.
+
+AMP uses the alexa-remote2 8.1.1 activity queue. A first or unchanged volume
+or EQ push qualifies, as does a push received less than two seconds after the
+other type on the same device. Hints use local receipt time. A distinct hint
+restarts the debounce using the interval captured at the start of the cycle. The same device/profile hint is coalesced
+while that timer is armed.
+
+AMP reads one shared history page per probe, starting 60 seconds before the
+oldest hint. AlexaPy may perform transport retries within a single logical page
+read. It matches the live queue, including hints received during a read,
+by device serial and customer ID. A record must be at most ten seconds older
+than the hint. A non-wake record newer than the device watermark (initially 30
+seconds before the page is processed) advances that watermark and retires its
+hint. Newly discovered meaningful records older than a warm watermark can
+still publish individual events within the live hint and initial age bounds. An unresolved queue uses the same captured interval between reads. The shared
+miss counter resets on a match and retires only hints covered by the exhausted
+read on the third ordinary miss or sixth wake-only miss. Later arrivals can
+match the current page or receive their own probe. Hints received during timing
+persistence begin a new acquisition cycle.
+
+The default acquisition interval is 3.00 seconds. Five clean first-read
+successes reduce the interval by 0.25 seconds. Clean second- and third-read
+successes increase it by 0.25 and 0.50 seconds, respectively. The interval
+stays between 1.00 and 5.00 seconds. Misses, transport trouble, lock contention
+with direct history, and cycles joined by another device/profile do not change
+the learner. The Activity Acquisition Interval account diagnostic reports
+its current value and last adjustment. The learned interval, previous interval,
+and adjustment reason are stored per config entry when the interval changes.
+Core restarts and integration reloads restore these values even if the
+diagnostic sensor is disabled. The first-probe success streak, hints, and
+outstanding requests are not restored. Invalid or missing data falls back to
+the default interval.
+
+AlexaPy 1.41.0 supplies the RVH customer ID and masks both customer identifiers
+in debug payloads. A missing customer ID cannot match a push hint. The HA
+consumer provisionally classifies GENERAL, CIF and NO_TEXT_OR_AUDIO_STORED
+as voice only when a meaningful transcript is present. ROUTINES_3P counts
+as activity, not voice, and does not require a transcript. Arbitration,
+wake-only, ASR timeouts and unknown types are excluded.
+
+The same matched records produce individual events oldest first:
+
+| Event                           | Selection                                                  |
+| ------------------------------- | ---------------------------------------------------------- |
+| `alexa_media_activity`          | Each newly acquired meaningful parent record               |
+| `alexa_media_voice_command`     | Each newly acquired eligible voice record (legacy schema)  |
+| `alexa_media_last_active_event` | Newest meaningful record, when it advances Last Active     |
+| `alexa_media_last_called_event` | Newest eligible voice record, when it advances Last Called |
+
+Last Active exposes `last_active`, `last_active_timestamp`,
+`last_active_summary`, `last_active_response`, and
+`last_active_utterance_type` on media players. It does not create a notify
+target or change the legacy Last Called notify target. Both individual event
+streams deduplicate overlapping live pages by parent record key, device serial
+and timestamp (serial and timestamp if no key was supplied). A delayed matched
+record can emit individual events without moving either latest state backwards. The order across separate requests
+depends on when Amazon makes the records available.
+
+Startup, explicit refresh and polling retain the direct historical lookup
+and do not replay live Activity events or initialize Last Active. The
+published AlexaPy 1.40.2 direct lookup does not yet expose utterance type
+or exclude ROUTINES_3P during pagination; aligning its eligibility with the
+provisional live classification is a prerequisite for production release.
+
+These rules have the same limits as NR. A non-wake record can retire a hint
+even if HA filters the record. A second command that shares a retired hint can
+remain unseen until a later push, and a device without its own hint cannot
+match another device's. A physical volume or EQ adjustment can qualify and
+spend the miss budget without producing a command record. Explicit refresh can
+read history independently when it is already available.
+
+### Troubleshooting missing voice activity
+
+An audible Alexa response can occur without a matching record in Review Alexa
+History. Check Amazon's history across all devices and profiles, then compare
+the command time with AMP's push, probe, and activity-selection logs. If AMP
+accepts hints and finishes its retries, an empty page or a page with no eligible
+activity can explain why no event was emitted. In an Echo Dot validation trial,
+both AMP and an independent client missed the same interaction. A later command
+appeared in Amazon history and both clients detected it without an AMP reload.
+
+For live troubleshooting, enable DEBUG for only the acquisition and publication
+modules to limit unrelated log traffic:
+
+```yaml
+logger:
+  logs:
+    custom_components.alexa_media.activity: debug
+    custom_components.alexa_media.last_called: debug
+```
+
+Each probe reports the timestamp, redacted device serial, known utterance type,
+eligibility reason and hint-match count for each returned record. Publication
+logs distinguish rejected and duplicate records from actual events, and report
+whether the latest selections advance or remain unchanged. Cycle summaries show
+the attempt of the first publication, retry exhaustion, and whether adaptive
+timing accepted the cycle as a sample. Hint-match counts are not unique record
+or event counts. These diagnostics omit transcripts, responses, profile IDs,
+record keys and device names.
+
+A newly discovered eligible record within the live hint window can emit an
+individual event even if a newer interaction on that device has already
+been published. Only a record newer than its device watermark can retire
+a non-wake hint. That watermark is independent of the parent timestamps
+used for account-wide Last Called and Last Active state.
 
 ## Editing an active alarm
 

@@ -145,6 +145,39 @@ class TestTtsCacheLocation:
         assert tts_cache_location(hass, legacy=False).signed is False
         assert "serves publicly" in caplog.text
 
+    @pytest.mark.parametrize("media_path", ["www", "www/media", "link"])
+    async def test_media_dir_inside_www_is_not_private(
+        self, hass, config_dir, caplog, media_path
+    ):
+        """/local/ serves those files too, so a signed link would not protect them."""
+        (config_dir / "www" / "media").mkdir(parents=True)
+        (config_dir / "link").symlink_to(config_dir / "www")
+        hass.config.components.add("media_source")
+        hass.config.media_dirs = {"local": str(config_dir / media_path)}
+
+        location = tts_cache_location(hass, legacy=False)
+
+        assert location.directory == _legacy_dir(hass)
+        assert location.url_path == "/local/alexa_tts"
+        assert location.signed is False
+        assert "Every media directory is inside the public www folder" in caplog.text
+
+    async def test_skips_public_media_dir_for_a_private_one(
+        self, hass, config_dir, tmp_path, caplog
+    ):
+        hass.config.components.add("media_source")
+        hass.config.media_dirs = {
+            "local": str(config_dir / "www"),
+            "nas": str(tmp_path / "nas"),
+        }
+
+        location = tts_cache_location(hass, legacy=False)
+
+        assert location.directory == tmp_path / "nas" / "alexa_tts"
+        assert location.url_path == "/media/nas/alexa_tts"
+        assert location.signed is True
+        assert "serves publicly" not in caplog.text
+
 
 class TestTtsAudioUrl:
     """The URL handed to Amazon."""
@@ -327,6 +360,43 @@ class TestPrepareTtsCache:
         await prepare_tts_cache(hass, {})
 
         assert audio.exists()
+
+    async def test_setup_keeps_cache_when_media_dir_is_www(self, hass, config_dir):
+        """The folder being cleared must never be the one in use."""
+        audio = _old_audio(hass)
+        hass.config.components.add("media_source")
+        hass.config.media_dirs = {"local": str(config_dir / "www")}
+
+        await prepare_tts_cache(hass, {})
+
+        assert audio.exists()
+
+    async def test_platform_setup_survives_unreadable_www(
+        self, hass, media_dir, caplog
+    ):
+        """Failing to clear the old cache must not cost the user their players."""
+        install_account(hass, EMAIL, {"options": {}})
+        real_is_dir = Path.is_dir
+
+        def _is_dir(self, *args, **kwargs):
+            if self == _legacy_dir(hass):
+                raise PermissionError("denied")
+            return real_is_dir(self, *args, **kwargs)
+
+        with (
+            patch.object(Path, "is_dir", _is_dir),
+            patch(
+                "custom_components.alexa_media.media_player.add_devices",
+                return_value=True,
+            ) as add,
+        ):
+            assert await async_setup_platform(
+                hass, {"email": EMAIL, "url": "amazon.com"}, MagicMock()
+            )
+
+        add.assert_called_once()
+        assert "Could not clear the old public TTS cache: denied" in caplog.text
+        assert (media_dir / "alexa_tts").is_dir()
 
     async def test_platform_setup_survives_unusable_cache(
         self, hass, media_dir, caplog

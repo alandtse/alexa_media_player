@@ -145,7 +145,10 @@ async def prepare_tts_cache(hass: HomeAssistant, account: Any) -> None:
         _LOGGER.warning("Could not create the Alexa TTS cache: %s", err)
         return
     if location.signed and not legacy_cache_in_use(hass):
-        await hass.async_add_executor_job(remove_legacy_cache, hass)
+        try:
+            await hass.async_add_executor_job(remove_legacy_cache, hass)
+        except OSError as err:
+            _LOGGER.warning("Could not clear the old public TTS cache: %s", err)
 
 
 def _fetch_tts_audio(media_url: str, output_file_path: str) -> None:

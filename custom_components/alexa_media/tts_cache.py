@@ -73,12 +73,12 @@ def _warn_public_fallback(reason: str) -> None:
 
 
 def tts_cache_location(hass: HomeAssistant, legacy: bool) -> TtsCacheLocation:
-    """Return where cloud_say audio should be cached for this account.
+    """Return where cloud_say audio should be cached. Run in the executor.
 
     Falls back to the legacy www/ location only when asked to, or when there is
-    no media directory served by media_source to put the cache in. The manifest
-    lists media_source in after_dependencies, so if it is configured at all it
-    is set up before this integration.
+    no private media directory served by media_source to put the cache in. The
+    manifest lists media_source in after_dependencies, so if it is configured at
+    all it is set up before this integration.
     """
     if legacy:
         return _legacy_location(hass)
@@ -89,12 +89,19 @@ def tts_cache_location(hass: HomeAssistant, legacy: bool) -> TtsCacheLocation:
             "part of default_config, enabled?)"
         )
         return _legacy_location(hass)
-    source_dir_id = "local" if "local" in media_dirs else next(iter(media_dirs))
-    return TtsCacheLocation(
-        directory=Path(media_dirs[source_dir_id]) / TTS_CACHE_SUBDIR,
-        url_path=f"/media/{source_dir_id}/{TTS_CACHE_SUBDIR}",
-        signed=True,
-    )
+    # Anything inside www/ is also served at /local/, so signing wouldn't protect it.
+    public_dir = Path(hass.config.path("www")).resolve()
+    # "local" first, then the order they are configured in
+    for source_dir_id in sorted(media_dirs, key=lambda dir_id: dir_id != "local"):
+        directory = Path(media_dirs[source_dir_id]) / TTS_CACHE_SUBDIR
+        if not directory.resolve().is_relative_to(public_dir):
+            return TtsCacheLocation(
+                directory=directory,
+                url_path=f"/media/{source_dir_id}/{TTS_CACHE_SUBDIR}",
+                signed=True,
+            )
+    _warn_public_fallback("Every media directory is inside the public www folder")
+    return _legacy_location(hass)
 
 
 async def async_prepare_cache_location(
@@ -107,7 +114,7 @@ async def async_prepare_cache_location(
     builds the URL from the one it was given, so the two always match. Raises
     OSError only if the legacy location can't be used either.
     """
-    location = tts_cache_location(hass, legacy)
+    location = await hass.async_add_executor_job(tts_cache_location, hass, legacy)
     try:
         await hass.async_add_executor_job(ensure_cache_dir, location)
     except OSError as err:

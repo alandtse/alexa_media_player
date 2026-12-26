@@ -1,6 +1,7 @@
 """Edge-case tests for helper functions."""
 
 import asyncio
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -446,12 +447,19 @@ def test_report_relogin_required_validates_context_and_fires_event():
     )
 
 
+async def _restore_login(login):
+    """Pass a login test the way AlexaPy does."""
+    login.status = {"login_successful": True}
+    return True
+
+
 @pytest.fixture
 def failed_login():
     """Provide an account whose login failed, and the patched relogin report."""
     login = MagicMock(email=EMAIL, url="amazon.com")
     login.status = {"login_successful": False}
     login.test_loggedin = AsyncMock(return_value=False)
+    login.restore = partial(_restore_login, login)
     hass = MagicMock()
     account = install_account(hass, EMAIL, {"login_obj": login})
     with patch(
@@ -469,7 +477,7 @@ async def test_reads_that_fail_together_share_one_login_test(failed_login, worki
 
     async def _test_loggedin():
         await release.wait()
-        return working
+        return await login.restore() if working else False
 
     login.test_loggedin.side_effect = _test_loggedin
     reads = [asyncio.create_task(async_recover_login(hass, login)) for _ in range(3)]
@@ -481,6 +489,7 @@ async def test_reads_that_fail_together_share_one_login_test(failed_login, worki
     assert report.call_count == int(not working)
 
     # A later episode is tested and reported again.
+    login.status = {"login_successful": False}
     login.test_loggedin.side_effect = None
     login.test_loggedin.return_value = False
     assert await async_recover_login(hass, login) is False
@@ -492,7 +501,7 @@ async def test_reads_that_fail_together_share_one_login_test(failed_login, worki
 async def test_failed_login_is_not_reported_when_it_works_or_was_replaced(failed_login):
     """A working, replaced or already renewing login is not reported."""
     hass, account, login, report = failed_login
-    login.test_loggedin.return_value = True
+    login.test_loggedin.side_effect = login.restore
     assert await async_recover_login(hass, login) is True
 
     account["login_in_progress"] = True
@@ -569,9 +578,28 @@ async def test_login_that_cannot_be_tested_requests_a_relogin(failed_login):
     assert await async_recover_login(hass, login) is False
     report.assert_called_once_with(hass, login, EMAIL, require_status=False)
 
-    login.test_loggedin.side_effect = None
-    login.test_loggedin.return_value = True
+    login.test_loggedin.side_effect = login.restore
     assert await async_recover_login(hass, login) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_test_holds", [True, False])
+async def test_read_failing_as_the_login_test_ends_is_not_missed(
+    failed_login, second_test_holds
+):
+    """A login marked failed while AlexaPy saves its cookies is tested again."""
+    hass, _account, login, report = failed_login
+
+    async def _marked_failed_again():
+        await login.restore()
+        held = second_test_holds and login.test_loggedin.await_count == 2
+        login.status["login_successful"] = held
+        return True
+
+    login.test_loggedin.side_effect = _marked_failed_again
+    assert await async_recover_login(hass, login) is second_test_holds
+    assert login.test_loggedin.await_count == 2
+    assert report.call_count == int(not second_test_holds)
 
 
 @pytest.mark.parametrize(

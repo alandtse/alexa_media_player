@@ -296,6 +296,7 @@ def _valid_utterance_type(record: dict) -> bool:
         "DEVICE_ARBITRATION",
         "ASR_TIMEOUT",
         "WAKE_WORD_ONLY",
+        "ROUTINES_3P",
     }:
         return False
     return True
@@ -2239,6 +2240,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 "event": after,
             },
         )
+        if superseded:
+            # The snapshot that shows this dismissal is not published.
+            async_dispatcher_send(
+                hass,
+                f"{DOMAIN}_{hide_email(email)}"[0:32],
+                {"alarm_dismissed": after},
+            )
 
     @_catch_login_errors
     async def process_notifications(
@@ -2329,6 +2337,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             _LOGGER.debug(
                 "%s: Ignoring notifications older than the current snapshot",
                 hide_email(email),
+            )
+            async_dispatcher_send(
+                hass,
+                f"{DOMAIN}_{hide_email(email)}"[0:32],
+                {"superseded_notifications": notifications},
             )
             return False
         account_dict["notifications_read_started"] = read_started

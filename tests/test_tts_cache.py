@@ -1,9 +1,11 @@
 """Tests for where cloud_say audio is cached and how Amazon is sent to it."""
 
+import asyncio
 from contextlib import contextmanager
 import json
 from pathlib import Path
 import subprocess
+import threading
 from unittest.mock import MagicMock, patch
 
 from homeassistant.components.http.auth import STORAGE_KEY
@@ -176,6 +178,8 @@ class TestRemoveLegacyCache:
         legacy.mkdir(parents=True)
         (legacy / "a_input.mp3").write_bytes(b"x")
         (legacy / "a_output.mp3").write_bytes(b"x")
+        # Left by a conversion that was killed before it could clean up
+        (legacy / "b_output.mp3.0123abcd_partial.mp3").write_bytes(b"x")
 
         await hass.async_add_executor_job(remove_legacy_cache, hass)
 
@@ -519,6 +523,50 @@ class TestCloudSay:
             )
 
         assert list((media_dir / "alexa_tts").iterdir()) == []
+
+    async def test_failed_call_keeps_audio_another_echo_is_playing(
+        self, hass, media_dir
+    ):
+        """Two Echos play the same TTS; one download fails after the other is done."""
+        hass.data[STORAGE_KEY] = "content-user-token-id"
+        clients = [_client(hass, {}), _client(hass, {})]
+        for client in clients:
+            client.sent = None
+        both_downloading = threading.Barrier(2, timeout=5)
+        first_call_done = threading.Event()
+
+        def _download(url, path):
+            # Neither call finds a cached file, so both get as far as downloading.
+            if both_downloading.wait() == 0:
+                _fake_download(url, path)
+                return
+            assert first_call_done.wait(5)
+            raise OSError("connection reset")
+
+        with (
+            _resolves_to("/api/tts_proxy/abc123.mp3"),
+            patch(
+                "custom_components.alexa_media.media_player.urllib.request.urlretrieve",
+                new=_download,  # a mock would run on the event loop
+            ),
+        ):
+            calls = [
+                asyncio.create_task(
+                    client.async_play_tts_cloud_say(
+                        PUBLIC_URL, "media-source://tts/x", announce=True
+                    )
+                )
+                for client in clients
+            ]
+            await asyncio.wait(calls, return_when=asyncio.FIRST_COMPLETED)
+            first_call_done.set()
+            results = await asyncio.gather(*calls, return_exceptions=True)
+
+        assert [str(result) for result in results if result] == ["connection reset"]
+        assert [client.sent is None for client in clients].count(True) == 1
+        cache = media_dir / "alexa_tts"
+        assert [p.name for p in cache.iterdir()] == ["abc123_output.mp3"]
+        assert (cache / "abc123_output.mp3").read_bytes() == b"converted"
 
     async def test_read_only_media_dir_writes_and_links_to_www(
         self, hass, read_only_media

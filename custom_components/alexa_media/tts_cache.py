@@ -32,7 +32,7 @@ from .helpers import config_entry_option
 _LOGGER = logging.getLogger(__name__)
 
 # Only files this integration writes; anything else in www/alexa_tts is left alone.
-_CACHE_FILE_PATTERNS = ("*_input.mp3", "*_output.mp3")
+_CACHE_FILE_PATTERNS = ("*_input.mp3", "*_partial.mp3", "*_output.mp3")
 
 # Warn about the public fallback once per run, not on every announcement.
 _warned_public_fallback = False

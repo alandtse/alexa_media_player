@@ -270,9 +270,11 @@ Those cached files are deleted on startup, unless an account still uses that
 folder (see below).
 
 If a reverse proxy exposes only `/local/alexa_tts` to the internet, allow
-`/media/local/alexa_tts` instead. Or turn on **Keep TTS audio in www/alexa_tts
-(deprecated)** in the integration options to keep the old behaviour for now.
-That option will be removed in a future release.
+`/media/local/alexa_tts` instead. If you set `media_dirs` without one named
+`local`, the first one listed is used: allow `/media/<name>/alexa_tts`. Or turn
+on **Keep TTS audio in www/alexa_tts (deprecated)** in the integration options
+to keep the old behaviour for now. That option will be removed in a future
+release.
 
 If the `media_source` integration (part of `default_config`) isn't loaded, or
 the media folder can't be written to, the integration logs a warning and falls

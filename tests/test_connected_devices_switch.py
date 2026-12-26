@@ -16,12 +16,15 @@ import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media import switch as switch_platform
 from custom_components.alexa_media.const import (
     CONF_EXTENDED_ENTITY_DISCOVERY,
+    CONNECTED_DEVICES_RELOAD_FAILED,
+    CONNECTED_DEVICES_RELOAD_PENDING,
     DEFAULT_EXTENDED_ENTITY_DISCOVERY,
     DOMAIN,
 )
 from custom_components.alexa_media.runtime_data import AlexaRuntimeData
 from custom_components.alexa_media.switch import (
     AlexaAccountConnectedDevicesSwitch,
+    async_refresh_switches,
     async_setup_entry,
     async_unload_entry,
 )
@@ -40,18 +43,23 @@ def _entry(
     entry_id: str | None = "entry-one",
     data=None,
     options=None,
+    runtime_data=None,
 ):
     return SimpleNamespace(
         entry_id=entry_id,
         data={"email": EMAIL, **(data or {})},
         options=dict(options or {}),
+        runtime_data=runtime_data,
         async_on_unload=MagicMock(),
     )
 
 
-def test_connected_devices_switch_metadata_and_option_precedence():
-    """The switch is a config entity bound to the account device."""
-    entry = _entry(data={CONF_EXTENDED_ENTITY_DISCOVERY: True})
+def test_connected_devices_switch_metadata_and_applied_state():
+    """The switch reports applied runtime state, not an unapplied saved option."""
+    entry = _entry(
+        data={CONF_EXTENDED_ENTITY_DISCOVERY: True},
+        runtime_data={"options": {CONF_EXTENDED_ENTITY_DISCOVERY: True}},
+    )
     entity = AlexaAccountConnectedDevicesSwitch(entry)
 
     assert entity.unique_id == "entry-one_connected_devices"
@@ -60,14 +68,20 @@ def test_connected_devices_switch_metadata_and_option_precedence():
     assert entity.icon == "mdi:devices"
     assert entity.should_poll is False
     assert entity.device_info["identifiers"] == {(DOMAIN, "account_entry-one")}
-
-    # Existing entries may still keep the option in data instead of options.
     assert entity.is_on is True
-    entry.options = {CONF_EXTENDED_ENTITY_DISCOVERY: False}
+
+    entry.runtime_data = {"options": {CONF_EXTENDED_ENTITY_DISCOVERY: False}}
     assert entity.is_on is False
-    entry.options = {}
-    entry.data = {"email": EMAIL}
+
+    # Missing runtime data cannot confirm the saved preference as applied.
+    entry.runtime_data = None
     assert entity.is_on is DEFAULT_EXTENDED_ENTITY_DISCOVERY is False
+    assert entity.extra_state_attributes == {"pending_state": "on"}
+
+    entry.options = {CONF_EXTENDED_ENTITY_DISCOVERY: False}
+    entry.data = {"email": EMAIL}
+    assert entity.is_on is False
+    assert entity.extra_state_attributes == {}
 
 
 @pytest.mark.asyncio
@@ -76,11 +90,16 @@ async def test_connected_devices_switch_persists_option_and_skips_noop():
     entry = _entry(
         data={CONF_EXTENDED_ENTITY_DISCOVERY: True},
         options={"queue_delay": 2.5},
+        runtime_data={"options": {CONF_EXTENDED_ENTITY_DISCOVERY: True}},
     )
     hass = MagicMock()
 
     def update_entry(_entry, **kwargs):
         entry.options = dict(kwargs["options"])
+        # A synchronous reload listener applies the new runtime option.
+        entry.runtime_data["options"][CONF_EXTENDED_ENTITY_DISCOVERY] = entry.options[
+            CONF_EXTENDED_ENTITY_DISCOVERY
+        ]
 
     hass.config_entries.async_update_entry = MagicMock(side_effect=update_entry)
     entity = AlexaAccountConnectedDevicesSwitch(entry)
@@ -191,6 +210,140 @@ async def test_connected_devices_switch_updates_state_and_reloads(hass):
         assert entry.options[CONF_EXTENDED_ENTITY_DISCOVERY] is False
         assert account.options[CONF_EXTENDED_ENTITY_DISCOVERY] is False
         reload.assert_awaited_once_with(entry.entry_id)
+
+
+@pytest.mark.asyncio
+async def test_connected_devices_switch_reports_pending_and_failed_application():
+    """The entity reports applied state with pending/failed metadata."""
+    entry = SimpleNamespace(
+        entry_id="entry-one",
+        data={"email": EMAIL},
+        options={CONF_EXTENDED_ENTITY_DISCOVERY: False},
+        runtime_data={
+            "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+            CONNECTED_DEVICES_RELOAD_PENDING: True,
+            CONNECTED_DEVICES_RELOAD_FAILED: True,
+        },
+    )
+    entity = AlexaAccountConnectedDevicesSwitch(entry)
+
+    assert entity.is_on is True
+    assert entity.extra_state_attributes == {
+        "pending_state": "off",
+        "reload_failed": True,
+    }
+
+    # A later retry is pending but has not failed yet.
+    entry.runtime_data.pop(CONNECTED_DEVICES_RELOAD_FAILED)
+    assert entity.extra_state_attributes == {"pending_state": "off"}
+
+    # Reverting the saved value to the applied value clears pending metadata.
+    entry.options = {CONF_EXTENDED_ENTITY_DISCOVERY: True}
+    assert entity.is_on is True
+    assert entity.extra_state_attributes == {}
+
+
+@pytest.mark.asyncio
+async def test_connected_devices_switch_retries_saved_value_after_failure():
+    """Repeating the same target retries a reload instead of becoming a no-op."""
+    entry = SimpleNamespace(
+        entry_id="entry-one",
+        data={"email": EMAIL},
+        options={CONF_EXTENDED_ENTITY_DISCOVERY: False},
+        runtime_data={"options": {CONF_EXTENDED_ENTITY_DISCOVERY: True}},
+    )
+    hass = MagicMock()
+    entity = AlexaAccountConnectedDevicesSwitch(entry)
+    entity.hass = hass
+    entity.async_write_ha_state = MagicMock()
+
+    with patch.object(alexa_media, "update_listener", AsyncMock()) as update_listener:
+        await entity.async_turn_off()
+
+    hass.config_entries.async_update_entry.assert_not_called()
+    update_listener.assert_awaited_once_with(hass, entry)
+
+
+@pytest.mark.asyncio
+async def test_connected_devices_switch_reload_failure_retries_same_target(hass):
+    """A failed reload keeps the applied state and a repeated off retries it."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"email": EMAIL, "url": "amazon.com"},
+        options={
+            CONF_EXTENDED_ENTITY_DISCOVERY: True,
+            "queue_delay": 2.0,
+        },
+    )
+    entry.add_to_hass(hass)
+    account = AlexaRuntimeData(config_entry=entry)
+    account["notifications"] = {}
+    entry.runtime_data = account
+    entry.add_update_listener(alexa_media.update_listener)
+
+    platform = MockEntityPlatform(
+        hass, domain="switch", platform_name=DOMAIN, platform=switch_platform
+    )
+    reload = AsyncMock(return_value=False)
+    with (
+        patch.object(
+            switch_platform, "async_setup_platform", AsyncMock(return_value=True)
+        ),
+        patch.object(hass.config_entries, "async_reload", reload),
+    ):
+        assert await platform.async_setup_entry(entry)
+        await hass.async_block_till_done()
+        entity = next(
+            entity
+            for entity in platform.entities.values()
+            if entity.unique_id == f"{entry.entry_id}_connected_devices"
+        )
+        assert hass.states.get(entity.entity_id).state == "on"
+
+        await entity.async_turn_off()
+        await hass.async_block_till_done()
+
+        assert entry.options[CONF_EXTENDED_ENTITY_DISCOVERY] is False
+        assert account["options"][CONF_EXTENDED_ENTITY_DISCOVERY] is True
+        state = hass.states.get(entity.entity_id)
+        assert state.state == "on"
+        assert state.attributes["pending_state"] == "off"
+        assert state.attributes["reload_failed"] is True
+        reload.assert_awaited_once_with(entry.entry_id)
+
+        reload.return_value = True
+        await entity.async_turn_off()
+        await hass.async_block_till_done()
+
+        assert reload.await_count == 2
+        assert account["options"][CONF_EXTENDED_ENTITY_DISCOVERY] is False
+        state = hass.states.get(entity.entity_id)
+        assert state.state == "off"
+        assert "pending_state" not in state.attributes
+        assert "reload_failed" not in state.attributes
+
+
+@pytest.mark.asyncio
+async def test_refresh_switch_helper_requires_adder_and_cleans_config():
+    """The refresh helper skips a missing adder and strips credentials."""
+    hass = MagicMock()
+    assert await async_refresh_switches(hass, {"email": EMAIL}, {}) is False
+
+    account = {"switch_add_devices": MagicMock()}
+    config = {
+        "email": EMAIL,
+        "password": "secret",
+        "url": "amazon.com",
+    }  # noqa: S105  # nosec B105
+    with patch.object(
+        switch_platform, "async_setup_platform", AsyncMock(return_value=True)
+    ) as setup:
+        assert await async_refresh_switches(hass, config, account) is True
+
+    passed = setup.await_args.args[1]
+    assert passed["email"] == EMAIL
+    assert "password" not in passed
+    assert config["password"] == "secret"
 
 
 @pytest.mark.asyncio
@@ -393,16 +546,25 @@ async def test_setup_alexa_forwards_account_switch_without_echoes(hass):
     forwarded = [call.args[1] for call in captured.forward_entry_setups.await_args_list]
     assert ["switch"] in forwarded
     assert ["sensor"] in forwarded
+    assert ["light"] in forwarded
+    assert ["binary_sensor"] in forwarded
     await captured.close()
 
 
 @pytest.mark.asyncio
-async def test_setup_alexa_skips_switch_when_already_forwarded(hass):
-    """A platform setup that already forwarded switch is not loaded twice."""
+async def test_setup_alexa_skips_forwarded_account_platforms(hass):
+    """Platforms already forwarded by media-player setup are not loaded twice."""
     captured = await capture_setup(
-        hass, account_values={"account_switch_forwarded": True}
+        hass,
+        account_values={
+            "account_switch_forwarded": True,
+            "account_light_forwarded": True,
+            "account_binary_sensor_forwarded": True,
+        },
     )
 
     forwarded = [call.args[1] for call in captured.forward_entry_setups.await_args_list]
     assert ["switch"] not in forwarded
+    assert ["light"] not in forwarded
+    assert ["binary_sensor"] not in forwarded
     await captured.close()

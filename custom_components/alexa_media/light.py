@@ -110,9 +110,13 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
 
 async def async_setup_entry(hass, config_entry, async_add_devices):
     """Set up the Alexa sensor platform by config_entry."""
-    return await async_setup_platform(
+    result = await async_setup_platform(
         hass, config_entry_config(config_entry), async_add_devices, discovery_info=None
     )
+    if not result:
+        return False
+    get_account_for_entry_or_email(hass, config_entry)["account_light_forwarded"] = True
+    return True
 
 
 async def async_unload_entry(hass, entry) -> bool:

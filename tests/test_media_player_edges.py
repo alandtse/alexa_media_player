@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+import logging
 import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -397,6 +398,8 @@ async def test_async_setup_platform_dependent_load_when_entry_already_setup():
     runtime["devices"]["media_player"] = {"NEW": _device("NEW", "Kitchen")}
     runtime["entities"]["media_player"] = {"OLD": MagicMock()}
     runtime["account_sensor_forwarded"] = True
+    runtime["account_light_forwarded"] = True
+    runtime["account_binary_sensor_forwarded"] = True
     config = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
 
     # First platform add with existing entry setup triggers load_platform loop.
@@ -404,16 +407,137 @@ async def test_async_setup_platform_dependent_load_when_entry_already_setup():
         patch.object(mp, "create_www_directory", AsyncMock()),
         patch.object(mp, "AlexaClient", _FakeClient),
         patch.object(mp, "add_devices", AsyncMock(return_value=True)),
-        patch.object(mp, "DEPENDENT_ALEXA_COMPONENTS", ["notify", "sensor"]),
+        patch.object(
+            mp,
+            "DEPENDENT_ALEXA_COMPONENTS",
+            ["notify", "sensor", "light", "binary_sensor"],
+        ),
         patch.object(
             mp, "async_load_platform", MagicMock(return_value="task")
         ) as load_platform,
     ):
         await async_setup_platform(hass, config, MagicMock())
 
-    # sensor is forwarded separately, only notify uses async_load_platform.
+    # Forwarded platforms are skipped; only notify uses async_load_platform.
     assert load_platform.call_count == 1
     assert load_platform.call_args.args[1] == "notify"
+
+
+@pytest.mark.asyncio
+async def test_async_setup_platform_switch_refresh_failure_retains_pending(caplog):
+    """A failed switch refresh is logged, retained, and retried without new Echoes."""
+    _FakeClient.created = []
+    hass, runtime = _hass_with_account()
+    runtime["login_obj"] = _login()
+    runtime["devices"]["media_player"] = {"NEW": _device("NEW", "Kitchen")}
+    runtime["entities"]["media_player"] = {"OLD": MagicMock()}
+    runtime["account_switch_forwarded"] = True
+    runtime["switch_add_devices"] = MagicMock()
+    config = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
+
+    with (
+        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "AlexaClient", _FakeClient),
+        patch.object(mp, "add_devices", AsyncMock(return_value=True)),
+        patch.object(mp, "DEPENDENT_ALEXA_COMPONENTS", []),
+        patch(
+            "custom_components.alexa_media.switch.async_setup_platform",
+            AsyncMock(return_value=False),
+        ) as setup_switches,
+        caplog.at_level(logging.WARNING),
+    ):
+        await async_setup_platform(hass, config, MagicMock())
+
+    setup_switches.assert_awaited_once()
+    assert runtime["switch_refresh_pending"]["email"] == EMAIL
+    assert "Unable to refresh forwarded switches; will retry" in caplog.text
+
+    # Even with no newly added media player, retained pending work retries.
+    runtime["devices"]["media_player"] = {}
+    runtime["entities"]["media_player"] = {"OLD": MagicMock()}
+    with (
+        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "AlexaClient", _FakeClient),
+        patch.object(mp, "add_devices", AsyncMock(return_value=True)),
+        patch.object(mp, "DEPENDENT_ALEXA_COMPONENTS", []),
+        patch(
+            "custom_components.alexa_media.switch.async_setup_platform",
+            AsyncMock(return_value=True),
+        ) as setup_switches,
+    ):
+        await async_setup_platform(hass, config, MagicMock())
+
+    setup_switches.assert_awaited_once()
+    assert "switch_refresh_pending" not in runtime
+
+
+@pytest.mark.asyncio
+async def test_async_setup_platform_switch_refresh_exception_sets_pending(caplog):
+    """An exception during switch refresh is logged and leaves retry state."""
+    _FakeClient.created = []
+    hass, runtime = _hass_with_account()
+    runtime["login_obj"] = _login()
+    runtime["devices"]["media_player"] = {"NEW": _device("NEW", "Kitchen")}
+    runtime["entities"]["media_player"] = {"OLD": MagicMock()}
+    runtime["account_switch_forwarded"] = True
+    runtime["switch_add_devices"] = MagicMock()
+    config = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
+
+    with (
+        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "AlexaClient", _FakeClient),
+        patch.object(mp, "add_devices", AsyncMock(return_value=True)),
+        patch.object(mp, "DEPENDENT_ALEXA_COMPONENTS", []),
+        patch(
+            "custom_components.alexa_media.switch.async_setup_platform",
+            AsyncMock(side_effect=RuntimeError("refresh failed")),
+        ) as setup_switches,
+        caplog.at_level(logging.ERROR),
+    ):
+        await async_setup_platform(hass, config, MagicMock())
+
+    setup_switches.assert_awaited_once()
+    assert runtime["switch_refresh_pending"]["email"] == EMAIL
+    assert "Unable to refresh forwarded switches" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_async_setup_entry_skips_forwarded_extended_platforms():
+    """Independent light/binary_sensor setup is not forwarded twice."""
+    entry = MagicMock()
+    entry.data = {
+        CONF_EMAIL: EMAIL,
+        CONF_PASSWORD: "secret",  # noqa: S105
+        CONF_URL: "amazon.com",
+    }
+    entry.options = {}
+    runtime = attach_account(
+        entry,
+        {
+            "entities": {"media_player": {}},
+            "account_sensor_forwarded": True,
+            "account_switch_forwarded": True,
+            "account_light_forwarded": True,
+            "account_binary_sensor_forwarded": True,
+        },
+    )
+    hass = MagicMock()
+    hass.async_create_task = MagicMock()
+    hass.config_entries.async_forward_entry_setups = AsyncMock()
+    with (
+        patch.object(mp, "async_setup_platform", AsyncMock(return_value=True)),
+        patch.object(
+            mp,
+            "DEPENDENT_ALEXA_COMPONENTS",
+            ["sensor", "switch", "light", "binary_sensor"],
+        ),
+        patch.object(mp, "async_load_platform", MagicMock()) as load_platform,
+    ):
+        assert await async_setup_entry(hass, entry, MagicMock())
+
+    load_platform.assert_not_called()
+    hass.config_entries.async_forward_entry_setups.assert_not_awaited()
+    assert runtime["entities"]["media_player"] == {}
 
 
 @pytest.mark.asyncio

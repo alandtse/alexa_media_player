@@ -1179,80 +1179,105 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
     def __init__(self, config_entry: config_entries.ConfigEntry) -> None:
         """Initialize options flow."""
         self.config = OrderedDict()
+        self._options_form_defaults: dict[str, Any] | None = None
         if AwesomeVersion(HAVERSION) < "2024.12":
             self.config_entry = config_entry
+
+    @staticmethod
+    def _normalize_option_value(key: str, value: Any) -> Any:
+        """Normalize one option value the same way on display and submit."""
+        if key == CONF_PUBLIC_URL and value and not str(value).endswith("/"):
+            return f"{value}/"
+        if key in (CONF_INCLUDE_DEVICES, CONF_EXCLUDE_DEVICES) and isinstance(
+            value, str
+        ):
+            return value.strip()
+        return value
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         """Manage the options"""
-
+        defaults = {
+            CONF_PUBLIC_URL: config_entry_option(
+                self.config_entry, CONF_PUBLIC_URL, DEFAULT_PUBLIC_URL
+            ),
+            CONF_INCLUDE_DEVICES: config_entry_option(
+                self.config_entry, CONF_INCLUDE_DEVICES, ""
+            ),
+            CONF_EXCLUDE_DEVICES: config_entry_option(
+                self.config_entry, CONF_EXCLUDE_DEVICES, ""
+            ),
+            CONF_QUEUE_DELAY: config_entry_option(
+                self.config_entry, CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
+            ),
+            CONF_EXTENDED_ENTITY_DISCOVERY: config_entry_option(
+                self.config_entry,
+                CONF_EXTENDED_ENTITY_DISCOVERY,
+                DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+            ),
+            CONF_INCLUDE_ALEXA_LISTS: config_entry_option(
+                self.config_entry,
+                CONF_INCLUDE_ALEXA_LISTS,
+                DEFAULT_INCLUDE_ALEXA_LISTS,
+            ),
+            CONF_DEBUG: config_entry_option(
+                self.config_entry, CONF_DEBUG, DEFAULT_DEBUG
+            ),
+        }
+        if user_input is None:
+            self._options_form_defaults = {
+                key: self._normalize_option_value(key, value)
+                for key, value in defaults.items()
+            }
         self.options_schema = OrderedDict(
             [
                 (
                     vol.Optional(
                         CONF_PUBLIC_URL,
-                        default=config_entry_option(
-                            self.config_entry, CONF_PUBLIC_URL, DEFAULT_PUBLIC_URL
-                        ),
+                        default=defaults[CONF_PUBLIC_URL],
                     ),
                     str,
                 ),
                 (
                     vol.Optional(
                         CONF_INCLUDE_DEVICES,
-                        default=config_entry_option(
-                            self.config_entry, CONF_INCLUDE_DEVICES, ""
-                        ),
+                        default=defaults[CONF_INCLUDE_DEVICES],
                     ),
                     str,
                 ),
                 (
                     vol.Optional(
                         CONF_EXCLUDE_DEVICES,
-                        default=config_entry_option(
-                            self.config_entry, CONF_EXCLUDE_DEVICES, ""
-                        ),
+                        default=defaults[CONF_EXCLUDE_DEVICES],
                     ),
                     str,
                 ),
                 (
                     vol.Optional(
                         CONF_QUEUE_DELAY,
-                        default=config_entry_option(
-                            self.config_entry, CONF_QUEUE_DELAY, DEFAULT_QUEUE_DELAY
-                        ),
+                        default=defaults[CONF_QUEUE_DELAY],
                     ),
                     float,
                 ),
                 (
                     vol.Optional(
                         CONF_EXTENDED_ENTITY_DISCOVERY,
-                        default=config_entry_option(
-                            self.config_entry,
-                            CONF_EXTENDED_ENTITY_DISCOVERY,
-                            DEFAULT_EXTENDED_ENTITY_DISCOVERY,
-                        ),
+                        default=defaults[CONF_EXTENDED_ENTITY_DISCOVERY],
                     ),
                     bool,
                 ),
                 (
                     vol.Optional(
                         CONF_INCLUDE_ALEXA_LISTS,
-                        default=config_entry_option(
-                            self.config_entry,
-                            CONF_INCLUDE_ALEXA_LISTS,
-                            DEFAULT_INCLUDE_ALEXA_LISTS,
-                        ),
+                        default=defaults[CONF_INCLUDE_ALEXA_LISTS],
                     ),
                     bool,
                 ),
                 (
                     vol.Optional(
                         CONF_DEBUG,
-                        default=config_entry_option(
-                            self.config_entry, CONF_DEBUG, DEFAULT_DEBUG
-                        ),
+                        default=defaults[CONF_DEBUG],
                     ),
                     bool,
                 ),
@@ -1262,24 +1287,33 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         if user_input is not None:
             # Options belong in ConfigEntry.options. Credentials and the Amazon
             # region stay in ConfigEntry.data and are not touched here.
-            if user_input.get(CONF_PUBLIC_URL) and not user_input[
-                CONF_PUBLIC_URL
-            ].endswith("/"):
-                user_input[CONF_PUBLIC_URL] = f"{user_input[CONF_PUBLIC_URL]}/"
-            if CONF_INCLUDE_DEVICES in user_input:
-                user_input[CONF_INCLUDE_DEVICES] = user_input[
-                    CONF_INCLUDE_DEVICES
-                ].strip()
-            if CONF_EXCLUDE_DEVICES in user_input:
-                user_input[CONF_EXCLUDE_DEVICES] = user_input[
-                    CONF_EXCLUDE_DEVICES
-                ].strip()
+            for key in (
+                CONF_PUBLIC_URL,
+                CONF_INCLUDE_DEVICES,
+                CONF_EXCLUDE_DEVICES,
+            ):
+                if key in user_input:
+                    user_input[key] = self._normalize_option_value(key, user_input[key])
 
             # Preserve options that are no longer shown in the form, such as a
             # polling interval stored by an older entry.
             current = {**self.config_entry.data, **self.config_entry.options}
+            initial = self._options_form_defaults
             for key in CONFIG_ENTRY_OPTION_KEYS:
-                if key not in user_input and key in current:
+                if key not in user_input:
+                    if key in current:
+                        user_input[key] = current[key]
+                    continue
+                if (
+                    initial is not None
+                    and key in initial
+                    and key in current
+                    and self._normalize_option_value(key, user_input[key])
+                    == initial[key]
+                    and self._normalize_option_value(key, current[key]) != initial[key]
+                ):
+                    # Keep a newer value saved by another writer while this
+                    # form was open; the operator did not change this field.
                     user_input[key] = current[key]
 
             # The options-flow manager writes the returned data to

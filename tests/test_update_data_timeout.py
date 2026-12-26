@@ -14,6 +14,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.alexa_media.const import (
     CONF_EXCLUDE_DEVICES,
+    CONF_EXTENDED_ENTITY_DISCOVERY,
     CONF_INCLUDE_ALEXA_LISTS,
     CONF_INCLUDE_DEVICES,
     CONF_SCAN_INTERVAL,
@@ -239,14 +240,34 @@ async def test_network_discovery_failure_preserves_existing_entities(hass, amazo
 
 
 async def test_successful_discovery_prunes_stale_devices(hass, amazon_api):
-    """Stale devices are still pruned when network discovery succeeds."""
+    """Stale devices are pruned; live unmirrored entity devices are preserved."""
     devices, network_details = amazon_api
     entry, echo_device = _entry_with_registered_device(hass)
-    stale_device = dr.async_get(hass).async_get_or_create(
+    registry = dr.async_get(hass)
+    stale_device = registry.async_get_or_create(
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, "STALE0000000001")},
         name="Removed Smart Plug",
     )
+    light_device = registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "light-1")},
+        name="Hall Light",
+    )
+    plug_device = registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "plug-1")},
+        name="Coffee Maker",
+    )
+    power_capability = [
+        {
+            "interfaceName": "Alexa.PowerController",
+            "properties": {
+                "retrievable": True,
+                "supported": [{"name": "powerState"}],
+            },
+        }
+    ]
     devices.return_value = [_sample_echo_device()]
     network_details.return_value = [
         {
@@ -255,9 +276,20 @@ async def test_successful_discovery_prunes_stale_devices(hass, amazon_api):
             "friendlyName": "Hall Light",
             "modelName": "Smart Light",
             "manufacturerName": "Philips",
+            "connectedVia": DEVICE_SERIAL,
             "applianceTypes": ["LIGHT"],
-            "capabilities": [],
-        }
+            "capabilities": power_capability,
+        },
+        {
+            "entityId": "plug-1",
+            "applianceId": "appliance-2",
+            "friendlyName": "Coffee Maker",
+            "modelName": "Smart Plug",
+            "manufacturerName": "Amazon",
+            "connectedVia": DEVICE_SERIAL,
+            "applianceTypes": ["SMARTPLUG"],
+            "capabilities": power_capability,
+        },
     ]
 
     with patch(
@@ -271,7 +303,161 @@ async def test_successful_discovery_prunes_stale_devices(hass, amazon_api):
     assert entry.runtime_data["should_get_network"] is False
     registry = dr.async_get(hass)
     assert registry.async_get(echo_device.id) is not None
+    assert registry.async_get(light_device.id) is not None
+    assert registry.async_get(plug_device.id) is not None
     assert registry.async_get(stale_device.id) is None
+
+
+async def test_coordinator_refresh_retries_pending_switch_refresh(hass, amazon_api):
+    """The coordinator update path clears retained switch refresh work."""
+    devices, network_details = amazon_api
+    entry, _ = _entry_with_registered_device(hass)
+    devices.return_value = [_sample_echo_device()]
+    network_details.return_value = []
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+        AsyncMock(return_value=None),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    runtime = entry.runtime_data
+    pending_config = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
+    runtime["account_switch_forwarded"] = True
+    runtime["switch_refresh_pending"] = pending_config
+    with patch(
+        "custom_components.alexa_media.switch.async_refresh_switches",
+        AsyncMock(return_value=True),
+    ) as refresh:
+        await runtime["coordinator"].async_refresh()
+        await hass.async_block_till_done()
+
+    refresh.assert_awaited_once_with(hass, pending_config, runtime)
+    assert "switch_refresh_pending" not in runtime
+
+
+async def test_no_echo_setup_loads_mapped_light_and_contact_sensor(hass, amazon_api):
+    """Account-level setup reaches mapped lights/contact sensors without Echoes."""
+    devices, network_details = amazon_api
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_EMAIL: EMAIL,
+            CONF_PASSWORD: "password",
+            CONF_URL: "amazon.com",
+            CONF_INCLUDE_DEVICES: "",
+            CONF_EXCLUDE_DEVICES: "",
+            CONF_SCAN_INTERVAL: 60,
+            CONF_INCLUDE_ALEXA_LISTS: False,
+            CONF_EXTENDED_ENTITY_DISCOVERY: True,
+        },
+    )
+    entry.add_to_hass(hass)
+    devices.return_value = []
+    network_details.return_value = [
+        {
+            "entityId": "light-1",
+            "applianceId": "appliance-1",
+            "friendlyName": "Hall Light",
+            "modelName": "Smart Light",
+            "manufacturerName": "Amazon",
+            "connectedVia": "ECHO-SERIAL",
+            "applianceTypes": ["LIGHT"],
+            "capabilities": [
+                {
+                    "interfaceName": "Alexa.PowerController",
+                    "properties": {
+                        "retrievable": True,
+                        "supported": [{"name": "powerState"}],
+                    },
+                }
+            ],
+        },
+        {
+            "entityId": "contact-1",
+            "applianceId": "appliance-2",
+            "friendlyName": "Back Door",
+            "modelName": "Contact Sensor",
+            "manufacturerName": "Amazon",
+            "connectedVia": "ECHO-SERIAL",
+            "applianceTypes": ["CONTACT_SENSOR"],
+            "capabilities": [
+                {
+                    "interfaceName": "Alexa.ContactSensor",
+                    "properties": {
+                        "retrievable": True,
+                        "supported": [{"name": "detectionState"}],
+                    },
+                }
+            ],
+        },
+    ]
+
+    with patch.object(AlexaAPI, "get_entity_state", AsyncMock(return_value={})):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    registry = er.async_get(hass)
+    unique_ids = {
+        entity.unique_id
+        for entity in er.async_entries_for_config_entry(registry, entry.entry_id)
+    }
+    assert "light-1" in unique_ids
+    assert "contact-1" in unique_ids
+
+
+async def test_pruning_preserves_standalone_switch_without_echoes(hass, amazon_api):
+    """A fresh no-Echo setup keeps standalone smart-switch device records."""
+    devices, network_details = amazon_api
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_EMAIL: EMAIL,
+            CONF_PASSWORD: "password",
+            CONF_URL: "amazon.com",
+            CONF_INCLUDE_DEVICES: "",
+            CONF_EXCLUDE_DEVICES: "",
+            CONF_SCAN_INTERVAL: 60,
+        },
+    )
+    entry.add_to_hass(hass)
+    registry = dr.async_get(hass)
+    plug_device = registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "plug-1")},
+        name="Coffee Maker",
+    )
+    devices.return_value = []
+    network_details.return_value = [
+        {
+            "entityId": "plug-1",
+            "applianceId": "appliance-2",
+            "friendlyName": "Coffee Maker",
+            "modelName": "Smart Plug",
+            "manufacturerName": "Amazon",
+            "applianceTypes": ["SMARTPLUG"],
+            "capabilities": [
+                {
+                    "interfaceName": "Alexa.PowerController",
+                    "properties": {
+                        "retrievable": True,
+                        "supported": [{"name": "powerState"}],
+                    },
+                }
+            ],
+        }
+    ]
+
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+        AsyncMock(return_value=None),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert registry.async_get(plug_device.id) is not None
 
 
 @pytest.fixture

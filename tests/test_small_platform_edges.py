@@ -194,10 +194,18 @@ async def test_binary_sensor_setup_entry_delegates_to_platform():
         options={CONF_INCLUDE_DEVICES: ["From options"]},
     )
     add = MagicMock()
+    account = {}
 
-    with patch.object(
-        binary_platform, "async_setup_platform", AsyncMock(return_value=True)
-    ) as setup:
+    with (
+        patch.object(
+            binary_platform, "async_setup_platform", AsyncMock(return_value=True)
+        ) as setup,
+        patch.object(
+            binary_platform,
+            "get_account_for_entry_or_email",
+            return_value=account,
+        ),
+    ):
         assert await binary_platform.async_setup_entry(hass, entry, add)
 
     setup.assert_awaited_once_with(
@@ -206,6 +214,27 @@ async def test_binary_sensor_setup_entry_delegates_to_platform():
         add,
         discovery_info=None,
     )
+    assert account["account_binary_sensor_forwarded"] is True
+
+
+async def test_binary_sensor_setup_entry_failure_does_not_mark_forwarded():
+    """A failed platform setup does not claim forwarding completed."""
+    hass = MagicMock()
+    entry = SimpleNamespace(data={"email": EMAIL}, options={})
+    add = MagicMock()
+    account = {}
+    with (
+        patch.object(
+            binary_platform, "async_setup_platform", AsyncMock(return_value=False)
+        ),
+        patch.object(
+            binary_platform,
+            "get_account_for_entry_or_email",
+            return_value=account,
+        ),
+    ):
+        assert await binary_platform.async_setup_entry(hass, entry, add) is False
+    assert "account_binary_sensor_forwarded" not in account
 
 
 def test_contact_sensor_properties_and_state():

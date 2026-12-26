@@ -1,4 +1,4 @@
-from homeassistant.const import CONF_URL
+from homeassistant.const import CONF_PASSWORD, CONF_URL
 
 """
 Alexa Devices Switches.
@@ -49,6 +49,7 @@ from .const import (
     ATTR_ALARM_ID,
     ATTR_ENTITY_ID,
     CONF_EXTENDED_ENTITY_DISCOVERY,
+    CONNECTED_DEVICES_RELOAD_FAILED,
     DEFAULT_EXTENDED_ENTITY_DISCOVERY,
     LOCAL_SPEAKER,
     SERVICE_DISABLE_ALARM,
@@ -340,6 +341,20 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     return True
 
 
+async def async_refresh_switches(hass, config, account_dict) -> bool:
+    """Refresh an already-forwarded switch platform with current inventory."""
+    adder = account_dict.get("switch_add_devices")
+    if adder is None:
+        return False
+    refresh_config = dict(config)
+    refresh_config.pop(CONF_PASSWORD, None)
+    try:
+        return bool(await async_setup_platform(hass, refresh_config, adder))
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.exception("Unable to refresh forwarded switches")
+        return False
+
+
 async def async_setup_entry(hass, config_entry, async_add_devices):
     """Set up the Alexa switch platform by config_entry."""
     config = config_entry_config(config_entry)
@@ -457,38 +472,80 @@ class AlexaAccountConnectedDevicesSwitch(SwitchDevice):
             identifiers={account_device_identifier(config_entry)},
         )
 
+    def _runtime_data(self):
+        """Return the owning config entry's runtime data, if available."""
+        return getattr(self._config_entry, "runtime_data", None)
+
+    def _applied_value(self) -> bool:
+        """Return the preference currently applied by the loaded entry."""
+        runtime = self._runtime_data()
+        if runtime is not None:
+            options = runtime.get("options")
+            if isinstance(options, dict) and CONF_EXTENDED_ENTITY_DISCOVERY in options:
+                return bool(options[CONF_EXTENDED_ENTITY_DISCOVERY])
+        # Without attached runtime data no saved change has been confirmed as
+        # applied yet; report the default instead of the saved preference.
+        return bool(DEFAULT_EXTENDED_ENTITY_DISCOVERY)
+
     @property
     def is_on(self) -> bool:
-        """Return whether discovery of Alexa-connected devices is enabled."""
-        return bool(
+        """Return whether discovery is currently applied."""
+        return self._applied_value()
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        """Expose a pending target or failed reload without hiding applied state."""
+        desired = bool(
             config_entry_option(
                 self._config_entry,
                 CONF_EXTENDED_ENTITY_DISCOVERY,
                 DEFAULT_EXTENDED_ENTITY_DISCOVERY,
             )
         )
+        applied = self._applied_value()
+        if desired == applied:
+            return {}
+        attributes = {"pending_state": "on" if desired else "off"}
+        runtime = self._runtime_data()
+        if runtime is not None and runtime.get(CONNECTED_DEVICES_RELOAD_FAILED):
+            attributes["reload_failed"] = True
+        return attributes
 
     async def async_turn_on(self, **kwargs) -> None:
         """Enable connected-device discovery."""
-        self._set_connected_devices(True)
+        await self._set_connected_devices(True)
 
     async def async_turn_off(self, **kwargs) -> None:
         """Disable connected-device discovery."""
-        self._set_connected_devices(False)
+        await self._set_connected_devices(False)
 
-    @callback
-    def _set_connected_devices(self, enabled: bool) -> None:
-        """Persist the option; the config entry update listener reloads."""
-        if self.is_on == enabled:
-            return
-        self.hass.config_entries.async_update_entry(
-            self._config_entry,
-            options={
-                **self._config_entry.options,
-                CONF_EXTENDED_ENTITY_DISCOVERY: enabled,
-            },
+    async def _set_connected_devices(self, enabled: bool) -> None:
+        """Persist or retry the preference; state follows the applied value."""
+        desired = bool(
+            config_entry_option(
+                self._config_entry,
+                CONF_EXTENDED_ENTITY_DISCOVERY,
+                DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+            )
         )
-        self.async_write_ha_state()
+        applied = self._applied_value()
+        if desired == enabled and applied == enabled:
+            return
+        if desired != enabled:
+            self.hass.config_entries.async_update_entry(
+                self._config_entry,
+                options={
+                    **self._config_entry.options,
+                    CONF_EXTENDED_ENTITY_DISCOVERY: enabled,
+                },
+            )
+            self.async_write_ha_state()
+            return
+        # The desired value is already saved; retry applying it after a failed
+        # reload without requiring another config entry change.
+        from . import update_listener
+
+        await update_listener(self.hass, self._config_entry)
 
 
 class AlexaMediaSwitch(SwitchDevice, AlexaMedia):

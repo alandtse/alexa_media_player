@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 from datetime import datetime, timedelta
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -210,6 +211,90 @@ def test_entity_backed_device_identifiers_cache_and_defensive_checks():
     }
     assert alexa_media._entity_backed_device_identifiers({}) == set()
     assert alexa_media._entity_backed_serials({"entities": None}) == set()
+
+
+def test_discovered_device_identifiers_collects_live_inventory():
+    """Inventory identifiers protect discovered entity devices from pruning."""
+    account = {
+        "devices": {
+            "light": [
+                {"id": "light-id", "device_serial": "light-serial"},
+                {"id": 123},
+                "invalid",
+                {"device_serial": ""},
+            ],
+            "binary_sensor": [{"id": "contact-id"}],
+            "smart_switch": [{"id": "plug-id", "device_serial": "plug-serial"}],
+            "temperature": [{"id": "temp-id"}],
+            "air_quality": [{"id": "aq-id"}],
+            "aiaqm": [{"id": "aqm-id", "device_serial": "aqm-serial"}],
+            "guard": [{"id": "guard-id"}],
+        }
+    }
+    assert alexa_media._discovered_device_identifiers(account) == {
+        "light-id",
+        "light-serial",
+        "contact-id",
+        "plug-id",
+        "plug-serial",
+        "temp-id",
+        "aq-id",
+        "aqm-id",
+        "aqm-serial",
+        "guard-id",
+    }
+    assert alexa_media._discovered_device_identifiers({"devices": "invalid"}) == set()
+    assert (
+        alexa_media._discovered_device_identifiers(
+            {"devices": {"light": None, "binary_sensor": "invalid"}}
+        )
+        == set()
+    )
+
+
+@pytest.mark.asyncio
+async def test_retry_pending_switch_refresh_handles_success_and_failure(caplog):
+    """The coordinator retry keeps pending work until it succeeds."""
+    caplog.set_level(logging.DEBUG)
+    hass = MagicMock()
+    pending_config = {"email": "test@example.com"}
+    account = {
+        "switch_refresh_pending": pending_config,
+        "account_switch_forwarded": True,
+    }
+    with patch(
+        "custom_components.alexa_media.switch.async_refresh_switches",
+        AsyncMock(return_value=True),
+    ) as refresh:
+        await alexa_media._retry_pending_switch_refresh(hass, account)
+
+    refresh.assert_awaited_once_with(hass, pending_config, account)
+    assert "switch_refresh_pending" not in account
+
+    account = {
+        "switch_refresh_pending": pending_config,
+        "account_switch_forwarded": True,
+    }
+    with patch(
+        "custom_components.alexa_media.switch.async_refresh_switches",
+        AsyncMock(return_value=False),
+    ) as refresh:
+        await alexa_media._retry_pending_switch_refresh(hass, account)
+
+    refresh.assert_awaited_once_with(hass, pending_config, account)
+    assert account["switch_refresh_pending"] is pending_config
+    assert "Forwarded switch refresh retry failed" in caplog.text
+
+    # Missing pending config or forwarded marker is a no-op.
+    with patch(
+        "custom_components.alexa_media.switch.async_refresh_switches",
+        AsyncMock(),
+    ) as refresh:
+        await alexa_media._retry_pending_switch_refresh(hass, {})
+        await alexa_media._retry_pending_switch_refresh(
+            hass, {"switch_refresh_pending": pending_config}
+        )
+    refresh.assert_not_awaited()
 
 
 def test_state_entity_ids_handles_single_sensor_and_alarm_panel():

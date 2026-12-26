@@ -3149,8 +3149,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         account = _owned_account()
         if not account:
             return
-        login = account.get("login_obj")
-        if not login:
+        if not account.get("login_obj"):
             return
 
         # A relogin keeps this worker but replaces the function that wakes it.
@@ -3163,6 +3162,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 or account.get("notifications_read_started", 0.0) < reread_after
             ):
                 requested.clear()
+                # A relogin can replace it while this worker waits.
+                login = account["login_obj"]
                 read_started = time.monotonic()
                 known = account.get("notifications", {})
                 try:

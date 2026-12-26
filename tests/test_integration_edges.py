@@ -1552,7 +1552,7 @@ async def test_dropped_push_response_is_read_again(
             with patch.object(
                 integration_test_helpers, "install_account", return_value=account
             ):
-                second = await capture_setup(hass, login=captured.login)
+                second = await capture_setup(hass)
             assert account["schedule_notifications_refresh"] is not schedule
         if meanwhile in ("push", "relogin"):
             account["schedule_notifications_refresh"](hass, EMAIL, device_serial=ECHO)
@@ -1571,6 +1571,7 @@ async def test_dropped_push_response_is_read_again(
     assert state.state == ("unknown" if off else ringing_at)
     assert state.attributes["dismissed"] is not None
     assert get_notifications.await_count == reads
+    assert get_notifications.await_args.args == (account["login_obj"],)
     assert follow_up_scheduled
     assert account["notifications_refresh_task"] is None
     assert not account["notifications_pending"]

@@ -108,3 +108,35 @@ def test_create_battery_sensors_only_for_supported_devices():
 
     assert len(sensors) == 1
     assert account_dict["entities"]["sensor"][ENTITY_ID]["Battery"] is sensors[0]
+
+
+@pytest.mark.asyncio
+async def test_battery_setup_respects_disabled_extended_discovery():
+    """Turning connected-device discovery off suppresses battery entities."""
+    from custom_components.alexa_media.sensor import async_setup_platform
+
+    account_dict = {
+        "devices": {
+            "media_player": {},
+            "temperature": [],
+            "aiaqm": [],
+            "binary_sensor": [_details()],
+        },
+        "entities": {"sensor": {}, "media_player": {}},
+        "options": {CONF_EXTENDED_ENTITY_DISCOVERY: False},
+        "coordinator": _coordinator(),
+        "login_obj": MagicMock(),
+    }
+    hass = MagicMock()
+    install_account(hass, EMAIL, account_dict)
+
+    with patch(
+        "custom_components.alexa_media.sensor.add_devices",
+        new_callable=AsyncMock,
+        return_value=True,
+    ) as add_devices:
+        await async_setup_platform(hass, {"email": EMAIL}, MagicMock())
+
+    add_devices.assert_awaited_once()
+    assert add_devices.await_args.args[1] == []
+    assert account_dict["entities"]["sensor"] == {}

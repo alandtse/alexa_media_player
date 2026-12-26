@@ -67,6 +67,8 @@ from . import (
 )
 from .alexa_media import AlexaMedia
 from .const import (
+    CONF_EXCLUDE_DEVICES,
+    CONF_INCLUDE_DEVICES,
     DEPENDENT_ALEXA_COMPONENTS,
     LOCAL_SPEAKER,
     MIN_TIME_BETWEEN_FORCED_SCANS,
@@ -230,10 +232,42 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         sensor_adder = account_dict.get("sensor_add_devices")
         if sensor_adder:
             await setup_sensors(hass, config, sensor_adder)
+    switch_refresh_pending = account_dict.get("switch_refresh_pending")
+    if result and account_dict.get("account_switch_forwarded"):
+        switch_adder = account_dict.get("switch_add_devices")
+        if switch_adder and (devices or switch_refresh_pending):
+            from .switch import async_refresh_switches
+
+            refresh_config = dict(config or {})
+            if discovery_info:
+                discovery_config = safe_get(discovery_info, ["config"], {}) or {}
+                for key in (CONF_INCLUDE_DEVICES, CONF_EXCLUDE_DEVICES):
+                    if key not in refresh_config and key in discovery_config:
+                        refresh_config[key] = discovery_config[key]
+            refresh_config[CONF_EMAIL] = account
+            if account_url:
+                refresh_config[CONF_URL] = account_url
+            refresh_config.pop(CONF_PASSWORD, None)
+            if await async_refresh_switches(hass, refresh_config, account_dict):
+                account_dict.pop("switch_refresh_pending", None)
+            else:
+                account_dict["switch_refresh_pending"] = refresh_config
+                _LOGGER.warning(
+                    "%s: Unable to refresh forwarded switches; will retry",
+                    hide_email(account),
+                )
     if result and entry_setup:
         _LOGGER.debug("Detected config entry already setup, using load platform")
         for component in DEPENDENT_ALEXA_COMPONENTS:
             if component == "sensor" and account_dict.get("account_sensor_forwarded"):
+                continue
+            if component == "switch" and account_dict.get("account_switch_forwarded"):
+                continue
+            if component == "light" and account_dict.get("account_light_forwarded"):
+                continue
+            if component == "binary_sensor" and account_dict.get(
+                "account_binary_sensor_forwarded"
+            ):
                 continue
             hass.async_create_task(
                 async_load_platform(
@@ -256,6 +290,14 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
         account_dict = get_account_for_entry_or_email(hass, config_entry)
         for component in DEPENDENT_ALEXA_COMPONENTS:
             if component == "sensor" and account_dict.get("account_sensor_forwarded"):
+                continue
+            if component == "switch" and account_dict.get("account_switch_forwarded"):
+                continue
+            if component == "light" and account_dict.get("account_light_forwarded"):
+                continue
+            if component == "binary_sensor" and account_dict.get(
+                "account_binary_sensor_forwarded"
+            ):
                 continue
             try:
                 entry_setup = len(account_dict["entities"][component])

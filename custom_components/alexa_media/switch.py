@@ -1,4 +1,4 @@
-from homeassistant.const import CONF_URL
+from homeassistant.const import CONF_PASSWORD, CONF_URL
 
 """
 Alexa Devices Switches.
@@ -32,6 +32,7 @@ from . import (
     CONF_EXCLUDE_DEVICES,
     CONF_INCLUDE_DEVICES,
     DOMAIN as ALEXA_DOMAIN,
+    account_device_identifier,
     hide_email,
     hide_serial,
 )
@@ -48,6 +49,8 @@ from .const import (
     ATTR_ALARM_ID,
     ATTR_ENTITY_ID,
     CONF_EXTENDED_ENTITY_DISCOVERY,
+    CONNECTED_DEVICES_RELOAD_FAILED,
+    DEFAULT_EXTENDED_ENTITY_DISCOVERY,
     LOCAL_SPEAKER,
     SERVICE_DISABLE_ALARM,
     SERVICE_ENABLE_ALARM,
@@ -69,6 +72,7 @@ from .helpers import (
     _norm_filter_token,
     add_devices,
     config_entry_config,
+    config_entry_option,
     get_account,
     get_account_for_entry_or_email,
     get_account_or_none,
@@ -337,6 +341,20 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     return True
 
 
+async def async_refresh_switches(hass, config, account_dict) -> bool:
+    """Refresh an already-forwarded switch platform with current inventory."""
+    adder = account_dict.get("switch_add_devices")
+    if adder is None:
+        return False
+    refresh_config = dict(config)
+    refresh_config.pop(CONF_PASSWORD, None)
+    try:
+        return bool(await async_setup_platform(hass, refresh_config, adder))
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.exception("Unable to refresh forwarded switches")
+        return False
+
+
 async def async_setup_entry(hass, config_entry, async_add_devices):
     """Set up the Alexa switch platform by config_entry."""
     config = config_entry_config(config_entry)
@@ -412,6 +430,12 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
         )
     )
     update_alarm_switches({"notifications_refreshed": True})
+    if not account_dict.get("account_connected_devices_switch"):
+        account_switch = AlexaAccountConnectedDevicesSwitch(config_entry)
+        async_add_devices([account_switch], False)
+        account_dict["account_connected_devices_switch"] = account_switch
+    account_dict["switch_add_devices"] = async_add_devices
+    account_dict["account_switch_forwarded"] = True
     return True
 
 
@@ -425,7 +449,103 @@ async def async_unload_entry(hass, entry) -> bool:
             await device.async_remove()
     for kids_switch in account_dict["entities"]["amazon_kids_switch"]:
         await kids_switch.async_remove()
+    account_switch = account_dict.pop("account_connected_devices_switch", None)
+    if account_switch is not None and getattr(account_switch, "hass", None) is not None:
+        await account_switch.async_remove()
     return True
+
+
+class AlexaAccountConnectedDevicesSwitch(SwitchDevice):
+    """Toggle discovery of devices exposed by Alexa for an account."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "connected_devices"
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_icon = "mdi:devices"
+    _attr_should_poll = False
+
+    def __init__(self, config_entry):
+        """Initialize the account-level discovery switch."""
+        self._config_entry = config_entry
+        self._attr_unique_id = f"{config_entry.entry_id}_connected_devices"
+        self._attr_device_info = dr.DeviceInfo(
+            identifiers={account_device_identifier(config_entry)},
+        )
+
+    def _runtime_data(self):
+        """Return the owning config entry's runtime data, if available."""
+        return getattr(self._config_entry, "runtime_data", None)
+
+    def _applied_value(self) -> bool:
+        """Return the preference currently applied by the loaded entry."""
+        runtime = self._runtime_data()
+        if runtime is not None:
+            options = runtime.get("options")
+            if isinstance(options, dict) and CONF_EXTENDED_ENTITY_DISCOVERY in options:
+                return bool(options[CONF_EXTENDED_ENTITY_DISCOVERY])
+        # Without attached runtime data no saved change has been confirmed as
+        # applied yet; report the default instead of the saved preference.
+        return bool(DEFAULT_EXTENDED_ENTITY_DISCOVERY)
+
+    @property
+    def is_on(self) -> bool:
+        """Return whether discovery is currently applied."""
+        return self._applied_value()
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        """Expose a pending target or failed reload without hiding applied state."""
+        desired = bool(
+            config_entry_option(
+                self._config_entry,
+                CONF_EXTENDED_ENTITY_DISCOVERY,
+                DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+            )
+        )
+        applied = self._applied_value()
+        if desired == applied:
+            return {}
+        attributes = {"pending_state": "on" if desired else "off"}
+        runtime = self._runtime_data()
+        if runtime is not None and runtime.get(CONNECTED_DEVICES_RELOAD_FAILED):
+            attributes["reload_failed"] = True
+        return attributes
+
+    async def async_turn_on(self, **kwargs) -> None:
+        """Enable connected-device discovery."""
+        await self._set_connected_devices(True)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        """Disable connected-device discovery."""
+        await self._set_connected_devices(False)
+
+    async def _set_connected_devices(self, enabled: bool) -> None:
+        """Persist or retry the preference; state follows the applied value."""
+        desired = bool(
+            config_entry_option(
+                self._config_entry,
+                CONF_EXTENDED_ENTITY_DISCOVERY,
+                DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+            )
+        )
+        applied = self._applied_value()
+        if desired == enabled and applied == enabled:
+            return
+        if desired != enabled:
+            self.hass.config_entries.async_update_entry(
+                self._config_entry,
+                options={
+                    **self._config_entry.options,
+                    CONF_EXTENDED_ENTITY_DISCOVERY: enabled,
+                },
+            )
+            self.async_write_ha_state()
+            return
+        # The desired value is already saved; retry applying it after a failed
+        # reload without requiring another config entry change.
+        from . import update_listener
+
+        await update_listener(self.hass, self._config_entry)
 
 
 class AlexaMediaSwitch(SwitchDevice, AlexaMedia):

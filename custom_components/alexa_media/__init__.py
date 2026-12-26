@@ -81,6 +81,8 @@ from .const import (
     CONF_PUBLIC_URL,
     CONF_QUEUE_DELAY,
     CONF_SCAN_INTERVAL,
+    CONNECTED_DEVICES_RELOAD_FAILED,
+    CONNECTED_DEVICES_RELOAD_PENDING,
     DATA_ALEXAMEDIA,
     DEFAULT_DEBUG,
     DEFAULT_EXTENDED_ENTITY_DISCOVERY,
@@ -493,6 +495,40 @@ def _entity_backed_device_identifiers(account_dict: dict) -> set[str]:
                 _walk(v)
 
     _walk(account_dict.get("entities", {}))
+    return identifiers
+
+
+def _discovered_device_identifiers(account_dict: dict) -> set[str]:
+    """Return device identifiers present in Alexa's current inventory.
+
+    Entity-backed devices may not have a runtime entity yet (platform setup can
+    run after pruning), and disabling extended discovery intentionally removes
+    their entities while the device remains in the Alexa account. Both cases
+    must still protect the Home Assistant device registry entries.
+    """
+    identifiers: set[str] = set()
+    devices = account_dict.get("devices")
+    if not isinstance(devices, dict):
+        return identifiers
+    for kind in (
+        "light",
+        "binary_sensor",
+        "smart_switch",
+        "temperature",
+        "air_quality",
+        "aiaqm",
+        "guard",
+    ):
+        rows = devices.get(kind)
+        if not isinstance(rows, (list, tuple)):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for key in ("id", "device_serial"):
+                value = row.get(key)
+                if isinstance(value, str) and value:
+                    identifiers.add(value)
     return identifiers
 
 
@@ -2113,6 +2149,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         _LOGGER.debug("[BOOT] device processing in %.2fs", time.monotonic() - _t_proc)
 
+        await _retry_pending_switch_refresh(hass, account_data)
+
         if new_alexa_clients:
             cleaned_config = config.copy()
             cleaned_config.pop(CONF_PASSWORD, None)
@@ -2143,6 +2181,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         else:
             device_registry = dr.async_get(hass)
             entity_backed_ids = _entity_backed_device_identifiers(account_data)
+            inventory_ids = _discovered_device_identifiers(account_data)
             for device_entry in dr.async_entries_for_config_entry(
                 device_registry, config_entry.entry_id
             ):
@@ -2155,6 +2194,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             account_data["devices"]["media_player"].keys(),
                         )
                         or identifier in entity_backed_ids
+                        or identifier in inventory_ids
                         or identifier == account_device_identifier(config_entry)[1]
                     ):
                         break
@@ -3880,6 +3920,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # Sensor forwarding is independent of the presence of Echo devices.
     if not account_data.get("account_sensor_forwarded"):
         await hass.config_entries.async_forward_entry_setups(config_entry, ["sensor"])
+    # The account-level connected-devices switch must exist without Echoes too.
+    if not account_data.get("account_switch_forwarded"):
+        await hass.config_entries.async_forward_entry_setups(config_entry, ["switch"])
+    # Mapped lights and contact sensors belong to the account inventory as well.
+    if not account_data.get("account_light_forwarded"):
+        await hass.config_entries.async_forward_entry_setups(config_entry, ["light"])
+    if not account_data.get("account_binary_sensor_forwarded"):
+        await hass.config_entries.async_forward_entry_setups(
+            config_entry, ["binary_sensor"]
+        )
     # The Alexa lists belong to the account as well, not to an Echo.
     if account_data["options"].get(
         CONF_INCLUDE_ALEXA_LISTS, DEFAULT_INCLUDE_ALEXA_LISTS
@@ -4257,29 +4307,97 @@ async def close_connections(hass, email: str, account=None) -> None:
     )
 
 
+async def _retry_pending_switch_refresh(hass, account_data) -> None:
+    """Retry a switch refresh that failed after a new Echo was discovered."""
+    pending_config = account_data.get("switch_refresh_pending")
+    if not (pending_config and account_data.get("account_switch_forwarded")):
+        return
+    from .switch import async_refresh_switches
+
+    if await async_refresh_switches(hass, pending_config, account_data):
+        account_data.pop("switch_refresh_pending", None)
+    else:
+        _LOGGER.debug("Forwarded switch refresh retry failed")
+
+
+def _notify_connected_devices_switch(runtime_data) -> None:
+    """Write the account switch state after a reload/pending status change."""
+    account_switch = runtime_data.get("account_connected_devices_switch")
+    if account_switch is not None and getattr(account_switch, "hass", None) is not None:
+        account_switch.async_write_ha_state()
+
+
 async def update_listener(hass, config_entry):
     """Update when config_entry options update."""
     runtime_data = getattr(config_entry, "runtime_data", None)
     if runtime_data is None:
         return
-    reload_needed: bool = False
-    for key, old_value in runtime_data["options"].items():
+    options = runtime_data["options"]
+    changed: dict[str, object] = {}
+    for key, old_value in options.items():
         new_value = config_entry_option(config_entry, key)
         if new_value is not None and new_value != old_value:
-            runtime_data["options"][key] = new_value
-            _LOGGER.debug(
-                "Option %s changed from %s to %s",
-                key,
-                old_value,
-                runtime_data["options"][key],
+            changed[key] = new_value
+    connected_changed = CONF_EXTENDED_ENTITY_DISCOVERY in changed
+    if not changed:
+        if runtime_data.get(CONNECTED_DEVICES_RELOAD_PENDING) or runtime_data.get(
+            CONNECTED_DEVICES_RELOAD_FAILED
+        ):
+            # The saved preference was reverted to the applied value while a
+            # previous attempt was pending or failed.
+            desired = config_entry_option(
+                config_entry, CONF_EXTENDED_ENTITY_DISCOVERY, None
             )
-            reload_needed = True
-    if reload_needed:
-        await hass.config_entries.async_reload(config_entry.entry_id)
-        _LOGGER.debug(
-            "%s options reloaded",
-            runtime_data,
+            if desired == options.get(CONF_EXTENDED_ENTITY_DISCOVERY):
+                runtime_data.pop(CONNECTED_DEVICES_RELOAD_PENDING, None)
+                runtime_data.pop(CONNECTED_DEVICES_RELOAD_FAILED, None)
+                _notify_connected_devices_switch(runtime_data)
+        return
+    if connected_changed:
+        runtime_data[CONNECTED_DEVICES_RELOAD_PENDING] = True
+        runtime_data.pop(CONNECTED_DEVICES_RELOAD_FAILED, None)
+        _notify_connected_devices_switch(runtime_data)
+    try:
+        reloaded = await hass.config_entries.async_reload(config_entry.entry_id)
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.exception(
+            "Error reloading config entry %s after option change",
+            config_entry.entry_id,
         )
+        reloaded = False
+    current_runtime = getattr(config_entry, "runtime_data", None)
+    if current_runtime is None:
+        return
+    if reloaded is False:
+        if connected_changed:
+            current_runtime.pop(CONNECTED_DEVICES_RELOAD_PENDING, None)
+            current_runtime[CONNECTED_DEVICES_RELOAD_FAILED] = True
+            _notify_connected_devices_switch(current_runtime)
+        else:
+            _LOGGER.warning(
+                "Reload failed after option change for config entry %s; "
+                "keeping applied options",
+                config_entry.entry_id,
+            )
+        return
+    current_options = current_runtime["options"]
+    for key, new_value in changed.items():
+        old_value = current_options.get(key)
+        current_options[key] = new_value
+        _LOGGER.debug(
+            "Option %s changed from %s to %s",
+            key,
+            old_value,
+            new_value,
+        )
+    if connected_changed:
+        current_runtime.pop(CONNECTED_DEVICES_RELOAD_PENDING, None)
+        current_runtime.pop(CONNECTED_DEVICES_RELOAD_FAILED, None)
+        _notify_connected_devices_switch(current_runtime)
+    _LOGGER.debug(
+        "%s options reloaded",
+        current_runtime,
+    )
 
 
 async def test_login_status(hass, config_entry, login) -> bool:

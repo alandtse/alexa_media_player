@@ -102,6 +102,40 @@ async def test_binary_sensor_setup_adds_extended_discovery_contact():
     assert add.await_args.args[2] is callback
 
 
+async def test_binary_sensor_setup_skips_extended_discovery_contact_when_disabled():
+    """Extended discovery off creates no Alexa-connected contact sensors."""
+    hass = _hass()
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "devices": {
+                "media_player": {},
+                "binary_sensor": [{"id": "contact-1", "name": "Back Door"}],
+            },
+            "entities": {
+                "media_player": {},
+                "binary_sensor": [],
+            },
+            "options": {CONF_EXTENDED_ENTITY_DISCOVERY: False},
+            "coordinator": MagicMock(),
+            "login_obj": MagicMock(email=EMAIL, url="amazon.com"),
+        },
+    )
+    callback = MagicMock()
+
+    with patch.object(
+        binary_platform, "add_devices", AsyncMock(return_value=True)
+    ) as add:
+        assert await binary_platform.async_setup_platform(
+            hass, {"email": EMAIL}, callback
+        )
+
+    assert account["entities"]["binary_sensor"] == []
+    add.assert_awaited_once()
+    assert add.await_args.args[1] == []
+
+
 async def test_binary_sensor_setup_adds_kids_sensor_for_echo():
     """A Kids-capable Echo with a media player gets a shared-state sensor."""
     hass = _hass()
@@ -160,10 +194,18 @@ async def test_binary_sensor_setup_entry_delegates_to_platform():
         options={CONF_INCLUDE_DEVICES: ["From options"]},
     )
     add = MagicMock()
+    account = {}
 
-    with patch.object(
-        binary_platform, "async_setup_platform", AsyncMock(return_value=True)
-    ) as setup:
+    with (
+        patch.object(
+            binary_platform, "async_setup_platform", AsyncMock(return_value=True)
+        ) as setup,
+        patch.object(
+            binary_platform,
+            "get_account_for_entry_or_email",
+            return_value=account,
+        ),
+    ):
         assert await binary_platform.async_setup_entry(hass, entry, add)
 
     setup.assert_awaited_once_with(
@@ -172,6 +214,27 @@ async def test_binary_sensor_setup_entry_delegates_to_platform():
         add,
         discovery_info=None,
     )
+    assert account["account_binary_sensor_forwarded"] is True
+
+
+async def test_binary_sensor_setup_entry_failure_does_not_mark_forwarded():
+    """A failed platform setup does not claim forwarding completed."""
+    hass = MagicMock()
+    entry = SimpleNamespace(data={"email": EMAIL}, options={})
+    add = MagicMock()
+    account = {}
+    with (
+        patch.object(
+            binary_platform, "async_setup_platform", AsyncMock(return_value=False)
+        ),
+        patch.object(
+            binary_platform,
+            "get_account_for_entry_or_email",
+            return_value=account,
+        ),
+    ):
+        assert await binary_platform.async_setup_entry(hass, entry, add) is False
+    assert "account_binary_sensor_forwarded" not in account
 
 
 def test_contact_sensor_properties_and_state():

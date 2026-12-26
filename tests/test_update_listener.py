@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from alexapy import hide_email
@@ -19,6 +20,8 @@ import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media.const import (
     CONF_EXTENDED_ENTITY_DISCOVERY,
     CONF_QUEUE_DELAY,
+    CONNECTED_DEVICES_RELOAD_FAILED,
+    CONNECTED_DEVICES_RELOAD_PENDING,
     DATA_ALEXAMEDIA,
     DOMAIN,
 )
@@ -136,6 +139,268 @@ async def _wait_until(predicate, timeout=1.0):
             await asyncio.sleep(0)
 
     await asyncio.wait_for(_poll(), timeout=timeout)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_extended_discovery_change_reloads_entry(enabled):
+    """Changing the connected-device option reloads and mirrors runtime state."""
+    hass = MagicMock()
+    hass.config_entries.async_reload = AsyncMock()
+    entry = MagicMock()
+    entry.entry_id = "entry-id"
+    entry.data = {}
+    entry.options = {CONF_EXTENDED_ENTITY_DISCOVERY: enabled}
+    entry.runtime_data = {"options": {CONF_EXTENDED_ENTITY_DISCOVERY: not enabled}}
+
+    await alexa_media.update_listener(hass, entry)
+
+    hass.config_entries.async_reload.assert_awaited_once_with("entry-id")
+    assert entry.runtime_data["options"][CONF_EXTENDED_ENTITY_DISCOVERY] is enabled
+
+
+@pytest.mark.asyncio
+async def test_unchanged_extended_discovery_does_not_reload():
+    """An unchanged connected-device option leaves the loaded entry alone."""
+    hass = MagicMock()
+    hass.config_entries.async_reload = AsyncMock()
+    entry = MagicMock()
+    entry.entry_id = "entry-id"
+    entry.data = {}
+    entry.options = {CONF_EXTENDED_ENTITY_DISCOVERY: True}
+    entry.runtime_data = {"options": {CONF_EXTENDED_ENTITY_DISCOVERY: True}}
+
+    await alexa_media.update_listener(hass, entry)
+
+    hass.config_entries.async_reload.assert_not_awaited()
+
+
+def _listener_entry(options):
+    entry = SimpleNamespace(
+        entry_id="entry-id",
+        data={},
+        options=dict(options),
+    )
+    return entry
+
+
+@pytest.mark.asyncio
+async def test_connected_devices_change_marks_pending_then_applied():
+    """Runtime applied options wait for reload and notify the switch."""
+    hass = MagicMock()
+    transition = {}
+
+    async def reload(entry_id):
+        transition["pending"] = entry.runtime_data[CONNECTED_DEVICES_RELOAD_PENDING]
+        transition["failed"] = entry.runtime_data.get(CONNECTED_DEVICES_RELOAD_FAILED)
+        return True
+
+    hass.config_entries.async_reload = AsyncMock(side_effect=reload)
+    switch = MagicMock()
+    switch.hass = MagicMock()
+    entry = _listener_entry({CONF_EXTENDED_ENTITY_DISCOVERY: False})
+    entry.runtime_data = {
+        "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+        "account_connected_devices_switch": switch,
+    }
+
+    await alexa_media.update_listener(hass, entry)
+
+    assert transition == {"pending": True, "failed": None}
+    assert entry.runtime_data["options"][CONF_EXTENDED_ENTITY_DISCOVERY] is False
+    assert CONNECTED_DEVICES_RELOAD_PENDING not in entry.runtime_data
+    assert CONNECTED_DEVICES_RELOAD_FAILED not in entry.runtime_data
+    assert switch.async_write_ha_state.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_connected_devices_reload_failure_keeps_applied_and_retries():
+    """A failed reload preserves applied state, marks failure and retries."""
+    hass = MagicMock()
+    hass.config_entries.async_reload = AsyncMock(return_value=False)
+    switch = MagicMock()
+    switch.hass = MagicMock()
+    entry = _listener_entry({CONF_EXTENDED_ENTITY_DISCOVERY: False})
+    entry.runtime_data = {
+        "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+        "account_connected_devices_switch": switch,
+    }
+
+    await alexa_media.update_listener(hass, entry)
+
+    assert entry.runtime_data["options"][CONF_EXTENDED_ENTITY_DISCOVERY] is True
+    assert CONNECTED_DEVICES_RELOAD_PENDING not in entry.runtime_data
+    assert entry.runtime_data[CONNECTED_DEVICES_RELOAD_FAILED] is True
+    assert switch.async_write_ha_state.call_count == 2
+
+    switch.async_write_ha_state.reset_mock()
+    hass.config_entries.async_reload = AsyncMock(return_value=True)
+    await alexa_media.update_listener(hass, entry)
+
+    assert entry.runtime_data["options"][CONF_EXTENDED_ENTITY_DISCOVERY] is False
+    assert CONNECTED_DEVICES_RELOAD_FAILED not in entry.runtime_data
+    assert switch.async_write_ha_state.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_connected_devices_reload_exception_marks_failure(caplog):
+    """An unexpected reload exception is contained and recorded as failure."""
+    hass = MagicMock()
+    hass.config_entries.async_reload = AsyncMock(side_effect=RuntimeError("boom"))
+    switch = MagicMock()
+    switch.hass = MagicMock()
+    entry = _listener_entry({CONF_EXTENDED_ENTITY_DISCOVERY: False})
+    entry.runtime_data = {
+        "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+        "account_connected_devices_switch": switch,
+    }
+
+    await alexa_media.update_listener(hass, entry)
+
+    assert entry.runtime_data["options"][CONF_EXTENDED_ENTITY_DISCOVERY] is True
+    assert entry.runtime_data[CONNECTED_DEVICES_RELOAD_FAILED] is True
+    assert "Error reloading config entry" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_connected_devices_revert_clears_pending_failure():
+    """Reverting to the applied value clears pending/failed status."""
+    hass = MagicMock()
+    hass.config_entries.async_reload = AsyncMock()
+    switch = MagicMock()
+    switch.hass = MagicMock()
+    entry = _listener_entry({CONF_EXTENDED_ENTITY_DISCOVERY: True})
+    entry.runtime_data = {
+        "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+        "account_connected_devices_switch": switch,
+        CONNECTED_DEVICES_RELOAD_PENDING: True,
+        CONNECTED_DEVICES_RELOAD_FAILED: True,
+    }
+
+    await alexa_media.update_listener(hass, entry)
+
+    hass.config_entries.async_reload.assert_not_awaited()
+    assert CONNECTED_DEVICES_RELOAD_PENDING not in entry.runtime_data
+    assert CONNECTED_DEVICES_RELOAD_FAILED not in entry.runtime_data
+    switch.async_write_ha_state.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_connected_devices_reload_success_commits_replacement_runtime():
+    """After a reload replaces runtime data, success updates and notifies it."""
+    hass = MagicMock()
+    old_switch = MagicMock()
+    old_switch.hass = MagicMock()
+    new_switch = MagicMock()
+    new_switch.hass = MagicMock()
+    old_runtime = {
+        "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+        "account_connected_devices_switch": old_switch,
+    }
+    new_runtime = {
+        "options": {CONF_EXTENDED_ENTITY_DISCOVERY: False},
+        "account_connected_devices_switch": new_switch,
+    }
+    entry = _listener_entry({CONF_EXTENDED_ENTITY_DISCOVERY: False})
+    entry.runtime_data = old_runtime
+
+    async def reload(_entry_id):
+        entry.runtime_data = new_runtime
+        return True
+
+    hass.config_entries.async_reload = AsyncMock(side_effect=reload)
+    await alexa_media.update_listener(hass, entry)
+
+    assert entry.runtime_data is new_runtime
+    assert new_runtime["options"][CONF_EXTENDED_ENTITY_DISCOVERY] is False
+    assert CONNECTED_DEVICES_RELOAD_PENDING not in new_runtime
+    assert CONNECTED_DEVICES_RELOAD_FAILED not in new_runtime
+    old_switch.async_write_ha_state.assert_called_once()
+    new_switch.async_write_ha_state.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_connected_devices_failed_reload_marks_replacement_and_retries():
+    """Failure flags attach to current runtime data and a retry can apply it."""
+    hass = MagicMock()
+    old_switch = MagicMock()
+    old_switch.hass = MagicMock()
+    new_switch = MagicMock()
+    new_switch.hass = MagicMock()
+    old_runtime = {
+        "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+        "account_connected_devices_switch": old_switch,
+    }
+    replacement = {
+        "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+        "account_connected_devices_switch": new_switch,
+    }
+    entry = _listener_entry({CONF_EXTENDED_ENTITY_DISCOVERY: False})
+    entry.runtime_data = old_runtime
+    calls = 0
+
+    async def reload(_entry_id):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            entry.runtime_data = replacement
+            return False
+        return True
+
+    hass.config_entries.async_reload = AsyncMock(side_effect=reload)
+    await alexa_media.update_listener(hass, entry)
+
+    assert entry.runtime_data is replacement
+    assert replacement["options"][CONF_EXTENDED_ENTITY_DISCOVERY] is True
+    assert CONNECTED_DEVICES_RELOAD_PENDING not in replacement
+    assert replacement[CONNECTED_DEVICES_RELOAD_FAILED] is True
+    new_switch.async_write_ha_state.assert_called_once()
+
+    new_switch.async_write_ha_state.reset_mock()
+    await alexa_media.update_listener(hass, entry)
+
+    assert replacement["options"][CONF_EXTENDED_ENTITY_DISCOVERY] is False
+    assert CONNECTED_DEVICES_RELOAD_FAILED not in replacement
+    assert CONNECTED_DEVICES_RELOAD_PENDING not in replacement
+    assert new_switch.async_write_ha_state.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_connected_devices_reload_without_attached_runtime_returns():
+    """A reload that unloads without attaching runtime data stays safe."""
+    hass = MagicMock()
+    old_switch = MagicMock()
+    old_switch.hass = MagicMock()
+    entry = _listener_entry({CONF_EXTENDED_ENTITY_DISCOVERY: False})
+    entry.runtime_data = {
+        "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+        "account_connected_devices_switch": old_switch,
+    }
+
+    async def reload(_entry_id):
+        entry.runtime_data = None
+        return True
+
+    hass.config_entries.async_reload = AsyncMock(side_effect=reload)
+    await alexa_media.update_listener(hass, entry)
+
+    assert entry.runtime_data is None
+    assert old_switch.async_write_ha_state.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_unrelated_option_failure_leaves_runtime_options_unchanged(caplog):
+    """A failed reload does not commit unrelated option changes."""
+    hass = MagicMock()
+    hass.config_entries.async_reload = AsyncMock(return_value=False)
+    entry = _listener_entry({CONF_QUEUE_DELAY: 3.0})
+    entry.runtime_data = {"options": {CONF_QUEUE_DELAY: 1.5}}
+
+    await alexa_media.update_listener(hass, entry)
+
+    assert entry.runtime_data["options"][CONF_QUEUE_DELAY] == 1.5
+    assert CONNECTED_DEVICES_RELOAD_FAILED not in entry.runtime_data
+    assert "keeping applied options" in caplog.text
 
 
 def _stored_options(hass, entry):

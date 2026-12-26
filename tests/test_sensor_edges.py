@@ -234,11 +234,13 @@ async def test_sensor_setup_platform_skips_battery_when_extended_discovery_off()
         patch(
             "custom_components.alexa_media.sensor.add_devices",
             AsyncMock(return_value=True),
-        ),
+        ) as add_devices,
     ):
         await async_setup_platform(hass, {"email": EMAIL}, MagicMock())
 
     create_battery.assert_not_called()
+    add_devices.assert_awaited_once()
+    assert add_devices.await_args.args[1] == []
 
 
 async def test_sensor_setup_entry_returns_false_when_platform_fails():

@@ -1,5 +1,6 @@
 """Edge-case coverage tests for the Alexa Media light platform."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.components.light import (
@@ -65,6 +66,39 @@ def _account(devices, options=None):
         "entities": {"light": []},
         "devices": {"light": devices},
     }
+
+
+async def test_light_setup_entry_marks_forwarded_and_propagates_failure():
+    """Successful platform setup marks forwarding; failure does not."""
+    hass = MagicMock()
+    entry = SimpleNamespace(data={"email": EMAIL}, options={})
+    account = {}
+    with (
+        patch.object(
+            light_platform, "async_setup_platform", AsyncMock(return_value=True)
+        ),
+        patch.object(
+            light_platform,
+            "get_account_for_entry_or_email",
+            return_value=account,
+        ),
+    ):
+        assert await light_platform.async_setup_entry(hass, entry, MagicMock())
+    assert account["account_light_forwarded"] is True
+
+    failed_account = {}
+    with (
+        patch.object(
+            light_platform, "async_setup_platform", AsyncMock(return_value=False)
+        ),
+        patch.object(
+            light_platform,
+            "get_account_for_entry_or_email",
+            return_value=failed_account,
+        ),
+    ):
+        assert await light_platform.async_setup_entry(hass, entry, MagicMock()) is False
+    assert "account_light_forwarded" not in failed_account
 
 
 async def test_light_setup_platform_requires_account():

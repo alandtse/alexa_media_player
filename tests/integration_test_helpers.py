@@ -121,12 +121,17 @@ async def capture_setup(
 
     original_create = hass.async_create_background_task
     _stop_at_last_called = intercept_last_called_setup(original_create)
+    forward_entry_setups = AsyncMock()
 
     patches = [
         patch.object(alexa_media, "_register_account_device"),
         patch.object(alexa_media, "get_metrics", return_value=metrics),
         patch.object(alexa_media, "publish_authentication"),
-        patch.object(hass.config_entries, "async_forward_entry_setups", AsyncMock()),
+        patch.object(
+            hass.config_entries,
+            "async_forward_entry_setups",
+            forward_entry_setups,
+        ),
         patch.object(
             hass,
             "async_create_background_task",
@@ -165,4 +170,5 @@ async def capture_setup(
         coordinator=coordinator,
         update_method=captured.get("update_method"),
         runtime_data=getattr(entry, "runtime_data", None),
+        forward_entry_setups=forward_entry_setups,
     )

@@ -1321,7 +1321,11 @@ def parse_color_from_coordinator(
 
 
 def parse_power_from_coordinator(
-    coordinator: DataUpdateCoordinator, entity_id: str, since: datetime | None
+    coordinator: DataUpdateCoordinator,
+    entity_id: str,
+    since: datetime | None,
+    *,
+    retained_before: float | None = None,
 ) -> str | None:
     """Get the power state of the entity."""
     power = parse_value_from_coordinator(
@@ -1330,6 +1334,7 @@ def parse_power_from_coordinator(
         "Alexa.PowerController",
         "powerState",
         since=since,
+        retained_before=retained_before,
     )
     if isinstance(power, bool):
         return "ON" if power else "OFF"
@@ -1363,6 +1368,7 @@ def parse_value_from_coordinator(
     instance: str | None = None,
     *,
     debug: bool = False,
+    retained_before: float | None = None,
 ) -> Any:
     """Parse out values from coordinator for Alexa Entities."""
     if coordinator.data and entity_id in coordinator.data:
@@ -1378,6 +1384,23 @@ def parse_value_from_coordinator(
                 and instance_match
             ):
                 found_match = True
+                # The TTL allows a fresh read to report unchanged power, but
+                # does not turn a retained pre-dispatch sample into a fresh read.
+                if retained_before is not None and since is not None:
+                    sampled_at = capability_sample_time(cap_state)
+                    if sampled_at is not None and sampled_at < since:
+                        observations = getattr(
+                            coordinator, "entity_sample_observations", None
+                        )
+                        seen = (
+                            observations.get(
+                                (entity_id, capability_sample_key(cap_state))
+                            )
+                            if isinstance(observations, dict)
+                            else None
+                        )
+                        if seen is None or seen[0] <= retained_before:
+                            continue
                 if is_cap_state_still_acceptable(cap_state, since):
                     return cap_state.get("value")
                 if debug:

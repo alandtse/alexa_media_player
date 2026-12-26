@@ -2363,7 +2363,11 @@ async def test_replacement_endpoint_does_not_inherit_accepted_power(
 @pytest.mark.parametrize("cls", [AlexaLight, SmartSwitch])
 async def test_ordinary_rediscovery_keeps_missing_control_pending(monkeypatch, cls):
     login = SimpleNamespace(email="test")
-    coordinator = MagicMock(data={}, async_request_refresh=AsyncMock())
+    coordinator = MagicMock(
+        data={"other": [_light_sample("Power", "powerState", "ON")]},
+        last_update_success=True,
+        async_request_refresh=AsyncMock(),
+    )
     entity = cls(
         coordinator,
         login,
@@ -2391,6 +2395,7 @@ async def test_ordinary_rediscovery_keeps_missing_control_pending(monkeypatch, c
     monkeypatch.setattr(AlexaAPI, "set_light_state", phoenix)
     routing = discovery_routing(account)
     routing.publish(account, 1, rows, light_ids, {})
+    assert entity.available
     # Ordinary rediscovery replaces the appliance inventory before publication.
     account["should_get_network"] = True
     account["devices"][kind] = [{"id": "never-mapped"}]
@@ -2399,6 +2404,7 @@ async def test_ordinary_rediscovery_keeps_missing_control_pending(monkeypatch, c
     routing.publish(account, 2, unrelated, set(), {})
     assert account["should_get_network"]
     assert routing.pending_endpoint_ids == {"device"}
+    assert not entity.available
     with pytest.raises(HomeAssistantError, match="discovery is unavailable"):
         await entity.async_turn_off()
     phoenix.assert_not_awaited()
@@ -2409,6 +2415,7 @@ async def test_ordinary_rediscovery_keeps_missing_control_pending(monkeypatch, c
         routing.publish(account, sequence, unrelated, set(), {})
         assert account["should_get_network"] is (sequence == 3)
         assert routing.pending_endpoint_ids == {"device"}
+        assert not entity.available
         with pytest.raises(HomeAssistantError, match="discovery is unavailable"):
             await entity.async_turn_off()
     phoenix.assert_not_awaited()
@@ -2427,6 +2434,7 @@ async def test_ordinary_rediscovery_keeps_missing_control_pending(monkeypatch, c
     )
     other.hass = entity.hass
     other.schedule_update_ha_state = MagicMock()
+    assert other.available
     await other.async_turn_off()
     phoenix.assert_awaited_once()
     account["devices"][kind] = [{"id": "device"}]
@@ -2435,6 +2443,7 @@ async def test_ordinary_rediscovery_keeps_missing_control_pending(monkeypatch, c
     assert not account["should_get_network"]
     assert not routing.pending_endpoint_ids
     assert not routing.missing_control_discoveries
+    assert entity.available
     await entity.async_turn_off()
     gql.assert_awaited_once()
 
@@ -2554,3 +2563,56 @@ async def test_late_phoenix_ack_cannot_update_new_graphql_owner(monkeypatch, cls
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timestamped", [True, False])
+async def test_switch_power_retention_after_request_window(monkeypatch, timestamped):
+    """An expired optimistic window does not refresh a retained dated sample."""
+    login = SimpleNamespace(email="test")
+    coordinator = MagicMock(data={}, async_request_refresh=AsyncMock())
+    switch = SmartSwitch(coordinator, login, {"id": "plug", "name": "Plug"})
+    account = {
+        "login_obj": login,
+        "control_endpoint_snapshot": (
+            login,
+            [{"id": "endpoint", "legacyAppliance": {"entityId": "plug"}}],
+        ),
+    }
+    switch.hass = _hass_for_account(account)
+    switch.schedule_update_ha_state = MagicMock()
+    monkeypatch.setattr(AlexaAPI, "set_light_state_gql", AsyncMock(return_value=True))
+
+    def publish(sequence, states, started):
+        coordinator.data, coordinator.entity_sample_observations = (
+            retain_entity_samples(
+                {"plug"},
+                coordinator.data,
+                coordinator.entity_sample_observations,
+                {"plug": states},
+                poll_sequence=sequence,
+                now=started,
+                ttl=_RETAINED_SAMPLE_TTL,
+            )
+        )
+
+    coordinator.entity_sample_observations = {}
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+        stale = _light_sample("Power", "powerState", "OFF", timestamped=timestamped)
+        publish(1, [stale], light_module.monotonic())
+        assert switch.is_on is False
+        clock.tick(timedelta(seconds=1))
+        await switch.async_turn_on()
+        assert switch.is_on is True
+        clock.tick(timedelta(seconds=16))
+        publish(2, [], light_module.monotonic())
+        assert switch.is_on is timestamped
+        assert switch.assumed_state is timestamped
+        # A later power-bearing poll may legitimately still report OFF, even
+        # with an unchanged device timestamp.
+        publish(3, [stale], light_module.monotonic())
+        assert switch.is_on is False
+        assert not switch.assumed_state
+        newer = _light_sample("Power", "powerState", "ON", timestamped=timestamped)
+        publish(4, [newer], light_module.monotonic())
+        assert switch.is_on is True

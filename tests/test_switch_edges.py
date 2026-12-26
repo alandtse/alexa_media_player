@@ -821,3 +821,53 @@ async def test_ascending_alarm_accepted_write_survives_failed_and_older_read():
     project_device_metadata(device, metadata, account["devices"])
     assert entity.is_on is None
     assert not entity.available
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_dnd_accepted_write_survives_failed_and_older_read(accepted):
+    """Retain the accepted value for coordinator and push-triggered reads."""
+    hass = _hass()
+    login = MagicMock(email=EMAIL, url="amazon.com")
+    device = {"serialNumber": SERIAL}
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "devices": {"media_player": {SERIAL: device}, "switch": {}},
+            "entities": {"media_player": {}, "switch": {}},
+            "options": {},
+            "login_obj": login,
+        },
+    )
+    metadata = discovery_routing(account).device_metadata
+    metadata.inventory(metadata.begin(), [device])
+    rows = [{"deviceSerialNumber": SERIAL, "enabled": False}]
+    metadata.publish("dnd", metadata.begin(), rows)
+    client = _client()
+    client._login = login
+    entity = DNDSwitch(client)
+    entity.hass = hass
+    entity._attr_name = "DND"
+    entity._attr_translation_key = None
+    client.async_update = AsyncMock()
+    entity.schedule_update_ha_state = MagicMock()
+    entity.check_login_changes = MagicMock()
+    entity.alexa_api.set_dnd_state = AsyncMock(return_value=accepted)
+    before = metadata.begin()
+    await entity.async_turn_on()
+    assert client.dnd_state is accepted
+    for sequence, response in ((before, rows), (metadata.begin(), None)):
+        metadata.publish("dnd", sequence, response)
+        project_device_metadata(device, metadata, account["devices"])
+        assert device["dnd"] is accepted
+        entity._handle_event({"dnd_update": metadata.accepted_rows("dnd")})
+        assert entity.is_on is accepted
+    metadata.publish("dnd", metadata.begin(), rows)
+    project_device_metadata(device, metadata, account["devices"])
+    entity._handle_event({"dnd_update": metadata.accepted_rows("dnd")})
+    assert device["dnd"] is False
+    assert entity.is_on is False
+    assert entity.available
+    metadata.inventory(metadata.begin(), [])
+    assert metadata.read("dnd", SERIAL) is None
+    assert metadata.accepted_rows("dnd") == []

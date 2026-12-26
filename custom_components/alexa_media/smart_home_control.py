@@ -29,6 +29,20 @@ def control_owner(entity):
     return routing.owner, routing.endpoint_epochs.get(entity.alexa_entity_id)
 
 
+def control_endpoint_pending(entity):
+    """Return whether discovery still holds a previously mapped control."""
+    account = (
+        get_account_or_none(
+            entity.hass, entity._login.email, getattr(entity._login, "url", None)
+        )
+        if entity.hass is not None
+        else None
+    )
+    return account is not None and (
+        entity.alexa_entity_id in discovery_routing(account).pending_endpoint_ids
+    )
+
+
 async def async_control_gql(
     entity,
     power_on,

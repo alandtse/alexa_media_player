@@ -2,7 +2,7 @@
 
 Use a disposable Linux Home Assistant Container with its own configuration directory and a test Amazon account with safe test loads. These instructions use a fresh Home Assistant 2026.11.3 configuration. See the [Home Assistant Container documentation](https://www.home-assistant.io/installation/linux#install-home-assistant-container).
 
-AMP pins published AlexaPy 1.40.2, which includes both GraphQL APIs. Use the
+AMP pins published AlexaPy 1.41.0, which includes both GraphQL APIs. Use the
 Phase 2 branch and record the exact AMP commit and installed AlexaPy version
 with each result.
 
@@ -22,7 +22,7 @@ docker run -d --name ha-alexa-phase2   -p 127.0.0.1:18123:8123   --mount "type=b
 ```
 
 ```sh
-docker exec ha-alexa-phase2 python -c 'import alexapy; from importlib.metadata import version; assert version("alexapy") == "1.40.2"; assert hasattr(alexapy.AlexaAPI, "get_entity_state_gql"); assert hasattr(alexapy.AlexaAPI, "set_light_state_gql")'
+docker exec ha-alexa-phase2 python -c 'import alexapy; from importlib.metadata import version; assert version("alexapy") == "1.41.0"; assert hasattr(alexapy.AlexaAPI, "get_entity_state_gql"); assert hasattr(alexapy.AlexaAPI, "set_light_state_gql")'
 ```
 
 ## Live test matrix
@@ -110,7 +110,7 @@ After authentication recovery or ordinary rediscovery, a partial discovery
 response must not route a previously mapped light or plug through Phoenix.
 Confirm that a missing control triggers at most three successful incomplete
 discovery snapshots per recovery episode (the initial omission and two
-automatic retries). The control remains non-writable afterward, but unrelated
+automatic retries). The control remains unavailable and non-writable afterward, but unrelated
 devices no longer require full discovery each poll. A later independently
 requested discovery may restore the mapping. Newly missing controls have
 their own retry budget, and never-mapped devices remain eligible for Phoenix.

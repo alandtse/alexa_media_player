@@ -14,6 +14,7 @@ class DeviceMetadata:
         self.snapshots = {}
         self.bluetooth_changes = {}
         self.ascending_alarm_changes = {}
+        self.dnd_changes = {}
 
     def begin(self):
         """Stamp a request before it can yield."""
@@ -34,7 +35,11 @@ class DeviceMetadata:
         for _, rows in self.snapshots.values():
             for serial in rows.keys() - self.serials.keys():
                 del rows[serial]
-        for changes in (self.bluetooth_changes, self.ascending_alarm_changes):
+        for changes in (
+            self.bluetooth_changes,
+            self.ascending_alarm_changes,
+            self.dnd_changes,
+        ):
             for serial in changes.keys() - self.serials.keys():
                 del changes[serial]
 
@@ -95,17 +100,38 @@ class DeviceMetadata:
                 {"deviceSerialNumber": serial, "ascendingAlarmEnabled": enabled},
             )
 
+    def accept_dnd(self, serial, enabled):
+        """Retain an acknowledged DND write until a later successful read."""
+        if serial in self.serials:
+            self.dnd_changes[serial] = (
+                self.begin(),
+                {"deviceSerialNumber": serial, "enabled": enabled},
+            )
+
+    def _changes(self, kind):
+        return {
+            "bluetooth": self.bluetooth_changes,
+            "ascending_alarm": self.ascending_alarm_changes,
+            "dnd": self.dnd_changes,
+        }.get(kind, {})
+
     def accepted_rows(self, kind):
         """Return eligible rows from the most recently accepted collection."""
-        return deepcopy(list(self.snapshots.get(kind, (0, {}))[1].values()))
+        sequence, rows = self.snapshots.get(kind, (0, {}))
+        rows = dict(rows)
+        rows.update(
+            {
+                serial: row
+                for serial, (changed, row) in self._changes(kind).items()
+                if changed > sequence
+            }
+        )
+        return deepcopy(list(rows.values()))
 
     def read(self, kind, serial):
         """Return a private copy of the last eligible device observation."""
         sequence, rows = self.snapshots.get(kind, (0, {}))
-        changes = {
-            "bluetooth": self.bluetooth_changes,
-            "ascending_alarm": self.ascending_alarm_changes,
-        }.get(kind, {})
+        changes = self._changes(kind)
         change_sequence, row = changes.get(serial, (0, None))
         if change_sequence > sequence:
             return deepcopy(row)

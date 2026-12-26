@@ -14,6 +14,7 @@ from contextlib import AsyncExitStack
 import datetime
 from functools import partial
 import logging
+from time import monotonic
 
 from alexapy import AlexaAPI
 from homeassistant.core import callback
@@ -79,6 +80,7 @@ from .helpers import (
 from .services import alarm_days
 from .smart_home_control import (
     async_control_gql,
+    control_endpoint_pending,
     control_owner,
     refresh_after_refusal,
     verify_legacy_control_owner,
@@ -502,9 +504,30 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
                 return
         except AttributeError:
             pass
+        account = None
+        routing = None
+        if self._switch_property == "dnd_state" and self.hass is not None:
+            account = get_account_or_none(
+                self.hass, self.email, getattr(self._login, "url", None)
+            )
+            if account is not None:
+                routing = discovery_routing(account)
+        owner = routing.owner if routing is not None else None
         success = await getattr(self.alexa_api, self._switch_function)(state)
         # if function returns success, make immediate state change
         if success:
+            if routing is not None:
+                if (
+                    get_account_or_none(
+                        self.hass, self.email, getattr(self._login, "url", None)
+                    )
+                    is not account
+                    or discovery_routing(account).owner is not owner
+                ):
+                    return
+                routing.device_metadata.accept_dnd(
+                    self._client.device_serial_number, state
+                )
             setattr(self._client, self._switch_property, state)
             _LOGGER.debug(
                 "Setting %s to %s",
@@ -879,6 +902,7 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
         # That delay(1-5s in practice) causes the UI controls to jump all over the place after _set_state
         self._requested_state_at = None  # When was state last set in UTC
         self._requested_power = None
+        self._power_dispatched_at = None
         self._command_lock = asyncio.Lock()
         self._control_owner = None
         self._power_owner_changed = False
@@ -904,8 +928,12 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
     @property
     def available(self) -> bool:
         """Return whether switch is available."""
-        return super().available and parse_availability_from_coordinator(
-            self.coordinator, self.alexa_entity_id
+        return (
+            super().available
+            and not control_endpoint_pending(self)
+            and parse_availability_from_coordinator(
+                self.coordinator, self.alexa_entity_id
+            )
         )
 
     def _sync_control_owner(self):
@@ -918,6 +946,7 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
             # device timestamps. A local cutoff would reject valid replacement
             # samples (including untimestamped values) until the command TTL.
             self._requested_state_at = None
+            self._power_dispatched_at = None
             self._power_owner_changed = True
         self._control_owner = owner
 
@@ -926,7 +955,10 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
         """Return whether on."""
         self._sync_control_owner()
         power = parse_power_from_coordinator(
-            self.coordinator, self.alexa_entity_id, self._requested_state_at
+            self.coordinator,
+            self.alexa_entity_id,
+            self._requested_state_at,
+            retained_before=self._power_dispatched_at,
         )
         if power is None:
             if self._requested_power is not None:
@@ -938,10 +970,13 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
     def assumed_state(self) -> bool:
         """Return whether state is assumed."""
         self._sync_control_owner()
-        if self._power_owner_changed:
+        if self._power_owner_changed or self._power_dispatched_at is not None:
             return (
                 parse_power_from_coordinator(
-                    self.coordinator, self.alexa_entity_id, self._requested_state_at
+                    self.coordinator,
+                    self.alexa_entity_id,
+                    self._requested_state_at,
+                    retained_before=self._power_dispatched_at,
                 )
                 is None
             )
@@ -957,16 +992,20 @@ class SmartSwitch(CoordinatorEntity, SwitchDevice):
     async def _write_state(self, power_on: bool, confirmation: AsyncExitStack) -> None:
         self._sync_control_owner()
 
-        def record_accepted_power(requested_at: datetime.datetime) -> None:
+        def record_accepted_power(
+            requested_at: datetime.datetime, dispatched: float | None = None
+        ) -> None:
             self._requested_power = power_on
             self._requested_state_at = requested_at
+            self._power_dispatched_at = dispatched
             self.schedule_update_ha_state()
 
         dispatched_at = datetime.datetime.now(datetime.timezone.utc)
+        dispatched = monotonic()
         if await async_control_gql(
             self,
             power_on,
-            on_accepted=lambda: record_accepted_power(dispatched_at),
+            on_accepted=lambda: record_accepted_power(dispatched_at, dispatched),
             confirmation=confirmation,
         ):
             return

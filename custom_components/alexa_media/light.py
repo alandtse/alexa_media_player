@@ -70,6 +70,7 @@ from .helpers import (
 )
 from .smart_home_control import (
     async_control_gql,
+    control_endpoint_pending,
     control_owner,
     refresh_after_refusal,
     verify_legacy_control_owner,
@@ -260,8 +261,12 @@ class AlexaLight(CoordinatorEntity, LightEntity):
     @property
     def available(self) -> bool:
         """Return whether the light is available."""
-        return super().available and parse_availability_from_coordinator(
-            self.coordinator, self.alexa_entity_id
+        return (
+            super().available
+            and not control_endpoint_pending(self)
+            and parse_availability_from_coordinator(
+                self.coordinator, self.alexa_entity_id
+            )
         )
 
     @property

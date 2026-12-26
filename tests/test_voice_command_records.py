@@ -109,16 +109,16 @@ def voice(runtime):
 
 async def test_activity_diagnostics_redact_and_distinguish_decisions(runtime, caplog):
     serial = "PRIVATE_DEVICE_012345"
-    secret = "private transcript"
+    transcript = "private transcript"
     response = "private response"
     unknown = "private unknown type"
     records = [
-        record(serial, NOW, secret, response=response),
-        record(serial, NOW + 1, secret, "ROUTINES_3P"),
-        record(serial, NOW + 2, secret, "ASR_TIMEOUT"),
-        record(serial, NOW + 3, secret, unknown),
+        record(serial, NOW, transcript, response=response),
+        record(serial, NOW + 1, transcript, "ROUTINES_3P"),
+        record(serial, NOW + 2, transcript, "ASR_TIMEOUT"),
+        record(serial, NOW + 3, transcript, unknown),
         record(serial, NOW + 4, "", "GENERAL"),
-        record("UNMATCHED_DEVICE_6789", NOW + 5, secret),
+        record("UNMATCHED_DEVICE_6789", NOW + 5, transcript),
         None,
     ]
     runtime.history.return_value = records
@@ -127,7 +127,7 @@ async def test_activity_diagnostics_redact_and_distinguish_decisions(runtime, ca
         await runtime.worker.task
         # Replay the same eligible rows, then a delayed older voice record.
         await runtime.worker.publish(records[:2])
-        await runtime.worker.publish([record(serial, NOW - 1, secret)])
+        await runtime.worker.publish([record(serial, NOW - 1, transcript)])
 
     log = caplog.text
     assert "type=GENERAL eligibility=eligible hint_matches=1" in log
@@ -150,7 +150,7 @@ async def test_activity_diagnostics_redact_and_distinguish_decisions(runtime, ca
     assert runtime.account["last_active"]["timestamp"] == NOW + 1
     for value in (
         serial,
-        secret,
+        transcript,
         response,
         unknown,
         EMAIL,

@@ -773,6 +773,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._expired_timer_versions: dict[str, str | None] = {}
         # Version of the last run that fired, by timer id.
         self._fired_timer_runs: dict[str, str] = {}
+        self._running_timer_runs: dict[str, str] = {}
+        self._prior_amz_id: Optional[str] = None
         self._dismissed: Optional[datetime.datetime] = None
         self._status: Optional[str] = None
         self._amz_id: Optional[str] = None
@@ -1020,6 +1022,61 @@ class AlexaMediaNotificationSensor(SensorEntity):
             if item[1].get("id") in was_running and self._timer_ran_out(item[1]):
                 self._trigger_timer_event(dt.utcnow(), item)
 
+    def _published_timers(self) -> list:
+        """Return this device's timers in the published snapshot."""
+        notifications = get_account(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        ).get("notifications", {})
+        serial = self._client.device_serial_number
+        return list(safe_get(notifications, [serial, "Timer"], {}).values())
+
+    def _remember_running_timer_runs(self, timers) -> None:
+        """Remember the version each timer was last seen running with."""
+        for timer in timers:
+            timer_id, version = timer.get("id"), timer.get("version")
+            if timer_id is None:
+                continue
+            if timer.get("status") != "ON":
+                self._running_timer_runs.pop(timer_id, None)
+            elif (timer.get(self._sensor_property) or 0) > 0:
+                self._running_timer_runs.pop(timer_id, None)
+                if version is None:
+                    continue
+                self._running_timer_runs[timer_id] = version
+                if len(self._running_timer_runs) > _MAX_FIRED_TIMER_RUNS:
+                    del self._running_timer_runs[next(iter(self._running_timer_runs))]
+            elif self._running_timer_runs.get(timer_id) != version:
+                self._running_timer_runs.pop(timer_id, None)
+
+    def _fire_timers_from_superseded(self, snapshot: dict) -> None:
+        """Fire for runs that only a dropped response shows as finished."""
+        serial = self._client.device_serial_number
+        current = self._published_timers()
+        for item in safe_get(snapshot, [serial, "Timer"], {}).items():
+            timer_id, version = item[1].get("id"), item[1].get("version")
+            remaining = item[1].get(self._sensor_property)
+            if (
+                version is None
+                or self._running_timer_runs.get(timer_id) != version
+                or item[1].get("status") != "ON"
+                or not isinstance(remaining, int | float)
+                or remaining > 0
+            ):
+                continue
+            if any(
+                newer.get("id") == timer_id
+                and (
+                    newer.get("version") != version
+                    or newer.get("status") != "ON"
+                    or (newer.get(self._sensor_property) or 0) > 0
+                )
+                for newer in current
+            ):
+                continue
+            self._trigger_timer_event(dt.utcnow(), item)
+
     def _process_raw_notifications(self):
         # Build full list for this device/type
         self._all = (
@@ -1079,6 +1136,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if self._type == "Alarm":
             self._next = self._select_next_alarm(now)
         elif self._type == "Timer":
+            self._remember_running_timer_runs(item[1] for item in self._all)
             self._fire_timers_that_ran_out_unselected(previous_active)
             self._next = self._select_next_timer()
         else:
@@ -1142,7 +1200,10 @@ class AlexaMediaNotificationSensor(SensorEntity):
             self._attr_native_value = self._process_state(self._next)
         self._status = self._next.get("status", "OFF") if self._next else "OFF"
         self._version = self._next.get("version", "0") if self._next else None
-        self._amz_id = self._next.get("id") if self._next else None
+        amz_id = self._next.get("id") if self._next else None
+        if amz_id != self._amz_id:
+            self._prior_amz_id = self._amz_id
+        self._amz_id = amz_id
 
         if self._attr_native_value is None or self._next != self._prior_value:
             prior_expired = (
@@ -1346,6 +1407,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._deadline_retained_timers.clear()
         self._expired_timer_versions.clear()
 
+    @callback
     def _handle_event(self, event):
         """Handle events.
 
@@ -1362,7 +1424,28 @@ class AlexaMediaNotificationSensor(SensorEntity):
         # Global refresh: any time we rebuild the notifications snapshot
         if "notifications_refreshed" in event:
             _LOGGER.debug("Force-refreshing notification sensor %s", self)
+            if self._type == "Timer":
+                # Another snapshot may be published before this one is processed.
+                self._remember_running_timer_runs(self._published_timers())
             self.schedule_update_ha_state(True)
+            return
+
+        if "superseded_notifications" in event:
+            if self._type == "Timer":
+                self._fire_timers_from_superseded(event["superseded_notifications"])
+            return
+
+        if "alarm_dismissed" in event:
+            alarm = event["alarm_dismissed"]
+            if (
+                self._type == "Alarm"
+                and alarm["deviceSerialNumber"] == self._client.device_serial_number
+                and alarm.get("id") is not None
+                # The newer snapshot may already have moved on from this alarm.
+                and alarm["id"] in (self._amz_id, self._prior_amz_id)
+            ):
+                self._dismissed = dt.now().isoformat()
+                self.schedule_update_ha_state()
             return
 
         if "notification_update" in event:

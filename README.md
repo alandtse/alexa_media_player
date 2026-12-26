@@ -282,6 +282,10 @@ integration logs a warning and falls back to the old folder. Those
 announcements use an unsigned `/local/alexa_tts` link, which works without
 login and doesn't expire.
 
+If the media folder is usable but saving a file fails, for example because the
+drive is full, that announcement fails with an error. It is not saved to the
+public folder instead.
+
 # Quality scale
 
 This integration declares the Home Assistant **Bronze** quality scale. The

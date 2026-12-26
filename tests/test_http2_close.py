@@ -136,7 +136,7 @@ async def test_polls_stay_short_when_the_read_after_a_push_close_fails(
     await _advance(hass, freezer, 5.1)
 
     api.get_lists.assert_awaited_once()
-    assert coordinator.last_update_success
+    assert not coordinator.last_update_success
     assert coordinator.update_interval == LISTS_SCAN_INTERVAL_WITHOUT_PUSH
     await _advance(hass, freezer, 5.1)
     assert api.get_lists.await_count == 2

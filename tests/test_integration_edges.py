@@ -6,7 +6,7 @@ import asyncio
 from contextlib import suppress
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 from alexapy import AlexapyConnectionError, AlexapyLoginError
 from alexapy.errors import AlexapyTooManyRequestsError
@@ -1685,3 +1685,33 @@ async def test_dismissal_is_reported_once_across_a_relogin(hass):
     assert dismissals == ["3"]
     await second.close()
     await first.close()
+
+
+@pytest.mark.asyncio
+async def test_superseded_snapshot_names_its_config_entry(hass):
+    """Sensors need the sending entry to tell shared-email accounts apart."""
+    captured = await capture_setup(hass)
+    account = captured.account
+    process_notifications = _closure_value(
+        _closure_value(
+            account["schedule_notifications_refresh"], "_run_notifications_refresh"
+        ),
+        "process_notifications",
+    )
+    account["notifications_read_started"] = 2.0
+    published = account["notifications"] = {}
+
+    with patch.object(alexa_media, "async_dispatcher_send") as send:
+        assert not await process_notifications(captured.login, [], read_started=1.0)
+
+    assert account["notifications"] is published
+    assert account["notifications_read_started"] == 2.0
+    send.assert_called_once_with(
+        hass,
+        ANY,
+        {
+            "superseded_notifications": ANY,
+            "config_entry_id": captured.entry.entry_id,
+        },
+    )
+    await captured.close()

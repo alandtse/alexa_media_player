@@ -1103,6 +1103,16 @@ def test_superseded_completion_rejects_malformed_remaining_time(remaining) -> No
     assert _fired_timer_ids(sensor) == ["tea"]
 
 
+def test_superseded_completion_accepts_a_huge_negative_integer() -> None:
+    """An integer too large for a float is still compared as a number."""
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 30000})
+
+    _superseded_timers(sensor, {"tea": -(10**309)})
+    _superseded_timers(sensor, {"tea": 0})
+
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
 @pytest.mark.parametrize(
     ("status", "version", "remaining", "late_version", "events"),
     [

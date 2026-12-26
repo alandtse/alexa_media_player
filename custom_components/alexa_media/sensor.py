@@ -1040,7 +1040,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 or item[1].get("status") != "ON"
                 or isinstance(remaining, bool)
                 or not isinstance(remaining, int | float)
-                or not math.isfinite(remaining)
+                or (isinstance(remaining, float) and not math.isfinite(remaining))
                 or remaining > 0
             ):
                 continue

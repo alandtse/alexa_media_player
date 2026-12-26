@@ -49,6 +49,18 @@ class AmazonKidsState:
         self.dashboard_available: bool | None = None
         self._dashboard_waiters: list[Callable[[], Awaitable[bool]]] = []
         self._stopped = False
+        self._started = False
+
+    @property
+    def discovery_pending(self) -> bool:
+        """Return whether active setup or a background refresh is pending."""
+        if not self._started:
+            return False
+        return (
+            self.dashboard_available is None
+            or (self.dashboard_available is True and bool(self._dashboard_waiters))
+            or any(not task.done() for task in self._refresh_tasks)
+        )
 
     def track(self, serial: str, device_type: str) -> None:
         """Register a device to be polled."""
@@ -165,6 +177,7 @@ class AmazonKidsState:
 
     async def async_start(self) -> None:
         """Schedule initialization without holding up platform setup."""
+        self._started = True
         only_unknown = self._unsub is not None
         if not only_unknown:
             self._unsub = async_track_time_interval(
@@ -192,6 +205,7 @@ class AmazonKidsState:
         for task in self._refresh_tasks:
             task.cancel()
         self._stopped = True
+        self._started = False
         self._dashboard_waiters.clear()
 
     async def _async_interval(self, now) -> None:

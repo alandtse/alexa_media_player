@@ -49,7 +49,11 @@ from homeassistant.data_entry_flow import UnknownFlow
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.issue_registry import IssueSeverity, async_create_issue
+from homeassistant.helpers.issue_registry import (
+    IssueSeverity,
+    async_create_issue,
+    async_delete_issue,
+)
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.loader import async_get_integration
 from homeassistant.util import dt, slugify
@@ -113,6 +117,7 @@ from .const import (
     NOTIFY_REFRESH_BACKOFF,
     NOTIFY_REFRESH_MAX_RETRIES,
     SCAN_INTERVAL,
+    STALE_ENTITIES_ISSUE_PREFIX,
     STARTUP_MESSAGE,
 )
 from .coordinator import AlexaMediaCoordinator
@@ -134,6 +139,11 @@ from .helpers import (
 )
 from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
+from .repairs import (
+    async_refresh_stale_entities_issue,
+    cancel_stale_entities_scan,
+    schedule_stale_entities_scan,
+)
 from .runtime_data import AlexaRuntimeData
 from .services import AlexaMediaServices
 from .todo_order import async_remove_order
@@ -513,6 +523,60 @@ def _entity_backed_serials(account: dict) -> set[str]:
         serials.update(s for s in sensors.keys() if isinstance(s, str) and s)
 
     return serials
+
+
+def _live_device_identifiers(
+    account_dict: dict, config_entry, email: str | None
+) -> set[str]:
+    """Return identifiers for devices currently present in the account."""
+    identifiers = _entity_backed_device_identifiers(account_dict)
+    identifiers.add(account_device_identifier(config_entry)[1])
+    devices = account_dict.get("devices")
+    if not isinstance(devices, dict):
+        return identifiers
+    media_players = devices.get("media_player")
+    live_media_serials: set[str] = set()
+    if isinstance(media_players, dict):
+        for serial in media_players:
+            if not isinstance(serial, str) or not serial:
+                continue
+            live_media_serials.add(serial)
+            identifiers.add(serial)
+            if email:
+                identifiers.add(slugify(f"{serial}_{email}"))
+    entities = account_dict.get("entities")
+    media_entities = (
+        entities.get("media_player") if isinstance(entities, dict) else None
+    )
+    if isinstance(media_entities, dict):
+        for serial, client in media_entities.items():
+            if not isinstance(serial, str) or serial in live_media_serials:
+                continue
+            unique_id = getattr(client, "unique_id", None)
+            if isinstance(unique_id, str):
+                identifiers.discard(unique_id)
+            if email:
+                identifiers.discard(slugify(f"{serial}_{email}"))
+    for kind in (
+        "light",
+        "binary_sensor",
+        "smart_switch",
+        "temperature",
+        "air_quality",
+        "aiaqm",
+        "guard",
+    ):
+        rows = devices.get(kind)
+        if not isinstance(rows, (list, tuple)):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for key in ("id", "device_serial"):
+                value = row.get(key)
+                if isinstance(value, str) and value:
+                    identifiers.add(value)
+    return identifiers
 
 
 def _select_last_called_payload_from_records(
@@ -1399,6 +1463,7 @@ async def async_setup_entry(hass, config_entry):
             config_entry.async_on_unload(
                 config_entry.add_update_listener(update_listener)
             )
+            schedule_stale_entities_scan(hass, config_entry, account_data)
             _LOGGER.debug(
                 "[BOOT] setup_entry total: %.2fs", time.monotonic() - _boot_start
             )
@@ -2089,6 +2154,37 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     .get(serial)
                     .refresh(device, skip_api=True)
                 )
+        if isinstance(devices, list):
+            current_media_serials = {
+                device.get("serialNumber")
+                for device in devices
+                if isinstance(device, dict)
+                and isinstance(device.get("serialNumber"), str)
+                and device["serialNumber"]
+            }
+            # An empty response is only treated as authoritative for a single
+            # entry per email, because AlexaPy returns an empty cache on some
+            # failures after clearing the shared-email cache.
+            if (
+                current_media_serials
+                or sum(
+                    1
+                    for account_email, _runtime in iter_accounts(hass)
+                    if account_email == email
+                )
+                <= 1
+            ):
+                media_devices = account_data["devices"]["media_player"]
+                for stale_serial in list(media_devices):
+                    if stale_serial in current_media_serials:
+                        continue
+                    media_devices.pop(stale_serial, None)
+                    _LOGGER.debug(
+                        "%s: Media player no longer returned by Alexa; "
+                        "dropping runtime entry %s",
+                        hide_email(email),
+                        hide_serial(stale_serial),
+                    )
         connectivity.inventory(
             devices,
             connectivity_generation,
@@ -2142,31 +2238,27 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             )
         else:
             device_registry = dr.async_get(hass)
-            entity_backed_ids = _entity_backed_device_identifiers(account_data)
+            live_identifiers = _live_device_identifiers(
+                account_data, config_entry, email
+            )
             for device_entry in dr.async_entries_for_config_entry(
                 device_registry, config_entry.entry_id
             ):
-                for _, identifier in device_entry.identifiers:
-                    if (
-                        identifier in account_data["devices"]["media_player"]
-                        or identifier
-                        in map(
-                            lambda x: slugify(f"{x}_{email}"),
-                            account_data["devices"]["media_player"].keys(),
-                        )
-                        or identifier in entity_backed_ids
-                        or identifier == account_device_identifier(config_entry)[1]
-                    ):
-                        break
-                else:
-                    device_registry.async_remove_device(device_entry.id)
-                    _LOGGER.debug(
-                        "%s: Removing stale device %s",
-                        hide_email(email),
-                        device_entry.name,
-                    )
+                if any(
+                    domain == DOMAIN and identifier in live_identifiers
+                    for domain, identifier in device_entry.identifiers
+                ):
+                    continue
+                device_registry.async_remove_device(device_entry.id)
+                _LOGGER.debug(
+                    "%s: Removing stale device %s",
+                    hide_email(email),
+                    device_entry.name,
+                )
 
         await login_obj.save_cookiefile()
+        if getattr(config_entry, "state", None) is ConfigEntryState.LOADED:
+            async_refresh_stale_entities_issue(hass, config_entry)
         if login_obj.access_token:
             hass.config_entries.async_update_entry(
                 config_entry,
@@ -3953,6 +4045,7 @@ async def async_unload_entry(hass, entry) -> bool:
             return False
         account.pop("todo_forwarded", None)
     account["last_called_service_unloading"] = True
+    cancel_stale_entities_scan(account)
     _pop_relogin_listeners(hass, email, account)
     # Cancel the display retry before the first await so it cannot queue a
     # second reload while this unload is waiting on other tasks.
@@ -4115,6 +4208,7 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
         return
     if account.get("config_entry") is not entry:
         return
+    cancel_stale_entities_scan(account)
     # Detach the record before awaiting so nothing can re-home it mid-close.
     account["dnd_updates_stopped"] = True
     deferred_dnd_tasks = list(account.get("deferred_dnd_tasks") or ())
@@ -4171,12 +4265,33 @@ def _stop_display_recovery(hass, email: str, entry, *, clear_caches=False) -> No
         unsub()
 
 
+async def async_remove_config_entry_device(hass, config_entry, device_entry) -> bool:
+    """Allow manual deletion only when the device is not in the live account."""
+    runtime_data = getattr(config_entry, "runtime_data", None)
+    if runtime_data is None:
+        return False
+    if runtime_data.get("should_get_network", True):
+        return False
+    devices = runtime_data.get("devices")
+    if not isinstance(devices, dict) or not isinstance(
+        devices.get("media_player"), dict
+    ):
+        return False
+    email = config_entry.data.get(CONF_EMAIL)
+    live_identifiers = _live_device_identifiers(runtime_data, config_entry, email)
+    return not any(
+        domain == DOMAIN and identifier in live_identifiers
+        for domain, identifier in device_entry.identifiers
+    )
+
+
 async def async_remove_entry(hass, entry) -> bool:
     """Handle removal of an entry."""
     try:
         await async_remove_order(hass, entry.entry_id)
     except OSError as err:
         _LOGGER.warning("Unable to remove the local Alexa list order: %s", err)
+    async_delete_issue(hass, DOMAIN, f"{STALE_ENTITIES_ISSUE_PREFIX}{entry.entry_id}")
     email = entry.data["email"]
     obfuscated_email = hide_email(email)
     account = getattr(entry, "runtime_data", None)

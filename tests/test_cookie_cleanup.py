@@ -38,6 +38,8 @@ def removal_context(tmp_path):
         "_DISPLAY_RELOAD_BUDGET": {"entry": 1},
         "_DISPLAY_PENDING": {"entry": {"SERIAL"}},
         "_DISPLAY_RELOGIN_REPORTED": {"entry": True},
+        "STALE_ENTITIES_ISSUE_PREFIX": "stale_entities_",
+        "async_delete_issue": Mock(),
     }
     namespace["AlexaLogin"].delete_cookiefile = AsyncMock()
     exec(  # nosec B102: execute only the repository hook to isolate HA imports
@@ -71,6 +73,9 @@ async def test_remove_delegates_to_alexapy(removal_context, caplog):
         assert await namespace["async_remove_entry"](hass, entry)
     delete.assert_awaited_once_with()
     namespace["async_remove_order"].assert_awaited_once_with(hass, entry.entry_id)
+    namespace["async_delete_issue"].assert_called_once_with(
+        hass, "alexa_media", "stale_entities_entry"
+    )
     assert not cookie.exists()
     assert ".cookies" in caplog.text
     assert all(

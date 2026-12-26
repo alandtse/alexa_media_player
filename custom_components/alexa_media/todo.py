@@ -264,6 +264,11 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
         self._request_task: asyncio.Task | None = None
 
     @property
+    def discovery_pending(self) -> bool:
+        """Return whether the first list read has not settled yet."""
+        return not self.unsupported and self.data is None
+
+    @property
     def login(self):
         """Return the current login of the account, which a relogin replaces."""
         try:

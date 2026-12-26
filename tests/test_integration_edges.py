@@ -14,7 +14,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_URL
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from homeassistant.util import dt as dt_util
+from homeassistant.util import dt as dt_util, slugify
 import integration_test_helpers
 from integration_test_helpers import (
     ECHO,
@@ -210,6 +210,127 @@ def test_entity_backed_device_identifiers_cache_and_defensive_checks():
     }
     assert alexa_media._entity_backed_device_identifiers({}) == set()
     assert alexa_media._entity_backed_serials({"entities": None}) == set()
+
+
+def test_live_device_identifiers_collects_inventory_and_entities():
+    """Live identifiers cover account, media players, entities, and inventory."""
+    entry = SimpleNamespace(entry_id="entry", data={"email": EMAIL})
+    entity = SimpleNamespace(
+        device_info=SimpleNamespace(identifiers={(DOMAIN, "ENTITY-ID")})
+    )
+    stale_entity = SimpleNamespace(
+        unique_id="STALE-ENTITY",
+        device_info=SimpleNamespace(identifiers={(DOMAIN, "STALE-ENTITY")}),
+    )
+    account = {
+        "entities": {
+            "media_player": {
+                "ENTITY": entity,
+                "STALE": stale_entity,
+                ECHO: SimpleNamespace(unique_id=ECHO),
+                1: SimpleNamespace(unique_id="IGNORED"),
+            }
+        },
+        "devices": {
+            "media_player": {ECHO: {}},
+            "light": [
+                {"id": "light-id", "device_serial": "light-serial"},
+                {"id": 1},
+                "bad",
+            ],
+            "binary_sensor": [{"id": "contact-id"}],
+            "smart_switch": [{"device_serial": "plug-serial"}],
+            "temperature": [{"id": "temp-id"}],
+            "air_quality": [{"id": "aq-id"}],
+            "aiaqm": [{"id": "aqm-id", "device_serial": "aqm-serial"}],
+            "guard": [{"id": "guard-id"}],
+        },
+    }
+    expected = {
+        "account_entry",
+        "ENTITY-ID",
+        ECHO,
+        slugify(f"{ECHO}_{EMAIL}"),
+        "light-id",
+        "light-serial",
+        "contact-id",
+        "plug-serial",
+        "temp-id",
+        "aq-id",
+        "aqm-id",
+        "aqm-serial",
+        "guard-id",
+    }
+    assert alexa_media._live_device_identifiers(account, entry, EMAIL) == expected
+    # Without email, the slug is omitted but serial identifiers remain.
+    account_no_email = {
+        "devices": {"media_player": {ECHO: {}, "": {}, 1: {}}},
+    }
+    assert alexa_media._live_device_identifiers(account_no_email, entry, None) == {
+        "account_entry",
+        ECHO,
+    }
+    assert alexa_media._live_device_identifiers(
+        {"devices": "invalid"}, entry, EMAIL
+    ) == {
+        "account_entry",
+    }
+    assert alexa_media._live_device_identifiers(
+        {"devices": {"media_player": "invalid", "light": None, "binary_sensor": "bad"}},
+        entry,
+        EMAIL,
+    ) == {"account_entry"}
+
+
+def test_live_device_identifiers_uses_home_assistant_slug():
+    """Media player slug identifiers match the legacy slugify form."""
+    entry = SimpleNamespace(entry_id="entry", data={"email": EMAIL})
+    account = {"devices": {"media_player": {"SERIAL-1": {}}}}
+    assert f"serial_1_{EMAIL}".replace("@", "_").replace(
+        ".", "_"
+    ) in alexa_media._live_device_identifiers(account, entry, EMAIL)
+    assert slugify(f"SERIAL-1_{EMAIL}") in alexa_media._live_device_identifiers(
+        account, entry, EMAIL
+    )
+
+
+@pytest.mark.asyncio
+async def test_remove_config_entry_device_only_for_stale_devices():
+    """Manual device deletion is refused for devices still in the account."""
+    entry = SimpleNamespace(
+        entry_id="entry",
+        data={"email": EMAIL},
+        runtime_data={
+            "entities": {},
+            "should_get_network": False,
+            "devices": {
+                "media_player": {ECHO: {}},
+                "light": [{"id": "light-id"}],
+            },
+        },
+    )
+    hass = MagicMock()
+    live = SimpleNamespace(identifiers={(DOMAIN, ECHO)})
+    inventory = SimpleNamespace(identifiers={(DOMAIN, "light-id")})
+    account = SimpleNamespace(identifiers={(DOMAIN, "account_entry")})
+    stale = SimpleNamespace(identifiers={(DOMAIN, "STALE")})
+    foreign = SimpleNamespace(identifiers={("other", "light-id")})
+
+    assert not await alexa_media.async_remove_config_entry_device(hass, entry, live)
+    assert not await alexa_media.async_remove_config_entry_device(
+        hass, entry, inventory
+    )
+    assert not await alexa_media.async_remove_config_entry_device(hass, entry, account)
+    assert await alexa_media.async_remove_config_entry_device(hass, entry, foreign)
+    assert await alexa_media.async_remove_config_entry_device(hass, entry, stale)
+
+    entry.runtime_data["should_get_network"] = True
+    assert not await alexa_media.async_remove_config_entry_device(hass, entry, stale)
+    entry.runtime_data["should_get_network"] = False
+    entry.runtime_data["devices"] = None
+    assert not await alexa_media.async_remove_config_entry_device(hass, entry, stale)
+    entry.runtime_data = None
+    assert not await alexa_media.async_remove_config_entry_device(hass, entry, live)
 
 
 def test_state_entity_ids_handles_single_sensor_and_alarm_panel():

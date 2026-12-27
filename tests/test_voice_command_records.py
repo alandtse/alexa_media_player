@@ -25,6 +25,7 @@ ECHO = "ECHO"
 SONOS = "SONOS"
 CUSTOMER = "test-profile"
 ORIGINAL_HISTORY = activity.AlexaAPI.get_customer_history_records
+ORIGINAL_DIRECT = activity.AlexaAPI.get_last_device_serial
 EQ = {"bass": 6, "midrange": 0, "treble": 0}
 SONOS_VOLUME = {"volumeSetting": 13, "isMuted": False}
 
@@ -348,7 +349,7 @@ async def test_adaptive_ignores_read_waiting_behind_ulc(runtime):
     worker.timing.first_probe_successes = 4
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def direct(*args):
+    async def direct(*args, **kwargs):
         entered.set()
         await release.wait()
         return {"serialNumber": ECHO, "timestamp": NOW, "summary": "manual"}
@@ -474,7 +475,7 @@ async def test_volume_only_sonos_replay(runtime, monkeypatch, warm):
     observe(worker.observe_volume, SONOS, SONOS_VOLUME, NOW)
     await worker.task
     runtime.history.assert_awaited_once_with(
-        runtime.login, start_time=NOW - 60_000, max_record_size=10
+        runtime.login, start_time=NOW - 60_000, max_record_size=10, retry_on_429=False
     )
     assert runtime.account["last_called"]["serialNumber"] == SONOS
     assert voice(runtime)[-1]["summary"] == "check the washing"
@@ -793,7 +794,7 @@ async def test_direct_history_leaves_pending_hint_untouched(runtime):
     queue(worker, SONOS, NOW)
     await refresh_last_called(runtime.hass, runtime.login, EMAIL)
 
-    runtime.direct.assert_awaited_once_with(runtime.login)
+    runtime.direct.assert_awaited_once_with(runtime.login, retry_on_429=False)
     runtime.history.assert_not_awaited()
     assert worker.pending == [activity.ActivityHint(SONOS, CUSTOMER, NOW)]
     assert not worker.watermarks
@@ -1706,3 +1707,66 @@ async def test_startup_retry_cancelled_during_cooldown(runtime, monkeypatch):
     assert task.cancelled()
     runtime.direct.assert_awaited_once()
     assert not runtime.account["last_called_api_lock"].locked()
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("stalled", [False, True])
+async def test_real_history_transport_cooldown(runtime, monkeypatch, direct, stalled):
+    """Exercise AlexaPy's actual retry boundary under the AMP history lock."""
+    monkeypatch.setattr(
+        activity.AlexaAPI, "get_customer_history_records", ORIGINAL_HISTORY
+    )
+    monkeypatch.setattr(activity.AlexaAPI, "get_last_device_serial", ORIGINAL_DIRECT)
+    login = runtime.login
+    login.url = "amazon.com"
+    login.csrf_token = "csrf"  # nosec B105 - synthetic test value
+    login.csrf_token_created_at = int(time.time())
+    login._refresh_session_if_expired = AsyncMock()
+    login._ssl = None
+    login.stats = {"api_calls": 0}
+    limited = SimpleNamespace(
+        status=429,
+        reason="Too Many Requests",
+        content_type="application/json",
+        request_info=SimpleNamespace(method="POST", url="https://www.amazon.ca/rvh"),
+        text=AsyncMock(return_value="Too many requests"),
+        release=Mock(),
+    )
+    cancelled = asyncio.Event()
+
+    async def stall(*args, **kwargs):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    login.session.post = AsyncMock(
+        side_effect=stall if stalled else None, return_value=limited
+    )
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = 100
+    clock.time.return_value = NOW / 1000
+    monkeypatch.setattr(activity, "time", clock)
+    monkeypatch.setattr(activity.random, "uniform", lambda low, high: low)
+    monkeypatch.setattr(activity, "_HISTORY_REQUEST_TIMEOUT", 0.05)
+    runtime.account["activity_429_backoff"] = 30
+
+    if direct:
+        result = await refresh_last_called(runtime.hass, login, EMAIL)
+        assert result == (None if stalled else "throttled")
+    else:
+        runtime.worker.pending.append(activity.ActivityHint(ECHO, CUSTOMER, NOW))
+        assert await runtime.worker.read_page() == []
+
+    assert not runtime.account["last_called_api_lock"].locked()
+    assert runtime.account["activity_backoff_reason"] == (
+        "connection" if stalled else "throttled"
+    )
+    assert runtime.account["activity_429_backoff"] == (30 if stalled else 60)
+    assert runtime.account["activity_backoff_until"] == (110 if stalled else 160)
+    login.session.post.assert_awaited_once()
+    limited.text.assert_not_awaited()
+    if stalled:
+        assert cancelled.is_set()
+    else:
+        limited.release.assert_called_once()

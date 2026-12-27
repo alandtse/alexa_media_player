@@ -109,7 +109,9 @@ history refresh to finish. It reads directly even if a push probe is pending,
 and shares the account's API lock and rate-limit cooldown. During an active
 cooldown the action can return without a history read. The background startup
 lookup retries a reported throttle up to twice, after the shared cooldown,
-without blocking setup. The throttle streak resets only on a confirmed history
+without blocking setup. Both paths opt out of AlexaPy RVH HTTP 429 retries
+so throttling is raised immediately, while the ten-second history deadline
+continues to bound stalled requests. The throttle streak resets only on a confirmed history
 page or usable direct lookup result. The action uses
 AlexaPy's paginated Last Called lookup and stops at the first result AlexaPy
 considers eligible. Manual refresh and push activity

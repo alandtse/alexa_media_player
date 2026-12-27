@@ -276,7 +276,9 @@ async def refresh_last_called(
                     ):
                         return "throttled"
                     return None
-                last_called = await AlexaAPI.get_last_device_serial(login_obj)
+                last_called = await AlexaAPI.get_last_device_serial(
+                    login_obj, retry_on_429=False
+                )
                 # AlexaPy returns None for both failure and no usable activity.
                 # Only clear the streak on a confirmed usable result.
                 if isinstance(last_called, dict) and valid_summary(

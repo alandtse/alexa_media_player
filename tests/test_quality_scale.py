@@ -418,7 +418,8 @@ async def test_direct_last_called_reads_unchanged_payload():
     login.session.closed = False
     account = install_account(hass, EMAIL, {**account, "login_obj": login})
 
-    async def read_history(login_obj):
+    async def read_history(login_obj, *, retry_on_429):
+        assert not retry_on_429
         assert lock.locked()
         return payload
 
@@ -432,7 +433,7 @@ async def test_direct_last_called_reads_unchanged_payload():
         ) as dispatch,
     ):
         await refresh_last_called(hass, login, EMAIL)
-        read.assert_awaited_once_with(login)
+        read.assert_awaited_once_with(login, retry_on_429=False)
         dispatch.assert_not_called()
 
         read.reset_mock(side_effect=True)
@@ -449,7 +450,7 @@ async def test_direct_last_called_reads_unchanged_payload():
         account["activity_backoff_until"] = 0.0
         read.side_effect = AlexapyTooManyRequestsError
         await refresh_last_called(hass, login, EMAIL)
-        read.assert_awaited_once_with(login)
+        read.assert_awaited_once_with(login, retry_on_429=False)
         dispatch.assert_not_called()
         assert account["last_called"] == payload
 
@@ -535,16 +536,18 @@ async def test_forced_service_shares_429_backoff_until_deadline(
 
         clock.monotonic.return_value = deadline - 0.001
         await services.last_call_handler(call)
-        read.assert_awaited_once_with(account["login_obj"])
+        read.assert_awaited_once_with(account["login_obj"], retry_on_429=False)
         await services.last_call_handler(MagicMock(data={"email": [other_email]}))
         assert read.await_count == 2
         assert read.await_args.args == (accounts[other_email]["login_obj"],)
+        assert read.await_args.kwargs == {"retry_on_429": False}
         assert "activity_backoff_until" not in accounts[other_email]
 
         clock.monotonic.return_value = deadline
         await services.last_call_handler(call)
         assert read.await_count == 3
         assert read.await_args.args == (account["login_obj"],)
+        assert read.await_args.kwargs == {"retry_on_429": False}
         assert account["last_called"] == payload
         assert dispatch.call_count == 2
 
@@ -588,7 +591,7 @@ async def test_direct_last_called_keeps_newer_parent():
     ):
         await refresh_last_called(hass, login, EMAIL)
 
-    read.assert_awaited_once_with(login)
+    read.assert_awaited_once_with(login, retry_on_429=False)
     assert account["last_called"] == payload
     assert account["activity_floor"] == cutoff
     dispatch.assert_not_called()

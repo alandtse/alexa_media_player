@@ -95,7 +95,8 @@ async def test_429_is_visible_to_refresh_waiting_for_history_lock(last_called_ac
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def rate_limited(_login):
+    async def rate_limited(_login, *, retry_on_429):
+        assert not retry_on_429
         started.set()
         await release.wait()
         raise AlexapyTooManyRequestsError("rate limited")
@@ -106,7 +107,7 @@ async def test_429_is_visible_to_refresh_waiting_for_history_lock(last_called_ac
         AsyncMock(side_effect=rate_limited),
     ) as history:
         first = asyncio.create_task(alexa_media.refresh_last_called(hass, login, EMAIL))
-        await started.wait()
+        await asyncio.wait_for(started.wait(), timeout=2)
         second = asyncio.create_task(
             alexa_media.refresh_last_called(hass, login, EMAIL)
         )
@@ -114,7 +115,7 @@ async def test_429_is_visible_to_refresh_waiting_for_history_lock(last_called_ac
         release.set()
         await asyncio.gather(first, second)
 
-    history.assert_awaited_once_with(login)
+    history.assert_awaited_once_with(login, retry_on_429=False)
     assert account["activity_backoff_until"] > alexa_media.time.monotonic()
     account["last_called_probe_trigger"].assert_not_called()
 
@@ -124,7 +125,8 @@ async def test_direct_refresh_discards_result_from_replaced_login(last_called_ac
     """An old session cannot publish activity after the account login changes."""
     hass, login, account = last_called_account
 
-    async def refresh(_login):
+    async def refresh(_login, *, retry_on_429):
+        assert not retry_on_429
         account["login_obj"] = MagicMock()
         return LATEST
 

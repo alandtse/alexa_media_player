@@ -683,6 +683,7 @@ class ActivityWorker:
                             self.login,
                             start_time=start,
                             max_record_size=LAST_CALLED_ITEMS,
+                            retry_on_429=False,
                         )
                         _LOGGER.debug(
                             "%s: Activity probe start_ms=%d records=%d",

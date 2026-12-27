@@ -1563,12 +1563,12 @@ class AlexaMediaServices:
             target = datetime.datetime.fromisoformat(when)
             if target <= dt_util.now(time_zone).replace(tzinfo=None):
                 raise HomeAssistantError(
-                    "The alarm time passed during refresh. Retry shortly."
+                    "The alarm time passed during refresh. A retry may schedule a later occurrence; check Alexa."
                 )
             await self._verify_active_alarm(login_obj, serial, alarm, time_zone)
             if target <= dt_util.now(time_zone).replace(tzinfo=None):
                 raise HomeAssistantError(
-                    "The alarm time passed during verification. Retry shortly."
+                    "The alarm time passed during verification. A retry may schedule a later occurrence; check Alexa."
                 )
             return await self._change_alarm(
                 AlexaAPI.enable_alarm(

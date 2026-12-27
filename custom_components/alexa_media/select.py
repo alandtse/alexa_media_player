@@ -339,10 +339,19 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
             device["deviceType"],
             device.get("softwareVersion", ""),
         )
-        for sound in sounds or []:
-            name = sound.get("displayName")
-            if sound.get("id") and name:
-                self._sounds[sound["id"]] = name
+        if not isinstance(sounds, list):
+            return
+        refreshed = {
+            sound["id"]: sound["displayName"]
+            for sound in sounds
+            if isinstance(sound, dict)
+            and isinstance(sound.get("id"), str)
+            and isinstance(sound.get("displayName"), str)
+            and sound["id"]
+            and sound["displayName"]
+        }
+        if refreshed:
+            self._sounds = refreshed
 
     def _schedule_sounds_retry(self) -> None:
         """Retry an empty sound list soon instead of at the next poll."""
@@ -367,8 +376,7 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
         """Read the default alarm sound, and the sound list until it is read."""
         device = self._device
         try:
-            if not self._sounds:
-                await self._async_read_sound_list()
+            await self._async_read_sound_list()
             sound = await AlexaAPI.get_default_notification_sound(
                 self._login, self._client.device_serial_number, device["deviceType"]
             )

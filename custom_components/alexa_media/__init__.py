@@ -1830,6 +1830,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     debug=account_data["options"].get(
                                         CONF_DEBUG, False
                                     ),
+                                    extended_entity_discovery=bool(
+                                        extended_entity_discovery
+                                    ),
                                 )
                                 account_data["devices"].update(alexa_entities)
                                 if use_graphql:

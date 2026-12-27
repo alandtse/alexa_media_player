@@ -233,27 +233,55 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         if sensor_adder:
             await setup_sensors(hass, config, sensor_adder)
     switch_refresh_pending = account_dict.get("switch_refresh_pending")
-    if result and account_dict.get("account_switch_forwarded"):
+    refresh_config = None
+    if result and (
+        account_dict.get("account_switch_forwarded")
+        or account_dict.get("account_light_forwarded")
+        or account_dict.get("account_binary_sensor_forwarded")
+    ):
+        refresh_config = dict(config or {})
+        if discovery_info:
+            discovery_config = safe_get(discovery_info, ["config"], {}) or {}
+            for key in (CONF_INCLUDE_DEVICES, CONF_EXCLUDE_DEVICES):
+                if key not in refresh_config and key in discovery_config:
+                    refresh_config[key] = discovery_config[key]
+        refresh_config[CONF_EMAIL] = account
+        if account_url:
+            refresh_config[CONF_URL] = account_url
+        refresh_config.pop(CONF_PASSWORD, None)
+    if result and account_dict.get("account_switch_forwarded") and refresh_config:
         switch_adder = account_dict.get("switch_add_devices")
         if switch_adder and (devices or switch_refresh_pending):
             from .switch import async_refresh_switches
 
-            refresh_config = dict(config or {})
-            if discovery_info:
-                discovery_config = safe_get(discovery_info, ["config"], {}) or {}
-                for key in (CONF_INCLUDE_DEVICES, CONF_EXCLUDE_DEVICES):
-                    if key not in refresh_config and key in discovery_config:
-                        refresh_config[key] = discovery_config[key]
-            refresh_config[CONF_EMAIL] = account
-            if account_url:
-                refresh_config[CONF_URL] = account_url
-            refresh_config.pop(CONF_PASSWORD, None)
             if await async_refresh_switches(hass, refresh_config, account_dict):
                 account_dict.pop("switch_refresh_pending", None)
             else:
                 account_dict["switch_refresh_pending"] = refresh_config
                 _LOGGER.warning(
                     "%s: Unable to refresh forwarded switches; will retry",
+                    hide_email(account),
+                )
+    if result and refresh_config:
+        if account_dict.get("account_light_forwarded") and account_dict.get(
+            "light_add_devices"
+        ):
+            from .light import async_refresh_lights
+
+            if not await async_refresh_lights(hass, refresh_config, account_dict):
+                _LOGGER.warning(
+                    "%s: Unable to refresh forwarded lights", hide_email(account)
+                )
+        if account_dict.get("account_binary_sensor_forwarded") and account_dict.get(
+            "binary_sensor_add_devices"
+        ):
+            from .binary_sensor import async_refresh_binary_sensors
+
+            if not await async_refresh_binary_sensors(
+                hass, refresh_config, account_dict
+            ):
+                _LOGGER.warning(
+                    "%s: Unable to refresh forwarded binary sensors",
                     hide_email(account),
                 )
     if result and entry_setup:

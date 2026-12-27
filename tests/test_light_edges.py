@@ -1,5 +1,6 @@
 """Edge-case coverage tests for the Alexa Media light platform."""
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -85,6 +86,7 @@ async def test_light_setup_entry_marks_forwarded_and_propagates_failure():
     ):
         assert await light_platform.async_setup_entry(hass, entry, MagicMock())
     assert account["account_light_forwarded"] is True
+    assert "light_add_devices" in account
 
     failed_account = {}
     with (
@@ -99,6 +101,72 @@ async def test_light_setup_entry_marks_forwarded_and_propagates_failure():
     ):
         assert await light_platform.async_setup_entry(hass, entry, MagicMock()) is False
     assert "account_light_forwarded" not in failed_account
+
+
+async def test_light_refresh_adds_only_new_inventory_entities():
+    """A refresh adds newly discovered lights without duplicating existing ones."""
+    hass = MagicMock()
+    hass.config.as_dict.return_value = {"components": set()}
+    account = _account([_details(id="light-1", is_hue_v1=False)])
+    callback = MagicMock()
+    with (
+        patch("custom_components.alexa_media.light.get_account", return_value=account),
+        patch(
+            "custom_components.alexa_media.light.add_devices",
+            AsyncMock(return_value=True),
+        ) as add_devices,
+    ):
+        assert await light_platform.async_setup_platform(
+            hass, {"email": EMAIL}, callback
+        )
+        account["devices"]["light"].append(_details(id="light-2", is_hue_v1=False))
+        assert await light_platform.async_setup_platform(
+            hass, {"email": EMAIL}, callback
+        )
+
+    assert [light.alexa_entity_id for light in account["entities"]["light"]] == [
+        "light-1",
+        "light-2",
+    ]
+    assert [light.alexa_entity_id for light in add_devices.call_args.args[1]] == [
+        "light-2"
+    ]
+
+
+async def test_light_refresh_helper_cleans_config_and_handles_failures(caplog):
+    """The refresh helper skips missing adders, strips passwords, and logs errors."""
+    hass = MagicMock()
+    assert await light_platform.async_refresh_lights(hass, {"email": EMAIL}, {}) is (
+        False
+    )
+
+    account = {"light_add_devices": MagicMock()}
+    config = {
+        "email": EMAIL,
+        "password": "secret",  # noqa: S105  # nosec B105
+        "url": "amazon.com",
+    }
+    with patch.object(
+        light_platform, "async_setup_platform", AsyncMock(return_value=True)
+    ) as setup:
+        assert await light_platform.async_refresh_lights(hass, config, account) is True
+    passed = setup.await_args.args[1]
+    assert passed["email"] == EMAIL
+    assert "password" not in passed
+    assert config["password"] == "secret"
+
+    with (
+        patch.object(
+            light_platform,
+            "async_setup_platform",
+            AsyncMock(side_effect=RuntimeError("refresh failed")),
+        ),
+        caplog.at_level(logging.ERROR, logger=light_platform.__name__),
+    ):
+        assert await light_platform.async_refresh_lights(hass, config, account) is (
+            False
+        )
+    assert "Unable to refresh forwarded lights" in caplog.text
 
 
 async def test_light_setup_platform_requires_account():

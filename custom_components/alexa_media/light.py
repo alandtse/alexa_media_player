@@ -1,4 +1,4 @@
-from homeassistant.const import CONF_URL
+from homeassistant.const import CONF_PASSWORD, CONF_URL
 
 """
 Alexa Devices Lights.
@@ -82,8 +82,15 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         "components", set()
     )
     light_entities = safe_get(account_dict, ["devices", "light"], [])
+    existing_lights = account_dict["entities"]["light"]
+    existing_ids = {
+        getattr(light, "alexa_entity_id", None) for light in existing_lights
+    }
+    new_lights: list[LightEntity] = []
     if light_entities and account_dict["options"].get(CONF_EXTENDED_ENTITY_DISCOVERY):
         for light_entity in light_entities:
+            if light_entity["id"] in existing_ids:
+                continue
             if not (light_entity["is_hue_v1"] and hue_emulated_enabled):
                 _LOGGER.debug(
                     "Creating entity %s for a light with name %s",
@@ -91,21 +98,39 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
                     light_entity["name"],
                 )
                 light = AlexaLight(coordinator, account_dict["login_obj"], light_entity)
-                account_dict["entities"]["light"].append(light)
+                new_lights.append(light)
                 devices.append(light)
+                existing_ids.add(light_entity["id"])
             else:
                 _LOGGER.debug(
                     "Light '%s' has not been added because it may originate from emulated_hue",
                     light_entity["name"],
                 )
 
-    return await add_devices(
+    result = await add_devices(
         hide_email(account),
         devices,
         add_devices_callback,
         include_filter,
         exclude_filter,
     )
+    if result and new_lights:
+        existing_lights.extend(new_lights)
+    return result
+
+
+async def async_refresh_lights(hass, config, account_dict) -> bool:
+    """Refresh an already-forwarded light platform with current inventory."""
+    adder = account_dict.get("light_add_devices")
+    if adder is None:
+        return False
+    refresh_config = dict(config)
+    refresh_config.pop(CONF_PASSWORD, None)
+    try:
+        return bool(await async_setup_platform(hass, refresh_config, adder))
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.exception("Unable to refresh forwarded lights")
+        return False
 
 
 async def async_setup_entry(hass, config_entry, async_add_devices):
@@ -115,7 +140,9 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
     )
     if not result:
         return False
-    get_account_for_entry_or_email(hass, config_entry)["account_light_forwarded"] = True
+    account = get_account_for_entry_or_email(hass, config_entry)
+    account["light_add_devices"] = async_add_devices
+    account["account_light_forwarded"] = True
     return True
 
 
@@ -123,8 +150,10 @@ async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
     account_dict = get_account_for_entry_or_email(hass, entry)
     _LOGGER.debug("Attempting to unload lights")
-    for light in account_dict["entities"]["light"]:
+    lights = account_dict["entities"]["light"]
+    for light in tuple(lights):
         await light.async_remove()
+    lights.clear()
     return True
 
 

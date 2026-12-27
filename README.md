@@ -229,6 +229,8 @@ requests. Other Alexa Media Player functionality remains available.
 
 Detailed configuration options are documented in the
 [wiki](https://github.com/alandtse/alexa_media_player/wiki/Configuration).
+If another client saves options while an options form is open, the newer stored
+value wins for fields left unchanged in the form.
 
 # Removal
 

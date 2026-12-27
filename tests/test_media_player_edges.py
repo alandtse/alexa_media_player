@@ -424,6 +424,55 @@ async def test_async_setup_platform_dependent_load_when_entry_already_setup():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refresh_ok", [True, False])
+async def test_async_setup_platform_refreshes_forwarded_light_and_binary_sensors(
+    refresh_ok, caplog
+):
+    """New discovery refreshes forwarded light and binary-sensor platforms."""
+    _FakeClient.created = []
+    hass, runtime = _hass_with_account()
+    runtime["login_obj"] = _login()
+    runtime["devices"]["media_player"] = {"NEW": _device("NEW", "Kitchen")}
+    runtime["entities"]["media_player"] = {"OLD": MagicMock()}
+    runtime["account_light_forwarded"] = True
+    runtime["light_add_devices"] = MagicMock()
+    runtime["account_binary_sensor_forwarded"] = True
+    runtime["binary_sensor_add_devices"] = MagicMock()
+    config = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
+
+    with (
+        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "AlexaClient", _FakeClient),
+        patch.object(mp, "add_devices", AsyncMock(return_value=True)),
+        patch.object(mp, "DEPENDENT_ALEXA_COMPONENTS", []),
+        patch(
+            "custom_components.alexa_media.light.async_setup_platform",
+            AsyncMock(return_value=refresh_ok),
+        ) as setup_lights,
+        patch(
+            "custom_components.alexa_media.binary_sensor.async_setup_platform",
+            AsyncMock(return_value=refresh_ok),
+        ) as setup_sensors,
+        caplog.at_level(logging.WARNING),
+    ):
+        await async_setup_platform(hass, config, MagicMock())
+
+    setup_lights.assert_awaited_once()
+    setup_sensors.assert_awaited_once()
+    for setup in (setup_lights, setup_sensors):
+        passed = setup.await_args.args[1]
+        assert passed[CONF_EMAIL] == EMAIL
+        assert passed[CONF_URL] == "amazon.com"
+        assert "password" not in passed
+    if refresh_ok:
+        assert "Unable to refresh forwarded lights" not in caplog.text
+        assert "Unable to refresh forwarded binary sensors" not in caplog.text
+    else:
+        assert "Unable to refresh forwarded lights" in caplog.text
+        assert "Unable to refresh forwarded binary sensors" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_async_setup_platform_switch_refresh_failure_retains_pending(caplog):
     """A failed switch refresh is logged, retained, and retried without new Echoes."""
     _FakeClient.created = []

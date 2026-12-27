@@ -4370,6 +4370,18 @@ async def update_listener(hass, config_entry):
         return
     if reloaded is False:
         if connected_changed:
+            if (
+                config_entry_option(
+                    config_entry,
+                    CONF_EXTENDED_ENTITY_DISCOVERY,
+                    DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+                )
+                != changed[CONF_EXTENDED_ENTITY_DISCOVERY]
+            ):
+                _LOGGER.debug(
+                    "Ignoring stale failed reload completion for option change"
+                )
+                return
             current_runtime.pop(CONNECTED_DEVICES_RELOAD_PENDING, None)
             current_runtime[CONNECTED_DEVICES_RELOAD_FAILED] = True
             _notify_connected_devices_switch(current_runtime)
@@ -4382,6 +4394,10 @@ async def update_listener(hass, config_entry):
         return
     current_options = current_runtime["options"]
     for key, new_value in changed.items():
+        current_saved = config_entry_option(config_entry, key)
+        if current_saved != new_value:
+            # A newer option change replaced this value while the reload ran.
+            continue
         old_value = current_options.get(key)
         current_options[key] = new_value
         _LOGGER.debug(
@@ -4390,7 +4406,14 @@ async def update_listener(hass, config_entry):
             old_value,
             new_value,
         )
-    if connected_changed:
+    if connected_changed and (
+        config_entry_option(
+            config_entry,
+            CONF_EXTENDED_ENTITY_DISCOVERY,
+            DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+        )
+        == changed[CONF_EXTENDED_ENTITY_DISCOVERY]
+    ):
         current_runtime.pop(CONNECTED_DEVICES_RELOAD_PENDING, None)
         current_runtime.pop(CONNECTED_DEVICES_RELOAD_FAILED, None)
         _notify_connected_devices_switch(current_runtime)

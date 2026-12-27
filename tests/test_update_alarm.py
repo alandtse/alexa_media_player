@@ -1036,3 +1036,43 @@ async def test_edit_tomorrow_across_midnight():
     ):
         await services.update_alarm(edit(days=["tomorrow"], sound_id="tone-new"))
     assert write.await_args.args[3]["trigger"]["scheduledTime"] == "2026-10-21T08:30:00"
+
+
+@pytest.mark.asyncio
+async def test_enable_recovers_after_lost_enable_response():
+    alarm = {**RECURRING_ALARM, "status": "OFF", "version": "3613"}
+    services, login, refresh = services_with_timezone(alarm)
+    account = get_account(services.hass, login.email)
+    remote = {**alarm, "status": "ON", "version": "3614"}
+
+    async def publish():
+        await asyncio.sleep(0)
+        account["notifications"][SERIAL]["Alarm"]["idx-1"] = remote
+        account["notifications_pending"].clear()
+
+    def schedule(*args, **kwargs):
+        account["notifications_pending"].add(SERIAL)
+        account["notifications_refresh_task"] = asyncio.create_task(publish())
+
+    refresh.side_effect = schedule
+
+    async def send(*args):
+        if request.await_count == 1:
+            async with asyncio.timeout(0.01):
+                await asyncio.Event().wait()
+        return MagicMock(status=204)
+
+    with (
+        patch.object(AlexaAPI, "get_notifications", side_effect=[[alarm], [remote]]),
+        patch.object(
+            AlexaAPI, "_alarm_request", new=AsyncMock(side_effect=send)
+        ) as request,
+    ):
+        with pytest.raises(HomeAssistantError):
+            await services.enable_alarm(call(alarm_id="idx-1"))
+        await services.enable_alarm(call(alarm_id="idx-1"))
+        assert request.await_count == 2
+        assert request.await_args.args[3]["assets"] == [
+            {"type": "TONE", "assetId": alarm["sound"]["id"]}
+        ]
+        await account["notifications_refresh_task"]

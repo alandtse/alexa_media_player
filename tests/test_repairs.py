@@ -162,8 +162,8 @@ async def test_refresh_stale_entities_issue_deletes_existing_empty_issue(hass):
 
 
 @pytest.mark.asyncio
-async def test_refresh_stale_entities_issue_waits_for_core_discovery(hass):
-    """Scans wait for network discovery and notification setup."""
+async def test_refresh_stale_entities_issue_waits_for_network_discovery(hass):
+    """Scans wait for network discovery but not unrelated notification work."""
     entry = _entry(hass)
     _registry_entity(hass, entry, "switch", DOMAIN, "stale-id", "stale_entity")
     _mock_components(hass, set())
@@ -174,16 +174,12 @@ async def test_refresh_stale_entities_issue_waits_for_core_discovery(hass):
     assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
 
     entry.runtime_data["should_get_network"] = False
-    for key in ("notifications_init_task", "notifications_refresh_task"):
-        ir.async_get(hass).async_delete(DOMAIN, issue_id)
-        task = MagicMock()
-        task.done.return_value = False
-        entry.runtime_data[key] = task
-        async_refresh_stale_entities_issue(hass, entry)
-        assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
-        entry.runtime_data[key] = None
-        async_refresh_stale_entities_issue(hass, entry)
-        assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
+    pending_task = MagicMock()
+    pending_task.done.return_value = False
+    entry.runtime_data["notifications_init_task"] = pending_task
+    entry.runtime_data["notifications_refresh_task"] = pending_task
+    async_refresh_stale_entities_issue(hass, entry)
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is not None
 
 
 @pytest.mark.asyncio
@@ -423,6 +419,12 @@ async def test_stale_entities_repair_flow_revalidates_before_removal(hass):
     wrong_unique = _registry_entity(
         hass, entry, "switch", DOMAIN, "wrong-id", "wrong_entity"
     )
+    disabled = _registry_entity(
+        hass, entry, "switch", DOMAIN, "disabled-id", "disabled_entity"
+    )
+    er.async_get(hass).async_update_entity(
+        disabled.entity_id, disabled_by=er.RegistryEntryDisabler.USER
+    )
     foreign_platform = _registry_entity(
         hass, entry, "switch", "other-platform", "foreign-platform", "foreign_entity"
     )
@@ -435,6 +437,7 @@ async def test_stale_entities_repair_flow_revalidates_before_removal(hass):
         stale_sensor.entity_id: "stale-sensor",
         active.entity_id: "active-id",
         wrong_unique.entity_id: "not-the-registry-unique-id",
+        disabled.entity_id: "disabled-id",
         foreign_platform.entity_id: "foreign-platform",
         foreign_entry.entity_id: "other-entry-id",
     }
@@ -453,7 +456,7 @@ async def test_stale_entities_repair_flow_revalidates_before_removal(hass):
     form = await flow.async_step_init()
     assert form["type"] is FlowResultType.FORM
     assert form["step_id"] == "confirm"
-    assert form["description_placeholders"]["count"] == "7"
+    assert form["description_placeholders"]["count"] == "8"
 
     result = await flow.async_step_confirm({})
     assert result["type"] is FlowResultType.CREATE_ENTRY
@@ -462,6 +465,7 @@ async def test_stale_entities_repair_flow_revalidates_before_removal(hass):
     assert registry.async_get(stale_sensor.entity_id) is None
     assert registry.async_get(active.entity_id) is not None
     assert registry.async_get(wrong_unique.entity_id) is not None
+    assert registry.async_get(disabled.entity_id) is not None
     assert registry.async_get(foreign_platform.entity_id) is not None
     assert registry.async_get(foreign_entry.entity_id) is not None
 

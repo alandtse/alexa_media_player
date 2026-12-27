@@ -98,13 +98,7 @@ def _stale_entity_scan_ready(config_entry) -> bool:
     runtime_data = getattr(config_entry, "runtime_data", None)
     if runtime_data is None:
         return False
-    if runtime_data.get("should_get_network", True):
-        return False
-    for key in ("notifications_init_task", "notifications_refresh_task"):
-        task = runtime_data.get(key)
-        if task is not None and not task.done():
-            return False
-    return True
+    return not runtime_data.get("should_get_network", True)
 
 
 @callback
@@ -214,6 +208,7 @@ class StaleEntitiesRepairFlow(RepairsFlow):
                     or entry.platform != DOMAIN
                     or entry.config_entry_id != self._entry_id
                     or entry.unique_id != unique_id
+                    or entry.disabled_by is not None
                 ):
                     continue
                 if _entity_discovery_pending(runtime_data, config_entry, entry):

@@ -10,7 +10,7 @@
   "loggers": ["alexapy", "authcaptureproxy"],
   "quality_scale": "bronze",
   "requirements": [
-    "alexapy @ https://gitlab.com/api/v4/projects/77397322/jobs/19341617365/artifacts/dist/alexapy-1.41.0+danielbrunt.20261227.1-py3-none-any.whl#sha256=37729ec2c49e3934f41aad992b8030f3d6ed3775fa694079bce907ba686fca44",
+    "alexapy@https://gitlab.com/api/v4/projects/77397322/jobs/19341617365/artifacts/dist/alexapy-1.41.0+danielbrunt.20261227.1-py3-none-any.whl#sha256=37729ec2c49e3934f41aad992b8030f3d6ed3775fa694079bce907ba686fca44",
     "wrapt>=1.14.0",
     "dictor>=0.1.12,<0.2"
   ],

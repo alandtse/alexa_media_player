@@ -223,6 +223,20 @@ def _coerce_filter(value: Any) -> set[str]:
     return {token} if token else set()
 
 
+def name_passes_filter(
+    name: str | None,
+    include_filter: str | list[str] | set[str] | tuple[str, ...] | None = None,
+    exclude_filter: str | list[str] | set[str] | tuple[str, ...] | None = None,
+) -> bool:
+    """Return whether a plain device name passes include/exclude filters."""
+    token = _norm_filter_token(name)
+    include_set = _coerce_filter(include_filter)
+    exclude_set = _coerce_filter(exclude_filter)
+    if include_set and (not token or token not in include_set):
+        return False
+    return not (exclude_set and token and token in exclude_set)
+
+
 async def add_devices(
     account: str,
     devices: list[Entity],

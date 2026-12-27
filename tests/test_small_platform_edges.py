@@ -300,6 +300,43 @@ async def test_binary_sensor_refresh_adds_only_new_inventory_entities():
     assert [entity.unique_id for entity in contacts] == ["contact-1", "contact-2"]
 
 
+async def test_binary_sensor_refresh_respects_filters_and_rechecks_renamed_inventory():
+    """A filtered contact is not cached and is added after a matching rename."""
+    hass = _hass()
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "devices": {
+                "media_player": {},
+                "binary_sensor": [{"id": "contact-1", "name": "Back Door"}],
+            },
+            "entities": {"media_player": {}, "binary_sensor": []},
+            "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+            "coordinator": MagicMock(last_update_success=True),
+            "login_obj": MagicMock(email=EMAIL, url="amazon.com"),
+        },
+    )
+    callback = MagicMock()
+    config = {"email": EMAIL, "include_devices": ["Front Door"]}
+    with (
+        patch.object(binary_platform, "async_get_state", return_value=MagicMock()),
+        patch.object(
+            binary_platform, "add_devices", AsyncMock(return_value=True)
+        ) as add,
+    ):
+        assert await binary_platform.async_setup_platform(hass, config, callback)
+        assert account["entities"]["binary_sensor"] == []
+        assert add.await_args.args[1] == []
+
+        account["devices"]["binary_sensor"][0]["name"] = "Front Door"
+        assert await binary_platform.async_setup_platform(hass, config, callback)
+
+    contacts = account["entities"]["binary_sensor"]
+    assert [entity.unique_id for entity in contacts] == ["contact-1"]
+    assert [entity.unique_id for entity in add.await_args.args[1]] == ["contact-1"]
+
+
 async def test_binary_sensor_refresh_retries_after_failed_add():
     """An add failure does not cache skips for contacts, kids, or connectivity."""
     hass = _hass()

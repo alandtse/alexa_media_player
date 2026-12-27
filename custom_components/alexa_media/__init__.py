@@ -2149,7 +2149,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         _LOGGER.debug("[BOOT] device processing in %.2fs", time.monotonic() - _t_proc)
 
-        await _retry_pending_switch_refresh(hass, account_data)
+        await _retry_pending_platform_refreshes(hass, account_data)
 
         if new_alexa_clients:
             cleaned_config = config.copy()
@@ -4318,6 +4318,27 @@ async def _retry_pending_switch_refresh(hass, account_data) -> None:
         account_data.pop("switch_refresh_pending", None)
     else:
         _LOGGER.debug("Forwarded switch refresh retry failed")
+
+
+async def _retry_pending_platform_refreshes(hass, account_data) -> None:
+    """Retry all failed forwarded platform refreshes."""
+    await _retry_pending_switch_refresh(hass, account_data)
+    light_pending = account_data.get("light_refresh_pending")
+    if light_pending and account_data.get("account_light_forwarded"):
+        from .light import async_refresh_lights
+
+        if await async_refresh_lights(hass, light_pending, account_data):
+            account_data.pop("light_refresh_pending", None)
+        else:
+            _LOGGER.debug("Forwarded light refresh retry failed")
+    binary_pending = account_data.get("binary_sensor_refresh_pending")
+    if binary_pending and account_data.get("account_binary_sensor_forwarded"):
+        from .binary_sensor import async_refresh_binary_sensors
+
+        if await async_refresh_binary_sensors(hass, binary_pending, account_data):
+            account_data.pop("binary_sensor_refresh_pending", None)
+        else:
+            _LOGGER.debug("Forwarded binary sensor refresh retry failed")
 
 
 def _notify_connected_devices_switch(runtime_data) -> None:

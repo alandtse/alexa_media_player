@@ -297,6 +297,82 @@ async def test_retry_pending_switch_refresh_handles_success_and_failure(caplog):
     refresh.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_retry_pending_platform_refreshes_retries_light_and_binary(caplog):
+    """Failed light and binary-sensor refreshes stay pending until success."""
+    caplog.set_level(logging.DEBUG)
+    hass = MagicMock()
+    light_config = {"email": "test@example.com", "url": "amazon.com"}
+    binary_config = {"email": "test@example.com", "url": "amazon.com"}
+    account = {
+        "light_refresh_pending": light_config,
+        "account_light_forwarded": True,
+        "binary_sensor_refresh_pending": binary_config,
+        "account_binary_sensor_forwarded": True,
+    }
+    with (
+        patch(
+            "custom_components.alexa_media.light.async_refresh_lights",
+            AsyncMock(return_value=True),
+        ) as refresh_lights,
+        patch(
+            "custom_components.alexa_media.binary_sensor.async_refresh_binary_sensors",
+            AsyncMock(return_value=True),
+        ) as refresh_sensors,
+    ):
+        await alexa_media._retry_pending_platform_refreshes(hass, account)
+
+    refresh_lights.assert_awaited_once_with(hass, light_config, account)
+    refresh_sensors.assert_awaited_once_with(hass, binary_config, account)
+    assert "light_refresh_pending" not in account
+    assert "binary_sensor_refresh_pending" not in account
+
+    account = {
+        "light_refresh_pending": light_config,
+        "account_light_forwarded": True,
+        "binary_sensor_refresh_pending": binary_config,
+        "account_binary_sensor_forwarded": True,
+    }
+    with (
+        patch(
+            "custom_components.alexa_media.light.async_refresh_lights",
+            AsyncMock(return_value=False),
+        ) as refresh_lights,
+        patch(
+            "custom_components.alexa_media.binary_sensor.async_refresh_binary_sensors",
+            AsyncMock(return_value=False),
+        ) as refresh_sensors,
+    ):
+        await alexa_media._retry_pending_platform_refreshes(hass, account)
+
+    refresh_lights.assert_awaited_once_with(hass, light_config, account)
+    refresh_sensors.assert_awaited_once_with(hass, binary_config, account)
+    assert account["light_refresh_pending"] is light_config
+    assert account["binary_sensor_refresh_pending"] is binary_config
+    assert "Forwarded light refresh retry failed" in caplog.text
+    assert "Forwarded binary sensor refresh retry failed" in caplog.text
+
+    with (
+        patch(
+            "custom_components.alexa_media.light.async_refresh_lights",
+            AsyncMock(),
+        ) as refresh_lights,
+        patch(
+            "custom_components.alexa_media.binary_sensor.async_refresh_binary_sensors",
+            AsyncMock(),
+        ) as refresh_sensors,
+    ):
+        await alexa_media._retry_pending_platform_refreshes(
+            hass,
+            {
+                "light_refresh_pending": light_config,
+                "binary_sensor_refresh_pending": binary_config,
+            },
+        )
+    refresh_lights.assert_not_awaited()
+    refresh_sensors.assert_not_awaited()
+
+
 def test_state_entity_ids_handles_single_sensor_and_alarm_panel():
     temp = MagicMock(enabled=True, alexa_entity_id="sensor.temp")
     disabled = MagicMock(enabled=False, alexa_entity_id="sensor.disabled")

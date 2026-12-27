@@ -213,8 +213,8 @@ async def test_light_setup_platform_config_filters_emulated_hue():
             {
                 "email": EMAIL,
                 "url": "https://alexa.amazon.com",
-                "include_devices": ["Desk"],
-                "exclude_devices": ["Hue"],
+                "include_devices": ["Desk Lamp"],
+                "exclude_devices": ["Hue Lamp"],
             },
             callback,
         )
@@ -227,8 +227,48 @@ async def test_light_setup_platform_config_filters_emulated_hue():
     assert devices[0].alexa_entity_id == "light-1"
     assert account["entities"]["light"] == devices
     add_devices.assert_awaited_once_with(
-        light_platform.hide_email(EMAIL), devices, callback, ["Desk"], ["Hue"]
+        light_platform.hide_email(EMAIL),
+        devices,
+        callback,
+        ["Desk Lamp"],
+        ["Hue Lamp"],
     )
+
+
+async def test_light_refresh_respects_filters_and_rechecks_renamed_inventory():
+    """A filtered light is not cached and is added after a matching rename."""
+    hass = MagicMock()
+    hass.config.as_dict.return_value = {"components": set()}
+    account = _account([_details(id="light-1", name="Back Door", is_hue_v1=False)])
+    callback = MagicMock()
+    with (
+        patch("custom_components.alexa_media.light.get_account", return_value=account),
+        patch(
+            "custom_components.alexa_media.light.add_devices",
+            AsyncMock(return_value=True),
+        ) as add_devices,
+    ):
+        assert await light_platform.async_setup_platform(
+            hass,
+            {"email": EMAIL, "include_devices": ["Front Door"]},
+            callback,
+        )
+        assert account["entities"]["light"] == []
+        assert add_devices.await_args.args[1] == []
+
+        account["devices"]["light"][0]["name"] = "Front Door"
+        assert await light_platform.async_setup_platform(
+            hass,
+            {"email": EMAIL, "include_devices": ["Front Door"]},
+            callback,
+        )
+
+    assert [light.alexa_entity_id for light in account["entities"]["light"]] == [
+        "light-1"
+    ]
+    assert [light.alexa_entity_id for light in add_devices.await_args.args[1]] == [
+        "light-1"
+    ]
 
 
 async def test_light_setup_platform_discovery_info_includes_hue_without_emulated_hue():

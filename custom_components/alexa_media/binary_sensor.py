@@ -38,6 +38,7 @@ from .helpers import (
     config_entry_config,
     get_account,
     get_account_for_entry_or_email,
+    name_passes_filter,
     safe_get,
 )
 
@@ -120,6 +121,10 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if binary_entities and account_dict["options"].get(CONF_EXTENDED_ENTITY_DISCOVERY):
         for binary_entity in binary_entities:
             if binary_entity["id"] in existing_ids:
+                continue
+            if not name_passes_filter(
+                binary_entity["name"], include_filter, exclude_filter
+            ):
                 continue
             _LOGGER.debug(
                 "Creating entity %s for a binary_sensor with name %s",

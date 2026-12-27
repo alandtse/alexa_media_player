@@ -268,20 +268,25 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         ):
             from .light import async_refresh_lights
 
-            if not await async_refresh_lights(hass, refresh_config, account_dict):
+            if await async_refresh_lights(hass, refresh_config, account_dict):
+                account_dict.pop("light_refresh_pending", None)
+            else:
+                account_dict["light_refresh_pending"] = refresh_config
                 _LOGGER.warning(
-                    "%s: Unable to refresh forwarded lights", hide_email(account)
+                    "%s: Unable to refresh forwarded lights; will retry",
+                    hide_email(account),
                 )
         if account_dict.get("account_binary_sensor_forwarded") and account_dict.get(
             "binary_sensor_add_devices"
         ):
             from .binary_sensor import async_refresh_binary_sensors
 
-            if not await async_refresh_binary_sensors(
-                hass, refresh_config, account_dict
-            ):
+            if await async_refresh_binary_sensors(hass, refresh_config, account_dict):
+                account_dict.pop("binary_sensor_refresh_pending", None)
+            else:
+                account_dict["binary_sensor_refresh_pending"] = refresh_config
                 _LOGGER.warning(
-                    "%s: Unable to refresh forwarded binary sensors",
+                    "%s: Unable to refresh forwarded binary sensors; will retry",
                     hide_email(account),
                 )
     if result and entry_setup:

@@ -53,6 +53,7 @@ from .helpers import (
     get_account,
     get_account_for_entry_or_email,
     get_account_or_none,
+    name_passes_filter,
     safe_get,
 )
 
@@ -90,6 +91,10 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if light_entities and account_dict["options"].get(CONF_EXTENDED_ENTITY_DISCOVERY):
         for light_entity in light_entities:
             if light_entity["id"] in existing_ids:
+                continue
+            if not name_passes_filter(
+                light_entity["name"], include_filter, exclude_filter
+            ):
                 continue
             if not (light_entity["is_hue_v1"] and hue_emulated_enabled):
                 _LOGGER.debug(

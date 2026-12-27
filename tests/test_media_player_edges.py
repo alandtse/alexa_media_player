@@ -467,9 +467,13 @@ async def test_async_setup_platform_refreshes_forwarded_light_and_binary_sensors
     if refresh_ok:
         assert "Unable to refresh forwarded lights" not in caplog.text
         assert "Unable to refresh forwarded binary sensors" not in caplog.text
+        assert "light_refresh_pending" not in runtime
+        assert "binary_sensor_refresh_pending" not in runtime
     else:
-        assert "Unable to refresh forwarded lights" in caplog.text
-        assert "Unable to refresh forwarded binary sensors" in caplog.text
+        assert "Unable to refresh forwarded lights; will retry" in caplog.text
+        assert "Unable to refresh forwarded binary sensors; will retry" in caplog.text
+        assert runtime["light_refresh_pending"]["email"] == EMAIL
+        assert runtime["binary_sensor_refresh_pending"]["email"] == EMAIL
 
 
 @pytest.mark.asyncio

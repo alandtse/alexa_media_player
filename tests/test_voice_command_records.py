@@ -1353,6 +1353,44 @@ async def test_mixed_activity_batch_one_read_and_independent_selections(runtime)
     assert len(active_events) == 1
 
 
+async def test_extended_rvh_metadata_preserved_without_publication(
+    runtime, monkeypatch, caplog
+):
+    """Retain normalized metadata through matching without exposing identities."""
+    monkeypatch.setattr(
+        activity.AlexaAPI, "find_wake_word", AsyncMock(return_value="alexa")
+    )
+    raw = {
+        "recordKey": f"test#{NOW}#type#{ECHO}",
+        "timestamp": NOW,
+        "customerId": CUSTOMER,
+        "utteranceType": "GENERAL",
+        "device": {"deviceName": "Private device name"},
+        "personsInfo": [{"personId": "private-person-id"}],
+        "voiceHistoryRecordItems": [
+            {"recordItemType": "CUSTOMER_TRANSCRIPT", "transcriptText": "alexa lights"}
+        ],
+    }
+    item = await activity.AlexaAPI._normalize_history_record(runtime.login, raw)
+    assert item["deviceName"] == raw["device"]["deviceName"]
+    assert item["personsInfo"] == raw["personsInfo"]
+    runtime.history.return_value = [item]
+    with caplog.at_level(logging.DEBUG, logger="custom_components.alexa_media"):
+        queue(runtime.worker, ECHO, NOW)
+        await runtime.worker.task
+    runtime.worker.publish.assert_awaited_once_with([item])
+    assert runtime.account["last_called"]["summary"] == "lights"
+    assert runtime.account["last_active"]["summary"] == "lights"
+    for call in runtime.hass.bus.async_fire.call_args_list:
+        assert "deviceName" not in call.args[1]
+        assert "personsInfo" not in call.args[1]
+    for selection in ("last_called", "last_active"):
+        assert "deviceName" not in runtime.account[selection]
+        assert "personsInfo" not in runtime.account[selection]
+    assert "Private device name" not in caplog.text
+    assert "private-person-id" not in caplog.text
+
+
 async def test_delayed_same_device_activity_does_not_regress_state(runtime):
     newer = record(ECHO, NOW, "new")
     older = record(ECHO, NOW - 1, "late")

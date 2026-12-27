@@ -154,10 +154,16 @@ outstanding requests are not restored. Invalid or missing data falls back to
 the default interval.
 
 AlexaPy 1.41.0 supplies the RVH customer ID and masks both customer identifiers
-in debug payloads. A missing customer ID cannot match a push hint. The shared AlexaPy classifier provisionally classifies GENERAL, CIF and NO_TEXT_OR_AUDIO_STORED
+in debug payloads. A missing customer ID cannot match a push hint. The shared
+AlexaPy classifier provisionally classifies GENERAL, CIF and
+NO_TEXT_OR_AUDIO_STORED
 as voice only when a meaningful transcript is present. ROUTINES_3P counts
 as activity, not voice, and does not require a transcript. Arbitration,
 wake-only, ASR timeouts and unknown types are excluded.
+
+Normalized RVH records can also contain Amazon device names and person
+metadata. AMP preserves those records through matching but does not copy
+these additional fields into public events, selected state or DEBUG logs.
 
 The same matched records produce individual events oldest first:
 

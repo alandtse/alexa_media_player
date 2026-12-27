@@ -1061,11 +1061,12 @@ class AlexaMediaServices:
         account = get_account_or_none(self.hass, login.email, login.url)
         return account is not None and account.get("login_obj") is login
 
-    async def _report_alarm_login_error(self, login) -> None:
+    async def _report_alarm_login_error(self, login) -> bool:
         """Do not probe or reset a superseded session."""
         if self._alarm_login_current(login) and not await login.test_loggedin():
             if self._alarm_login_current(login):
-                report_relogin_required(self.hass, login, login.email)
+                return report_relogin_required(self.hass, login, login.email)
+        return False
 
     async def _change_alarm(
         self, request, login_obj, serial, entity_id, service
@@ -1285,10 +1286,15 @@ class AlexaMediaServices:
                     "Alexa login changed. Check the alarm in Alexa."
                 )
 
+        login_error_reported = False
+
         async def report_login_error():
+            nonlocal login_error_reported
+            if login_error_reported:
+                return
             try:
                 async with asyncio.timeout(5):
-                    await self._report_alarm_login_error(login)
+                    login_error_reported = await self._report_alarm_login_error(login)
             except (TimeoutError, AlexapyError, ClientError) as err:
                 _LOGGER.warning(
                     "%s (%s): Could not verify the Alexa login during alarm restoration: %s",

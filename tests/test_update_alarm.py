@@ -664,6 +664,33 @@ async def test_disabled_alarm_uncertain_write(failure):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_probe_valid", [False, True])
+async def test_disabled_update_and_restore_login_errors_do_not_duplicate_relogin(
+    first_probe_valid,
+):
+    """One failed update and restore episode reports each lost login once."""
+    alarm = {**RECURRING_ALARM, "status": "OFF", "version": "3613"}
+    services, login, refresh = services_with_timezone(alarm)
+    get_account(services.hass, login.email)["login_obj"] = login
+    login.test_loggedin = AsyncMock(side_effect=[first_probe_valid, False])
+    with (
+        patch.object(
+            AlexaAPI, "get_notifications", side_effect=[[alarm], AlexapyLoginError]
+        ),
+        patch.object(AlexaAPI, "update_alarm", side_effect=AlexapyLoginError),
+        patch(
+            "custom_components.alexa_media.services.report_relogin_required",
+            return_value=True,
+        ) as report,
+        pytest.raises(HomeAssistantError, match="may be enabled"),
+    ):
+        await services.update_alarm(edit())
+    report.assert_called_once_with(services.hass, login, login.email)
+    assert login.test_loggedin.await_count == (2 if first_probe_valid else 1)
+    refresh.assert_called_once()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["update", "read", "disable"])
 async def test_disabled_restore_reports_current_login_failure(stage):
     alarm = {**RECURRING_ALARM, "status": "OFF", "version": "3613"}

@@ -373,10 +373,17 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
 
     @_catch_login_errors
     async def async_update(self) -> None:
-        """Read the default alarm sound, and the sound list until it is read."""
+        """Refresh the sound catalog and the independent default alarm sound."""
         device = self._device
         try:
-            await self._async_read_sound_list()
+            try:
+                await self._async_read_sound_list()
+            except AlexapyLoginError:
+                raise
+            except Exception as ex:  # pylint: disable=broad-except
+                _LOGGER.debug(
+                    "%s: alarm sound list read failed: %s", hide_email(self.email), ex
+                )
             sound = await AlexaAPI.get_default_notification_sound(
                 self._login, self._client.device_serial_number, device["deviceType"]
             )

@@ -172,6 +172,9 @@ def test_state_entity_ids_handles_single_sensor_and_alarm_panel():
     "overrides",
     [
         {"creationTimestamp": "bad"},
+        {"creationTimestamp": True},
+        {"creationTimestamp": -1},
+        {"creationTimestamp": 0},
         {"deviceSerialNumber": None},
         {"utteranceType": "WAKE_WORD_ONLY"},
         {"description": {"summary": "!!!"}},

@@ -3,7 +3,7 @@
 import asyncio
 from asyncio import timeout
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import logging
@@ -14,6 +14,7 @@ from alexapy import (
     AlexaAPI,
     AlexapyConnectionError,
     AlexapyLoginError,
+    activity_rejection_reason,
     hide_email,
     hide_serial,
 )
@@ -71,32 +72,9 @@ def timestamp_ms(value):
     return ts * 1000 if 0 < ts < 10_000_000_000 else ts
 
 
-VOICE_ACTIVITY_TYPES = frozenset({"GENERAL", "CIF", "NO_TEXT_OR_AUDIO_STORED"})
-MEANINGFUL_ACTIVITY_TYPES = VOICE_ACTIVITY_TYPES | {"ROUTINES_3P"}
-
-
 def valid_summary(summary: object) -> bool:
     """Return true for a normalized transcript containing command text."""
     return isinstance(summary, str) and any(ch.isalnum() for ch in summary)
-
-
-def activity_rejection_reason(record: object) -> str | None:
-    """Explain eligibility using the same rules as activity publication."""
-    if not isinstance(record, dict):
-        return "malformed_record"
-    serial = record.get("deviceSerialNumber")
-    kind = record.get("utteranceType")
-    description = record.get("description")
-    summary = description.get("summary") if isinstance(description, dict) else None
-    if not isinstance(serial, str) or not serial.strip():
-        return "missing_serial"
-    if not isinstance(kind, str) or kind not in MEANINGFUL_ACTIVITY_TYPES:
-        return "unsupported_utterance_type"
-    if kind in VOICE_ACTIVITY_TYPES and not valid_summary(summary):
-        return "invalid_summary"
-    if timestamp_ms(record.get("creationTimestamp")) <= 0:
-        return "invalid_timestamp"
-    return None
 
 
 def activity_log_fields(record: object) -> tuple:
@@ -105,7 +83,12 @@ def activity_log_fields(record: object) -> tuple:
         return ("", 0, "UNKNOWN")
     serial = record.get("deviceSerialNumber")
     kind = record.get("utteranceType")
-    known_types = MEANINGFUL_ACTIVITY_TYPES | {
+    # Log only known labels, independently of activity eligibility.
+    known_types = {
+        "GENERAL",
+        "CIF",
+        "NO_TEXT_OR_AUDIO_STORED",
+        "ROUTINES_3P",
         "DEVICE_ARBITRATION",
         "ASR_TIMEOUT",
         "WAKE_WORD_ONLY",
@@ -124,7 +107,7 @@ def eligible_activity(record):
     serial = record.get("deviceSerialNumber")
     kind = record.get("utteranceType")
     description = record.get("description")
-    summary = description.get("summary") if isinstance(description, dict) else None
+    summary = description.get("summary") if isinstance(description, Mapping) else None
     timestamp = timestamp_ms(record.get("creationTimestamp"))
     return {
         "serialNumber": serial,

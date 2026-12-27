@@ -9,18 +9,18 @@ from alexapy import (
     AlexaAPI,
     AlexapyConnectionError,
     AlexapyLoginError,
+    activity_rejection_reason,
     hide_email,
     hide_serial,
+    is_voice_activity,
 )
 from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .activity import (
-    VOICE_ACTIVITY_TYPES,
     activity_key,
     activity_log_fields,
-    activity_rejection_reason,
     eligible_activity,
     history_request,
     timestamp_ms,
@@ -346,7 +346,7 @@ async def publish_activity(hass, account, login, records, update_dnd_state) -> b
         key = activity_key(record, payload)
         if key not in seen:
             seen.add(key)
-            found.append(payload)
+            found.append((payload, is_voice_activity(record)))
         else:
             _LOGGER.debug(
                 "%s: Activity publication deduplicated: device=%s timestamp_ms=%d type=%s",
@@ -357,7 +357,7 @@ async def publish_activity(hass, account, login, records, update_dnd_state) -> b
             )
     if not found:
         return False
-    found.sort(key=lambda payload: payload["timestamp"])
+    found.sort(key=lambda pair: pair[0]["timestamp"])
     # Retain deduplication across overlapping pages, retries, and worker
     # replacement, bounded to more than the entire live history window.
     cutoff = max(key[1] for key in seen) - 120_000
@@ -368,7 +368,7 @@ async def publish_activity(hass, account, login, records, update_dnd_state) -> b
         if player is not None
     )
     voices = []
-    for payload in found:
+    for payload, is_voice in found:
         event = payload.copy()
         event["serial"] = event.pop("serialNumber")
         player = last_called_player(players, event["serial"])
@@ -382,7 +382,7 @@ async def publish_activity(hass, account, login, records, update_dnd_state) -> b
             event["utterance_type"],
             player is not None,
         )
-        if payload["utterance_type"] in VOICE_ACTIVITY_TYPES:
+        if is_voice:
             # Preserve the legacy Voice Command event schema.
             voice = dict(event)
             voice.pop("utterance_type")
@@ -409,7 +409,7 @@ async def publish_activity(hass, account, login, records, update_dnd_state) -> b
             "%s: Last Called unchanged: no eligible voice activity",
             hide_email(login.email),
         )
-    await publish_last_active(hass, account, login, found[-1])
+    await publish_last_active(hass, account, login, found[-1][0])
     if any(is_dnd_voice_toggle(voice) for voice in voices):
         if (
             not account.get("last_called_unloading")

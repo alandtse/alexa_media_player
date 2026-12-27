@@ -154,8 +154,7 @@ outstanding requests are not restored. Invalid or missing data falls back to
 the default interval.
 
 AlexaPy 1.41.0 supplies the RVH customer ID and masks both customer identifiers
-in debug payloads. A missing customer ID cannot match a push hint. The HA
-consumer provisionally classifies GENERAL, CIF and NO_TEXT_OR_AUDIO_STORED
+in debug payloads. A missing customer ID cannot match a push hint. The shared AlexaPy classifier provisionally classifies GENERAL, CIF and NO_TEXT_OR_AUDIO_STORED
 as voice only when a meaningful transcript is present. ROUTINES_3P counts
 as activity, not voice, and does not require a transcript. Arbitration,
 wake-only, ASR timeouts and unknown types are excluded.
@@ -180,9 +179,8 @@ depends on when Amazon makes the records available.
 
 Startup, explicit refresh and polling retain the direct historical lookup
 and do not replay live Activity events or initialize Last Active. The
-published AlexaPy 1.40.2 direct lookup does not yet expose utterance type
-or exclude ROUTINES_3P during pagination; aligning its eligibility with the
-provisional live classification is a prerequisite for production release.
+direct lookup and live acquisition use the same AlexaPy voice classification;
+ROUTINES_3P cannot terminate pagination or advance Last Called.
 
 These rules have the same limits as NR. A non-wake record can retire a hint
 even if HA filters the record. A second command that shares a retired hint can

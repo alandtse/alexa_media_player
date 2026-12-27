@@ -101,9 +101,7 @@ def is_known_ha_bridge(appliance: dict[str, Any] | None) -> bool:
     return False
 
 
-def is_local(
-    appliance: dict[str, Any], *, allow_third_party: bool = True
-) -> bool:
+def is_local(appliance: dict[str, Any], *, allow_third_party: bool = True) -> bool:
     """Test whether locally connected.
 
     This is mainly present to prevent loops with the official Alexa integration.

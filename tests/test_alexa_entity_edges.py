@@ -576,8 +576,6 @@ def test_skill_temperature_respects_extended_discovery(
     if connected_via:
         skill_sensor["connectedVia"] = connected_via
     assert is_temperature_sensor(skill_sensor)
-    # With connectedVia, the local-device check must pass independently of
-    # the skill namespace and appliance ID guards.
     is_legacy_local = alexa_entity.is_local(skill_sensor, allow_third_party=False)
     assert is_legacy_local is bool(connected_via)
     parsed = parse_alexa_entities(

@@ -548,16 +548,18 @@ def _discovery_appliances():
 
 @pytest.mark.parametrize("extended", [False, True])
 @pytest.mark.parametrize(
-    ("driver_identity", "appliance_id"),
+    ("driver_identity", "appliance_id", "connected_via"),
     [
-        ({"namespace": "SKILL"}, "skill-temperature"),
-        ({}, "SKILL_temperature"),
-        ({"namespace": "SKILL"}, "SKILL_temperature"),
-        ({}, "third-party-temperature"),
+        ({"namespace": "SKILL"}, "skill-temperature", None),
+        ({}, "SKILL_temperature", None),
+        ({"namespace": "SKILL"}, "SKILL_temperature", None),
+        ({}, "third-party-temperature", None),
+        ({"namespace": "SKILL"}, "skill-temperature", "Echo"),
+        ({}, "SKILL_temperature", "Echo"),
     ],
 )
 def test_skill_temperature_respects_extended_discovery(
-    extended, driver_identity, appliance_id
+    extended, driver_identity, appliance_id, connected_via
 ):
     # The SmartLife gas sensor reported in discussion #3818 advertises
     # temperature despite being a skill-created smart-home endpoint.
@@ -571,7 +573,13 @@ def test_skill_temperature_respects_extended_discovery(
         "driverIdentity": driver_identity,
         "capabilities": [_cap("Alexa.TemperatureSensor", "temperature")],
     }
+    if connected_via:
+        skill_sensor["connectedVia"] = connected_via
     assert is_temperature_sensor(skill_sensor)
+    # With connectedVia, the local-device check must pass independently of
+    # the skill namespace and appliance ID guards.
+    is_legacy_local = alexa_entity.is_local(skill_sensor, allow_third_party=False)
+    assert is_legacy_local is bool(connected_via)
     parsed = parse_alexa_entities(
         [*_discovery_appliances(), skill_sensor],
         extended_entity_discovery=extended,

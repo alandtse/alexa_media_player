@@ -270,11 +270,11 @@
       "fields": {
         "entity_id": {
           "name": "Select media player:",
-          "description": "Echo device the alarm is on"
+          "description": "Echo device the alarm or timer is on"
         },
         "alarm_id": {
-          "name": "Alarm ID",
-          "description": "The alarm's id, from the sorted_all attribute of the device's next alarm sensor"
+          "name": "Alarm or timer ID",
+          "description": "The alarm or timer ID, from the sorted_all attribute of the device's next alarm or next timer sensor, respectively"
         }
       }
     },

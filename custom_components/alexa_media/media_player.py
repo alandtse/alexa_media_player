@@ -28,6 +28,7 @@ from homeassistant.components.media_player.browse_media import (
 from homeassistant.components.media_player.const import (
     ATTR_GROUP_MEMBERS,
     ATTR_MEDIA_ANNOUNCE,
+    ATTR_MEDIA_VOLUME_LEVEL,
     MediaPlayerEntityFeature,
     MediaPlayerState,
     MediaType,
@@ -53,6 +54,7 @@ from homeassistant.helpers.dispatcher import (
     async_dispatcher_send,
 )
 from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import slugify
 
 from . import (
@@ -302,7 +304,7 @@ async def async_unload_entry(hass, entry) -> bool:
     return True
 
 
-class AlexaClient(MediaPlayerDevice, AlexaMedia):
+class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
     """Representation of a Alexa device."""
 
     _attr_has_entity_name = True
@@ -349,6 +351,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._media_player_state = None
         self._media_is_muted = False
         self._media_vol_level = None
+        self._restored_volume: float | None = None
         self._previous_volume = None
         self._saved_volume = None
         self._source = None
@@ -408,8 +411,17 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
     async def async_added_to_hass(self):
         """Perform tasks after loading."""
-        # Register event handler on bus
         await self.refresh(self._device)
+        # Amazon may omit volume until a subsequent volume event. Restore only
+        # the reported level, not Alexa session data or the actual device volume.
+        if self._media_vol_level is None:
+            last_state = await self.async_get_last_state()
+            if last_state is not None:
+                level = last_state.attributes.get(ATTR_MEDIA_VOLUME_LEVEL)
+                if type(level) in (int, float) and 0 <= level <= 1:
+                    self._restored_volume = float(level)
+
+        # Register event handler on bus
         self._listener = async_dispatcher_connect(
             self.hass,
             f"{ALEXA_DOMAIN}_{hide_email(self._login.email)}"[0:32],
@@ -1832,8 +1844,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             return
 
         # Save the current volume level before we change it
-        _LOGGER.debug("Saving previous volume level: %s", self.volume_level)
-        self._previous_volume = self.volume_level
+        _LOGGER.debug("Saving previous volume level: %s", self._media_vol_level)
+        self._previous_volume = self._media_vol_level
 
         # Change the volume level on the device
         if self.hass:
@@ -1852,6 +1864,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     @property
     def volume_level(self):
         """Return the volume level of the client (0..1)."""
+        if self._media_vol_level is None:
+            return self._restored_volume
         return self._media_vol_level
 
     @property
@@ -1870,9 +1884,15 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         if not self.available:
             return
 
+        # Do not use an estimated startup level as a real unmute target.
+        # While the actual level is unknown, leave mute state unchanged.
+        if self._media_vol_level is None and self._restored_volume is not None:
+            _LOGGER.debug("%s: Waiting for a live volume before muting", self.entity_id)
+            return
+
         self._media_is_muted = mute
         if mute:
-            self._saved_volume = self.volume_level
+            self._saved_volume = self._media_vol_level
             if self.hass:
                 self.hass.async_create_task(self.alexa_api.set_volume(0))
             else:
@@ -2447,6 +2467,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             "bluetooth_list": self._bluetooth_list,
             "history_records": self._history_records,
             "previous_volume": self._previous_volume,
+            "volume_level_restored": (
+                self._media_vol_level is None and self._restored_volume is not None
+            ),
             "last_message": last_message.get("message"),
             "last_message_type": last_message.get("type"),
             "last_message_timestamp": last_message.get("timestamp"),

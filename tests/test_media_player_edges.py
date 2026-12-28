@@ -550,6 +550,7 @@ async def test_added_and_removed_from_hass_register_and_remove_listeners():
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
     client.refresh = AsyncMock()
+    client.async_get_last_state = AsyncMock(return_value=None)
     unsub = MagicMock()
     coordinator = MagicMock()
     runtime.coordinator = coordinator

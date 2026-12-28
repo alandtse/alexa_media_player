@@ -1686,6 +1686,10 @@ async def async_merge_mobile_notifications(
                         await AlexaAPI.get_alarms(login_obj), mobile_devices
                     )
             except AlexapyLoginError:
+                if owned_account() is account_dict and not account_dict.get(
+                    "last_called_service_unloading"
+                ):
+                    await async_recover_login(hass, login_obj)
                 raise
             except Exception as exc:
                 _LOGGER.debug("Mobile alarms read failed: %s", type(exc).__name__)
@@ -1738,9 +1742,23 @@ async def async_merge_mobile_notifications(
             for key, hint in list(hints.items()):
                 if time.monotonic() - hint[0] > 120:
                     hints.pop(key, None)
+            pending = [
+                key
+                for key in dict.fromkeys([*reversed(hints), *sorted(recovery)])
+                if key[0] in mobile_devices
+            ]
+            # Try unattempted keys first, then revisit failures in attempt order.
+            # A throttled lookup counts as attempted; untouched keys do not.
+            attempted = account_dict.setdefault("mobile_timer_attempted", {})
+            for key in list(attempted):
+                if key not in pending:
+                    attempted.pop(key)
             if time.monotonic() >= account_dict.get("mobile_timer_retry_at", 0):
-                pending = list(dict.fromkeys([*reversed(hints), *sorted(recovery)]))
-                for key in [k for k in pending if k[0] in mobile_devices][:4]:
+                batch = [key for key in pending if key not in attempted]
+                batch.extend(attempted)
+                for key in batch[:4]:
+                    attempted.pop(key, None)
+                    attempted[key] = None
                     serial, timer_id = key
                     hint = hints.get(key)
                     try:
@@ -1749,6 +1767,10 @@ async def async_merge_mobile_notifications(
                                 login_obj, timer_id
                             )
                     except AlexapyLoginError:
+                        if owned_account() is account_dict and not account_dict.get(
+                            "last_called_service_unloading"
+                        ):
+                            await async_recover_login(hass, login_obj)
                         raise
                     except AlexapyTooManyRequestsError:
                         # Host discovery can raise instead of returning HTTP 429.
@@ -1793,6 +1815,7 @@ async def async_merge_mobile_notifications(
                             known.pop(key, None)
                         hints.pop(key, None)
                         recovery.discard(key)
+                        attempted.pop(key, None)
                     elif status == 404 and (
                         key in known
                         or key in cached
@@ -1807,6 +1830,7 @@ async def async_merge_mobile_notifications(
                         known.pop(key, None)
                         hints.pop(key, None)
                         recovery.discard(key)
+                        attempted.pop(key, None)
                         ready.add(serial)
             await async_save_mobile_timer_ids(account_dict)
             raw_notifications = merge_mobile_timer_rows(
@@ -4501,6 +4525,14 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
     # Detach the record before awaiting so nothing can re-home it mid-close.
     account["dnd_updates_stopped"] = True
     account["last_called_service_unloading"] = True
+    notification_tasks = [
+        task
+        for key in ("notifications_init_task", "notifications_refresh_task")
+        if (task := account.get(key)) is not None and not task.done()
+    ]
+    for task in notification_tasks:
+        if not task.done():
+            task.cancel()
     deferred_dnd_tasks = list(account.get("deferred_dnd_tasks") or ())
     for task in deferred_dnd_tasks:
         if not task.done():
@@ -4509,6 +4541,11 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
         with contextlib.suppress(asyncio.CancelledError):
             await task
     account["deferred_dnd_tasks"] = set()
+    for task in notification_tasks:
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    account["notifications_init_task"] = None
+    account["notifications_refresh_task"] = None
     entry.runtime_data = None
     if unsub := account.pop("mobile_timer_recovery_unsub", None):
         unsub()

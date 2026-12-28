@@ -881,17 +881,25 @@ async def test_retire_runtime_account_cancels_tasks_and_swallows_close_errors():
             raise
 
     task = asyncio.create_task(_wait_forever())
+    init_task = asyncio.create_task(_wait_forever())
+    refresh_task = asyncio.create_task(_wait_forever())
     await asyncio.sleep(0)
     login = MagicMock()
     login.close = AsyncMock(side_effect=RuntimeError("close failed"))
     account = AlexaRuntimeData(login_obj=login, config_entry=entry)
     account["deferred_dnd_tasks"] = {task}
+    account["notifications_init_task"] = init_task
+    account["notifications_refresh_task"] = refresh_task
     entry.runtime_data = account
 
     await alexa_media._retire_runtime_account(MagicMock(), EMAIL, entry)
 
     assert cancel_seen.is_set()
     assert account["deferred_dnd_tasks"] == set()
+    assert init_task.cancelled()
+    assert refresh_task.cancelled()
+    assert account["notifications_init_task"] is None
+    assert account["notifications_refresh_task"] is None
     assert entry.runtime_data is None
     login.close.assert_awaited_once()
 
@@ -1699,3 +1707,51 @@ async def test_dismissal_is_reported_once_across_a_relogin(hass):
     assert dismissals == ["3"]
     await second.close()
     await first.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["get_alarms", "get_timer"])
+async def test_mobile_auth_failure_reports_relogin_from_notification_caller(
+    hass, method
+):
+    """A mobile read must recover/report using the actual owning account."""
+    captured = await capture_setup(hass)
+    account = captured.account
+    account["devices"]["media_player"]["phone"] = {alexa_media.MOBILE_APP: True}
+    timer_id = "12345678-1234-1234-1234-123456789abc_TIMER"
+    account["mobile_timer_hints"] = {
+        ("phone", timer_id): (alexa_media.time.monotonic(), "CREATE")
+    }
+    captured.login.status["login_successful"] = False
+    # The real AlexaLogin is not an entity and has no _login attribute.
+    del captured.login._login
+    captured.login.test_loggedin = AsyncMock(return_value=False)
+    events = async_capture_events(hass, "alexa_media_relogin_required")
+    process = _closure_value(
+        _closure_value(
+            account["schedule_notifications_refresh"], "_run_notifications_refresh"
+        ),
+        "process_notifications",
+    )
+    try:
+        with (
+            patch.object(
+                alexa_media.AlexaAPI,
+                "get_alarms",
+                AsyncMock(return_value=[]),
+                create=True,
+            ),
+            patch.object(
+                alexa_media.AlexaAPI,
+                method,
+                AsyncMock(side_effect=AlexapyLoginError("bad login")),
+                create=True,
+            ),
+        ):
+            await process(captured.login, raw_notifications=[])
+        await hass.async_block_till_done()
+        captured.login.test_loggedin.assert_awaited_once()
+        assert len(events) == 1
+        assert events[0].data["url"] == captured.login.url
+    finally:
+        await captured.close()

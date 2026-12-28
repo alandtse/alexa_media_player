@@ -1700,14 +1700,20 @@ class TimerSensor(AlexaMediaNotificationSensor):
             getattr(getattr(self._client, "_login", None), "url", None),
         )
         serial = self._client.device_serial_number
-        return bool(
-            account
-            and serial in account.get("mobile_timer_observed", set())
-            and not any(
-                key[0] == serial for key in account.get("mobile_timer_recovery", set())
-            )
-            and not any(
-                key[0] == serial for key in account.get("mobile_timer_hints", {})
+        if not account or serial not in account.get("mobile_timer_observed", set()):
+            return False
+        # A failed refresh cannot invalidate an already verified active timer.
+        now = dt.utcnow()
+        if any(
+            key[0] == serial and dt.parse_datetime(row["triggerTime"]) > now
+            for key, row in account.get("mobile_timer_rows", {}).items()
+        ):
+            return True
+        return not any(
+            key[0] == serial
+            for key in (
+                account.get("mobile_timer_recovery", set())
+                | account.get("mobile_timer_hints", {}).keys()
             )
         )
 

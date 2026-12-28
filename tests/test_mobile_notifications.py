@@ -266,7 +266,8 @@ async def test_timer_throttle_stops_batch_even_if_hint_changes(monkeypatch, rais
     assert timer.await_count == 1
 
     clock.now += 1
-    timer.side_effect = [(200, payload(other_id)), (200, payload(TIMER_ID))]
+    # The throttled key was attempted; the untouched hint is now first.
+    timer.side_effect = [(200, payload(TIMER_ID)), (200, payload(other_id))]
     assert {row["id"] for row in await refresh()} == {TIMER_ID, other_id}
     assert timer.await_count == 3
     assert state["mobile_timer_hints"] == {}
@@ -286,10 +287,14 @@ async def test_mobile_authentication_error_propagates(monkeypatch, method):
         AsyncMock(side_effect=amp.AlexapyLoginError("login")),
         raising=False,
     )
+    login = SimpleNamespace(email="test@example.com")
+    recover = AsyncMock(return_value=False)
+    monkeypatch.setattr(amp, "async_recover_login", recover)
     with pytest.raises(amp.AlexapyLoginError):
         await amp.async_merge_mobile_notifications(
-            None, state, SimpleNamespace(email="test@example.com"), [], lambda: True
+            None, state, login, [], lambda: state
         )
+    recover.assert_awaited_once_with(None, login)
 
 
 @pytest.mark.asyncio
@@ -385,6 +390,7 @@ async def test_mobile_auth_failure_does_not_discard_legacy_snapshot(monkeypatch)
         AsyncMock(side_effect=amp.AlexapyLoginError("login")),
         raising=False,
     )
+    monkeypatch.setattr(amp, "async_recover_login", AsyncMock(return_value=False))
     with pytest.raises(amp.AlexapyLoginError):
         await amp.async_publish_notification_snapshot(
             None,
@@ -430,3 +436,44 @@ async def test_mobile_timer_read_timeout_keeps_pending_hint(monkeypatch):
     assert entered.is_set()
     assert KEY in state["mobile_timer_hints"]
     schedule.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["hints", "recovery"])
+async def test_failed_timer_ids_do_not_starve_later_ids(monkeypatch, source):
+    state = account()
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(amp, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    ids = [f"{index:08d}-1234-1234-1234-123456789abc_TIMER" for index in range(5)]
+    keys = [("phone", timer_id) for timer_id in ids]
+    deadline = (amp.dt.utcnow() + timedelta(minutes=10)).isoformat()
+    if source == "hints":
+        state["mobile_timer_hints"] = {
+            key: (clock.now, "CREATE") for key in reversed(keys)
+        }
+    else:
+        state["mobile_timer_known"] = dict.fromkeys(keys, deadline)
+        state["mobile_timer_recovery"] = set(keys)
+
+    async def lookup(_login, timer_id):
+        if timer_id != ids[-1]:
+            raise RuntimeError("temporary failure")
+        return 200, {"id": timer_id, "status": "ON", "triggerTime": deadline}
+
+    timer = AsyncMock(side_effect=lookup)
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", timer, raising=False)
+    monkeypatch.setattr(
+        amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
+    )
+    monkeypatch.setattr(amp, "async_call_later", Mock(return_value=Mock()))
+
+    async def refresh():
+        return await amp.async_merge_mobile_notifications(
+            None, state, SimpleNamespace(email="test@example.com"), [], lambda: True
+        )
+
+    assert await refresh() == []
+    assert [call.args[1] for call in timer.await_args_list] == ids[:4]
+    clock.now += 65
+    assert [row["id"] for row in await refresh()] == [ids[-1]]
+    assert [call.args[1] for call in timer.await_args_list[4:]] == [ids[-1], *ids[:3]]

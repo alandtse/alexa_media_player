@@ -207,3 +207,48 @@ async def test_verified_change_precedes_storage_and_sensor_refresh(
     else:
         assert rows == []
         entity._trigger_event.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_confirmed_timer_stays_available_during_failed_update(
+    timer_sensor, monkeypatch
+):
+    entity, clock, _ = timer_sensor
+    state = clock.account
+    timer_id = "12345678-1234-1234-1234-123456789abc_TIMER"
+    key = ("phone", timer_id)
+    state["devices"] = {"media_player": {"phone": {mobile.MOBILE_APP: True}}}
+    state["mobile_timer_hints"] = {key: (time.monotonic(), "CREATE")}
+    deadline = clock.now + timedelta(minutes=1)
+    timer = AsyncMock(
+        side_effect=[
+            (
+                200,
+                {"id": timer_id, "status": "ON", "triggerTime": deadline.isoformat()},
+            ),
+            RuntimeError("failed update"),
+            (404, None),
+        ]
+    )
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", timer, raising=False)
+    monkeypatch.setattr(
+        amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
+    )
+    monkeypatch.setattr(amp, "async_call_later", Mock(return_value=Mock()))
+
+    async def refresh():
+        return await amp.async_merge_mobile_notifications(
+            None, state, SimpleNamespace(email="test@example.com"), [], lambda: True
+        )
+
+    assert not entity.available
+    publish(entity, clock, *(await refresh()))
+    assert entity.available
+    state["mobile_timer_hints"][key] = (time.monotonic(), "UPDATE")
+    publish(entity, clock, *(await refresh()))
+    assert entity.available
+    assert entity.native_value == deadline
+    assert key in state["mobile_timer_hints"]
+    publish(entity, clock, *(await refresh()))
+    assert entity.available
+    assert entity.native_value is None

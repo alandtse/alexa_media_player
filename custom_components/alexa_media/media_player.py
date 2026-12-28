@@ -357,10 +357,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._volume_cache: VolumeCache | None = None
         self._pending_volume: tuple[tuple[str, str], float] | None = None
         self._last_volume_order = 0
+        self._last_observed_volume_order: int | None = None
         self._session_volume_order: int | None = None
         self._player_info_volume_order: int | None = None
         self._previous_volume = None
         self._saved_volume = None
+        self._muted_without_baseline = False
         self._source = None
         self._source_list = []
         self._connected_bluetooth = None
@@ -1520,7 +1522,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             volume_order = next(_VOLUME_EVENT_ORDER)
         if volume_order <= self._last_volume_order:
             return
-        self._last_volume_order = volume_order
+        self._last_volume_order = self._last_observed_volume_order = volume_order
         self._media_vol_level = float(level)
         self._restored_volume = None
         if identity := self._volume_identity:
@@ -1995,16 +1997,37 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         if not self.available:
             return
 
-        # Do not use an estimated startup level as a real unmute target.
-        # While the actual level is unknown, leave mute state unchanged.
-        if self._media_vol_level is None and self._restored_volume is not None:
-            _LOGGER.debug("%s: Waiting for a live volume before muting", self.entity_id)
+        estimated_only = (
+            self._media_vol_level is None and self._restored_volume is not None
+        )
+        # Silencing always uses fixed zero; unmute must not guess the level
+        # that existed before a mute performed with only an estimate.
+        if not mute and (estimated_only or self._muted_without_baseline):
+            _LOGGER.debug(
+                "%s: No known pre-mute level; set an explicit volume instead",
+                self.entity_id,
+            )
             return
+
+        if mute:
+            # A zero from Alexa after muting is not a pre-mute observation.
+            # Start a new known-baseline mute cycle only after a genuine
+            # non-zero reading, not an optimistic absolute set.
+            self._muted_without_baseline = estimated_only or (
+                self._muted_without_baseline
+                and not (
+                    self._media_vol_level is not None
+                    and self._media_vol_level > 0
+                    and self._last_volume_order == self._last_observed_volume_order
+                )
+            )
+            self._saved_volume = (
+                None if self._muted_without_baseline else self._media_vol_level
+            )
 
         self._last_volume_order = next(_VOLUME_EVENT_ORDER)
         self._media_is_muted = mute
         if mute:
-            self._saved_volume = self._media_vol_level
             if self.hass:
                 self.hass.async_create_task(self.alexa_api.set_volume(0))
             else:

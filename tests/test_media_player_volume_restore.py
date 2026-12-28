@@ -165,14 +165,13 @@ async def test_explicit_volume_command_supersedes_restored_value_but_is_not_obse
     assert client._volume_cache.level(OWNER, SERIAL) == 0.06
 
 
-async def test_estimated_volume_is_not_a_relative_mute_or_unmute_target(hass):
+async def test_estimated_volume_is_not_a_relative_or_unmute_target(hass):
     client = _client(hass)
     await _save(client, 0.9)
     await _add(client)
     with patch.object(mp, "is_http2_enabled", return_value=True):
         await client.async_volume_down()
         await client.async_volume_up()
-        await client.async_mute_volume(True)
         await client.async_mute_volume(False)
         await hass.async_block_till_done()
         client.alexa_api.set_volume.assert_not_called()
@@ -285,3 +284,60 @@ async def test_unchanged_observation_does_not_queue_another_save(hass):
         cache.async_record(OWNER, SERIAL, None)
         save.assert_called_once()
     await cache.async_close()
+
+
+async def test_mute_with_only_estimate_never_invents_unmute_baseline(hass):
+    client = _client(hass)
+    await _save(client, 0.9)
+    await _add(client)
+    with patch.object(mp, "is_http2_enabled", return_value=True):
+        await client.async_mute_volume(True)
+        await hass.async_block_till_done()
+        client.alexa_api.set_volume.assert_awaited_once_with(0)
+        assert client.is_volume_muted is True
+        assert client._saved_volume is None
+        # No fabricated zero was saved in the absence of a real response.
+        assert client._volume_cache.level(OWNER, SERIAL) == 0.9
+        client.alexa_api.set_volume.reset_mock()
+        await client.async_mute_volume(False)
+        await hass.async_block_till_done()
+        client.alexa_api.set_volume.assert_not_called()
+        assert client.is_volume_muted is True
+        # Real zero after the mute cannot establish the pre-mute baseline.
+        client._set_attrs({"volume": {"volume": 0, "muted": True}})
+        assert client.volume_level == 0
+        await client.async_mute_volume(False)
+        await hass.async_block_till_done()
+        client.alexa_api.set_volume.assert_not_called()
+        assert client._saved_volume is None
+        assert client.is_volume_muted is True
+        # Repeated mute at zero must not invent that baseline either.
+        await client.async_mute_volume(True)
+        await hass.async_block_till_done()
+        client.alexa_api.set_volume.assert_awaited_once_with(0)
+        client.alexa_api.set_volume.reset_mock()
+        await client.async_mute_volume(False)
+        await hass.async_block_till_done()
+        client.alexa_api.set_volume.assert_not_called()
+        # Manual non-zero adjustment followed by an actual observation permits
+        # a new mute cycle with a genuine pre-mute level.
+        await client.async_set_volume_level(0.06)
+        await hass.async_block_till_done()
+        client.alexa_api.set_volume.reset_mock()
+        await client.async_mute_volume(True)
+        await hass.async_block_till_done()
+        client.alexa_api.set_volume.assert_awaited_once_with(0)
+        client.alexa_api.set_volume.reset_mock()
+        await client.async_mute_volume(False)
+        await hass.async_block_till_done()
+        client.alexa_api.set_volume.assert_not_called()
+
+        client._set_attrs({"volume": {"volume": 6, "muted": False}})
+        await client.async_mute_volume(True)
+        await hass.async_block_till_done()
+        client.alexa_api.set_volume.assert_awaited_once_with(0)
+        client.alexa_api.set_volume.reset_mock()
+        await client.async_mute_volume(False)
+        await hass.async_block_till_done()
+        client.alexa_api.set_volume.assert_awaited_once_with(0.06)
+    await client._volume_cache.async_close()

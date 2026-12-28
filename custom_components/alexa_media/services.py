@@ -1497,13 +1497,21 @@ class AlexaMediaServices:
             if k != "date_time" and not isinstance(v, datetime.datetime)
         }
         with self._alarm_write(serial, alarm.get("notificationIndex")):
-            return await self._change_alarm(
+            success = await self._change_alarm(
                 AlexaAPI.delete_notification(login_obj, notification),
                 login_obj,
                 serial,
                 entity_id,
                 SERVICE_DELETE_ALARM,
             )
+            if success and notification.get("type") == "Timer":
+                account = get_account_or_none(
+                    self.hass, login_obj.email, getattr(login_obj, "url", None)
+                )
+                sensor = safe_get(account, ["entities", "sensor", serial, "Timer"])
+                if sensor is not None:
+                    sensor.mark_timer_cancelled(notification)
+            return success
 
     async def get_history_records(self, call: ServiceCall) -> bool:
         """Handle request to get history records and store them on the entity."""

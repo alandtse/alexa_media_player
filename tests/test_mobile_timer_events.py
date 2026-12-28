@@ -175,9 +175,19 @@ async def test_verified_change_precedes_storage_and_sensor_refresh(
         raising=False,
     )
 
+    monkeypatch.setattr(
+        amp,
+        "async_dispatcher_send",
+        lambda _hass, _signal, event: entity._handle_event(event),
+    )
+
     async def refresh():
         return await amp.async_merge_mobile_notifications(
-            None, state, SimpleNamespace(email="test@example.com"), [], lambda: True
+            entity.hass,
+            state,
+            SimpleNamespace(email="test@example.com"),
+            [],
+            lambda: state,
         )
 
     rows = await refresh()
@@ -191,7 +201,7 @@ async def test_verified_change_precedes_storage_and_sensor_refresh(
         # Notification state is still the old snapshot while the write awaits.
         assert old_run.cancelled
         entity._process_raw_notifications()
-        assert len(callbacks) == 1
+        assert len(callbacks) == (2 if terminal_status == "rescheduled" else 1)
         clock.now = deadline
         callbacks[0][0](deadline)
         entity._trigger_event.assert_not_called()
@@ -252,3 +262,65 @@ async def test_confirmed_timer_stays_available_during_failed_update(
     publish(entity, clock, *(await refresh()))
     assert entity.available
     assert entity.native_value is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delay", ["storage", "lookup"])
+async def test_verified_timer_expiry_survives_deferred_io(
+    timer_sensor, monkeypatch, delay
+):
+    entity, clock, callbacks = timer_sensor
+    state = clock.account
+    timer_id = "12345678-1234-1234-1234-123456789abc_TIMER"
+    other_id = "87654321-1234-1234-1234-123456789abc_TIMER"
+    key = ("phone", timer_id)
+    deadline = clock.now + timedelta(seconds=1)
+    state["devices"] = {"media_player": {"phone": {mobile.MOBILE_APP: True}}}
+    state["mobile_timer_hints"] = {
+        ("phone", other_id): (time.monotonic(), "CREATE"),
+        key: (time.monotonic(), "CREATE"),
+    }
+
+    def during_io():
+        assert len(callbacks) == 1
+        # An unrelated refresh of the old snapshot must not cancel the tracker.
+        entity._process_raw_notifications()
+        callbacks[0][2].assert_not_called()
+        clock.now = deadline
+        callbacks[0][0](deadline)
+        entity._trigger_event.assert_called_once()
+
+    async def lookup(_login, requested):
+        if requested == timer_id:
+            return 200, {
+                "id": requested,
+                "status": "ON",
+                "triggerTime": deadline.isoformat(),
+            }
+        if delay == "lookup":
+            during_io()
+        return 404, None
+
+    async def save(_data):
+        if delay == "storage":
+            during_io()
+
+    state["mobile_timer_store"] = SimpleNamespace(async_save=save)
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", lookup, raising=False)
+    monkeypatch.setattr(
+        amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
+    )
+    monkeypatch.setattr(amp, "async_call_later", Mock(return_value=Mock()))
+    monkeypatch.setattr(
+        amp,
+        "async_dispatcher_send",
+        lambda _hass, _signal, event: entity._handle_event(event),
+    )
+    rows = await amp.async_merge_mobile_notifications(
+        entity.hass, state, SimpleNamespace(email="test@example.com"), [], lambda: state
+    )
+    assert rows == []
+    publish(entity, clock, *rows)
+    callbacks[0][0](deadline)
+    entity._trigger_event.assert_called_once()
+    assert entity._trigger_event.call_args.args[1][1]["id"] == timer_id

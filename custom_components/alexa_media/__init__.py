@@ -1803,6 +1803,29 @@ async def async_merge_mobile_notifications(
                                 runs[key] = MobileTimerRun(deadline)
                             cached[key] = row
                             known[key] = row["triggerTime"]
+                            # Schedule the verified run before any more reads or
+                            # storage I/O can cross its absolute expiry.
+                            if (
+                                hass is not None
+                                and owned_account() is account_dict
+                                and not account_dict.get(
+                                    "last_called_service_unloading"
+                                )
+                            ):
+                                async_dispatcher_send(
+                                    hass,
+                                    f"{DOMAIN}_{hide_email(email)}"[0:32],
+                                    {
+                                        "mobile_timer_confirmed": (
+                                            account_dict,
+                                            key,
+                                            merge_mobile_timer_rows(
+                                                [], {key: row}, observed_at
+                                            )[0],
+                                            runs[key],
+                                        )
+                                    },
+                                )
                         else:
                             if run is not None:
                                 runs.pop(key)

@@ -68,7 +68,12 @@ from .helpers import (
     is_http2_enabled,
     safe_get,
 )
-from .mobile_app import MOBILE_ALARM_SOURCE, MOBILE_APP, MOBILE_TIMER_SOURCE
+from .mobile_app import (
+    MOBILE_ALARM_SOURCE,
+    MOBILE_APP,
+    MOBILE_TIMER_SOURCE,
+    MobileTimerRun,
+)
 from .services import alarm_days
 
 _LOGGER = logging.getLogger(__name__)
@@ -1421,6 +1426,11 @@ class AlexaMediaNotificationSensor(SensorEntity):
         except AttributeError:
             pass
 
+        if "mobile_timer_confirmed" in event:
+            if self._type == "Timer" and self._mobile_timer:
+                self._observe_mobile_timer(*event["mobile_timer_confirmed"])
+            return
+
         # Global refresh: any time we rebuild the notifications snapshot
         if "notifications_refreshed" in event:
             _LOGGER.debug("Force-refreshing notification sensor %s", self)
@@ -1669,7 +1679,9 @@ class TimerSensor(AlexaMediaNotificationSensor):
     ):
         """Initialize the Alexa sensor."""
         self._mobile_timer = mobile_timer
-        self._mobile_timer_events: dict[tuple[str, datetime.datetime], Callable] = {}
+        self._mobile_timer_events: dict[
+            tuple[str, datetime.datetime], tuple[Callable, MobileTimerRun]
+        ] = {}
         self._mobile_timer_fired: dict[str, datetime.datetime] = {}
         # Class info
         self._type = "Timer"
@@ -1727,51 +1739,61 @@ class TimerSensor(AlexaMediaNotificationSensor):
         if self._mobile_timer:
             self._sync_mobile_timer_events()
 
-    def _sync_mobile_timer_events(self) -> None:
-        """Track every observed running mobile timer, not just the next one."""
-        now = dt.utcnow()
-        rows = {item[1].get("id"): item[1] for item in self._all}
-        running = {
-            (item[1]["id"], dt.as_utc(dt.parse_datetime(item[1]["triggerTime"]))): item
-            for item in self._active
-            if item[1].get(MOBILE_TIMER_SOURCE)
-        }
-        for key, cancel in list(self._mobile_timer_events.items()):
-            timer_id, deadline = key
-            if key in running:
-                continue
-            row = rows.get(timer_id)
-            # An absent row before its deadline means the run was removed.
-            # At/after the deadline the projection also omits naturally
-            # expired rows: retain their already registered due callbacks.
-            if deadline > now or (
-                row is not None
-                and (
-                    row.get("status") != "ON"
-                    or not row.get(MOBILE_TIMER_SOURCE)
-                    or dt.parse_datetime(row.get("triggerTime", "")) != deadline
-                )
-            ):
-                del self._mobile_timer_events[key]
-                cancel()
+    def _observe_mobile_timer(self, owner, key, row, run) -> None:
+        """Schedule an exact confirmed run without waiting for a snapshot."""
+        serial, timer_id = key
+        if serial != self._client.device_serial_number or run.cancelled:
+            return
+        account = get_account(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        )
+        if owner is not account or account.get("last_called_service_unloading"):
+            return
+        self._ensure_mobile_timer_event((timer_id, run.deadline), (timer_id, row), run)
 
+    def _ensure_mobile_timer_event(self, key, event, run) -> None:
+        """Reuse the same run's tracker and replace only a superseded run."""
+        if run.cancelled or self._mobile_timer_fired.get(key[0]) == key[1]:
+            return
+        previous = self._mobile_timer_events.get(key)
+        if previous is not None:
+            if previous[1] is run:
+                return
+            previous[0]()
+        self._schedule_mobile_timer_event(key, event, run)
+
+    def _sync_mobile_timer_events(self) -> None:
+        """Reconcile trackers with authoritative runs, not stale published rows."""
+        now = dt.utcnow()
         account = get_account(
             self.hass,
             self._account,
             getattr(getattr(self._client, "_login", None), "url", None),
         )
         runs = account.get("mobile_timer_runs", {}) if account else {}
-        for key, event in running.items():
+        serial = self._client.device_serial_number
+        for key, (cancel, run) in list(self._mobile_timer_events.items()):
             timer_id, deadline = key
-            run = runs.get((self._client.device_serial_number, timer_id))
-            if (
-                run is not None
-                and run.deadline == deadline
-                and not run.cancelled
-                and key not in self._mobile_timer_events
-                and self._mobile_timer_fired.get(timer_id) != deadline
+            # A verified run may precede publication. Do not cancel it just
+            # because the preceding sensor snapshot does not contain it.
+            if run.cancelled or (
+                deadline > now and runs.get((serial, timer_id)) is not run
             ):
-                self._schedule_mobile_timer_event(key, event, run)
+                del self._mobile_timer_events[key]
+                cancel()
+
+        # Also schedule active runs from snapshots (e.g. on entity startup).
+        for event in self._active:
+            row = event[1]
+            if not row.get(MOBILE_TIMER_SOURCE):
+                continue
+            timer_id = row["id"]
+            deadline = dt.as_utc(dt.parse_datetime(row["triggerTime"]))
+            run = runs.get((serial, timer_id))
+            if run is not None and run.deadline == deadline:
+                self._ensure_mobile_timer_event((timer_id, deadline), event, run)
 
     def _schedule_mobile_timer_event(self, key, event, run) -> None:
         """Emit the observed run at its absolute deadline exactly once."""
@@ -1779,7 +1801,8 @@ class TimerSensor(AlexaMediaNotificationSensor):
 
         @callback
         def _fire(time_date) -> None:
-            if self._mobile_timer_events.get(key) is not cancel:
+            current = self._mobile_timer_events.get(key)
+            if current is None or current[0] is not cancel:
                 return
             del self._mobile_timer_events[key]
             if run.cancelled:
@@ -1791,13 +1814,13 @@ class TimerSensor(AlexaMediaNotificationSensor):
             self._trigger_event(time_date, event)
 
         cancel = async_track_point_in_utc_time(self.hass, _fire, deadline)
-        self._mobile_timer_events[key] = cancel
+        self._mobile_timer_events[key] = (cancel, run)
 
     def _cancel_mobile_timer_events(self) -> None:
         """Discard pending callbacks when the entity unloads."""
         events = list(self._mobile_timer_events.values())
         self._mobile_timer_events.clear()
-        for cancel in events:
+        for cancel, _run in events:
             cancel()
 
     async def async_will_remove_from_hass(self):

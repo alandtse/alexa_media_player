@@ -1170,7 +1170,7 @@ class AlexaMediaServices:
             raise HomeAssistantError("Could not read the alarm sounds") from err
         if not sounds:
             raise HomeAssistantError("Could not read the alarm sounds. Retry shortly.")
-        if sound_id not in [sound.get("id") for sound in sounds]:
+        if sound_id not in [s.get("id") for s in sounds if isinstance(s, dict)]:
             raise ServiceValidationError("Unknown alarm sound for this Echo")
         if not self._alarm_login_current(login):
             raise HomeAssistantError("Alexa login changed. Retry the alarm action.")
@@ -1203,11 +1203,12 @@ class AlexaMediaServices:
         login_obj, serial, device_type, time_zone = self._resolve_alarm_device(
             entity_id, require_valid_zone=True
         )
-        if sound_id:
-            await self._validate_alarm_sound(login_obj, serial, sound_id)
+        # Resolve "tomorrow" before the sound lookup, which can cross midnight.
         alarm_when, alarm_repeat = resolve_alarm_schedule(
             call.data.get(ATTR_TIME), days, time_zone
         )
+        if sound_id:
+            await self._validate_alarm_sound(login_obj, serial, sound_id)
         if alarm_type == "music":
             import uuid
 
@@ -1454,7 +1455,8 @@ class AlexaMediaServices:
                 (
                     row
                     for row in rows
-                    if row.get("deviceSerialNumber") == serial
+                    if isinstance(row, dict)
+                    and row.get("deviceSerialNumber") == serial
                     and row.get("notificationIndex") == index
                 ),
                 None,

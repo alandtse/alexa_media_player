@@ -638,7 +638,7 @@ async def test_invalid_timezone_refuses_scheduling(operation, zone):
     refresh.assert_not_called()
 
 
-CATALOG = [{"id": "tone", "displayName": "Tone"}]
+CATALOG = [None, {"id": "tone", "displayName": "Tone"}]
 MUSIC = "00000000-0000-4000-8000-000000000001"
 
 
@@ -712,6 +712,24 @@ async def test_unusable_sound_never_writes(operation, sounds, sound_id, message)
         await getattr(services, operation)(edit(sound_id=sound_id, days=[]))
     write.assert_not_awaited()
     refresh.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_tomorrow_survives_sound_lookup_across_midnight():
+    services, _, _ = services_with_timezone(RECURRING_ALARM)
+    clock = MagicMock(return_value=datetime.datetime(2026, 10, 20, 23, 59))
+
+    async def catalog(*_):
+        clock.return_value = datetime.datetime(2026, 10, 21, 0, 1)
+        return CATALOG
+
+    with (
+        patch("custom_components.alexa_media.services.dt_util.now", clock),
+        patch.object(AlexaAPI, "get_notification_sounds", side_effect=catalog),
+        patch.object(AlexaAPI, "create_alarm", return_value=True) as create,
+    ):
+        await services.create_alarm(edit(sound_id="tone", days=["tomorrow"]))
+    assert create.await_args.args[3] == "2026-10-21T08:30:00"
 
 
 @pytest.mark.asyncio

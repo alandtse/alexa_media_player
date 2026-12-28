@@ -261,7 +261,7 @@ async def test_enable_alarm(changes, when, sound_id):
     services, login, schedule = make_services(
         {**ALARM, "originalTime": "05:00:00.000", "sound": {"id": "old"}}
     )
-    rows = [{**ALARM, "deviceSerialNumber": "OTHER"}, {**ALARM, **changes}]
+    rows = [None, {**ALARM, "deviceSerialNumber": "OTHER"}, {**ALARM, **changes}]
     with (
         patch.object(AlexaAPI, "get_notifications", return_value=rows) as read,
         patch.object(

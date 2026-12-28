@@ -28,7 +28,6 @@ from homeassistant.components.media_player.browse_media import (
 from homeassistant.components.media_player.const import (
     ATTR_GROUP_MEMBERS,
     ATTR_MEDIA_ANNOUNCE,
-    ATTR_MEDIA_VOLUME_LEVEL,
     MediaPlayerEntityFeature,
     MediaPlayerState,
     MediaType,
@@ -54,7 +53,6 @@ from homeassistant.helpers.dispatcher import (
     async_dispatcher_send,
 )
 from homeassistant.helpers.event import async_call_later
-from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import slugify
 
 from . import (
@@ -93,6 +91,7 @@ from .helpers import (
     report_relogin_required,
     safe_get,
 )
+from .volume_cache import VolumeCache, valid_level
 
 SUPPORT_ALEXA = (
     MediaPlayerEntityFeature.PAUSE
@@ -304,7 +303,7 @@ async def async_unload_entry(hass, entry) -> bool:
     return True
 
 
-class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
+class AlexaClient(MediaPlayerDevice, AlexaMedia):
     """Representation of a Alexa device."""
 
     _attr_has_entity_name = True
@@ -352,6 +351,7 @@ class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
         self._media_is_muted = False
         self._media_vol_level = None
         self._restored_volume: float | None = None
+        self._volume_cache: VolumeCache | None = None
         self._previous_volume = None
         self._saved_volume = None
         self._source = None
@@ -411,15 +411,23 @@ class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
 
     async def async_added_to_hass(self):
         """Perform tasks after loading."""
+        account = self._account_record()
+        entry = account.get("config_entry") if account is not None else None
+        if entry is not None:
+            cache = account.get("volume_cache")
+            if cache is None:
+                cache = account["volume_cache"] = VolumeCache(self.hass, entry.entry_id)
+            await cache.async_load()
+            self._volume_cache = cache
         await self.refresh(self._device)
-        # Amazon may omit volume until a subsequent volume event. Restore only
-        # the reported level, not Alexa session data or the actual device volume.
-        if self._media_vol_level is None:
-            last_state = await self.async_get_last_state()
-            if last_state is not None:
-                level = last_state.attributes.get(ATTR_MEDIA_VOLUME_LEVEL)
-                if type(level) in (int, float) and 0 <= level <= 1:
-                    self._restored_volume = float(level)
+        # Restore only the volume estimate, without changing the device or
+        # treating a saved level as a fresh Amazon observation.
+        if (
+            self._media_vol_level is None
+            and self._volume_cache
+            and self._volume_identity
+        ):
+            self._restored_volume = self._volume_cache.level(*self._volume_identity)
 
         # Register event handler on bus
         self._listener = async_dispatcher_connect(
@@ -588,12 +596,14 @@ class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
                     hide_serial(event),
                 )
                 parent_state = event.get("parent_state", {})
-                if parent_state.get("volume") is None:
+                has_volume = parent_state.get("volume") is not None
+                if not has_volume:
+                    parent_state["_volume_fallback"] = True
                     parent_state["volume"] = {
                         "muted": self._media_is_muted,
                         "volume": self._media_vol_level,
                     }
-                self._set_attrs(parent_state)
+                self._set_attrs(parent_state, observe_volume=has_volume)
                 self._player_info = parent_state
                 if parent_state.get("state") == "PLAYING" and (
                     parentSerial := (
@@ -689,7 +699,11 @@ class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
                             },
                             "volume": {
                                 "muted": self._media_is_muted,
-                                "volume": int((self._media_vol_level or 0) * 100),
+                                "volume": (
+                                    int(self._media_vol_level * 100)
+                                    if self._media_vol_level is not None
+                                    else None
+                                ),
                             },
                         }
 
@@ -740,8 +754,8 @@ class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
                     self._session["mainArt"]["artType"] = "IconArtSource"
                     self._session["mainArt"]["iconId"] = "bluetooth-art"
 
-                    self._set_attrs(self._session)
                     self._session["_bluetooth_fallback"] = True
+                    self._set_attrs(self._session, observe_volume=False)
 
                 elif self._session and self._session.get("_bluetooth_fallback"):
                     # Clear the old Bluetooth session, not native Echo playback.
@@ -811,7 +825,9 @@ class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
                             "isMuted", False
                         )
                         self._media_is_muted = self._session["volume"]["muted"]
-                    self._media_vol_level = player_state["volumeSetting"] / 100
+                    volume = player_state["volumeSetting"]
+                    if type(volume) in (int, float):
+                        self._observe_volume(volume / 100)
                     if self.hass and self.schedule_update_ha_state:
                         self.schedule_update_ha_state()
                 elif "dopplerConnectionState" in player_state:
@@ -983,6 +999,7 @@ class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
                     )
         session = None
         api_call = False
+        observe_volume = True
         if self.available:
             _LOGGER.debug(
                 "%s: Refreshing %s",
@@ -1052,13 +1069,11 @@ class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
                     }
                     session["isPlayingInLemur"] = False
                     session["lemurVolume"] = None
-                    if parent_session.get("lemurVolume") and self.device_serial_number:
-                        member_volume = safe_get(
-                            parent_session,
-                            ["lemurVolume", "memberVolume", self.device_serial_number],
-                        )
-                        if member_volume is not None:
-                            session["volume"] = member_volume
+                    # A group-wide volume is not an observation for this Echo.
+                    session["volume"] = safe_get(
+                        parent_session,
+                        ["lemurVolume", "memberVolume", self.device_serial_number],
+                    )
                     session = {"playerInfo": session}
                 else:
                     self._playing_parent = None
@@ -1066,6 +1081,9 @@ class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
                         _player_info = self._player_info.copy()
                         if self._session:
                             _player_info["volume"] = self._session.get("volume", {})
+                            # Reusing a previous session is not a new volume
+                            # observation. A composite value in this event is.
+                            observe_volume = bool(_player_info.get("lemurVolume"))
                         session = {"playerInfo": _player_info}
                     else:
                         session = await self._api_get_state(no_throttle=no_throttle)
@@ -1150,7 +1168,12 @@ class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
                         self._attr_supported_features ^= feature
 
             if self._session.get("state"):
-                self._set_attrs(self._session)
+                self._set_attrs(
+                    self._session,
+                    observe_volume=observe_volume
+                    and not self._session.get("_bluetooth_fallback")
+                    and not self._session.get("_volume_fallback"),
+                )
                 # Safely access 'http2' setting
                 push_disabled = not is_http2_enabled(
                     self.hass, self._login.email, getattr(self._login, "url", None)
@@ -1405,7 +1428,7 @@ class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
             )
         )
 
-    def _set_attrs(self, player_info):
+    def _set_attrs(self, player_info, *, observe_volume=True):
         """Set player attributes by player info dict."""
         self._media_player_state = player_info.get("state")
         self._media_title = safe_get(player_info, ["infoText", "title"])
@@ -1428,11 +1451,29 @@ class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
                 volume = safe_get(composite, ["volume"])
         if muted is not None:
             self._media_is_muted = muted
-        if volume is not None and isinstance(volume, (int, float)):
+        if observe_volume and type(volume) in (int, float):
             if isinstance(volume, int) or volume > 1:
-                self._media_vol_level = volume / 100
+                self._observe_volume(volume / 100)
             else:
-                self._media_vol_level = float(volume)
+                self._observe_volume(float(volume))
+
+    @property
+    def _volume_identity(self) -> tuple[str, str] | None:
+        """Identify a device independently of its display or entity name."""
+        owner = self._device_owner_customer_id
+        serial = self._device_serial_number
+        if isinstance(owner, str) and owner and isinstance(serial, str) and serial:
+            return owner, serial
+        return None
+
+    def _observe_volume(self, level):
+        """Accept a live volume and persist only a valid observation."""
+        if not valid_level(level):
+            return
+        self._media_vol_level = float(level)
+        self._restored_volume = None
+        if self._volume_cache and self._volume_identity:
+            self._volume_cache.async_record(*self._volume_identity, level)
 
     @property
     def available(self):
@@ -1860,6 +1901,18 @@ class AlexaClient(MediaPlayerDevice, RestoreEntity, AlexaMedia):
         ):
             # Otherwise we do it ourselves
             await self.async_update()
+
+    async def async_volume_up(self):
+        """Do not derive an absolute command from a stale volume estimate."""
+        if self._media_vol_level is None and self._restored_volume is not None:
+            return
+        await super().async_volume_up()
+
+    async def async_volume_down(self):
+        """Do not derive an absolute command from a stale volume estimate."""
+        if self._media_vol_level is None and self._restored_volume is not None:
+            return
+        await super().async_volume_down()
 
     @property
     def volume_level(self):

@@ -550,11 +550,13 @@ async def test_added_and_removed_from_hass_register_and_remove_listeners():
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
     client.refresh = AsyncMock()
-    client.async_get_last_state = AsyncMock(return_value=None)
     unsub = MagicMock()
     coordinator = MagicMock()
     runtime.coordinator = coordinator
-    with patch.object(mp, "async_dispatcher_connect", return_value=unsub) as connect:
+    with (
+        patch.object(mp, "async_dispatcher_connect", return_value=unsub) as connect,
+        patch.object(mp, "VolumeCache", return_value=MagicMock(async_load=AsyncMock())),
+    ):
         await client.async_added_to_hass()
 
     client.refresh.assert_awaited_once_with(None)
@@ -702,7 +704,7 @@ async def test_handle_event_bluetooth_synthesizes_and_clears_session():
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
     client._media_is_muted = True
-    client._media_vol_level = 0.4
+    client._restored_volume = 0.4
     client._source_list = [LOCAL_SPEAKER, "Phone"]
     bluetooth_event = {
         "bluetooth_change": {
@@ -732,6 +734,9 @@ async def test_handle_event_bluetooth_synthesizes_and_clears_session():
     assert client.media_image_url is None
     assert client._session["mainArt"]["iconId"] == "bluetooth-art"
     assert client._session["_bluetooth_fallback"] is True
+    assert client._session["volume"]["volume"] is None
+    assert client.volume_level == 0.4
+    assert client.extra_state_attributes["volume_level_restored"] is True
     assert client._session["progress"] == {
         "mediaProgress": None,
         "mediaLength": None,
@@ -1291,6 +1296,12 @@ async def test_refresh_playing_parent_session_and_lemur_volume():
     assert client._media_title == "Parent song"
     assert client.volume_level == pytest.approx(0.33)
     assert client._player_info is None
+
+    # A group volume is not the member's own volume.
+    parent._session["lemurVolume"] = {"compositeVolume": {"volume": 99}}
+    parent._session["volume"] = {"volume": 99}
+    await client.refresh(device, skip_api=False)
+    assert client.volume_level == pytest.approx(0.33)
 
 
 @pytest.mark.asyncio

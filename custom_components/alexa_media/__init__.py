@@ -137,6 +137,7 @@ from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
 from .services import AlexaMediaServices
 from .todo_order import async_remove_order
+from .volume_cache import VolumeCache, async_remove_volume_cache
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -4032,6 +4033,9 @@ async def async_unload_entry(hass, entry) -> bool:
                 await hass.config_entries.async_forward_entry_unload(entry, component)
         except Exception:
             _LOGGER.error("Error unloading: %s", component)
+    cache = account.pop("volume_cache", None)
+    if isinstance(cache, VolumeCache):
+        await cache.async_close()
     await close_connections(hass, email, account)
     # Clean up config flows in progress. Another entry can share the email on a
     # different Amazon site, so match the owning entry instead of the email.
@@ -4177,6 +4181,10 @@ async def async_remove_entry(hass, entry) -> bool:
         await async_remove_order(hass, entry.entry_id)
     except OSError as err:
         _LOGGER.warning("Unable to remove the local Alexa list order: %s", err)
+    try:
+        await async_remove_volume_cache(hass, entry)
+    except OSError:
+        _LOGGER.warning("Unable to remove local Alexa volume cache")
     email = entry.data["email"]
     obfuscated_email = hide_email(email)
     account = getattr(entry, "runtime_data", None)

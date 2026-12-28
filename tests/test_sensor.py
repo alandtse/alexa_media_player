@@ -591,6 +591,31 @@ def test_cancelled_timer_does_not_fire_its_event(after, status) -> None:
     sensor.hass.bus.fire.assert_not_called()
 
 
+@pytest.mark.parametrize("retained", [False, True])
+def test_acknowledged_timer_delete_suppresses_pending_event(retained) -> None:
+    """An acknowledged delete wins even while a stale callback is pending."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 60000}, scheduler)
+    cancelled = sensor._next.copy()
+    if retained:
+        _refresh_timers(sensor, {"tea": 0, "pasta": 16000}, scheduler)
+
+    sensor.mark_timer_cancelled(cancelled)
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == (["pasta"] if retained else [])
+
+
+def test_acknowledged_timer_delete_does_not_suppress_new_run() -> None:
+    """Only the deleted version is suppressed."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    sensor.mark_timer_cancelled(sensor._next)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version="2")
+    scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
 @pytest.mark.parametrize("ran_before_refresh", [True, False])
 def test_timer_reaching_zero_after_its_deadline_fires_once(
     ran_before_refresh,
@@ -1022,6 +1047,16 @@ def _superseded_timers(sensor, timers, version="1", published=None):
         return_value={"notifications": {"SERIAL123": {"Timer": published or {}}}},
     ):
         sensor._handle_event({"superseded_notifications": snapshot})
+
+
+def test_acknowledged_timer_delete_suppresses_superseded_completion() -> None:
+    """A delayed response at zero must not resurrect a cancelled run."""
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 30000})
+    sensor.mark_timer_cancelled(
+        next(timer for _, timer in sensor._all if timer["id"] == "tea")
+    )
+    _superseded_timers(sensor, {"tea": 0})
+    assert _fired_timer_ids(sensor) == []
 
 
 @pytest.mark.parametrize(

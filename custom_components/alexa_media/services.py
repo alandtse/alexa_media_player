@@ -1203,12 +1203,17 @@ class AlexaMediaServices:
         login_obj, serial, device_type, time_zone = self._resolve_alarm_device(
             entity_id, require_valid_zone=True
         )
-        # Resolve "tomorrow" before the sound lookup, which can cross midnight.
-        alarm_when, alarm_repeat = resolve_alarm_schedule(
-            call.data.get(ATTR_TIME), days, time_zone
-        )
+        schedule = resolve_alarm_schedule(call.data.get(ATTR_TIME), days, time_zone)
         if sound_id:
             await self._validate_alarm_sound(login_obj, serial, sound_id)
+            # The lookup can cross midnight or the alarm time itself.
+            if schedule != resolve_alarm_schedule(
+                call.data.get(ATTR_TIME), days, time_zone
+            ):
+                raise HomeAssistantError(
+                    "The alarm date changed while reading the sounds. Retry."
+                )
+        alarm_when, alarm_repeat = schedule
         if alarm_type == "music":
             import uuid
 

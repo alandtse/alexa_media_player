@@ -715,21 +715,30 @@ async def test_unusable_sound_never_writes(operation, sounds, sound_id, message)
 
 
 @pytest.mark.asyncio
-async def test_tomorrow_survives_sound_lookup_across_midnight():
+@pytest.mark.parametrize(
+    "days, before, after",
+    [
+        (["tomorrow"], (20, 23, 59), (21, 0, 1)),
+        ([], (20, 8, 29), (20, 8, 31)),
+        (["today"], (20, 8, 29), (20, 8, 31)),
+    ],
+)
+async def test_create_rejects_date_change_during_sound_lookup(days, before, after):
     services, _, _ = services_with_timezone(RECURRING_ALARM)
-    clock = MagicMock(return_value=datetime.datetime(2026, 10, 20, 23, 59))
+    clock = MagicMock(return_value=datetime.datetime(2026, 10, *before))
 
     async def catalog(*_):
-        clock.return_value = datetime.datetime(2026, 10, 21, 0, 1)
+        clock.return_value = datetime.datetime(2026, 10, *after)
         return CATALOG
 
     with (
         patch("custom_components.alexa_media.services.dt_util.now", clock),
         patch.object(AlexaAPI, "get_notification_sounds", side_effect=catalog),
         patch.object(AlexaAPI, "create_alarm", return_value=True) as create,
+        pytest.raises(HomeAssistantError),
     ):
-        await services.create_alarm(edit(sound_id="tone", days=["tomorrow"]))
-    assert create.await_args.args[3] == "2026-10-21T08:30:00"
+        await services.create_alarm(edit(sound_id="tone", days=days))
+    create.assert_not_called()
 
 
 @pytest.mark.asyncio

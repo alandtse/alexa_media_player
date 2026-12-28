@@ -667,6 +667,34 @@ async def test_disabled_alarm_stays_off(written, disabled, attempts, error):
 
 
 @pytest.mark.asyncio
+async def test_disable_timeout_keeps_shared_login_test():
+    """Reads that wait for the login test still get its result."""
+    alarm = {**RECURRING_ALARM, "status": "OFF"}
+    services, login, _ = services_with_timezone(alarm)
+    release = asyncio.Event()
+
+    async def check():
+        await release.wait()
+        return False
+
+    login.test_loggedin = AsyncMock(side_effect=check)
+    with (
+        patch("custom_components.alexa_media.services.ALARM_REQUEST_TIMEOUT", 0.01),
+        patch.object(AlexaAPI, "get_notifications", return_value=[alarm]),
+        patch.object(AlexaAPI, "update_alarm", return_value=True),
+        patch.object(AlexaAPI, "disable_alarm", side_effect=[AlexapyLoginError, True]),
+        patch(
+            "custom_components.alexa_media.helpers.report_relogin_required"
+        ) as report,
+    ):
+        assert await services.update_alarm(edit())
+        report.assert_not_called()
+        release.set()
+        await asyncio.sleep(0.01)
+        report.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_cancelled_edit_still_disables_alarm():
     alarm = {**RECURRING_ALARM, "status": "OFF"}
     services, login, _ = services_with_timezone(alarm)
@@ -687,8 +715,10 @@ async def test_cancelled_edit_still_disables_alarm():
     ):
         task = asyncio.create_task(services.update_alarm(edit()))
         await asyncio.wait_for(entered.wait(), 2)
-        task.cancel()
-        await asyncio.sleep(0)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
         with pytest.raises(HomeAssistantError, match="in progress"):
             await services.enable_alarm(call(alarm_id="idx-1"))
         release.set()

@@ -9,7 +9,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 
 import asyncio
 from collections.abc import Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 import datetime
@@ -1070,7 +1070,8 @@ class AlexaMediaServices:
 
     async def _report_alarm_login_error(self, login) -> None:
         """Request one relogin for failures that overlap, none for an old session."""
-        await async_recover_login(self.hass, login)
+        # Other reads wait for this test, so a timeout here must not end it.
+        await asyncio.shield(async_recover_login(self.hass, login))
 
     async def _change_alarm(
         self, request, login_obj, serial, entity_id, service
@@ -1274,7 +1275,9 @@ class AlexaMediaServices:
             try:
                 return await asyncio.shield(task)
             except asyncio.CancelledError:
-                await asyncio.wait([task])
+                while not task.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.wait([task])
                 raise
 
     async def _change_disabled_alarm(self, change, login, serial, index) -> bool:

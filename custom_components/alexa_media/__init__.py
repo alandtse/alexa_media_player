@@ -2311,6 +2311,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     n_type = "Alarm"
                 n_id = notification["notificationIndex"]
                 if n_type == "Alarm":
+                    restored = account_dict["alarms_restored"].get((n_dev_id, n_id), 0)
+                    if read_started < restored:
+                        # An edit turned this disabled alarm on for a moment.
+                        notification["status"] = "OFF"
                     n_date = notification.get("originalDate")
                     n_time = notification.get("originalTime")
                     notification["date_time"] = (

@@ -102,6 +102,8 @@ class AlexaRuntimeData:
     last_notif_poll: float = 0.0
     notifications_read_started: float = 0.0
     reported_dismissals: set[tuple[str, str, int]] = field(default_factory=set)
+    # When an edited alarm was turned off again, by serial and index.
+    alarms_restored: dict[tuple[str, str], float] = field(default_factory=dict)
 
     # Last called tracking
     last_called: dict[str, Any] | None = None

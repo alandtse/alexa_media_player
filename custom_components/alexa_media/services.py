@@ -14,10 +14,12 @@ from copy import deepcopy
 from dataclasses import dataclass
 import datetime
 import logging
+import math
+import time
 from typing import Any, Callable
 
 from aiohttp import ClientError
-from alexapy import AlexaAPI, AlexapyLoginError, hide_email
+from alexapy import AlexaAPI, AlexapyLoginError, hide_email, hide_serial
 from alexapy.errors import (
     AlexapyConnectionError,
     AlexapyError,
@@ -85,6 +87,7 @@ from .const import (
 )
 from .helpers import (
     _catch_login_errors,
+    async_recover_login,
     config_entry_option,
     get_account_or_none,
     iter_account_runtime_data,
@@ -97,6 +100,10 @@ _LOGGER = logging.getLogger(__name__)
 
 # AlexaPy suppresses repeated notification reads independently of HA polling.
 ALEXAPY_NOTIFICATION_COOLDOWN = 10
+# Amazon turns an edited alarm on, so a disabled one must not ring before it is
+# off again: one edit and two attempts to disable it fit in the lead time.
+DISABLED_ALARM_LEAD = datetime.timedelta(minutes=5)
+ALARM_REQUEST_TIMEOUT = 60
 
 # AlexaPy raises these when an entry of a response is not what it expects, such
 # as null instead of a smart-home group.
@@ -1061,12 +1068,9 @@ class AlexaMediaServices:
         account = get_account_or_none(self.hass, login.email, login.url)
         return account is not None and account.get("login_obj") is login
 
-    async def _report_alarm_login_error(self, login) -> bool:
-        """Do not probe or reset a superseded session."""
-        if self._alarm_login_current(login) and not await login.test_loggedin():
-            if self._alarm_login_current(login):
-                return report_relogin_required(self.hass, login, login.email)
-        return False
+    async def _report_alarm_login_error(self, login) -> None:
+        """Request one relogin for failures that overlap, none for an old session."""
+        await async_recover_login(self.hass, login)
 
     async def _change_alarm(
         self, request, login_obj, serial, entity_id, service
@@ -1206,7 +1210,7 @@ class AlexaMediaServices:
         )
 
     async def update_alarm(self, call: ServiceCall) -> bool:
-        """Edit an active alarm without replacing its sound or music asset."""
+        """Edit an alarm without replacing its sound, music asset or on/off state."""
         entity_id = call.data[ATTR_ENTITY_ID]
         await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
         login, serial, alarm, zone = self._resolve_alarm(
@@ -1214,7 +1218,6 @@ class AlexaMediaServices:
         )
         if alarm.get("status") not in ("ON", "OFF"):
             raise ServiceValidationError("Only active or disabled alarms can be edited")
-        disabled = alarm.get("status") == "OFF"
         if zone is None:
             raise ServiceValidationError("The Echo's timezone is unavailable")
         index = alarm.get("notificationIndex")
@@ -1249,184 +1252,81 @@ class AlexaMediaServices:
                 )
             else:
                 when, recurrence = self._preserve_schedule(alarm, clock, zone)
-            if disabled:
-                return await self._edit_disabled_alarm(
-                    login, serial, alarm, zone, when, recurrence, sound
-                )
-            return await self._change_alarm(
+            if alarm["status"] == "OFF":
+                ring = datetime.datetime.fromisoformat(when).replace(tzinfo=zone)
+                if ring - dt_util.now(datetime.UTC) <= DISABLED_ALARM_LEAD:
+                    raise ServiceValidationError(
+                        "Choose a time more than five minutes ahead for a disabled alarm"
+                    )
+            change = self._change_alarm(
                 AlexaAPI.update_alarm(login, index, when, recurrence, sound),
                 login,
                 serial,
                 entity_id,
                 "update_alarm",
             )
+            if alarm["status"] == "ON":
+                return await change
+            # Finish even if the caller stops waiting, or the alarm could stay on.
+            task = asyncio.create_task(
+                self._change_disabled_alarm(change, login, serial, index)
+            )
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await asyncio.wait([task])
+                raise
 
-    async def _edit_disabled_alarm(
-        self, login, serial, alarm, zone, when, recurrence, sound
-    ):
-        """Restore OFF after an update that can leave the alarm enabled."""
-        target = datetime.datetime.fromisoformat(when)
-        deadline = min(
-            target.replace(tzinfo=zone, fold=fold).astimezone(datetime.UTC)
-            for fold in (0, 1)
-        )
-        if (deadline - dt_util.now(datetime.UTC)).total_seconds() <= 300:
-            raise ServiceValidationError("Choose a time more than five minutes ahead")
+    async def _change_disabled_alarm(self, change, login, serial, index) -> bool:
+        """Edit a disabled alarm, which Amazon turns on, and turn it off again."""
         account = get_account_or_none(self.hass, login.email, login.url)
-        index = alarm["notificationIndex"]
-
-        def check_login():
-            current = get_account_or_none(self.hass, login.email, login.url)
-            if (
-                current is not account
-                or not current
-                or current.get("login_obj") is not login
-            ):
-                raise HomeAssistantError(
-                    "Alexa login changed. Check the alarm in Alexa."
-                )
-
-        login_error_reported = False
-
-        async def report_login_error():
-            nonlocal login_error_reported
-            if login_error_reported:
-                return
-            try:
-                async with asyncio.timeout(5):
-                    login_error_reported = await self._report_alarm_login_error(login)
-            except (TimeoutError, AlexapyError, ClientError) as err:
-                _LOGGER.warning(
-                    "%s (%s): Could not verify the Alexa login during alarm restoration: %s",
-                    hide_email(login.email),
-                    login.url,
-                    type(err).__name__,
-                )
-
-        async def read_alarm():
-            check_login()
-            rows = await AlexaAPI.get_notifications(login)
-            if rows is None:
-                await asyncio.sleep(ALEXAPY_NOTIFICATION_COOLDOWN)
-                check_login()
-                rows = await AlexaAPI.get_notifications(login)
-            check_login()
-            matches = [
-                row
-                for row in rows or []
-                if isinstance(row, dict)
-                and row.get("deviceSerialNumber") == serial
-                and row.get("notificationIndex") == index
-            ]
-            if len(matches) != 1 or matches[0].get("id") != alarm["id"]:
-                raise HomeAssistantError(
-                    "Alarm identity changed. Check Alexa immediately."
-                )
-            return matches[0]
-
-        async def restore():
-            async with asyncio.timeout(90):
-                row = await read_alarm()
-                if row.get("status") == "OFF" and row.get("version") == alarm.get(
-                    "version"
-                ):
-                    await asyncio.sleep(ALEXAPY_NOTIFICATION_COOLDOWN)
-                    row = await read_alarm()
-                if row.get("status") == "ON":
-                    check_login()
-                    if not await AlexaAPI.disable_alarm(login, index):
-                        raise HomeAssistantError("Alexa refused to disable the alarm")
-                    row = await read_alarm()
-                if row.get("status") != "OFF":
-                    raise HomeAssistantError("Could not confirm the disabled alarm")
-                return row
-
-        check_login()
+        # Notification reads show the alarm as off until this is done.
+        restored = account["alarms_restored"]
+        restored[serial, index] = math.inf
         try:
-            async with asyncio.timeout(60):
-                if not await AlexaAPI.update_alarm(
-                    login, index, when, recurrence, sound
-                ):
-                    raise HomeAssistantError("Alexa refused the alarm update")
-        except AlexapyLoginError as err:
-            await report_login_error()
-            raise HomeAssistantError(
-                "Alexa login failed during alarm update. Check Alexa."
-            ) from err
+            async with asyncio.timeout(ALARM_REQUEST_TIMEOUT):
+                return await change
+        except TimeoutError as err:
+            raise HomeAssistantError("Couldn't reach Amazon to edit the alarm") from err
         finally:
-            # Even a failed or cancelled write may have activated the alarm.
-            task = asyncio.create_task(restore())
-            cancelled = False
-            try:
-                while not task.done():
-                    try:
-                        await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        cancelled = True
-                restored = task.result()
-                if restored.get("version") == alarm.get("version"):
-                    raise HomeAssistantError("Alexa has not confirmed the change")
-                if (
-                    str(restored.get("originalTime", ""))[:8]
-                    != target.time().isoformat()
-                ):
-                    raise HomeAssistantError("Alexa has not confirmed the new time")
-                expected_days = (
-                    (
-                        {day[:2].upper() for day in ALARM_DAYS}
-                        if recurrence.get("freq") == "DAILY"
-                        else set(recurrence.get("byDay", []))
-                    )
-                    if recurrence
-                    else set()
+            # Amazon can have applied an edit that failed here.
+            disabled = await self._disable_edited_alarm(account, serial, index)
+            restored[serial, index] = time.monotonic() if disabled else 0
+            schedule_refresh = self._functions.get("schedule_notifications_refresh")
+            if callable(schedule_refresh):
+                schedule_refresh(
+                    self.hass,
+                    login.email,
+                    device_serial=serial,
+                    reason="update_alarm",
+                    url=login.url,
                 )
-                actual_days = {day[:2].upper() for day in alarm_days(restored)}
-                rule = restored.get("rRuleData")
-                if rule is None:
-                    rule = {}
-                if (
-                    actual_days != expected_days
-                    or not isinstance(rule, dict)
-                    or rule.get("interval") not in (None, 1)
-                    or rule.get("freq") not in (None, "DAILY", "WEEKLY")
-                    or any(
-                        rule.get(k) is not None for k in ("until", "endDate", "count")
-                    )
-                    or (not recurrence and bool(rule))
-                    or (
-                        rule.get("freq") == "DAILY"
-                        and expected_days != {day[:2].upper() for day in ALARM_DAYS}
-                    )
-                ):
-                    raise HomeAssistantError("Alexa has not confirmed the recurrence")
-                if (
-                    not recurrence
-                    and restored.get("originalDate") != target.date().isoformat()
-                ):
-                    raise HomeAssistantError("Alexa has not confirmed the date")
-                if alarm_sound(restored) != sound:
-                    raise HomeAssistantError("Alexa has not confirmed the alarm sound")
-                if dt_util.now(datetime.UTC) >= deadline:
-                    raise HomeAssistantError("The alarm may have rung")
-            except Exception as err:
-                if isinstance(err, AlexapyLoginError):
-                    await report_login_error()
+            if not disabled:
                 raise HomeAssistantError(
-                    "The alarm may be enabled. Check Alexa immediately."
-                ) from err
-            finally:
-                refresh = self._functions.get("schedule_notifications_refresh")
-                if callable(refresh):
-                    refresh(
-                        self.hass,
-                        login.email,
-                        device_serial=serial,
-                        reason="update_alarm",
-                        url=login.url,
-                    )
-            if cancelled:
-                raise asyncio.CancelledError
-        return True
+                    "The alarm may be on. Turn it off in the Alexa app."
+                )
+
+    async def _disable_edited_alarm(self, account, serial, index) -> bool:
+        """Turn the alarm off; Amazon can refuse the first request after an edit."""
+        for delay in (1, 0):
+            # Reauthentication can replace the login meanwhile.
+            login = account["login_obj"]
+            try:
+                async with asyncio.timeout(ALARM_REQUEST_TIMEOUT):
+                    try:
+                        if await AlexaAPI.disable_alarm(login, index):
+                            return True
+                    except AlexapyLoginError:
+                        await self._report_alarm_login_error(login)
+            except (AlexapyError, TimeoutError, ClientError) as err:
+                _LOGGER.debug(
+                    "%s: Unable to turn off an edited alarm on %s: %s",
+                    hide_email(login.email),
+                    hide_serial(serial),
+                    err,
+                )
+            await asyncio.sleep(delay)
+        return False
 
     @staticmethod
     def _preserve_schedule(alarm, clock, zone):

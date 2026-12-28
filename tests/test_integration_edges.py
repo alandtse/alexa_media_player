@@ -1644,6 +1644,46 @@ async def test_timer_completion_from_a_late_response_fires_once(
 
 
 @pytest.mark.asyncio
+async def test_edit_of_disabled_alarm_shows_no_activation(hass):
+    """Automations see neither the momentary activation nor a dismissal."""
+    captured = await capture_setup(hass)
+    account = captured.account
+    process = _closure_value(
+        _closure_value(
+            account["schedule_notifications_refresh"], "_run_notifications_refresh"
+        ),
+        "process_notifications",
+    )
+    dismissals = []
+    hass.bus.async_listen("alexa_media_alarm_dismissal_event", dismissals.append)
+    shown = []
+
+    async def read(status, version, started):
+        alarm = {
+            "deviceSerialNumber": ECHO,
+            "type": "Alarm",
+            "notificationIndex": "wake",
+            "status": status,
+            "version": version,
+        }
+        await process(captured.login, raw_notifications=[alarm], read_started=started)
+        shown.append(account["notifications"][ECHO]["Alarm"]["wake"]["status"])
+
+    await read("OFF", "13", 1)
+    account["alarms_restored"][ECHO, "wake"] = float("inf")
+    await read("ON", "15", 2)
+    account["alarms_restored"][ECHO, "wake"] = 4
+    await read("ON", "15", 3)
+    await read("OFF", "16", 5)
+    await read("ON", "18", 6)
+    await hass.async_block_till_done()
+
+    assert shown == ["OFF", "OFF", "OFF", "OFF", "ON"]
+    assert dismissals == []
+    await captured.close()
+
+
+@pytest.mark.asyncio
 async def test_dismissal_is_reported_once_across_a_relogin(hass):
     """A poll from before the relogin can overlap a push refresh from after it."""
     first = await capture_setup(hass)

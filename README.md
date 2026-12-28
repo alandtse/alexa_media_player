@@ -37,6 +37,9 @@ Allows for control of Amazon Echo products as home assistant media devices with 
   wait for a known level rather than using this estimate as a command target.
   Only the last valid observed volume is stored locally per account and
   device; no notification messages or playback metadata are saved by this cache.
+  When removing an account after rolling back to a version without this cache,
+  remove only the matching `.storage/alexa_media.volume_cache.<entry_id>`
+  file as part of account-removal cleanup (the older version does not manage it).
 - Send speech, announcements, mobile push notifications and drop-in
   notifications through `notify.alexa_media`.
 - Run Alexa routines, skills, sounds and text commands from `play_media`.

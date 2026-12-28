@@ -352,6 +352,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._media_vol_level = None
         self._restored_volume: float | None = None
         self._volume_cache: VolumeCache | None = None
+        self._pending_volume: tuple[tuple[str, str], float] | None = None
+        self._volume_observation_revision = 0
         self._previous_volume = None
         self._saved_volume = None
         self._source = None
@@ -419,6 +421,13 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 cache = account["volume_cache"] = VolumeCache(self.hass, entry.entry_id)
             await cache.async_load()
             self._volume_cache = cache
+            # init() can obtain a genuine observation before HA registers the
+            # entity. Its follow-up refresh may be throttled.
+            if self._pending_volume is not None:
+                identity, level = self._pending_volume
+                if identity == self._volume_identity:
+                    cache.async_record(*identity, level)
+                self._pending_volume = None
         await self.refresh(self._device)
         # Restore only the volume estimate, without changing the device or
         # treating a saved level as a fresh Amazon observation.
@@ -1086,7 +1095,14 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                             observe_volume = bool(_player_info.get("lemurVolume"))
                         session = {"playerInfo": _player_info}
                     else:
+                        volume_revision = self._volume_observation_revision
                         session = await self._api_get_state(no_throttle=no_throttle)
+                        # A newer genuine observation may have arrived while
+                        # this request was in flight. Never replace it with
+                        # the older snapshot, including in the disk cache.
+                        observe_volume = (
+                            volume_revision == self._volume_observation_revision
+                        )
                         _LOGGER.debug("Returned data of _api_get_state(): %s", session)
                         api_call = True
                         if safe_get(session, ["playerInfo", "state"]) is None:
@@ -1472,8 +1488,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             return
         self._media_vol_level = float(level)
         self._restored_volume = None
-        if self._volume_cache and self._volume_identity:
-            self._volume_cache.async_record(*self._volume_identity, level)
+        self._volume_observation_revision += 1
+        if identity := self._volume_identity:
+            if self._volume_cache:
+                self._volume_cache.async_record(*identity, level)
+            else:
+                self._pending_volume = (identity, float(level))
 
     @property
     def available(self):

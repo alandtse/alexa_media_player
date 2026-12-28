@@ -1075,7 +1075,14 @@ class AlexaMediaServices:
                 report_relogin_required(self.hass, login, login.email)
 
     async def _change_alarm(
-        self, request, login_obj, serial, entity_id, service
+        self,
+        request,
+        login_obj,
+        serial,
+        entity_id,
+        service,
+        *,
+        reconcile_on_error=False,
     ) -> bool:
         """Send an alarm change and refresh the alarm list, or raise if it failed."""
         success = False
@@ -1094,6 +1101,8 @@ class AlexaMediaServices:
             TimeoutError,
             ClientError,
         ) as err:
+            if reconcile_on_error and not isinstance(err, AlexapyTooManyRequestsError):
+                refresh_on_failure = True
             raise HomeAssistantError(
                 f"Couldn't reach Amazon for {service} on {entity_id}"
             ) from err
@@ -1503,6 +1512,7 @@ class AlexaMediaServices:
                 serial,
                 entity_id,
                 SERVICE_DELETE_ALARM,
+                reconcile_on_error=notification.get("type") == "Timer",
             )
             if success and notification.get("type") == "Timer":
                 account = get_account_or_none(

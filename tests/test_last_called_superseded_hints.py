@@ -7,6 +7,7 @@ that was really spoken to.
 """
 
 from custom_components.alexa_media import (
+    _collect_new_voice_records,
     _drop_superseded_last_called_activity,
     _queue_last_called_activity,
     _remove_last_called_activity_entries_unless_renewed,
@@ -111,6 +112,7 @@ def test_records_that_are_not_voice_activity_do_not_supersede():
         _record("SONOS", later, "", utterance_type="WAKE_WORD_ONLY"),
         _record("SONOS", later, "arbitrated", utterance_type="DEVICE_ARBITRATION"),
         _record("SONOS", later, "timed out", utterance_type="ASR_TIMEOUT"),
+        _record("SONOS", later, "scheduled action", utterance_type="ROUTINES_3P"),
         _record("SONOS", later, "   "),
         _record("SONOS", "not a number", "bad timestamp"),
         {"deviceSerialNumber": "SONOS", "creationTimestamp": later},
@@ -296,3 +298,41 @@ def test_push_without_a_timestamp_renews_a_hint():
     _push(account, "ECHO_A", 1_120_000)
 
     assert account["last_called_activity_queue"][0]["latest_activity_ts"] == 1_120_000
+
+
+def test_voice_triggered_routine_does_not_replace_last_called():
+    """A newer routine target is not a spoken command or a Voice Command event."""
+    voice = _record("ECHO_A", HINT_TS, "good night", "GENERAL")
+    routine = _record("ECHO_B", HINT_TS + 3550, "scheduled action", "ROUTINES_3P")
+    queue = [_hint("ECHO_A", HINT_TS), _hint("ECHO_B", HINT_TS + 3550)]
+
+    payload, resolved = _select_last_called_payload_from_records(
+        [routine, voice], queue, {}, SERIALS
+    )
+    assert payload == {
+        "serialNumber": "ECHO_A",
+        "timestamp": HINT_TS,
+        "summary": "good night",
+        "response": None,
+    }
+    assert resolved == {("ECHO_A", "CUSTOMER")}
+    assert _collect_new_voice_records(
+        [routine, voice], HINT_TS - 1, HINT_TS + 3550, SERIALS
+    ) == [
+        {
+            "serial": "ECHO_A",
+            "timestamp": HINT_TS,
+            "summary": "good night",
+            "response": None,
+        }
+    ]
+
+
+def test_routine_only_page_is_not_voice_activity():
+    routine = _record("ECHO_A", HINT_TS, "scheduled action", "ROUTINES_3P")
+    queue = [_hint("ECHO_A", HINT_TS)]
+    assert _select_last_called_payload_from_records([routine], queue, {}, SERIALS) == (
+        None,
+        set(),
+    )
+    assert _collect_new_voice_records([routine], HINT_TS - 1, HINT_TS, SERIALS) == []

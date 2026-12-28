@@ -798,12 +798,17 @@ async def async_setup(hass, config):
                 return
             schedule = account.get("schedule_notifications_refresh")
             if callable(schedule):
+                scope = (
+                    {"notification_index": notification_index}
+                    if notification_index
+                    else {}
+                )
                 schedule(
                     hass,
                     email,
                     device_serial=device_serial,
                     reason=reason,
-                    notification_index=notification_index,
+                    **scope,
                 )
 
         hass.data[DATA_ALEXAMEDIA]["services"] = alexa_services = AlexaMediaServices(

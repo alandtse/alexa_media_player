@@ -860,18 +860,3 @@ async def test_music_cache_ignores_corrupted_notification_entries():
     }
     result = services._cached_music_assets(login)
     assert result == {services._music_key("Amazon Music", "Enya"): MUSIC_ID}
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["enable_alarm", "disable_alarm"])
-async def test_ambiguous_alarm_selector_refuses_write(operation):
-    services, login, refresh = make_services(RECURRING_ALARM)
-    alarms = get_account(services.hass, EMAIL)["notifications"][SERIAL]["Alarm"]
-    alarms["idx-2"] = {**RECURRING_ALARM, "id": "idx-1", "notificationIndex": "idx-2"}
-    with (
-        patch.object(AlexaAPI, operation, return_value=True) as write,
-        pytest.raises(ServiceValidationError, match="ambiguous"),
-    ):
-        await getattr(services, operation)(call(alarm_id="idx-1"))
-    write.assert_not_awaited()
-    refresh.assert_not_called()

@@ -379,13 +379,6 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
             if client.entity_id or (ALEXA_DOMAIN, client.unique_id) in registered
         ]
         registry = er.async_get(hass)
-        registered_switches = {
-            entry.unique_id
-            for entry in er.async_entries_for_config_entry(
-                registry, config_entry.entry_id
-            )
-            if entry.domain == "switch" and entry.platform == ALEXA_DOMAIN
-        }
         alarms = {
             f"{client.unique_id}_alarm_{index}": (client, index)
             for client in clients
@@ -395,7 +388,9 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
                 {},
             ).items()
             if alarm_days(alarm)
-            or f"{client.unique_id}_alarm_{index}" in registered_switches
+            or registry.async_get_entity_id(
+                "switch", ALEXA_DOMAIN, f"{client.unique_id}_alarm_{index}"
+            )
         }
         prefixes = tuple(f"{client.unique_id}_alarm_" for client in clients)
         for entry in er.async_entries_for_config_entry(registry, config_entry.entry_id):

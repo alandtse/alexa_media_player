@@ -876,6 +876,10 @@ async def test_delete_alarm_deletes_a_timer():
     """delete_alarm finds a timer too, the way the Alexa app deletes one."""
     services, login, schedule = make_services()
     add_timer(services)
+    sensor = MagicMock()
+    get_account(services.hass, EMAIL)["entities"]["sensor"] = {
+        SERIAL: {"Timer": sensor}
+    }
     with patch.object(
         AlexaAPI, "delete_notification", autospec=True, return_value=True
     ) as delete:
@@ -883,9 +887,29 @@ async def test_delete_alarm_deletes_a_timer():
 
     assert delete.call_args.args[0] is login
     assert delete.call_args.args[1] == TIMER
+    sensor.mark_timer_cancelled.assert_called_once_with(TIMER)
     schedule.assert_called_once_with(
-        services.hass, EMAIL, device_serial=SERIAL, reason="delete_alarm"
+        services.hass, EMAIL, device_serial=SERIAL, reason="delete_alarm", url=login.url
     )
+
+
+@pytest.mark.asyncio
+async def test_refused_timer_delete_does_not_suppress_event():
+    """A timer that Amazon refuses to cancel must still be allowed to expire."""
+    services, _, schedule = make_services()
+    add_timer(services)
+    sensor = MagicMock()
+    get_account(services.hass, EMAIL)["entities"]["sensor"] = {
+        SERIAL: {"Timer": sensor}
+    }
+    with (
+        patch.object(AlexaAPI, "delete_notification", autospec=True, return_value=False),
+        pytest.raises(HomeAssistantError),
+    ):
+        await services.delete_alarm(call(alarm_id="timer-1"))
+
+    sensor.mark_timer_cancelled.assert_not_called()
+    schedule.assert_not_called()
 
 
 @pytest.mark.asyncio

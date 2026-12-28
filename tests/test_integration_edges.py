@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 from datetime import datetime, timedelta
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -13,7 +14,11 @@ from alexapy.errors import AlexapyTooManyRequestsError
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_URL
 from homeassistant.core import callback
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+)
 from homeassistant.util import dt as dt_util
 import integration_test_helpers
 from integration_test_helpers import (
@@ -36,6 +41,7 @@ import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media.const import CONF_DEBUG, DATA_ALEXAMEDIA, DOMAIN
 from custom_components.alexa_media.runtime_data import AlexaRuntimeData
 from custom_components.alexa_media.sensor import AlarmSensor, TimerSensor
+from custom_components.alexa_media.services import AlexaMediaServices
 
 OTHER_SERIAL = "G090EDGE00000002"
 
@@ -1213,6 +1219,213 @@ async def test_dnd_throttle_logs_when_deferred_task_already_scheduled(hass):
                 with suppress(asyncio.CancelledError):
                     await task
     await captured.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_response", ["worker", "verification"])
+@pytest.mark.parametrize("action", ["enable", "edit"])
+@pytest.mark.parametrize("asset", ["tone", "music"])
+async def test_other_alarm_enable_while_failed_write_refreshes(
+    hass, first_response, action, asset
+):
+    """Keep another alarm usable while preserving both response orders."""
+    captured = await capture_setup(hass)
+    account, login = captured.account, captured.login
+    schedule = account["schedule_notifications_refresh"]
+    account["devices"]["media_player"][ECHO] = {
+        "deviceType": "TEST_DEVICE",
+        "timeZoneId": "UTC",
+    }
+    date = (dt_util.utcnow() + timedelta(days=2)).date().isoformat()
+    first = {
+        "id": f"TEST_DEVICE-{ECHO}-first",
+        "notificationIndex": "first",
+        "deviceSerialNumber": ECHO,
+        "type": "Alarm",
+        "status": "ON",
+        "originalDate": date,
+        "originalTime": "08:30:00.000",
+        "version": "3",
+        "sound": {"id": "first-tone"},
+        "recurringPattern": None,
+    }
+    second = {
+        **first,
+        "id": f"TEST_DEVICE-{ECHO}-second",
+        "notificationIndex": "second",
+        "status": "OFF" if action == "enable" else "ON",
+        "sound": {"id": "second-tone"},
+    }
+    if asset == "music":
+        second.update(
+            type="MusicAlarm",
+            musicAlarmId="00000000-0000-4000-8000-000000000001",
+            musicEntity="Radio Bielefeld",
+            provider="TUNEIN",
+        )
+    account["notifications"] = {ECHO: {"Alarm": {"first": first, "second": second}}}
+
+    def route(
+        _hass, email, device_serial=None, reason="", url=None, notification_index=None
+    ):
+        scope = {"notification_index": notification_index} if notification_index else {}
+        schedule(_hass, email, device_serial=device_serial, reason=reason, **scope)
+
+    services = AlexaMediaServices(
+        hass, functions={"schedule_notifications_refresh": route}
+    )
+    services._resolve_device = MagicMock(return_value=(login, ECHO, "TEST_DEVICE"))
+    services._check_entity_permissions = AsyncMock()
+    started, release_old, verified, release_verify = (asyncio.Event() for _ in range(4))
+    remote = {"first": first, "second": second}
+    reads = 0
+
+    async def read(_login):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            started.set()
+            await release_old.wait()
+            return [first.copy(), second.copy()]
+        if reads == 2:
+            verified.set()
+            await release_verify.wait()
+            return [remote["first"].copy(), second.copy()]
+        return [remote["first"].copy(), remote["second"].copy()]
+
+    async def request(_method, _login, uri, data=None):
+        if uri.endswith("/cancel"):
+            # Alexa applies the first command, but its response is lost.
+            remote["first"] = {**first, "status": "OFF", "version": "4"}
+            return None
+        assert uri == ("/second/activate" if action == "enable" else "/second")
+        expected_asset = (
+            "MUSIC-00000000-0000-4000-8000-000000000001"
+            if asset == "music"
+            else "second-tone"
+        )
+        assert data["assets"] == [{"type": "TONE", "assetId": expected_asset}]
+        remote["second"] = {
+            **second,
+            "status": "ON",
+            "version": "4",
+            "originalTime": (
+                "09:30:00.000" if action == "edit" else second["originalTime"]
+            ),
+        }
+        return MagicMock(status=204)
+
+    def call(index):
+        return MagicMock(
+            data={
+                "entity_id": "media_player.test_echo",
+                "alarm_id": index,
+                "time": datetime.strptime("09:30", "%H:%M").time(),
+            }
+        )
+
+    change_second = (
+        services.enable_alarm if action == "enable" else services.update_alarm
+    )
+
+    try:
+        with (
+            patch.object(alexa_media.AlexaAPI, "get_notifications", side_effect=read),
+            patch.object(alexa_media.AlexaAPI, "_alarm_request", side_effect=request),
+        ):
+            with pytest.raises(HomeAssistantError):
+                await services.disable_alarm(call("first"))
+            worker = account["notifications_refresh_task"]
+            await asyncio.wait_for(started.wait(), 1)
+            enabling = asyncio.create_task(change_second(call("second")))
+            try:
+                await asyncio.wait_for(verified.wait(), 1)
+                if first_response == "worker":
+                    release_old.set()
+                    await worker
+                    release_verify.set()
+                    with pytest.raises(HomeAssistantError):
+                        await enabling
+                    assert await change_second(call("second"))
+                else:
+                    release_verify.set()
+                    assert await enabling
+                    run_refresh = _closure_value(schedule, "_run_notifications_refresh")
+                    process = _closure_value(run_refresh, "process_notifications")
+                    assert await process(
+                        login,
+                        [remote["first"].copy(), remote["second"].copy()],
+                        time.monotonic(),
+                        account["notifications"],
+                    )
+                    release_old.set()
+                    await worker
+                    assert (
+                        account["notifications"][ECHO]["Alarm"]["second"]["status"]
+                        == "ON"
+                    )
+                worker = account.get("notifications_refresh_task")
+                if worker is not None:
+                    await worker
+                assert (
+                    account["notifications"][ECHO]["Alarm"]["first"]["status"] == "OFF"
+                )
+                assert (
+                    account["notifications"][ECHO]["Alarm"]["second"]["sound"]["id"]
+                    == "second-tone"
+                )
+                if asset == "music":
+                    saved = account["notifications"][ECHO]["Alarm"]["second"]
+                    assert saved["musicEntity"] == "Radio Bielefeld"
+                    assert saved["musicAlarmId"] == second["musicAlarmId"]
+            finally:
+                release_old.set()
+                release_verify.set()
+                await asyncio.gather(enabling, return_exceptions=True)
+    finally:
+        await captured.close()
+
+
+@pytest.mark.asyncio
+async def test_alarm_scoped_refresh_tracks_new_request_during_read(hass):
+    """The worker must not lose a second alarm request during a full read."""
+    captured = await capture_setup(hass)
+    account = captured.account
+    schedule = account["schedule_notifications_refresh"]
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def read(_login):
+        if get_notifications.await_count == 1:
+            started.set()
+            await release.wait()
+        return []
+
+    try:
+        with patch.object(
+            alexa_media.AlexaAPI, "get_notifications", AsyncMock(side_effect=read)
+        ) as get_notifications:
+            schedule(hass, EMAIL, device_serial=ECHO, notification_index="one")
+            worker = account["notifications_refresh_task"]
+            try:
+                await asyncio.wait_for(started.wait(), timeout=1)
+                schedule(hass, EMAIL, device_serial=ECHO, notification_index="two")
+                assert account["notifications_pending"] == {
+                    (ECHO, "one"),
+                    (ECHO, "two"),
+                }
+                release.set()
+                await worker
+                assert get_notifications.await_count == 2
+                assert not account["notifications_pending"]
+            finally:
+                release.set()
+                if not worker.done():
+                    worker.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await worker
+    finally:
+        await captured.close()
 
 
 @pytest.mark.asyncio

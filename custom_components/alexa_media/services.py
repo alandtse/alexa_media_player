@@ -1076,7 +1076,7 @@ class AlexaMediaServices:
                 report_relogin_required(self.hass, login, login.email)
 
     async def _change_alarm(
-        self, request, login_obj, serial, entity_id, service
+        self, request, login_obj, serial, entity_id, service, notification_index=None
     ) -> bool:
         """Send an alarm change and refresh the alarm list, or raise if it failed."""
         success = False
@@ -1106,12 +1106,18 @@ class AlexaMediaServices:
             # Amazon can apply an alarm change even when its response is lost.
             schedule_refresh = self._functions.get("schedule_notifications_refresh")
             if (success or refresh_on_failure) and callable(schedule_refresh):
+                scope = (
+                    {"notification_index": notification_index}
+                    if not success and notification_index
+                    else {}
+                )
                 schedule_refresh(
                     self.hass,
                     login_obj.email,
                     device_serial=serial,
                     reason=service,
                     url=getattr(login_obj, "url", None),
+                    **scope,
                 )
         if not success:
             raise HomeAssistantError(f"Amazon refused {service} for {entity_id}")
@@ -1444,7 +1450,9 @@ class AlexaMediaServices:
             current is not account
             or current is None
             or current.get("login_obj") is not login
-            or {serial, "*"}.intersection(current.get("notifications_pending", set()))
+            or {serial, "*", (serial, index)}.intersection(
+                current.get("notifications_pending", set())
+            )
             or safe_get(current, ["notifications", serial, "Alarm", index]) is not alarm
             or (device_zone or None) != (str(zone) if zone is not None else None)
             or alarm.get("notificationIndex") != index
@@ -1502,9 +1510,11 @@ class AlexaMediaServices:
         requested_at = dt_util.now(time_zone).replace(tzinfo=None)
         with self._alarm_write(serial, alarm.get("notificationIndex")):
             account = get_account_or_none(self.hass, login_obj.email, login_obj.url)
-            if account and {serial, "*"}.intersection(
-                account.get("notifications_pending", set())
-            ):
+            if account and {
+                serial,
+                "*",
+                (serial, alarm.get("notificationIndex")),
+            }.intersection(account.get("notifications_pending", set())):
                 task = account.get("notifications_refresh_task")
                 if task is None or task.done():
                     schedule = self._functions.get("schedule_notifications_refresh")
@@ -1578,6 +1588,7 @@ class AlexaMediaServices:
                 serial,
                 entity_id,
                 SERVICE_ENABLE_ALARM,
+                notification_index=alarm["notificationIndex"],
             )
 
     async def disable_alarm(self, call: ServiceCall) -> bool:
@@ -1600,6 +1611,7 @@ class AlexaMediaServices:
                 serial,
                 entity_id,
                 SERVICE_DISABLE_ALARM,
+                notification_index=alarm["notificationIndex"],
             )
 
     async def skip_next_alarm(self, call: ServiceCall) -> bool:

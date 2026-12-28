@@ -821,7 +821,8 @@ async def test_enable_waits_for_disable_refresh(lost):
         account["notifications_pending"].clear()
 
     def schedule(*args, **kwargs):
-        account["notifications_pending"].add(SERIAL)
+        index = kwargs.get("notification_index")
+        account["notifications_pending"].add((SERIAL, index) if index else SERIAL)
         account["notifications_refresh_task"] = asyncio.create_task(publish())
 
     refresh.side_effect = schedule

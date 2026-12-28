@@ -903,7 +903,9 @@ async def test_refused_timer_delete_does_not_suppress_event():
         SERIAL: {"Timer": sensor}
     }
     with (
-        patch.object(AlexaAPI, "delete_notification", autospec=True, return_value=False),
+        patch.object(
+            AlexaAPI, "delete_notification", autospec=True, return_value=False
+        ),
         pytest.raises(HomeAssistantError),
     ):
         await services.delete_alarm(call(alarm_id="timer-1"))

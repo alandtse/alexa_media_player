@@ -164,20 +164,6 @@ async def test_async_setup_registers_services_once():
     schedule.assert_called_once_with(
         hass, EMAIL, device_serial="serial", reason="create_alarm"
     )
-    callbacks["schedule_notifications_refresh"](
-        hass,
-        EMAIL,
-        device_serial="serial",
-        reason="disable_alarm",
-        notification_index="alarm",
-    )
-    schedule.assert_called_with(
-        hass,
-        EMAIL,
-        device_serial="serial",
-        reason="disable_alarm",
-        notification_index="alarm",
-    )
     other_schedule.assert_not_called()
     callbacks["schedule_notifications_refresh"](hass, "unloaded@example.com")
     # The persistent service must look up the current account after reload.
@@ -185,7 +171,7 @@ async def test_async_setup_registers_services_once():
     install_account(hass, EMAIL, {"schedule_notifications_refresh": replacement})
     callbacks["schedule_notifications_refresh"](hass, EMAIL)
     replacement.assert_called_once_with(hass, EMAIL, device_serial=None, reason="")
-    assert schedule.call_count == 2
+    assert schedule.call_count == 1
     remove_account(hass, EMAIL)
     callbacks["schedule_notifications_refresh"](hass, EMAIL)
     assert replacement.call_count == 1

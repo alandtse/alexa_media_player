@@ -96,7 +96,7 @@ class AlexaRuntimeData:
 
     # Notifications
     notifications: dict[str, Any] = field(default_factory=dict)
-    notifications_pending: set[str | tuple[str, str]] = field(default_factory=set)
+    notifications_pending: set[str] = field(default_factory=set)
     notifications_refresh_task: asyncio.Task | None = None
     notifications_retry_count: int = 0
     last_notif_poll: float = 0.0

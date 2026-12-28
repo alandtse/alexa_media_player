@@ -785,12 +785,7 @@ async def async_setup(hass, config):
             )
 
         def _service_schedule_notifications_refresh(
-            hass,
-            email,
-            device_serial=None,
-            reason="",
-            url=None,
-            notification_index=None,
+            hass, email, device_serial=None, reason="", url=None
         ):
             """Route refreshes to the requested account's setup-local worker."""
             account = get_account_or_none(hass, email, url)
@@ -798,18 +793,7 @@ async def async_setup(hass, config):
                 return
             schedule = account.get("schedule_notifications_refresh")
             if callable(schedule):
-                scope = (
-                    {"notification_index": notification_index}
-                    if notification_index
-                    else {}
-                )
-                schedule(
-                    hass,
-                    email,
-                    device_serial=device_serial,
-                    reason=reason,
-                    **scope,
-                )
+                schedule(hass, email, device_serial=device_serial, reason=reason)
 
         hass.data[DATA_ALEXAMEDIA]["services"] = alexa_services = AlexaMediaServices(
             hass,
@@ -3120,13 +3104,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         email: str,
         device_serial: str | None = None,
         reason: str = "",
-        notification_index: str | None = None,
     ) -> None:
         """Mark notifications as needing refresh and ensure worker task is running.
 
-        A known alarm index scopes uncertain toggle refreshes to that alarm;
-        device and global markers remain broad. Every read still fetches the
-        full account notification payload.
+        device_serial is just for debug; we track a set of pending devices but
+        we always refresh the full notifications payload once.
         """
 
         nonlocal refresh_revision
@@ -3135,9 +3117,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             return
 
         refresh_revision += 1
-        if device_serial and notification_index:
-            account["notifications_pending"].add((device_serial, notification_index))
-        elif device_serial:
+        if device_serial:
             account["notifications_pending"].add(device_serial)
         else:
             # Special marker for "global" changes if you want one

@@ -118,14 +118,10 @@ data:
   time: "08:30:00"
 ```
 
-Both `create_alarm` and `update_alarm` accept an optional `sound_id`.
-Use a tone ID returned by the target Echo's notification sound catalog, or a
-`MUSIC-<UUID>` asset from its cached alarms. Music assets must already exist
-on that Echo. Do not combine `sound_id` with the create action's music
-provider/content parameters. Omit it to preserve the sound during an edit
-or use the normal default for a new alarm.
-After an edit, enabling the alarm checks its current schedule and sound with Alexa.
-If Home Assistant still has an older snapshot, wait for the refresh and retry.
+`create_alarm` and `update_alarm` accept an optional `sound_id`: a tone ID from
+the `sound_ids` attribute of the Echo's alarm sound select, or `MUSIC-<UUID>` for
+music that an alarm on the same Echo already uses. Without it, an edited alarm
+keeps its sound and a new alarm uses the default.
 
 Omitting `days` or setting `days: null` keeps the existing recurrence and a future one-off date.
 If the requested time has passed on the original date, Alexa uses the next

@@ -228,6 +228,7 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
     _attr_translation_key = "alarm_sound"
     _attr_icon = "mdi:alarm-note"
     _attr_entity_category = EntityCategory.CONFIG
+    _unrecorded_attributes = frozenset({"sound_ids"})
 
     def __init__(self, client) -> None:
         """Initialize the Alexa select."""
@@ -256,7 +257,7 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
 
     @property
     def extra_state_attributes(self) -> dict:
-        """Expose the sound IDs and display names for alarm service calls."""
+        """Return the sound ids that the alarm services take."""
         return {"sound_ids": dict(self._sounds)}
 
     @property
@@ -339,19 +340,10 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
             device["deviceType"],
             device.get("softwareVersion", ""),
         )
-        if not isinstance(sounds, list):
-            return
-        refreshed = {
-            sound["id"]: sound["displayName"]
-            for sound in sounds
-            if isinstance(sound, dict)
-            and isinstance(sound.get("id"), str)
-            and isinstance(sound.get("displayName"), str)
-            and sound["id"]
-            and sound["displayName"]
-        }
-        if refreshed:
-            self._sounds = refreshed
+        for sound in sounds or []:
+            name = sound.get("displayName")
+            if sound.get("id") and name:
+                self._sounds[sound["id"]] = name
 
     def _schedule_sounds_retry(self) -> None:
         """Retry an empty sound list soon instead of at the next poll."""
@@ -373,17 +365,11 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
 
     @_catch_login_errors
     async def async_update(self) -> None:
-        """Refresh the sound catalog and the independent default alarm sound."""
+        """Read the default alarm sound, and the sound list until it is read."""
         device = self._device
         try:
-            try:
+            if not self._sounds:
                 await self._async_read_sound_list()
-            except AlexapyLoginError:
-                raise
-            except Exception as ex:  # pylint: disable=broad-except
-                _LOGGER.debug(
-                    "%s: alarm sound list read failed: %s", hide_email(self.email), ex
-                )
             sound = await AlexaAPI.get_default_notification_sound(
                 self._login, self._client.device_serial_number, device["deviceType"]
             )

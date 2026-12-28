@@ -464,7 +464,7 @@ async def test_alarm_select_added_to_hass_schedules_update():
 
 @pytest.mark.asyncio
 async def test_alarm_select_update_handles_incomplete_sound_data():
-    """Sounds without ids or names are skipped; failed refreshes keep the list."""
+    """Sounds without ids or names are skipped; repeated polls reuse the list."""
     entity, _client, login, _hass = make_alarm_select(device={"deviceType": "TYPE"})
     sounds = [
         {"id": "s1", "displayName": "One"},
@@ -505,10 +505,9 @@ async def test_alarm_select_update_handles_incomplete_sound_data():
     ):
         await entity.async_update()
 
-    get_sounds_again.assert_awaited_once_with(login, "SOUND-SERIAL", "TYPE", "")
+    get_sounds_again.assert_not_awaited()
     get_default_again.assert_awaited_once_with(login, "SOUND-SERIAL", "TYPE")
     assert entity.current_option == "One"
-    assert entity.options == ["One"]
 
 
 @pytest.mark.asyncio

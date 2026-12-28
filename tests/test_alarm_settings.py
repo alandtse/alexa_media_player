@@ -190,8 +190,8 @@ async def test_setup_creates_select_for_echo_with_alarm_tones(
 
 
 @pytest.mark.asyncio
-async def test_select_update_refreshes_sounds(select, mock_client):
-    """The sound list and default sound are refreshed on each update."""
+async def test_select_update_reads_sounds_once(select, mock_client):
+    """The sound list is read once, the default sound on every update."""
     with (
         patch(
             "custom_components.alexa_media.select.AlexaAPI.get_notification_sounds",
@@ -217,8 +217,7 @@ async def test_select_update_refreshes_sounds(select, mock_client):
         await select.async_update()
         assert select.current_option == "Simple Alarm"
 
-    assert mock_sounds.await_count == 2
-    mock_sounds.assert_awaited_with(
+    mock_sounds.assert_awaited_once_with(
         mock_client._login, SERIAL, "A3S5BH2HU6VAYF", "123456"
     )
     assert mock_default.await_count == 2
@@ -330,9 +329,9 @@ async def test_select_sound_read_error_still_retries(select):
     sounds_patch, default_patch, later_patch = _sound_patches(
         [RuntimeError("network"), SOUNDS]
     )
-    with sounds_patch, default_patch as mock_default, later_patch as mock_later:
-        await select.async_update()
-        mock_default.assert_awaited_once()
+    with sounds_patch, default_patch, later_patch as mock_later:
+        with pytest.raises(RuntimeError):
+            await select.async_update()
         assert not select.available
         mock_later.assert_called_once()
 
@@ -585,42 +584,3 @@ async def test_retry_task_stays_tracked_until_it_finishes(select, removed):
 
     assert task.cancelled() is removed
     assert select._sounds_retry_task is None
-
-
-@pytest.mark.asyncio
-async def test_alarm_sound_catalog_refresh_replaces_removed_ids(select, mock_client):
-    select._sounds = {"old": "Old sound"}
-    with (
-        patch(
-            "custom_components.alexa_media.select.AlexaAPI.get_notification_sounds",
-            new_callable=AsyncMock,
-            side_effect=[[{"id": "new", "displayName": "New sound"}], None],
-        ),
-        patch(
-            "custom_components.alexa_media.select.AlexaAPI.get_default_notification_sound",
-            new_callable=AsyncMock,
-            return_value=None,
-        ),
-    ):
-        await select.async_update()
-        assert select.extra_state_attributes["sound_ids"] == {"new": "New sound"}
-        await select.async_update()
-        assert select.extra_state_attributes["sound_ids"] == {"new": "New sound"}
-
-
-@pytest.mark.asyncio
-async def test_default_sound_refresh_survives_catalog_error(select, mock_client):
-    select._sounds = {sound["id"]: sound["displayName"] for sound in SOUNDS}
-    with (
-        patch(
-            "custom_components.alexa_media.select.AlexaAPI.get_notification_sounds",
-            side_effect=TimeoutError,
-        ),
-        patch(
-            "custom_components.alexa_media.select.AlexaAPI.get_default_notification_sound",
-            return_value=SOUNDS[1],
-        ) as default,
-    ):
-        await select.async_update()
-    default.assert_awaited_once()
-    assert select.current_option == "Morning Bird"

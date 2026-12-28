@@ -499,7 +499,7 @@ async def test_alarm_writes_cannot_overlap(operation, api, first):
         await release.wait()
         return result
 
-    async def read(_):
+    async def read(*_, **__):
         return await pause([alarm]) if first == "read" else [alarm]
 
     async def write(*args):
@@ -524,7 +524,8 @@ async def test_alarm_writes_cannot_overlap(operation, api, first):
             with pytest.raises(HomeAssistantError, match="in progress"):
                 await invoke(after)
             if first == "sibling":
-                assert lookup.await_count == (1 if operation == "enable_alarm" else 0)
+                # Enabling reads the alarm itself; the refused edit must not.
+                assert lookup.await_count == (operation == "enable_alarm")
                 change.assert_not_awaited()
             else:
                 other.assert_not_awaited()
@@ -637,443 +638,102 @@ async def test_invalid_timezone_refuses_scheduling(operation, zone):
     refresh.assert_not_called()
 
 
+CATALOG = [{"id": "tone", "displayName": "Tone"}]
+MUSIC = "00000000-0000-4000-8000-000000000001"
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sound_id", ["tone", f"MUSIC-{MUSIC}"])
 @pytest.mark.parametrize("operation", ["create_alarm", "update_alarm"])
-@pytest.mark.parametrize(
-    "asset", ["tone-new", "MUSIC-00000000-0000-4000-8000-000000000001"]
-)
-async def test_explicit_alarm_asset(operation, asset):
-    alarm = {**RECURRING_ALARM, "version": "3613"}
-    services, login, refresh = services_with_timezone(alarm)
-    login.url = "amazon.com"
-    account = get_account(services.hass, login.email)
-    account["login_obj"] = login
-    account["notifications"][SERIAL]["Alarm"]["music"] = {
-        **alarm,
-        "id": "music",
-        "notificationIndex": "music",
-        "type": "MusicAlarm",
-        "musicEntity": "Radio Bielefeld",
-        "musicAlarmId": "00000000-0000-4000-8000-000000000001",
-    }
-    data = (
-        edit(sound_id=asset)
-        if operation == "update_alarm"
-        else call(time=datetime.time(8, 30), days=[], sound_id=asset)
+async def test_selected_sound_reaches_alexa(operation, sound_id):
+    """Send a chosen tone or cached music asset through the registered service."""
+    alarm = copy.deepcopy(RECURRING_ALARM)
+    services, login, _ = services_with_timezone(alarm)
+    alarms = get_account(services.hass, login.email)["notifications"][SERIAL]["Alarm"]
+    alarms["idx-2"] = {**alarm, "notificationIndex": "idx-2", "musicAlarmId": MUSIC}
+    await services.register()
+    handler, schema = next(
+        (args[2], kwargs["schema"])
+        for args, kwargs in services.hass.services.async_register.call_args_list
+        if args[1] == operation
     )
+    data = {"time": "08:30:00", "sound_id": sound_id}
+    if operation == "update_alarm":
+        data["alarm_id"] = "idx-1"
     with (
         patch.object(AlexaAPI, "get_notifications", return_value=[alarm]),
-        patch.object(
-            AlexaAPI,
-            "get_notification_sounds",
-            return_value=[{"id": "tone-new", "displayName": "New tone"}],
-        ),
+        patch.object(AlexaAPI, "get_notification_sounds", return_value=CATALOG),
         patch.object(
             AlexaAPI,
             "_alarm_request",
             new=AsyncMock(return_value=MagicMock(status=204)),
         ) as request,
     ):
-        assert await getattr(services, operation)(data)
-    assert request.await_args.args[3]["assets"] == [{"type": "TONE", "assetId": asset}]
-    refresh.assert_called_once()
+        assert await handler(
+            MagicMock(context=call().context, data=schema(call(**data).data))
+        )
+    assert request.await_args.args[3]["assets"] == [
+        {"type": "TONE", "assetId": sound_id}
+    ]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "catalog, error, message",
+    "sounds,sound_id,message",
     [
-        ([], HomeAssistantError, "Could not read the sound catalog"),
-        (None, HomeAssistantError, "Could not read the sound catalog"),
-        ([{"id": "other"}], ServiceValidationError, "Unknown alarm sound"),
+        (CATALOG, "unknown", "Unknown alarm sound"),
+        (CATALOG, f"MUSIC-{MUSIC}", "No alarm on this Echo"),
+        ([], "tone", "Retry shortly"),
+        (None, "tone", "Retry shortly"),
+        (TimeoutError, "tone", "Could not read"),
+        (AlexapyLoginError, "tone", "login failed"),
+        ("replaced", "tone", "login changed"),
     ],
 )
-async def test_unknown_asset_refuses_write(catalog, error, message):
-    services, login, refresh = services_with_timezone(RECURRING_ALARM)
-    with (
-        patch.object(AlexaAPI, "get_notification_sounds", return_value=catalog),
-        patch.object(AlexaAPI, "_alarm_request") as write,
-        pytest.raises(error, match=message),
-    ):
-        await services.update_alarm(edit(sound_id="unknown"))
-    write.assert_not_awaited()
-    refresh.assert_not_called()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["create_alarm", "update_alarm"])
-@pytest.mark.parametrize(
-    "failure",
-    [AlexapyLoginError, AlexapyConnectionError, TimeoutError, asyncio.CancelledError],
-)
-async def test_catalog_failure_does_not_write(operation, failure):
+async def test_unusable_sound_never_writes(operation, sounds, sound_id, message):
     services, login, refresh = services_with_timezone(RECURRING_ALARM)
-    login.test_loggedin = AsyncMock(return_value=False)
-    get_account(services.hass, login.email)["login_obj"] = login
-    data = (
-        edit(sound_id="tone-new")
-        if operation == "update_alarm"
-        else call(time=datetime.time(8, 30), days=[], sound_id="tone-new")
-    )
+    login.test_loggedin = AsyncMock(return_value=True)
 
-    async def read(*args):
-        if failure is TimeoutError:
-            async with asyncio.timeout(0.01):
-                await asyncio.Event().wait()
-        raise failure
+    async def catalog(*_):
+        if sounds == "replaced":
+            get_account(services.hass, login.email)["login_obj"] = MagicMock()
+            return CATALOG
+        if isinstance(sounds, type):
+            raise sounds
+        return sounds
 
     with (
-        patch.object(AlexaAPI, "get_notification_sounds", side_effect=read),
-        patch.object(AlexaAPI, "_alarm_request") as write,
-        patch(
-            "custom_components.alexa_media.services.report_relogin_required"
-        ) as relogin,
-        pytest.raises(
-            asyncio.CancelledError
-            if failure is asyncio.CancelledError
-            else HomeAssistantError
-        ),
+        patch.object(AlexaAPI, "get_notifications", return_value=[RECURRING_ALARM]),
+        patch.object(AlexaAPI, "get_notification_sounds", side_effect=catalog),
+        patch.object(AlexaAPI, operation) as write,
+        pytest.raises(HomeAssistantError, match=message),
     ):
-        await getattr(services, operation)(data)
+        await getattr(services, operation)(edit(sound_id=sound_id, days=[]))
     write.assert_not_awaited()
     refresh.assert_not_called()
-    assert relogin.called is (failure is AlexapyLoginError)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("days", [["today"], []])
-async def test_catalog_delay_recalculates_schedule(days):
-    services, login, refresh = services_with_timezone(RECURRING_ALARM)
-    get_account(services.hass, login.email)["login_obj"] = login
-    initial = NOW.replace(tzinfo=datetime.UTC, hour=8, minute=29, second=59)
-    later = initial + datetime.timedelta(seconds=2)
-
-    async def read(*args):
-        now.return_value = later
-        return [{"id": "tone-new"}]
-
-    with (
-        patch(
-            "custom_components.alexa_media.services.dt_util.now", return_value=initial
-        ) as now,
-        patch.object(AlexaAPI, "get_notification_sounds", side_effect=read),
-        patch.object(
-            AlexaAPI,
-            "_alarm_request",
-            new=AsyncMock(return_value=MagicMock(status=204)),
-        ) as write,
-    ):
-        data = call(time=datetime.time(8, 30), days=days, sound_id="tone-new")
-        if days:
-            with pytest.raises(ServiceValidationError, match="already passed"):
-                await services.create_alarm(data)
-            write.assert_not_awaited()
-        else:
-            assert await services.create_alarm(data)
-            assert (
-                write.await_args.args[3]["trigger"]["scheduledTime"]
-                == "2026-10-21T08:30:00"
-            )
+async def test_sound_id_excludes_music_parameters():
+    services, _, _ = services_with_timezone(RECURRING_ALARM)
+    with pytest.raises(ServiceValidationError, match="either"):
+        await services.create_alarm(edit(sound_id="tone", alarm_type="music"))
 
 
 @pytest.mark.asyncio
-async def test_enable_after_sound_edit_does_not_replay_stale_asset():
-    alarm = {**RECURRING_ALARM, "version": "3613"}
-    services, login, refresh = services_with_timezone(alarm)
-    account = get_account(services.hass, login.email)
-    account["login_obj"] = login
-    remote = {**alarm, "sound": {"id": "tone-new"}, "version": "3615"}
-    with (
-        patch.object(
-            AlexaAPI, "get_notification_sounds", return_value=[{"id": "tone-new"}]
-        ),
-        patch.object(
-            AlexaAPI, "get_notifications", side_effect=[[alarm], [remote], [remote]]
-        ),
-        patch.object(
-            AlexaAPI,
-            "_alarm_request",
-            new=AsyncMock(return_value=MagicMock(status=204)),
-        ) as write,
-    ):
-        assert await services.update_alarm(edit(sound_id="tone-new"))
-        with pytest.raises(HomeAssistantError, match="changed|refresh"):
-            await services.enable_alarm(call(alarm_id="idx-1"))
-        write.assert_awaited_once()
-        account["notifications"][SERIAL]["Alarm"]["idx-1"] = remote
-        assert await services.enable_alarm(call(alarm_id="idx-1"))
-        assert write.await_args.args[3]["assets"] == [
-            {"type": "TONE", "assetId": "tone-new"}
-        ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("lost", [False, True])
-async def test_enable_waits_for_disable_refresh(lost):
-    alarm = {**RECURRING_ALARM, "version": "3613"}
-    services, login, refresh = services_with_timezone(alarm)
-    account = get_account(services.hass, login.email)
-    remote = {**alarm, "status": "OFF", "version": "3614"}
-
-    async def publish():
-        await asyncio.sleep(0)
-        account["notifications"][SERIAL]["Alarm"]["idx-1"] = remote
-        account["notifications_pending"].clear()
-
-    def schedule(*args, **kwargs):
-        index = kwargs.get("notification_index")
-        account["notifications_pending"].add((SERIAL, index) if index else SERIAL)
-        account["notifications_refresh_task"] = asyncio.create_task(publish())
-
-    refresh.side_effect = schedule
-
-    async def send(*args):
-        if args[2].endswith("/cancel") and lost:
-            async with asyncio.timeout(0.01):
-                await asyncio.Event().wait()
-        return MagicMock(status=204)
-
-    with (
-        patch.object(AlexaAPI, "get_notifications", return_value=[remote]),
-        patch.object(
-            AlexaAPI,
-            "_alarm_request",
-            new=AsyncMock(side_effect=send),
-        ) as request,
-    ):
-        if lost:
-            with pytest.raises(HomeAssistantError):
-                await services.disable_alarm(call(alarm_id="idx-1"))
-        else:
-            await services.disable_alarm(call(alarm_id="idx-1"))
-        await services.enable_alarm(call(alarm_id="idx-1"))
-        assert request.await_args.args[2] == "/idx-1/activate"
-        assert request.await_args.args[3]["assets"] == [
-            {"type": "TONE", "assetId": alarm["sound"]["id"]}
-        ]
-        await account["notifications_refresh_task"]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("timeout", [True, False])
-async def test_enable_guard_during_refresh(timeout):
-    services, login, refresh = services_with_timezone(RECURRING_ALARM)
-    account = get_account(services.hass, login.email)
-    account["notifications_pending"].add(SERIAL)
-    started = asyncio.Event()
-    release = asyncio.Event()
-
-    async def publish():
-        started.set()
-        await release.wait()
-        account["notifications_pending"].clear()
-
-    task = asyncio.create_task(publish())
-    account["notifications_refresh_task"] = task
-    limit = asyncio.timeout
-    with (
-        patch(
-            "custom_components.alexa_media.services.asyncio.timeout",
-            side_effect=lambda n: limit(0.01 if timeout and n == 30 else n),
-        ),
-        patch.object(AlexaAPI, "get_notifications", return_value=[RECURRING_ALARM]),
-        patch.object(
-            AlexaAPI,
-            "_alarm_request",
-            new=AsyncMock(return_value=MagicMock(status=204)),
-        ) as write,
-    ):
-        pending = asyncio.create_task(services.enable_alarm(call(alarm_id="idx-1")))
-        try:
-            await asyncio.wait_for(started.wait(), 1)
-            await asyncio.sleep(0)
-            if timeout:
-                with pytest.raises(HomeAssistantError, match="refresh"):
-                    await asyncio.wait_for(pending, 1)
-                assert not task.done()
-                write.assert_not_awaited()
-            else:
-                with pytest.raises(HomeAssistantError, match="progress"):
-                    await services.disable_alarm(call(alarm_id="idx-1"))
-                write.assert_not_awaited()
-        finally:
-            release.set()
-            await task
-            await asyncio.gather(pending, return_exceptions=True)
-        if not timeout:
-            assert pending.result()
-            write.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "case", ["gap", "midnight", "orphan", "error", "relogin", "zone"]
-)
-async def test_enable_refresh_boundaries(case):
-    alarm = {**RECURRING_ALARM, "status": "OFF", "version": "3614"}
-    initial = NOW.replace(tzinfo=datetime.UTC)
-    if case == "gap":
-        initial = datetime.datetime(2026, 3, 29, 0, 30, tzinfo=datetime.UTC)
-        alarm.update(
-            originalDate="2026-03-29",
-            originalTime="01:30:00.000",
-            rRuleData={"byWeekDays": ["SU"]},
-        )
-    if case == "midnight":
-        initial = datetime.datetime(2026, 10, 20, 23, 59, 55, tzinfo=datetime.UTC)
-        alarm.update(
-            originalDate="2026-10-21",
-            originalTime="00:00:05.000",
-            recurringPattern=None,
-        )
-    services, login, refresh = services_with_timezone(alarm)
-    account = get_account(services.hass, login.email)
-    if case == "gap":
-        account["devices"]["media_player"][SERIAL]["timeZoneId"] = "Europe/London"
-
-    async def publish():
-        await asyncio.sleep(0)
-        if case == "error":
-            raise ValueError("invalid notification")
-        if case == "midnight":
-            clock.return_value = initial + datetime.timedelta(seconds=15)
-        if case == "zone":
-            account["devices"]["media_player"][SERIAL]["timeZoneId"] = "Europe/Berlin"
-        account["notifications_pending"].clear()
-
-    def schedule(*args, **kwargs):
-        account["notifications_refresh_task"] = asyncio.create_task(publish())
+async def test_unrelated_refresh_keeps_edit():
+    """Each refresh replaces every cached alarm, including unchanged ones."""
+    services, login, _ = services_with_timezone(RECURRING_ALARM)
+    alarms = get_account(services.hass, login.email)["notifications"][SERIAL]["Alarm"]
 
     async def read(_):
-        if case == "relogin":
-            account["login_obj"] = MagicMock(email=login.email, url=login.url)
-            raise AlexapyLoginError
-        return [alarm.copy()]
+        alarms["idx-1"] = copy.deepcopy(RECURRING_ALARM)
+        return [RECURRING_ALARM]
 
-    refresh.side_effect = schedule
-    login.test_loggedin = AsyncMock(return_value=False)
-    if case in ("orphan", "error", "midnight", "zone"):
-        account["notifications_pending"].add(SERIAL)
-        if case != "orphan":
-            schedule()
     with (
-        patch(
-            "custom_components.alexa_media.services.dt_util.now", return_value=initial
-        ) as clock,
         patch.object(AlexaAPI, "get_notifications", side_effect=read),
-        patch.object(
-            AlexaAPI,
-            "_alarm_request",
-            new=AsyncMock(return_value=MagicMock(status=204)),
-        ) as write,
-        patch(
-            "custom_components.alexa_media.services.report_relogin_required"
-        ) as report,
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
     ):
-        if case in ("gap", "orphan"):
-            assert await services.enable_alarm(call(alarm_id="idx-1"))
-            write.assert_awaited_once()
-            if case == "gap":
-                assert (
-                    write.await_args.args[3]["trigger"]["scheduledTime"]
-                    == "2026-04-05T01:30:00"
-                )
-            await account["notifications_refresh_task"]
-        else:
-            with pytest.raises(HomeAssistantError):
-                await services.enable_alarm(call(alarm_id="idx-1"))
-            write.assert_not_awaited()
-            report.assert_not_called()
-            login.test_loggedin.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_tomorrow_stays_relative_to_request_across_midnight():
-    services, login, refresh = services_with_timezone(RECURRING_ALARM)
-    initial = datetime.datetime(2026, 10, 20, 23, 59, 55, tzinfo=datetime.UTC)
-
-    async def read(*args):
-        clock.return_value = initial + datetime.timedelta(seconds=10)
-        return [{"id": "tone-new"}]
-
-    with (
-        patch(
-            "custom_components.alexa_media.services.dt_util.now", return_value=initial
-        ) as clock,
-        patch.object(AlexaAPI, "get_notification_sounds", side_effect=read),
-        patch.object(
-            AlexaAPI,
-            "_alarm_request",
-            new=AsyncMock(return_value=MagicMock(status=204)),
-        ) as write,
-    ):
-        await services.create_alarm(
-            call(time=datetime.time(8, 30), days=["tomorrow"], sound_id="tone-new")
-        )
-    assert write.await_args.args[3]["trigger"]["scheduledTime"] == "2026-10-21T08:30:00"
-
-
-@pytest.mark.asyncio
-async def test_edit_tomorrow_across_midnight():
-    alarm = {**RECURRING_ALARM, "version": "3613"}
-    services, login, refresh = services_with_timezone(alarm)
-    initial = datetime.datetime(2026, 10, 20, 23, 59, 55, tzinfo=datetime.UTC)
-
-    async def read(*args):
-        clock.return_value = initial + datetime.timedelta(seconds=10)
-        return [{"id": "tone-new"}]
-
-    with (
-        patch(
-            "custom_components.alexa_media.services.dt_util.now", return_value=initial
-        ) as clock,
-        patch.object(AlexaAPI, "get_notification_sounds", side_effect=read),
-        patch.object(AlexaAPI, "get_notifications", return_value=[alarm]),
-        patch.object(
-            AlexaAPI,
-            "_alarm_request",
-            new=AsyncMock(return_value=MagicMock(status=204)),
-        ) as write,
-    ):
-        await services.update_alarm(edit(days=["tomorrow"], sound_id="tone-new"))
-    assert write.await_args.args[3]["trigger"]["scheduledTime"] == "2026-10-21T08:30:00"
-
-
-@pytest.mark.asyncio
-async def test_enable_recovers_after_lost_enable_response():
-    alarm = {**RECURRING_ALARM, "status": "OFF", "version": "3613"}
-    services, login, refresh = services_with_timezone(alarm)
-    account = get_account(services.hass, login.email)
-    remote = {**alarm, "status": "ON", "version": "3614"}
-
-    async def publish():
-        await asyncio.sleep(0)
-        account["notifications"][SERIAL]["Alarm"]["idx-1"] = remote
-        account["notifications_pending"].clear()
-
-    def schedule(*args, **kwargs):
-        account["notifications_pending"].add(SERIAL)
-        account["notifications_refresh_task"] = asyncio.create_task(publish())
-
-    refresh.side_effect = schedule
-
-    async def send(*args):
-        if request.await_count == 1:
-            async with asyncio.timeout(0.01):
-                await asyncio.Event().wait()
-        return MagicMock(status=204)
-
-    with (
-        patch.object(AlexaAPI, "get_notifications", side_effect=[[alarm], [remote]]),
-        patch.object(
-            AlexaAPI, "_alarm_request", new=AsyncMock(side_effect=send)
-        ) as request,
-    ):
-        with pytest.raises(HomeAssistantError):
-            await services.enable_alarm(call(alarm_id="idx-1"))
-        await services.enable_alarm(call(alarm_id="idx-1"))
-        assert request.await_count == 2
-        assert request.await_args.args[3]["assets"] == [
-            {"type": "TONE", "assetId": alarm["sound"]["id"]}
-        ]
-        await account["notifications_refresh_task"]
+        assert await services.update_alarm(edit())
+    update.assert_awaited_once()

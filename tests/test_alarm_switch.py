@@ -26,7 +26,6 @@ SIGNAL = f"{DOMAIN}_{hide_email(EMAIL)}"[0:32]
 WEEKDAYS = {
     "id": "idx-1",
     "notificationIndex": "idx-1",
-    "deviceSerialNumber": SERIAL,
     "originalTime": "07:00:00.000",
     "originalDate": "2026-11-02",
     "recurringPattern": "XXXX-WD",

@@ -923,6 +923,28 @@ async def test_refused_timer_delete_does_not_suppress_event():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error", [TimeoutError, AlexapyConnectionError])
+async def test_ambiguous_timer_delete_requests_refresh(error):
+    """A lost response requires reconciliation, not a confirmed cancellation."""
+    services, login, schedule = make_services()
+    add_timer(services)
+    sensor = MagicMock()
+    get_account(services.hass, EMAIL)["entities"]["sensor"] = {
+        SERIAL: {"Timer": sensor}
+    }
+    with (
+        patch.object(AlexaAPI, "delete_notification", autospec=True, side_effect=error),
+        pytest.raises(HomeAssistantError, match="Couldn't reach Amazon"),
+    ):
+        await services.delete_alarm(call(alarm_id="timer-1"))
+
+    sensor.mark_timer_cancelled.assert_not_called()
+    schedule.assert_called_once_with(
+        services.hass, EMAIL, device_serial=SERIAL, reason="delete_alarm", url=login.url
+    )
+
+
+@pytest.mark.asyncio
 async def test_delete_timer_refreshes_only_selected_marketplace(
     hass, enable_custom_integrations
 ):

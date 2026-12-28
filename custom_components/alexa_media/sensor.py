@@ -928,9 +928,18 @@ class AlexaMediaNotificationSensor(SensorEntity):
     def _schedule_event(self, event, when) -> None:
         """Fire the event of the given notification at its deadline."""
         timer_id = event[1].get("id")
+        if (
+            self._type == "Timer"
+            and self._timer_run_key(event[1]) in self._cancelled_timer_runs
+        ):
+            self._tracker = None
+            return
+        cancelled = False
 
         @callback
         def _fire(time_date) -> None:
+            if cancelled:
+                return
             if self._tracker is cancel:
                 self._tracker = None
             else:
@@ -939,7 +948,14 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 self._expired_timer_versions.pop(timer_id, None)
             self._trigger_timer_event(time_date, event)
 
-        cancel = async_track_point_in_utc_time(self.hass, _fire, when)
+        unsubscribe = async_track_point_in_utc_time(self.hass, _fire, when)
+
+        def cancel() -> None:
+            nonlocal cancelled
+            if not cancelled:
+                cancelled = True
+                unsubscribe()
+
         self._tracker = cancel
 
     def _drop_stale_expired_timer_events(self) -> None:
@@ -963,22 +979,55 @@ class AlexaMediaNotificationSensor(SensorEntity):
             self._expired_timer_versions.pop(timer_id, None)
             self._expired_trackers.pop(timer_id)()
 
+    @staticmethod
+    def _timer_run_key(timer: dict) -> tuple[str | None, str | None]:
+        """Identify a timer run when Amazon supplies an identity."""
+        return timer.get("id") or timer.get("notificationIndex"), timer.get("version")
+
     def mark_timer_cancelled(self, timer: dict) -> None:
         """Suppress events for an acknowledged cancellation, even before refresh."""
-        timer_id = timer.get("id") or timer.get("notificationIndex")
-        if self._type != "Timer" or timer_id is None:
+        key = self._timer_run_key(timer)
+        timer_id, version = key
+        remaining = timer.get("remainingTime")
+        if (
+            self._type != "Timer"
+            or timer_id is None
+            or (isinstance(remaining, (int, float)) and remaining <= 0)
+        ):
+            # Deleting an already-finished timer is cleanup, not cancellation.
             return
-        key = (timer_id, timer.get("version"))
         self._cancelled_timer_runs.pop(key, None)
         self._cancelled_timer_runs[key] = None
         if len(self._cancelled_timer_runs) > _MAX_FIRED_TIMER_RUNS:
             del self._cancelled_timer_runs[next(iter(self._cancelled_timer_runs))]
 
+        # Invalidate the actual callback as well, including one already queued.
+        # A versionless cancellation marker can then be retired on removal.
+        if self._tracker and self._next and self._timer_run_key(self._next) == key:
+            tracker, self._tracker = self._tracker, None
+            tracker()
+        if (
+            timer_id in self._expired_trackers
+            and self._expired_timer_versions.get(timer_id) == version
+        ):
+            self._expired_trackers.pop(timer_id)()
+            self._deadline_retained_timers.pop(timer_id, None)
+            self._expired_timer_versions.pop(timer_id, None)
+
+    def _forget_removed_versionless_cancellations(self) -> None:
+        """Allow a new versionless run after the cancelled timer disappears."""
+        present = {self._timer_run_key(timer) for _, timer in self._all}
+        for key in list(self._cancelled_timer_runs):
+            if key[1] is None and key not in present:
+                self._cancelled_timer_runs.pop(key)
+
     def _trigger_timer_event(self, time_date, event) -> None:
         """Fire the event of a notification once for the run it ended."""
         timer_id, version = event[1].get("id"), event[1].get("version")
-        cancellation_key = (timer_id or event[1].get("notificationIndex"), version)
-        if self._type == "Timer" and cancellation_key in self._cancelled_timer_runs:
+        if (
+            self._type == "Timer"
+            and self._timer_run_key(event[1]) in self._cancelled_timer_runs
+        ):
             return
         # Without an id or a version one run cannot be told apart from another.
         if self._type == "Timer" and timer_id is not None and version is not None:
@@ -1127,6 +1176,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if self._type == "Alarm":
             self._next = self._select_next_alarm(now)
         elif self._type == "Timer":
+            self._forget_removed_versionless_cancellations()
             self._remember_running_timer_runs(item[1] for item in self._all)
             self._fire_timers_that_ran_out_unselected(previous_active)
             self._next = self._select_next_timer()

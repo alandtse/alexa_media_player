@@ -606,6 +606,41 @@ def test_acknowledged_timer_delete_suppresses_pending_event(retained) -> None:
     assert _fired_timer_ids(sensor) == (["pasta"] if retained else [])
 
 
+def test_versionless_timer_delete_does_not_suppress_restarted_run() -> None:
+    """A queued callback stays suppressed after its marker is retired."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=None)
+    # Capture a callback that was already queued when the timer was cancelled.
+    old_callback, deadline = scheduler.pending[0]
+    sensor.mark_timer_cancelled(sensor._next)
+    # An unchanged or updated stale record must not rearm the cancelled run.
+    _refresh_timers(sensor, {"tea": 30000}, scheduler, version=None)
+    assert not scheduler.pending
+    _refresh_timers(sensor, {}, scheduler, version=None)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=None)
+    old_callback(deadline)
+    scheduler.run_pending()
+    sensor._timestamp += AFTER_DEADLINE
+    _refresh_timers(sensor, {}, scheduler, version=None)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=None)
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == ["tea", "tea"]
+
+
+def test_delete_finished_timer_preserves_completion() -> None:
+    """Deleting a visible zero-time timer is cleanup, not cancellation."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 60000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 16000}, scheduler)
+    finished = sensor._timer_at_zero("tea")
+    sensor.mark_timer_cancelled(finished)
+    scheduler.run_pending()
+
+    assert sorted(_fired_timer_ids(sensor)) == ["pasta", "tea"]
+
+
 def test_acknowledged_timer_delete_does_not_suppress_new_run() -> None:
     """Only the deleted version is suppressed."""
     scheduler = _FakeScheduler()

@@ -92,7 +92,7 @@ from .helpers import (
     report_relogin_required,
     safe_get,
 )
-from .mobile_app import MOBILE_ALARM_SOURCE, MOBILE_APP
+from .mobile_app import ANDROID_TYPE, MOBILE_ALARM_SOURCE, MOBILE_APP, REGISTRATION_TYPE
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -935,6 +935,10 @@ class AlexaMediaServices:
         login_obj, serial, device_type = self._resolve_device(entity_id)
         if not login_obj:
             return False
+        if device_type in (ANDROID_TYPE, REGISTRATION_TYPE):
+            raise ServiceValidationError(
+                "Amazon Kids writes are not supported on Alexa mobile endpoints"
+            )
         child_id = await self._resolve_child_id(login_obj, child)
         if not child_id:
             return False
@@ -956,6 +960,10 @@ class AlexaMediaServices:
         login_obj, serial, device_type = self._resolve_device(entity_id)
         if not login_obj:
             return False
+        if device_type in (ANDROID_TYPE, REGISTRATION_TYPE):
+            raise ServiceValidationError(
+                "Amazon Kids writes are not supported on Alexa mobile endpoints"
+            )
         await AlexaAPI.disable_child_mode(login_obj, serial, device_type)
         _LOGGER.debug("Disabled Amazon Kids on %s", entity_id)
         await self._async_refresh_kids(login_obj)

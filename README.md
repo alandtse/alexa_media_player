@@ -84,7 +84,8 @@ Mobile endpoints remain eligible for Last Called.
 
 Android alarm sensors and the cached alarm list are read-only: legacy alarm
 write actions are not supported for promoted mobile endpoints or projected
-alarm records. Use the Alexa app to change those alarms.
+alarm records. Use the Alexa app to change those alarms. Amazon Kids
+write actions also reject mobile app endpoints.
 
 Android playback state comes from device-addressed events. Account-scoped
 track metadata is correlated by matching media ID and a pinned metadata

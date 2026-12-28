@@ -3,11 +3,13 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.core import Context
+from homeassistant.exceptions import ServiceValidationError
 import pytest
 from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.helpers import get_account
+from custom_components.alexa_media.mobile_app import ANDROID_TYPE, REGISTRATION_TYPE
 from custom_components.alexa_media.services import AlexaMediaServices
 
 
@@ -97,3 +99,27 @@ async def test_service_works_before_kids_state_exists(setup):
     assert await services.amazon_kids_disable(call) is True
 
     api.disable_child_mode.assert_awaited_once()
+
+
+@pytest.mark.parametrize("action", ["amazon_kids_enable", "amazon_kids_disable"])
+@pytest.mark.parametrize("device_type", [ANDROID_TYPE, REGISTRATION_TYPE])
+async def test_mobile_kids_writes_rejected(setup, action, device_type):
+    """Reject explicit mobile service targets before any Kids API call."""
+    services, api, login, kids_state, other_state = setup
+    api.get_child_profiles = AsyncMock()
+    call = MagicMock(
+        context=Context(),
+        data={"entity_id": "media_player.phone", "child": "Nobody"},
+    )
+    with patch.object(
+        services, "_resolve_device", return_value=(login, "PHONE", device_type)
+    ):
+        with pytest.raises(
+            ServiceValidationError, match="not supported on Alexa mobile"
+        ):
+            await getattr(services, action)(call)
+    api.get_child_profiles.assert_not_awaited()
+    api.enable_child_mode.assert_not_awaited()
+    api.disable_child_mode.assert_not_awaited()
+    kids_state.async_refresh.assert_not_awaited()
+    other_state.async_refresh.assert_not_awaited()

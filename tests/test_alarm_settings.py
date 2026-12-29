@@ -208,6 +208,10 @@ async def test_select_update_reads_sounds_once(select, mock_client):
         assert not select.available
         await select.async_update()
         assert select.options == ["Simple Alarm", "Morning Bird"]
+        assert select.extra_state_attributes["sound_ids"] == {
+            **{sound["id"]: sound["displayName"] for sound in SOUNDS},
+            "other": "Simple Alarm",
+        }
         assert select.current_option == "Simple Alarm"
         assert select.available
         await select.async_update()

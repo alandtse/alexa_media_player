@@ -2060,7 +2060,9 @@ async def test_mobile_timer_push_does_not_wait_for_legacy(hass, has_legacy):
     try:
         with (
             patch.object(alexa_media.AlexaAPI, "get_notifications", failed_legacy),
-            patch.object(alexa_media.AlexaAPI, "get_alarms", AsyncMock(return_value=[])),
+            patch.object(
+                alexa_media.AlexaAPI, "get_alarms", AsyncMock(return_value=[])
+            ),
             patch.object(
                 alexa_media.AlexaAPI,
                 "get_timer",
@@ -2077,7 +2079,9 @@ async def test_mobile_timer_push_does_not_wait_for_legacy(hass, has_legacy):
             await asyncio.wait_for(started.wait(), timeout=1)
             await asyncio.wait_for(account["mobile_notification_task"], timeout=1)
             get_timer.assert_awaited_once_with(captured.login, timer_id)
-            assert account["notifications"]["phone"]["Timer"][timer_id]["id"] == timer_id
+            assert (
+                account["notifications"]["phone"]["Timer"][timer_id]["id"] == timer_id
+            )
             assert account.get("legacy_notification_timestamp") == stamp
             if has_legacy:
                 assert account["notifications"][ECHO]["Reminder"]["reminder"] == legacy
@@ -2086,7 +2090,9 @@ async def test_mobile_timer_push_does_not_wait_for_legacy(hass, has_legacy):
                 assert "legacy_notification_rows" not in account
             release.set()
             await asyncio.wait_for(account["notifications_refresh_task"], timeout=1)
-            assert account["notifications"]["phone"]["Timer"][timer_id]["id"] == timer_id
+            assert (
+                account["notifications"]["phone"]["Timer"][timer_id]["id"] == timer_id
+            )
     finally:
         release.set()
         for key in ("notifications_refresh_task", "mobile_notification_task"):

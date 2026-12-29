@@ -1979,9 +1979,8 @@ async def async_merge_mobile_notifications(
                         # older failed lookup that is already due for retry.
                         oldest_attempt = min(attempted[key] for key in pending)
                         delay = max(1, min(65, oldest_attempt + 65 - now))
-                if (
-                    account_dict.get("mobile_timer_recovery_delay") != delay
-                    and (unsub := account_dict.pop("mobile_timer_recovery_unsub", None))
+                if account_dict.get("mobile_timer_recovery_delay") != delay and (
+                    unsub := account_dict.pop("mobile_timer_recovery_unsub", None)
                 ):
                     unsub()
                 if not account_dict.get("mobile_timer_recovery_unsub"):
@@ -2781,9 +2780,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     notification["date_time"] = (
                         f"{n_date} {n_time}" if n_date and n_time else None
                     )
-                    previous_alarm = safe_get(
-                        previous, [n_dev_id, "Alarm", n_id], {}
-                    )
+                    previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
                     if not previous_alarm.get(MOBILE_ALARM_SOURCE):
                         _report_dismissal(previous_alarm, notification, stale)
                     if stale:

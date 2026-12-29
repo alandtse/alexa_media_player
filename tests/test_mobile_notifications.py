@@ -278,6 +278,9 @@ async def test_timer_throttle_stops_batch_even_if_hint_changes(monkeypatch, rais
     clock.now += 1
     # The throttled key was attempted; the untouched hint is now first.
     timer.side_effect = [(200, payload(TIMER_ID)), (200, payload(other_id))]
+    assert [row["id"] for row in await refresh()] == [TIMER_ID]
+    assert timer.await_count == 2
+    clock.now += 5
     assert {row["id"] for row in await refresh()} == {TIMER_ID, other_id}
     assert timer.await_count == 3
     assert state["mobile_timer_hints"] == {}
@@ -475,7 +478,8 @@ async def test_failed_timer_ids_do_not_starve_later_ids(monkeypatch, source):
     monkeypatch.setattr(
         amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
     )
-    monkeypatch.setattr(amp, "async_call_later", Mock(return_value=Mock()))
+    schedule = Mock(return_value=Mock())
+    monkeypatch.setattr(amp, "async_call_later", schedule)
 
     async def refresh():
         return await amp.async_merge_mobile_notifications(
@@ -484,9 +488,16 @@ async def test_failed_timer_ids_do_not_starve_later_ids(monkeypatch, source):
 
     assert await refresh() == []
     assert [call.args[1] for call in timer.await_args_list] == ids[:4]
-    clock.now += 65
+    assert schedule.call_args.args[1] == 1
+    clock.now += 1
+    schedule.call_args.args[2](None)
     assert [row["id"] for row in await refresh()] == [ids[-1]]
-    assert [call.args[1] for call in timer.await_args_list[4:]] == [ids[-1], *ids[:3]]
+    assert [call.args[1] for call in timer.await_args_list[4:]] == [ids[-1]]
+    assert schedule.call_args.args[1] == 64
+    clock.now += 64
+    schedule.call_args.args[2](None)
+    assert [row["id"] for row in await refresh()] == [ids[-1]]
+    assert [call.args[1] for call in timer.await_args_list[5:]] == ids[:4]
 
 
 @pytest.mark.asyncio

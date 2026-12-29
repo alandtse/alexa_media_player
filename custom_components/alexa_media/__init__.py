@@ -1743,7 +1743,7 @@ async def _async_enrich_notification_snapshot(
             ]
             publish(
                 merge_cached_mobile_notifications(account, legacy),
-                previous.get("process_timestamp") or dt.utcnow(),
+                previous.get("process_timestamp"),
             )
 
 
@@ -1837,7 +1837,7 @@ async def async_merge_mobile_notifications(
                 for key in dict.fromkeys([*reversed(hints), *sorted(recovery)])
                 if key[0] in mobile_devices
             ]
-            # Try unattempted keys first, then revisit failures in attempt order.
+            # Drain unattempted keys before retrying failures in attempt order.
             # A throttled lookup counts as attempted; untouched keys do not.
             attempted = account_dict.setdefault("mobile_timer_attempted", {})
             for key in list(attempted):
@@ -1845,7 +1845,8 @@ async def async_merge_mobile_notifications(
                     attempted.pop(key)
             if time.monotonic() >= account_dict.get("mobile_timer_retry_at", 0):
                 batch = [key for key in pending if key not in attempted]
-                batch.extend(attempted)
+                if not batch:
+                    batch = list(attempted)
                 for key in batch[:4]:
                     attempted.pop(key, None)
                     attempted[key] = time.monotonic()
@@ -2761,7 +2762,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         account_dict = account_data
         current = account_dict.get("notifications", {})
         previous = (known or {}) if stale else current
-        notifications = {"process_timestamp": process_timestamp}
+        notifications = (
+            {"process_timestamp": process_timestamp}
+            if process_timestamp is not None
+            else {}
+        )
 
         if raw_notifications is not None:
             for notification in raw_notifications:
@@ -2817,7 +2822,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             hide_email(email),
             len(raw_notifications) if raw_notifications is not None else 0,
             len(notifications),
-            dt.as_local(account_dict["notifications"]["process_timestamp"]),
+            dt.as_local(process_timestamp) if process_timestamp is not None else None,
         )
         # Notify sensors that the notifications snapshot has been refreshed
         async_dispatcher_send(

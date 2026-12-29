@@ -38,7 +38,11 @@ import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media.const import CONF_DEBUG, DATA_ALEXAMEDIA, DOMAIN
 from custom_components.alexa_media.mobile_app import ANDROID_TYPE
 from custom_components.alexa_media.runtime_data import AlexaRuntimeData
-from custom_components.alexa_media.sensor import AlarmSensor, TimerSensor
+from custom_components.alexa_media.sensor import (
+    AlarmSensor,
+    ReminderSensor,
+    TimerSensor,
+)
 
 OTHER_SERIAL = "G090EDGE00000002"
 
@@ -2021,6 +2025,12 @@ async def test_mobile_timer_push_does_not_wait_for_legacy(hass, has_legacy):
         )
         await process(captured.login, [legacy], read_started=1.0)
     stamp = account.get("legacy_notification_timestamp")
+    reminder = SimpleNamespace(
+        _mobile_reminder=True,
+        hass=hass,
+        _account=EMAIL,
+        _client=SimpleNamespace(_login=captured.login),
+    )
     account["devices"]["media_player"]["phone"] = {
         alexa_media.MOBILE_APP: True,
         "deviceType": ANDROID_TYPE,
@@ -2083,11 +2093,14 @@ async def test_mobile_timer_push_does_not_wait_for_legacy(hass, has_legacy):
                 account["notifications"]["phone"]["Timer"][timer_id]["id"] == timer_id
             )
             assert account.get("legacy_notification_timestamp") == stamp
+            assert account["notifications"].get("process_timestamp") == stamp
+            assert ReminderSensor.available.fget(reminder) is has_legacy
             if has_legacy:
                 assert account["notifications"][ECHO]["Reminder"]["reminder"] == legacy
                 assert account["legacy_notification_rows"] == [legacy]
             else:
                 assert "legacy_notification_rows" not in account
+                assert "process_timestamp" not in account["notifications"]
             release.set()
             await asyncio.wait_for(account["notifications_refresh_task"], timeout=1)
             assert (

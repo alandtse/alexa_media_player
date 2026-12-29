@@ -6,12 +6,8 @@ import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from alexapy.errors import AlexapyConnectionError
-from homeassistant.const import CONF_EMAIL
 import pytest
-from pytest_homeassistant_custom_component.common import (
-    MockConfigEntry,
-    async_fire_time_changed,
-)
+from pytest_homeassistant_custom_component.common import async_fire_time_changed
 from runtime_test_helpers import install_account
 
 import custom_components.alexa_media as alexa_media
@@ -34,6 +30,7 @@ async def push(hass):
     """Run setup_alexa up to the push connection; return the account and client."""
     login = MagicMock()
     login.email = EMAIL
+    login.url = "amazon.com"
     login.close_requested = False
     login.session.closed = False
     login.status = {"login_successful": True}
@@ -41,15 +38,13 @@ async def push(hass):
     account = {
         "entities": {"media_player": {}},
         "devices": {"media_player": {}},
+        "login_obj": login,
         "http2": None,
         "http2error": 0,
         "http2_lastattempt": 0,
     }
     account = install_account(hass, EMAIL, account)
-
-    entry = MagicMock()
-    entry.data = {CONF_EMAIL: EMAIL}
-    entry.options = {}
+    entry = account.config_entry
 
     client = MagicMock()
     client.return_value.async_run = AsyncMock()
@@ -76,11 +71,7 @@ async def push(hass):
 async def lists(hass, push):
     """Add the real list coordinator, polling at the interval with push."""
     account, _client = push
-    login = MagicMock(email=EMAIL, url="amazon.com", status={"login_successful": True})
-    account["login_obj"] = login
-    account["http2"] = MagicMock()
-    entry = MockConfigEntry(domain=DOMAIN, data={CONF_EMAIL: EMAIL})
-    entry.add_to_hass(hass)
+    entry = account.config_entry
     api = MagicMock()
     api.get_lists = AsyncMock(return_value=[])
     with patch("custom_components.alexa_media.todo.AlexaAPI", api):
@@ -94,8 +85,11 @@ async def lists(hass, push):
         unsub()
 
 
-def _close_handler(push):
-    return push[1].call_args.kwargs["close_callback"]
+async def _run_close_handler(push):
+    account, client = push
+    await client.call_args.kwargs["close_callback"]()
+    for task in list(account.get("http2_reconnect_tasks") or ()):
+        await task
 
 
 async def _advance(hass, freezer, minutes):
@@ -114,7 +108,7 @@ async def test_push_close_polls_the_lists_within_5_minutes(hass, freezer, push, 
     # A reconnect was just attempted, so the handler returns before reconnecting.
     push[0]["http2_lastattempt"] = time.time()
 
-    await _close_handler(push)()
+    await _run_close_handler(push)
 
     assert push[0]["http2"] is None
     assert coordinator.update_interval == LISTS_SCAN_INTERVAL_WITHOUT_PUSH
@@ -130,7 +124,7 @@ async def test_polls_stay_short_when_the_read_after_a_push_close_fails(
     """A failed read while push is down keeps the interval without push."""
     coordinator, api = lists
     push[0]["http2_lastattempt"] = time.time()
-    await _close_handler(push)()
+    await _run_close_handler(push)
     api.get_lists.side_effect = AlexapyConnectionError("offline")
 
     await _advance(hass, freezer, 5.1)
@@ -148,11 +142,11 @@ async def test_repeated_push_closes_do_not_delay_the_list_poll(
     """A second close before the poll keeps the poll the first close set."""
     _coordinator, api = lists
     push[0]["http2_lastattempt"] = time.time()
-    await _close_handler(push)()
+    await _run_close_handler(push)
     await _advance(hass, freezer, 3)
     push[0]["http2_lastattempt"] = time.time()
 
-    await _close_handler(push)()
+    await _run_close_handler(push)
 
     # 5.1 minutes after the first close.
     await _advance(hass, freezer, 2.1)
@@ -164,7 +158,7 @@ async def test_requested_close_leaves_the_list_poll_alone(hass, freezer, push, l
     coordinator, api = lists
     push[1].call_args.args[0].close_requested = True
 
-    await _close_handler(push)()
+    await _run_close_handler(push)
 
     assert coordinator.update_interval == LISTS_SCAN_INTERVAL
     await _advance(hass, freezer, 5.1)

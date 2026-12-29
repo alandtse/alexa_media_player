@@ -3286,18 +3286,24 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             )
             _LOGGER.debug("%s: Starting HTTP2: %s", hide_email(email), http2)
             await http2.async_run()
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exception_:
             if http2 is not None:
                 # AlexaPy's async_run() only cancels its open waiter, so its
                 # stream task, ping task and independent httpx client would
                 # survive the cancellation. Close the client before
-                # propagating; on_close() is idempotent and its close
-                # callback is stopped by the unload/ownership checks.
+                # propagating or returning; on_close() is idempotent and its
+                # close callback is stopped by the unload/ownership checks.
                 # Suppress cleanup errors (e.g. a closing loop) so they
-                # cannot mask the cancellation being propagated.
+                # cannot mask the cancellation or fallback path.
                 with contextlib.suppress(Exception):
                     http2.on_close()
-            raise
+            current_task = asyncio.current_task()
+            if current_task is not None and current_task.cancelling():
+                raise
+            _LOGGER.debug(
+                "%s: HTTP2 creation failed: %s", hide_email(email), exception_
+            )
+            return
         except AlexapyLoginError as exception_:
             _LOGGER.debug(
                 "%s: Login Error detected from http2: %s",
@@ -3761,6 +3767,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     async def http2_open_handler():
         """Handle http2 open."""
 
+        if not _reconnect_allowed():
+            return
         email: str = login_obj.email
         _LOGGER.debug("%s: HTTP2push successfully connected", hide_email(email))
         account_data["http2error"] = 0  # set errors to 0
@@ -3910,7 +3918,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 hide_email(login_obj.email),
             )
             return
-        task = hass.async_create_task(http2_close_handler(closing_client))
+        task = hass.async_create_background_task(
+            http2_close_handler(closing_client),
+            f"{DOMAIN}_http2_reconnect",
+        )
         account_data.setdefault("http2_reconnect_tasks", set()).add(task)
         task.add_done_callback(_clear_http2_reconnect_task)
 

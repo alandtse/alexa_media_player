@@ -59,6 +59,7 @@ async def http2_reconnect(hass):
 
     def fake_http2(*args, **kwargs):
         connections.append(kwargs)
+        captured["open_callback"] = kwargs["open_callback"]
         captured["close_callback"] = kwargs["close_callback"]
         captured["error_callback"] = kwargs["error_callback"]
 
@@ -79,6 +80,7 @@ async def http2_reconnect(hass):
         with pytest.raises(_StopSetup):
             await alexa_media.setup_alexa(hass, entry, login)
 
+        open_callback = captured["open_callback"]
         close_callback = captured["close_callback"]
         error_callback = captured["error_callback"]
         connections.clear()
@@ -107,6 +109,7 @@ async def http2_reconnect(hass):
             coordinator=coordinator,
             connections=connections,
             client=captured["client"],
+            open_callback=open_callback,
             close_callback=close_callback,
             error_callback=error_callback,
             reset_retry=reset_retry,
@@ -411,16 +414,16 @@ async def test_delayed_handler_keeps_newer_same_login_client(
     account["http2"] = closed_client
 
     release = asyncio.Event()
-    real_create_task = hass.async_create_task
+    real_create_task = hass.async_create_background_task
 
-    def gated_create_task(coro, *args, **kwargs):
+    def gated_create_task(coro, name, *args, **kwargs):
         async def gate():
             await release.wait()
             return await coro
 
-        return real_create_task(gate())
+        return real_create_task(gate(), name)
 
-    with patch.object(hass, "async_create_task", gated_create_task):
+    with patch.object(hass, "async_create_background_task", gated_create_task):
         await http2_reconnect.close_callback()
     handler = _single_reconnect_task(account)
     assert not handler.done()
@@ -847,3 +850,114 @@ async def test_unload_during_http2_connect_cancels_without_retry(
     assert sleeps == []
     assert account["http2error"] == 0
     assert coordinator.async_request_refresh.await_count == 0
+
+
+async def test_client_self_cancelled_error_during_setup_falls_back_to_polling(hass):
+    """An internal CancelledError from AlexaPy (e.g. 401/403) does not abort setup."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_EMAIL: EMAIL,
+            CONF_URL: "amazon.com",
+            CONF_SCAN_INTERVAL: SCAN_INTERVAL,
+        },
+        options={},
+        unique_id=f"{EMAIL} - amazon.com",
+    )
+    entry.add_to_hass(hass)
+
+    account = AlexaRuntimeData(config_entry=entry)
+    account["login_obj"] = login = MagicMock()
+    login.email = EMAIL
+    login.url = "https://amazon.com"
+    login.close_requested = False
+    login.status = {"login_successful": True}
+    login.session = SimpleNamespace(closed=False)
+    account["options"] = {}
+    entry.runtime_data = account
+
+    clients: list[SimpleNamespace] = []
+
+    def make_client(*args, **kwargs):
+        async def async_run():
+            # Simulate AlexaPy cancelling its internal stream task on 401/403
+            # without cancelling the owning Home Assistant setup task.
+            raise asyncio.CancelledError("push server returned 403")
+
+        client = SimpleNamespace(async_run=async_run, on_close=MagicMock())
+        clients.append(client)
+        return client
+
+    with (
+        patch.object(alexa_media, "_register_account_device"),
+        patch.object(alexa_media, "get_metrics", return_value=None),
+        patch.object(alexa_media, "publish_authentication"),
+        patch.object(alexa_media, "HTTP2EchoClient", make_client),
+        patch.object(alexa_media, "AlexaMediaCoordinator", side_effect=_StopSetup),
+    ):
+        # Reaching AlexaMediaCoordinator proves setup continued into polling
+        # instead of aborting on the client-originated CancelledError.
+        with pytest.raises(_StopSetup):
+            await alexa_media.setup_alexa(hass, entry, login)
+
+    assert len(clients) == 1
+    assert clients[0].on_close.call_count == 1
+    assert account["http2"] is None
+
+
+async def test_client_self_cancelled_error_during_reconnect_continues_retries(
+    http2_reconnect,
+):
+    """An internal CancelledError from AlexaPy counts as a failed retry, not unload."""
+    account = http2_reconnect.account
+    coordinator = http2_reconnect.coordinator
+    http2_reconnect.reset_retry()
+
+    clients: list[SimpleNamespace] = []
+
+    def make_client(*args, **kwargs):
+        async def async_run():
+            raise asyncio.CancelledError("push server returned 401")
+
+        client = SimpleNamespace(async_run=async_run, on_close=MagicMock())
+        clients.append(client)
+        return client
+
+    sleeps: list[int] = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    with (
+        patch.object(alexa_media, "HTTP2EchoClient", make_client),
+        patch.object(alexa_media, "_retry_sleep", fake_sleep),
+    ):
+        await http2_reconnect.close_callback()
+        handler = _single_reconnect_task(account)
+        await handler
+
+    assert handler.done()
+    assert not handler.cancelled()
+    assert len(clients) == 5
+    assert all(client.on_close.call_count == 1 for client in clients)
+    assert len(sleeps) == 5
+    assert account["http2error"] == 5
+    assert coordinator.async_request_refresh.await_count == 1
+    assert coordinator.update_interval == timedelta(seconds=SCAN_INTERVAL)
+
+
+async def test_open_handler_from_replaced_login_preserves_retry_state(http2_reconnect):
+    """A late open callback from a replaced login must not reset retry state."""
+    account = http2_reconnect.account
+    http2_reconnect.reset_retry()
+
+    replacement_login = MagicMock()
+    replacement_login.email = EMAIL
+    account["login_obj"] = replacement_login
+    account["http2error"] = 3
+    account["http2_lastattempt"] = 12345.0
+
+    await http2_reconnect.open_callback()
+
+    assert account["http2error"] == 3
+    assert account["http2_lastattempt"] == 12345.0

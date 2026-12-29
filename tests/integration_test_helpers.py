@@ -52,7 +52,7 @@ class _FakeHTTP2:
         self.close_callback = kwargs["close_callback"]
         self.error_callback = kwargs["error_callback"]
         self.client = SimpleNamespace(is_closed=False)
-        self._last_ping = None
+        self.last_activity = None
         _FakeHTTP2.last = self
 
     async def async_run(self):

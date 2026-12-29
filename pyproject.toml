@@ -13,7 +13,7 @@ packages = [
 
 [tool.poetry.dependencies]
 python = ">=3.13,<4.0"
-alexapy = { url = "https://gitlab.com/api/v4/projects/77397322/jobs/19341617365/artifacts/dist/alexapy-1.41.0+danielbrunt.20261227.1-py3-none-any.whl" }
+alexapy = { url = "https://gitlab.com/api/v4/projects/77397322/jobs/19397483051/artifacts/dist/alexapy-1.42.0+danielbrunt.20261229.1-py3-none-any.whl" }
 aiohttp = ">=3.8.1"
 packaging = ">=20.3"
 wrapt = ">=1.14.0"

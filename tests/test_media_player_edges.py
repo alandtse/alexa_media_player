@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+import logging
 import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -43,6 +44,7 @@ from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.media_player import (
     SUPPORT_ALEXA,
     AlexaClient,
+    async_refresh_media_players,
     async_setup_entry,
     async_setup_platform,
     async_unload_entry,
@@ -412,6 +414,87 @@ async def test_async_setup_platform_dependent_load_when_entry_already_setup():
     # sensor is forwarded separately, only notify uses async_load_platform.
     assert load_platform.call_count == 1
     assert load_platform.call_args.args[1] == "notify"
+
+
+@pytest.mark.asyncio
+async def test_media_player_refresh_helper_handles_missing_adder_and_errors(caplog):
+    """The media-player refresh helper strips credentials and logs failures."""
+    hass = MagicMock()
+    entry = SimpleNamespace(
+        data={
+            CONF_EMAIL: EMAIL,
+            CONF_PASSWORD: "secret",  # noqa: S105  # nosec B105
+            CONF_URL: "amazon.com",
+        },
+        options={},
+    )
+    assert await async_refresh_media_players(hass, entry, {}) is False
+
+    account = {"media_player_add_devices": MagicMock()}
+    with patch.object(
+        mp, "async_setup_platform", AsyncMock(return_value=True)
+    ) as setup:
+        assert await async_refresh_media_players(hass, entry, account) is True
+    passed = setup.await_args.args[1]
+    assert passed[CONF_EMAIL] == EMAIL
+    assert "password" not in passed
+    assert setup.await_args.args[2] is account["media_player_add_devices"]
+    assert setup.await_args.kwargs["refresh"] is True
+
+    with (
+        patch.object(
+            mp,
+            "async_setup_platform",
+            AsyncMock(side_effect=RuntimeError("refresh failed")),
+        ),
+        caplog.at_level(logging.ERROR, logger=mp.__name__),
+    ):
+        assert await async_refresh_media_players(hass, entry, account) is False
+    assert "Unable to refresh forwarded media players" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_media_player_refresh_adds_new_client_without_reloading_dependents():
+    """Refresh adds a missing client without touching forwarded dependents."""
+    _FakeClient.created = []
+    hass, runtime = _hass_with_account()
+    runtime["login_obj"] = _login()
+    runtime["devices"]["media_player"] = {
+        "OLD": _device("OLD", "Old Echo"),
+        "NEW": _device("NEW", "New Echo"),
+    }
+    existing = MagicMock()
+    runtime["entities"]["media_player"] = {"OLD": existing}
+    runtime["account_sensor_forwarded"] = True
+    runtime["sensor_add_devices"] = MagicMock()
+    runtime["media_player_add_devices"] = MagicMock()
+    entry = SimpleNamespace(
+        data={
+            CONF_EMAIL: EMAIL,
+            CONF_PASSWORD: "secret",  # noqa: S105  # nosec B105
+            CONF_URL: "amazon.com",
+        },
+        options={},
+    )
+    with (
+        patch.object(mp, "create_www_directory", AsyncMock()) as create_dirs,
+        patch.object(mp, "AlexaClient", _FakeClient),
+        patch.object(mp, "add_devices", AsyncMock(return_value=True)) as add_devices,
+        patch.object(mp, "DEPENDENT_ALEXA_COMPONENTS", ["notify", "sensor"]),
+        patch.object(mp, "async_load_platform", MagicMock()) as load_platform,
+        patch(
+            "custom_components.alexa_media.sensor.async_setup_platform", AsyncMock()
+        ) as setup_sensors,
+    ):
+        assert await async_refresh_media_players(hass, entry, runtime)
+
+    assert [client.device["serialNumber"] for client in _FakeClient.created] == ["NEW"]
+    assert runtime["entities"]["media_player"]["OLD"] is existing
+    assert runtime["entities"]["media_player"]["NEW"] is _FakeClient.created[0]
+    add_devices.assert_awaited_once()
+    create_dirs.assert_not_awaited()
+    setup_sensors.assert_not_awaited()
+    load_platform.assert_not_called()
 
 
 @pytest.mark.asyncio

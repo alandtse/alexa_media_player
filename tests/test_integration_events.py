@@ -549,6 +549,37 @@ async def test_http2_push_notifications_and_dnd(hass):
 
 
 @pytest.mark.asyncio
+async def test_bluetooth_update_ignores_device_removed_during_read(hass):
+    """A Bluetooth update returns safely if its Echo is pruned mid-request."""
+    captured, account, _trigger, msg = await _push_setup(hass)
+    connected = _message(
+        "PUSH_BLUETOOTH_STATE_CHANGE",
+        {
+            "dopplerId": {"deviceSerialNumber": ECHO},
+            "bluetoothEvent": "DEVICE_CONNECTED",
+            "bluetoothEventSuccess": True,
+        },
+    )
+
+    async def _removed_during_read(_login):
+        account["devices"]["media_player"].pop(ECHO, None)
+        return {"bluetoothStates": [{"deviceSerialNumber": ECHO}]}
+
+    with (
+        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+        patch.object(
+            AlexaAPI, "get_bluetooth", AsyncMock(side_effect=_removed_during_read)
+        ),
+    ):
+        await msg(connected)
+        await hass.async_block_till_done()
+
+    assert _dispatched(dispatch, "bluetooth_change") == []
+    assert ECHO not in account["devices"]["media_player"]
+    await captured.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("still_logged_in", [False, True])
 async def test_bluetooth_login_error_asks_for_a_login_only_when_needed(
     hass, still_logged_in

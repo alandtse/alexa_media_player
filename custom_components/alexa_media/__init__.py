@@ -512,7 +512,14 @@ def _entity_backed_serials(account: dict) -> set[str]:
     # Sensors are stored keyed by serial; this is where AIAQM lives.
     sensors = entities.get("sensor")
     if isinstance(sensors, dict):
-        serials.update(s for s in sensors.keys() if isinstance(s, str) and s)
+        serials.update(
+            serial
+            for serial, sensor_map in sensors.items()
+            if isinstance(serial, str)
+            and serial
+            and isinstance(sensor_map, dict)
+            and sensor_map
+        )
 
     return serials
 
@@ -569,6 +576,31 @@ def _live_device_identifiers(
                 if isinstance(value, str) and value:
                     identifiers.add(value)
     return identifiers
+
+
+async def _async_remove_stale_sensor_entities(hass, account_data, stale_serial) -> None:
+    """Remove sensor entities and bookkeeping owned by a pruned Echo."""
+    entities = account_data.get("entities")
+    if not isinstance(entities, dict):
+        return
+    sensors = entities.get("sensor")
+    if not isinstance(sensors, dict):
+        return
+    stale_sensors = sensors.pop(stale_serial, None)
+    if stale_sensors is None:
+        return
+
+    async def _remove(entries) -> None:
+        if isinstance(entries, dict):
+            for value in entries.values():
+                await _remove(value)
+            return
+        if getattr(entries, "hass", None) is not None and callable(
+            getattr(entries, "async_remove", None)
+        ):
+            await entries.async_remove()
+
+    await _remove(stale_sensors)
 
 
 def _select_last_called_payload_from_records(
@@ -2170,10 +2202,20 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 <= 1
             ):
                 media_devices = account_data["devices"]["media_player"]
+                media_entities = account_data["entities"]["media_player"]
                 for stale_serial in list(media_devices):
                     if stale_serial in current_media_serials:
                         continue
                     media_devices.pop(stale_serial, None)
+                    stale_client = media_entities.pop(stale_serial, None)
+                    if (
+                        stale_client is not None
+                        and getattr(stale_client, "hass", None) is not None
+                    ):
+                        await stale_client.async_remove()
+                    await _async_remove_stale_sensor_entities(
+                        hass, account_data, stale_serial
+                    )
                     _LOGGER.debug(
                         "%s: Media player no longer returned by Alexa; "
                         "dropping runtime entry %s",
@@ -2208,21 +2250,39 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             cleaned_config = config.copy()
             cleaned_config.pop(CONF_PASSWORD, None)
             # CONF_PASSWORD contains sensitive info which is no longer needed
-            # Load multiple platforms in parallel using async_forward_entry_setups
-            _LOGGER.debug("Loading platforms: %s", ", ".join(ALEXA_COMPONENTS))
-            try:
-                _t = time.monotonic()
-                await hass.config_entries.async_forward_entry_setups(
-                    config_entry, ALEXA_COMPONENTS
-                )
-                _LOGGER.debug("[BOOT] platform loading in %.2fs", time.monotonic() - _t)
-                if metrics:
-                    metrics.record_boot_stage(f"platforms_loaded_{hide_email(email)}")
-            except (asyncio.TimeoutError, TimeoutException) as ex:
-                _LOGGER.error(f"Error while loading platforms: {ex}")
-                raise ConfigEntryNotReady(
-                    f"Timeout while loading platforms: {ex}"
-                ) from ex
+            if (
+                getattr(config_entry, "state", None) is ConfigEntryState.LOADED
+                and account_data.get("media_player_add_devices") is not None
+            ):
+                from .media_player import async_refresh_media_players
+
+                if not await async_refresh_media_players(
+                    hass, config_entry, account_data
+                ):
+                    _LOGGER.warning(
+                        "%s: Unable to refresh forwarded media players",
+                        hide_email(email),
+                    )
+            else:
+                # Load multiple platforms in parallel using async_forward_entry_setups
+                _LOGGER.debug("Loading platforms: %s", ", ".join(ALEXA_COMPONENTS))
+                try:
+                    _t = time.monotonic()
+                    await hass.config_entries.async_forward_entry_setups(
+                        config_entry, ALEXA_COMPONENTS
+                    )
+                    _LOGGER.debug(
+                        "[BOOT] platform loading in %.2fs", time.monotonic() - _t
+                    )
+                    if metrics:
+                        metrics.record_boot_stage(
+                            f"platforms_loaded_{hide_email(email)}"
+                        )
+                except (asyncio.TimeoutError, TimeoutException) as ex:
+                    _LOGGER.error(f"Error while loading platforms: {ex}")
+                    raise ConfigEntryNotReady(
+                        f"Timeout while loading platforms: {ex}"
+                    ) from ex
 
         account_data["new_devices"] = False
         # prune stale devices only when network discovery did not fail
@@ -3079,7 +3139,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             )
             await async_recover_login(hass, login_obj)
             return None
-        device = account_data["devices"]["media_player"][device_serial]
+        device = account_data["devices"]["media_player"].get(device_serial)
+        if device is None:
+            return None
 
         if bluetooth is not None and "bluetoothStates" in bluetooth:
             for b_state in bluetooth["bluetoothStates"]:

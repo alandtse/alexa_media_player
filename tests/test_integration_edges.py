@@ -177,6 +177,18 @@ def test_push_healthy_variants(monkeypatch):
     assert alexa_media._push_healthy(account) is True
 
 
+@pytest.mark.asyncio
+async def test_remove_stale_sensor_entities_guards_missing_maps():
+    """The stale sensor cleanup tolerates missing entity/sensor containers."""
+    hass = MagicMock()
+    await alexa_media._async_remove_stale_sensor_entities(
+        hass, {"entities": None}, "SERIAL"
+    )
+    await alexa_media._async_remove_stale_sensor_entities(
+        hass, {"entities": {"sensor": None}}, "SERIAL"
+    )
+
+
 def test_entity_backed_device_identifiers_cache_and_defensive_checks():
     class BrokenInfo:
         @property
@@ -211,6 +223,19 @@ def test_entity_backed_device_identifiers_cache_and_defensive_checks():
     }
     assert alexa_media._entity_backed_device_identifiers({}) == set()
     assert alexa_media._entity_backed_serials({"entities": None}) == set()
+    assert alexa_media._entity_backed_serials(
+        {
+            "entities": {
+                "sensor": {
+                    "AQM": {"Air_Quality": object()},
+                    "EMPTY": {},
+                    "BAD": None,
+                    "": {"Air_Quality": object()},
+                    1: {"Air_Quality": object()},
+                }
+            }
+        }
+    ) == {"AQM"}
 
 
 def test_live_device_identifiers_collects_inventory_and_entities():

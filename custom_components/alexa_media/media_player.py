@@ -176,9 +176,12 @@ def _fetch_tts_audio(media_url: str, output_file_path: str) -> None:
 
 
 # @retry_async(limit=5, delay=2, catch_exceptions=True)
-async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
+async def async_setup_platform(
+    hass, config, add_devices_callback, discovery_info=None, *, refresh=False
+):
     """Set up the Alexa media player platform."""
-    await create_www_directory(hass)
+    if not refresh:
+        await create_www_directory(hass)
 
     devices = []  # type: List[AlexaClient]
     account = None
@@ -224,13 +227,18 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
                 alexa_client,
             )
     result = await add_devices(hide_email(account), devices, add_devices_callback)
-    if result and devices and account_dict.get("account_sensor_forwarded"):
+    if (
+        not refresh
+        and result
+        and devices
+        and account_dict.get("account_sensor_forwarded")
+    ):
         from .sensor import async_setup_platform as setup_sensors
 
         sensor_adder = account_dict.get("sensor_add_devices")
         if sensor_adder:
             await setup_sensors(hass, config, sensor_adder)
-    if result and entry_setup:
+    if not refresh and result and entry_setup:
         _LOGGER.debug("Detected config entry already setup, using load platform")
         for component in DEPENDENT_ALEXA_COMPONENTS:
             if component == "sensor" and account_dict.get("account_sensor_forwarded"):
@@ -247,6 +255,22 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     return result
 
 
+async def async_refresh_media_players(hass, config_entry, account_dict) -> bool:
+    """Refresh an already-forwarded media player platform with current inventory."""
+    adder = account_dict.get("media_player_add_devices")
+    if adder is None:
+        return False
+    refresh_config = config_entry_config(config_entry)
+    refresh_config.pop(CONF_PASSWORD, None)
+    try:
+        return bool(
+            await async_setup_platform(hass, refresh_config, adder, refresh=True)
+        )
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.exception("Unable to refresh forwarded media players")
+        return False
+
+
 async def async_setup_entry(hass, config_entry, async_add_devices):
     """Set up the Alexa media player platform by config_entry."""
     if await async_setup_platform(
@@ -254,6 +278,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
     ):
         account = config_entry.data[CONF_EMAIL]
         account_dict = get_account_for_entry_or_email(hass, config_entry)
+        account_dict["media_player_add_devices"] = async_add_devices
         for component in DEPENDENT_ALEXA_COMPONENTS:
             if component == "sensor" and account_dict.get("account_sensor_forwarded"):
                 continue

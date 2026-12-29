@@ -1638,43 +1638,75 @@ async def async_publish_notification_snapshot(
         device.get(MOBILE_APP) for device in account["devices"]["media_player"].values()
     ):
         return
+    if defer_mobile and not accept_legacy:
+        # A superseded worker read is followed by a fresh legacy read.
+        # Do not republish the newer snapshot before that reread.
+        return
+
+    # Recovery callbacks must not depend on another successful legacy read.
+    def schedule_mobile():
+        _schedule_mobile_notification_refresh(hass, account, owned_account, publish)
+
+    account["schedule_mobile_notification_refresh"] = schedule_mobile
     if defer_mobile:
-        if not accept_legacy:
-            # A superseded worker read is followed by a fresh legacy read.
-            # Do not republish the newer snapshot before that reread.
-            return
         # The legacy refresh worker must be free to read subsequent Echo pushes
         # even while mobile I/O is suspended. Coalesce requests in one task.
-        account["mobile_notification_pending"] = True
-        task = account.get("mobile_notification_task")
-        if task is None or task.done():
-            account["mobile_notification_task"] = hass.async_create_task(
-                _run_mobile_notification_refresh(hass, account, owned_account, publish)
-            )
+        schedule_mobile()
         return
     await _async_enrich_notification_snapshot(
         hass, account, login, owned_account, publish
     )
 
 
+def _schedule_mobile_notification_refresh(hass, account, owned_account, publish):
+    """Coalesce mobile reads without requiring a legacy snapshot refresh."""
+    if owned_account() is not account or account.get("last_called_service_unloading"):
+        return
+    account["mobile_notification_pending"] = True
+    task = account.get("mobile_notification_task")
+    if task is None or task.done():
+        account["mobile_notification_task"] = hass.async_create_task(
+            _run_mobile_notification_refresh(hass, account, owned_account, publish)
+        )
+
+
 async def _run_mobile_notification_refresh(hass, account, owned_account, publish):
     """Refresh mobile data independently of the legacy notification worker."""
+    retried = False
+    recovered = False
+
+    def mark_recovered():
+        nonlocal recovered
+        recovered = True
+
     while (
         owned_account() is account
         and not account.get("last_called_service_unloading")
         and account.pop("mobile_notification_pending", False)
     ):
+        recovered = False
         try:
             await _async_enrich_notification_snapshot(
-                hass, account, account["login_obj"], owned_account, publish
+                hass,
+                account,
+                account["login_obj"],
+                owned_account,
+                publish,
+                mark_recovered,
             )
         except AlexapyLoginError:
-            # The mobile read already reported the authentication failure.
-            return
+            # Retry once after a verified recovery, including interrupted work
+            # for which no subsequent push has arrived.
+            if not recovered or retried:
+                return
+            retried = True
+            account["mobile_notification_pending"] = True
+        else:
+            retried = False
 
 
 async def _async_enrich_notification_snapshot(
-    hass, account, login, owned_account, publish
+    hass, account, login, owned_account, publish, on_login_recovered=None
 ):
     """Serialize enrichment and apply it to the latest accepted legacy snapshot."""
     async with account.setdefault("mobile_notification_lock", asyncio.Lock()):
@@ -1682,7 +1714,9 @@ async def _async_enrich_notification_snapshot(
             "last_called_service_unloading"
         ):
             return
-        await async_merge_mobile_notifications(hass, account, login, [], owned_account)
+        await async_merge_mobile_notifications(
+            hass, account, login, [], owned_account, on_login_recovered
+        )
         if (
             owned_account() is account
             and not account.get("last_called_service_unloading")
@@ -1697,7 +1731,12 @@ async def _async_enrich_notification_snapshot(
 
 
 async def async_merge_mobile_notifications(
-    hass, account_dict, login_obj, raw_notifications, owned_account
+    hass,
+    account_dict,
+    login_obj,
+    raw_notifications,
+    owned_account,
+    on_login_recovered=None,
 ):
     """Merge confirmed Android alerts into the legacy notification snapshot."""
     email = login_obj.email
@@ -1719,7 +1758,11 @@ async def async_merge_mobile_notifications(
                 if owned_account() is account_dict and not account_dict.get(
                     "last_called_service_unloading"
                 ):
-                    await async_recover_login(hass, login_obj)
+                    if (
+                        await async_recover_login(hass, login_obj)
+                        and on_login_recovered
+                    ):
+                        on_login_recovered()
                 raise
             except Exception as exc:
                 _LOGGER.debug("Mobile alarms read failed: %s", type(exc).__name__)
@@ -1800,7 +1843,11 @@ async def async_merge_mobile_notifications(
                         if owned_account() is account_dict and not account_dict.get(
                             "last_called_service_unloading"
                         ):
-                            await async_recover_login(hass, login_obj)
+                            if (
+                                await async_recover_login(hass, login_obj)
+                                and on_login_recovered
+                            ):
+                                on_login_recovered()
                         raise
                     except AlexapyTooManyRequestsError:
                         # Host discovery can raise instead of returning HTTP 429.
@@ -1890,7 +1937,7 @@ async def async_merge_mobile_notifications(
                 raw_notifications, cached, dt.utcnow()
             )
             # Retry a failed/partial recovery even if no new push arrives,
-            # using the existing bounded notification refresh worker.
+            # using the independent mobile notification refresh worker.
             storage = account_dict.get("mobile_timer_store")
             storage_pending = (
                 storage is not None
@@ -1907,15 +1954,15 @@ async def async_merge_mobile_notifications(
                     def retry_mobile_timer_recovery(_now):
                         account_dict.pop("mobile_timer_recovery_unsub", None)
                         if (
-                            owned_account()
+                            owned_account() is account_dict
                             and not account_dict.get("last_called_service_unloading")
                             and (
                                 schedule := account_dict.get(
-                                    "schedule_notifications_refresh"
+                                    "schedule_mobile_notification_refresh"
                                 )
                             )
                         ):
-                            schedule(hass, email, reason="mobile_timer_recovery")
+                            schedule()
 
                     account_dict["mobile_timer_recovery_unsub"] = async_call_later(
                         hass, 65, retry_mobile_timer_recovery

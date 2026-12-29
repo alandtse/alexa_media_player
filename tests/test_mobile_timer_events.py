@@ -62,6 +62,7 @@ def publish(entity, clock, *rows):
     for key, deadline in active.items():
         if key not in runs:
             runs[key] = mobile.MobileTimerRun(deadline)
+    clock.account["mobile_timer_rows"] = {("phone", item["id"]): item for item in rows}
     entity._n_dict = {item["id"]: item for item in rows}
     entity._process_raw_notifications()
 
@@ -324,3 +325,22 @@ async def test_verified_timer_expiry_survives_deferred_io(
     callbacks[0][0](deadline)
     entity._trigger_event.assert_called_once()
     assert entity._trigger_event.call_args.args[1][1]["id"] == timer_id
+
+
+def test_confirmed_run_before_listener_registration(timer_sensor):
+    entity, clock, callbacks = timer_sensor
+    deadline = clock.now + timedelta(seconds=1)
+    item = row("confirmed", deadline)
+    key = ("phone", item["id"])
+    clock.account["mobile_timer_rows"] = {key: item}
+    clock.account["mobile_timer_runs"][key] = mobile.MobileTimerRun(deadline)
+
+    # The account confirmed the run before sensor registration/publication.
+    assert not entity._active
+    entity._sync_mobile_timer_events()
+    entity._sync_mobile_timer_events()
+    assert len(callbacks) == 1
+    clock.now = deadline
+    callbacks[0][0](deadline)
+    entity._trigger_event.assert_called_once()
+    assert entity._trigger_event.call_args.args[1][1]["id"] == item["id"]

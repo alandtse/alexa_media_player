@@ -477,3 +477,75 @@ async def test_failed_timer_ids_do_not_starve_later_ids(monkeypatch, source):
     clock.now += 65
     assert [row["id"] for row in await refresh()] == [ids[-1]]
     assert [call.args[1] for call in timer.await_args_list[4:]] == [ids[-1], *ids[:3]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["refused", "recovered", "repeated_error"])
+@pytest.mark.parametrize("method", ["get_alarms", "get_timer"])
+async def test_mobile_worker_retries_recovered_login(monkeypatch, outcome, method):
+    state = account()
+    state["login_obj"] = SimpleNamespace(email="test@example.com")
+    state["mobile_timer_hints"] = {KEY: (time.monotonic(), "DELETE")}
+    state["mobile_notification_pending"] = True
+    alarm_read = AsyncMock(return_value=[])
+    timer_read = AsyncMock(return_value=(404, None))
+    monkeypatch.setattr(amp.AlexaAPI, "get_alarms", alarm_read, raising=False)
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", timer_read, raising=False)
+    read = alarm_read if method == "get_alarms" else timer_read
+
+    async def fail(*_args):
+        if outcome != "recovered" or read.await_count == 1:
+            state["mobile_notification_pending"] = True
+            raise amp.AlexapyLoginError("login")
+        return [] if method == "get_alarms" else (404, None)
+
+    read.side_effect = fail
+    recover = AsyncMock(return_value=outcome != "refused")
+    monkeypatch.setattr(amp, "async_recover_login", recover)
+    await amp._run_mobile_notification_refresh(None, state, lambda: state, Mock())
+    assert read.await_count == (1 if outcome == "refused" else 2)
+    assert recover.await_count == (2 if outcome == "repeated_error" else 1)
+    if outcome == "recovered":
+        assert timer_read.await_count >= 1
+        assert not state.get("mobile_notification_pending")
+
+
+@pytest.mark.asyncio
+async def test_mobile_recovery_refresh_does_not_read_legacy(monkeypatch):
+    state = account()
+    state["login_obj"] = SimpleNamespace(email="test@example.com")
+    state["mobile_timer_hints"] = {KEY: (time.monotonic(), "CREATE")}
+    legacy = [{"type": "Reminder", "deviceSerialNumber": "echo"}]
+    publish = Mock()
+    hass = SimpleNamespace(async_create_task=asyncio.create_task)
+    deadline = (amp.dt.utcnow() + timedelta(minutes=10)).isoformat()
+    timer = AsyncMock(
+        side_effect=[
+            (429, None),
+            (200, {"id": TIMER_ID, "status": "ON", "triggerTime": deadline}),
+        ]
+    )
+    monkeypatch.setattr(
+        amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
+    )
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", timer, raising=False)
+    legacy_read = AsyncMock(return_value=None)
+    monkeypatch.setattr(amp.AlexaAPI, "get_notifications", legacy_read, raising=False)
+    monkeypatch.setattr(amp, "async_dispatcher_send", Mock())
+    later = Mock(return_value=Mock())
+    monkeypatch.setattr(amp, "async_call_later", later)
+
+    await amp.async_publish_notification_snapshot(
+        hass, state, state["login_obj"], legacy, lambda: state, publish
+    )
+    stamp = state["legacy_notification_timestamp"]
+    state["mobile_timer_retry_at"] = 0
+    later.call_args.args[2](None)
+    await state["mobile_notification_task"]
+    assert timer.await_count == 2
+    legacy_read.assert_not_awaited()
+    assert state["legacy_notification_rows"] == legacy
+    rows, timestamp = publish.call_args.args
+    assert timestamp == stamp
+    assert rows[0] == legacy[0]
+    assert rows[1]["id"] == TIMER_ID

@@ -1795,15 +1795,24 @@ class TimerSensor(AlexaMediaNotificationSensor):
                 del self._mobile_timer_events[key]
                 cancel()
 
-        # Also schedule active runs from snapshots (e.g. on entity startup).
-        for event in self._active:
-            row = event[1]
-            if not row.get(MOBILE_TIMER_SOURCE):
+        # A confirmation may precede listener registration and publication.
+        # Seed from authoritative rows paired with their exact run guards.
+        rows = account.get("mobile_timer_rows", {}) if account else {}
+        for (device_serial, timer_id), row in rows.items():
+            if device_serial != serial:
                 continue
-            timer_id = row["id"]
             deadline = dt.as_utc(dt.parse_datetime(row["triggerTime"]))
             run = runs.get((serial, timer_id))
             if run is not None and run.deadline == deadline:
+                event = (
+                    timer_id,
+                    {
+                        **row,
+                        "remainingTime": max(
+                            0, int((deadline - now).total_seconds() * 1000)
+                        ),
+                    },
+                )
                 self._ensure_mobile_timer_event((timer_id, deadline), event, run)
 
     def _schedule_mobile_timer_event(self, key, event, run) -> None:

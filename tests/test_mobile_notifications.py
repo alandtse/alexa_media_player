@@ -162,13 +162,18 @@ async def test_timer_storage_failure_and_retry(monkeypatch):
     [(429, None), amp.AlexapyTooManyRequestsError("discovery throttled")],
     ids=["timer-response", "host-discovery"],
 )
-async def test_live_hint_retries_and_callback_uses_owner(monkeypatch, throttled):
+@pytest.mark.parametrize("owns_account", [True, False])
+async def test_live_hint_retries_and_callback_uses_owner(
+    monkeypatch, throttled, owns_account
+):
     state = account()
     login = SimpleNamespace(email="test@example.com")
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(amp, "time", SimpleNamespace(monotonic=lambda: clock.now))
     state["mobile_timer_hints"] = {KEY: (clock.now, "CREATE")}
+    state["schedule_mobile_notification_refresh"] = Mock()
     state["schedule_notifications_refresh"] = Mock()
+    owner = SimpleNamespace(account=state)
     monkeypatch.setattr(
         amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
     )
@@ -193,15 +198,20 @@ async def test_live_hint_retries_and_callback_uses_owner(monkeypatch, throttled)
 
     async def refresh():
         return await amp.async_merge_mobile_notifications(
-            None, state, login, [], lambda: True
+            None, state, login, [], lambda: owner.account
         )
 
     assert await refresh() == []
     assert KEY in state["mobile_timer_hints"]
+    if not owns_account:
+        owner.account = account()
     schedule.call_args.args[2](None)
-    state["schedule_notifications_refresh"].assert_called_once_with(
-        None, login.email, reason="mobile_timer_recovery"
-    )
+    if owns_account:
+        state["schedule_mobile_notification_refresh"].assert_called_once_with()
+    else:
+        state["schedule_mobile_notification_refresh"].assert_not_called()
+    state["schedule_notifications_refresh"].assert_not_called()
+    owner.account = state
     clock.now += 59
     assert await refresh() == []
     assert timer.await_count == 1

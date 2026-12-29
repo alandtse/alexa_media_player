@@ -591,6 +591,45 @@ def test_cancelled_timer_does_not_fire_its_event(after, status) -> None:
     sensor.hass.bus.fire.assert_not_called()
 
 
+@pytest.mark.parametrize("success", [False, True])
+def test_in_flight_timer_delete_holds_due_event(success) -> None:
+    """A due callback waits for the deletion outcome; unrelated timers can fire."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 60000}, scheduler)
+    pending = sensor.begin_timer_cancellation(sensor._next)
+    scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == []
+    _refresh_timers(sensor, {"tea": 0, "pasta": 16000}, scheduler)
+    scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == ["pasta"]
+
+    sensor.finish_timer_cancellation(pending, success=success)
+
+    assert _fired_timer_ids(sensor) == (["pasta"] if success else ["pasta", "tea"])
+
+
+@pytest.mark.parametrize("finish_before_restart", [False, True])
+def test_in_flight_versionless_delete_does_not_hold_successor(
+    finish_before_restart,
+) -> None:
+    """A timer restarted after disappearance does not inherit a pending write."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=None)
+    pending = sensor.begin_timer_cancellation(sensor._next)
+    scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == []
+    _refresh_timers(sensor, {}, scheduler, version=None)
+    if finish_before_restart:
+        sensor.finish_timer_cancellation(pending, success=True)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=None)
+    scheduler.run_pending()
+    if not finish_before_restart:
+        sensor.finish_timer_cancellation(pending, success=True)
+
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
 @pytest.mark.parametrize("retained", [False, True])
 def test_acknowledged_timer_delete_suppresses_pending_event(retained) -> None:
     """An acknowledged delete wins even while a stale callback is pending."""

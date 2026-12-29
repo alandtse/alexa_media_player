@@ -381,3 +381,95 @@ def test_fired_guard_lives_as_long_as_confirmed_run(timer_sensor):
     for action, when, _cancel in callbacks:
         action(when)
     assert entity._trigger_event.call_count == len(rows)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "next_read", ["none", "missing", "restart", "cancelled", "disabled", "in-flight"]
+)
+async def test_expired_confirmation_survives_refresh_before_registration(
+    timer_sensor, monkeypatch, next_read
+):
+    entity, clock, callbacks = timer_sensor
+    state = clock.account
+    timer_id = "12345678-1234-1234-1234-123456789abc_TIMER"
+    key = ("phone", timer_id)
+    deadline = clock.now + timedelta(seconds=1)
+    later = deadline + timedelta(minutes=1)
+    state["devices"] = {"media_player": {"phone": {mobile.MOBILE_APP: True}}}
+    state["mobile_timer_hints"] = {key: (time.monotonic(), "CREATE")}
+    payload = {"id": timer_id, "status": "ON", "triggerTime": deadline.isoformat()}
+    lookup = AsyncMock(return_value=(200, payload))
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", lookup, raising=False)
+    monkeypatch.setattr(
+        amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
+    )
+    monkeypatch.setattr(amp, "async_call_later", Mock(return_value=Mock()))
+
+    async def refresh():
+        return await amp.async_merge_mobile_notifications(
+            None, state, SimpleNamespace(email="test@example.com"), [], lambda: state
+        )
+
+    assert [item["id"] for item in await refresh()] == [timer_id]
+    run = state["mobile_timer_runs"][key]
+    assert not callbacks
+    if next_read == "cancelled":
+        clock.now = deadline - timedelta(microseconds=1)
+        state["mobile_timer_hints"][key] = (time.monotonic(), "DELETE")
+        lookup.return_value = (404, None)
+        assert await refresh() == []
+        assert run.cancelled
+
+    if next_read == "disabled":
+        state["entities"] = {
+            "sensor": {"phone": {"Timer": SimpleNamespace(enabled=False)}}
+        }
+    if next_read == "in-flight":
+        clock.now = deadline - timedelta(microseconds=1)
+        state["mobile_timer_hints"][key] = (time.monotonic(), "UPDATE")
+
+        async def delayed_lookup(_login, _timer_id):
+            clock.now = deadline
+            return 200, {**payload, "triggerTime": later.isoformat()}
+
+        lookup.side_effect = delayed_lookup
+    else:
+        clock.now = deadline
+    if next_read in ("missing", "restart"):
+        state["mobile_timer_hints"][key] = (time.monotonic(), "UPDATE")
+        lookup.return_value = (
+            (404, None)
+            if next_read == "missing"
+            else (200, {**payload, "triggerTime": later.isoformat()})
+        )
+
+    rows = await refresh()
+    if next_read in ("restart", "in-flight"):
+        assert [item["triggerTime"] for item in rows] == [later.isoformat()]
+    else:
+        assert rows == []
+    assert key not in state["mobile_timer_known"] or next_read in (
+        "restart",
+        "in-flight",
+    )
+    assert not callbacks
+
+    # The sensor registers only after expiry and the cleanup refresh.
+    entity._sync_mobile_timer_events()
+    entity._sync_mobile_timer_events()
+    if next_read in ("cancelled", "disabled"):
+        assert not state["mobile_timer_due"]
+        assert not callbacks
+        return
+    assert len(callbacks) == (2 if next_read in ("restart", "in-flight") else 1)
+    assert callbacks[0][1] == deadline
+    callbacks[0][0](deadline)
+    callbacks[0][0](deadline)
+    assert run.fired
+    entity._trigger_event.assert_called_once()
+    assert entity._trigger_event.call_args.args[1][1]["remainingTime"] == 0
+    await refresh()
+    assert not state["mobile_timer_due"]
+    entity._sync_mobile_timer_events()
+    assert len(callbacks) == (2 if next_read in ("restart", "in-flight") else 1)

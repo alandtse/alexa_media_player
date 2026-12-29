@@ -1812,9 +1812,43 @@ async def async_merge_mobile_notifications(
             known = account_dict.setdefault("mobile_timer_known", {})
             recovery = account_dict.setdefault("mobile_timer_recovery", set())
             runs = account_dict.setdefault("mobile_timer_runs", {})
+            due = account_dict.setdefault("mobile_timer_due", {})
+
+            def timer_sensor_enabled(serial):
+                sensor = (
+                    account_dict.get("entities", {})
+                    .get("sensor", {})
+                    .get(serial, {})
+                    .get("Timer")
+                )
+                return getattr(sensor, "enabled", True)
+
+            def retain_due(key, run, observed_at):
+                """Keep an unconsumed completion separate from active rows."""
+                row = cached.get(key)
+                if (
+                    run.deadline <= observed_at
+                    and not run.cancelled
+                    and not run.fired
+                    and key[0] in mobile_devices
+                    and timer_sensor_enabled(key[0])
+                    and row is not None
+                    and dt.parse_datetime(row["triggerTime"]) == run.deadline
+                ):
+                    due[(*key, run.deadline)] = (row, run)
+
             now = dt.utcnow()
+            for key, (_, run) in list(due.items()):
+                if (
+                    run.fired
+                    or run.cancelled
+                    or key[0] not in mobile_devices
+                    or not timer_sensor_enabled(key[0])
+                ):
+                    due.pop(key)
             for key, run in list(runs.items()):
                 if run.deadline <= now or key[0] not in mobile_devices:
+                    retain_due(key, run, now)
                     runs.pop(key)
                     if run.deadline > now:
                         run.cancelled = True
@@ -1917,8 +1951,10 @@ async def async_merge_mobile_notifications(
                         run = runs.get(key)
                         if deadline is not None and deadline > observed_at:
                             if run is None or run.deadline != deadline:
-                                if run is not None and run.deadline > observed_at:
-                                    run.cancelled = True
+                                if run is not None:
+                                    retain_due(key, run, observed_at)
+                                    if run.deadline > observed_at:
+                                        run.cancelled = True
                                 runs[key] = MobileTimerRun(deadline)
                             cached[key] = row
                             known[key] = row["triggerTime"]
@@ -1947,6 +1983,7 @@ async def async_merge_mobile_notifications(
                                 )
                         else:
                             if run is not None:
+                                retain_due(key, run, observed_at)
                                 runs.pop(key)
                                 if run.deadline > observed_at and row["status"] not in (
                                     "EXPIRED",
@@ -1962,8 +1999,11 @@ async def async_merge_mobile_notifications(
                         # Invalidate the exact run synchronously, before any
                         # storage/network await can cross its deadline.
                         run = runs.pop(key, None)
-                        if run is not None and run.deadline > dt.utcnow():
-                            run.cancelled = True
+                        if run is not None:
+                            observed_at = dt.utcnow()
+                            retain_due(key, run, observed_at)
+                            if run.deadline > observed_at:
+                                run.cancelled = True
                         cached.pop(key, None)
                         known.pop(key, None)
                         hints.pop(key, None)

@@ -1794,6 +1794,14 @@ class TimerSensor(AlexaMediaNotificationSensor):
                 del self._mobile_timer_events[key]
                 cancel()
 
+        # An expired confirmation may have been retired before registration.
+        due = account.get("mobile_timer_due", {}) if account else {}
+        for (device_serial, timer_id, deadline), (row, run) in due.items():
+            if device_serial == serial:
+                self._ensure_mobile_timer_event(
+                    (timer_id, deadline), (timer_id, {**row, "remainingTime": 0}), run
+                )
+
         # A confirmation may precede listener registration and publication.
         # Seed from authoritative rows paired with their exact run guards.
         rows = account.get("mobile_timer_rows", {}) if account else {}

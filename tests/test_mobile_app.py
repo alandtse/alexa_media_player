@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
+import pytest
+
 from custom_components.alexa_media import media_player, mobile_app as mobile
 from custom_components.alexa_media.media_player import AlexaClient
 
@@ -257,7 +259,15 @@ class PlaybackTests(unittest.TestCase):
         self.assertIsNone(self.player.position_updated_at)
 
 
-def test_entity_mobile_playback(monkeypatch):
+@pytest.mark.parametrize(
+    "other_refs",
+    [
+        {"_session": {"mediaId": TRACK}},
+        {"_waiting_media_id": "EMP_ALEXA-other:" + TRACK},
+        {"_mobile_playback": SimpleNamespace(reference="EMP_ALEXA-other:" + TRACK)},
+    ],
+)
+def test_entity_mobile_playback(monkeypatch, other_refs):
     """Apply real mobile push handling without advertising unverified controls."""
     clock = SimpleNamespace(now=datetime(2026, 12, 23, tzinfo=timezone.utc))
     monkeypatch.setattr(media_player.util, "utcnow", lambda: clock.now)
@@ -296,11 +306,14 @@ def test_entity_mobile_playback(monkeypatch):
     assert player._media_player_state == "PLAYING"
     assert player._media_vol_level is None
     assert not player._attr_supported_features
-    other = SimpleNamespace(_session={"mediaId": TRACK})
+    other = SimpleNamespace(state="playing", **other_refs)
     player._account_record.return_value["entities"]["media_player"]["else"] = other
     handle({"now_playing": metadata()})
     player._set_attrs.assert_not_called()
-    player._account_record.return_value["entities"]["media_player"].clear()
+    other.state = "paused"
+    handle({"now_playing": metadata()})
+    player._set_attrs.assert_not_called()
+    other.state = "idle"
     handle({"now_playing": metadata(), "source_entry_id": "other"})
     player._set_attrs.assert_not_called()
     handle({"now_playing": metadata()})

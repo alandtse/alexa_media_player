@@ -953,6 +953,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             players = account["entities"]["media_player"].values()
             ambiguous = any(
                 other is not self
+                and getattr(other, "state", None)
+                in (MediaPlayerState.PLAYING, MediaPlayerState.PAUSED)
                 and (
                     media_id_from_reference(getattr(other, "_waiting_media_id", None))
                     == media_id

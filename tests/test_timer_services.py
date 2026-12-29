@@ -85,7 +85,7 @@ async def test_delete_timer_deletes_a_timer(timer_id):
 @pytest.mark.asyncio
 async def test_refused_timer_delete_does_not_suppress_event():
     """A timer that Amazon refuses to cancel must still be allowed to expire."""
-    services, _, schedule = make_services()
+    services, login, schedule = make_services()
     add_timer(services)
     sensor = MagicMock()
     get_account(services.hass, EMAIL)["entities"]["sensor"] = {
@@ -104,7 +104,9 @@ async def test_refused_timer_delete_does_not_suppress_event():
     sensor.finish_timer_cancellation.assert_called_once_with(
         sensor.begin_timer_cancellation.return_value, success=False
     )
-    schedule.assert_not_called()
+    schedule.assert_called_once_with(
+        services.hass, EMAIL, device_serial=SERIAL, reason="delete_timer", url=login.url
+    )
 
 
 @pytest.mark.asyncio

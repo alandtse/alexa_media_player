@@ -900,6 +900,44 @@ def test_create_schema_smart_alarm_window_overflow():
         )
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("35.0", 35), (" 40 ", 40), ("6e1", 60), ("10.000000000000000000", 10)],
+)
+def test_create_schema_smart_alarm_window_exact_strings(value, expected):
+    data = CREATE_ALARM_SCHEMA(
+        {"entity_id": ENTITY_ID, "time": "06:30", "smart_alarm_window": value}
+    )
+    assert data["smart_alarm_window"] == expected
+    assert isinstance(data["smart_alarm_window"], int)
+
+
+@pytest.mark.parametrize(
+    ("value", "match"),
+    [
+        # float() rounds these to 45.0 and 10.0; Decimal keeps the fraction.
+        ("45.000000000000001", "whole number"),
+        ("9.9999999999999999", "between 10 and 60"),
+        ("60.00000000000000001", "between 10 and 60"),
+        ("35.5", "whole number"),
+        # Very long digit strings: out of range, not an overflow or int() limit.
+        pytest.param("1" + "0" * 5000, "between 10 and 60", id="5001-digits"),
+        ("1e400", "between 10 and 60"),
+        ("nan", "must be a number"),
+        ("inf", "must be a number"),
+        ("", "must be a number"),
+    ],
+)
+def test_create_schema_smart_alarm_window_rejects_inexact_strings(value, match):
+    # Precondition: float() really does lose these fractions.
+    assert float("45.000000000000001") == 45.0
+    assert float("9.9999999999999999") == 10.0
+    with pytest.raises(vol.Invalid, match=match):
+        CREATE_ALARM_SCHEMA(
+            {"entity_id": ENTITY_ID, "time": "06:30", "smart_alarm_window": value}
+        )
+
+
 async def _extension_create(**data):
     """Create an alarm and return the call AlexaPy received."""
     calls = []

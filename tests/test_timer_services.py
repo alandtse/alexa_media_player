@@ -24,7 +24,6 @@ from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
 from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.services import DELETE_TIMER_SCHEMA
 
-
 TIMER = {
     "id": "timer-1",
     "notificationIndex": "timer-idx",
@@ -118,6 +117,7 @@ async def test_ambiguous_timer_delete_requests_refresh(error):
     get_account(services.hass, EMAIL)["entities"]["sensor"] = {
         SERIAL: {"Timer": sensor}
     }
+
     async def lose_response(_login, _notification):
         if error is TimeoutError:
             await asyncio.wait_for(asyncio.Event().wait(), timeout=0.01)

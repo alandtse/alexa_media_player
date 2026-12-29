@@ -1750,7 +1750,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     None,
                     "get_device_preferences",
                 ),
-                _timed(AlexaAPI.get_dnd_state(login_obj), None, "get_dnd_state"),
+                _timed(AlexaAPI.get_dnd_state(login_obj), {}, "get_dnd_state"),
                 _timed(
                     AlexaAPI.get_notification_states(login_obj),
                     None,
@@ -1771,7 +1771,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     None,
                     "get_device_preferences",
                 ),
-                _timed(AlexaAPI.get_dnd_state(login_obj), None, "get_dnd_state"),
+                _timed(AlexaAPI.get_dnd_state(login_obj), {}, "get_dnd_state"),
                 _timed(
                     AlexaAPI.get_notification_states(login_obj),
                     None,
@@ -2116,8 +2116,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         for kind, rows in (
             ("bluetooth", metadata_rows(bluetooth, "bluetoothStates")),
             ("preferences", metadata_rows(preferences, "devicePreferences")),
-            ("dnd", metadata_rows(dnd, "doNotDisturbDeviceStatusList")),
-            ("ascending_alarm", ascending_alarm_states),
             ("notification", notification_states),
         ):
             metadata.publish(kind, metadata_sequence, rows)
@@ -2157,6 +2155,37 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             if serial not in metadata.serials:
                 continue
             project_device_metadata(device, metadata, account["devices"])
+
+            # Cached inventory used to retain its last DND enrichment in place.
+            if _used_cached_devices or alexapy_cached_inventory:
+                last = account_data["devices"]["media_player"].get(serial, {})
+                if "dnd" in last:
+                    device["dnd"] = last["dnd"]
+            if dnd is not None and "doNotDisturbDeviceStatusList" in dnd:
+                for dev in dnd["doNotDisturbDeviceStatusList"]:
+                    if dev["deviceSerialNumber"] == serial:
+                        device["dnd"] = dev["enabled"]
+                        _LOGGER.debug("%s: DND %s", dev_name, device["dnd"])
+                        account_data["devices"]["switch"].setdefault(serial, {})[
+                            "dnd"
+                        ] = True
+                        break
+
+            # A failed read keeps the last state
+            if ascending_alarm_states is None:
+                last = account_data["devices"]["media_player"].get(serial, {})
+                if "ascending_alarm" in last:
+                    device["ascending_alarm"] = last["ascending_alarm"]
+            else:
+                device.pop("ascending_alarm", None)
+                if "ASCENDING_ALARM_VOLUME" in device.get("capabilities", []):
+                    for dev in ascending_alarm_states:
+                        if (
+                            dev.get("deviceSerialNumber") == serial
+                            and "ascendingAlarmEnabled" in dev
+                        ):
+                            device["ascending_alarm"] = dev["ascendingAlarmEnabled"]
+                            break
 
             account_data["auth_info"] = device["auth_info"] = auth_info
             account_data["devices"]["media_player"][serial] = device
@@ -3170,11 +3199,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
             last_dnd_update_times[email] = now
 
-        account = _owned_account()
-        if not account or account.get("login_obj") is not login_obj:
-            return
-        metadata = discovery_routing(account).device_metadata
-        sequence = metadata.begin()
         _LOGGER.debug("%s: Updating DND state", hide_email(email))
         try:
             dnd = await AlexaAPI.get_dnd_state(login_obj)
@@ -3196,19 +3220,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             )
             return
 
-        if (
-            _owned_account() is not account
-            or discovery_routing(account).device_metadata is not metadata
-            or not _network_allowed(login_obj)
-        ):
-            return
-        rows = metadata_rows(dnd, "doNotDisturbDeviceStatusList")
-        if metadata.publish("dnd", sequence, rows):
+        if dnd is not None and "doNotDisturbDeviceStatusList" in dnd:
             async_dispatcher_send(
                 hass,
                 f"{DOMAIN}_{hide_email(email)}"[0:32],
                 {
-                    "dnd_update": metadata.accepted_rows("dnd"),
+                    "dnd_update": dnd["doNotDisturbDeviceStatusList"],
+                    # The signal name carries only the email; name the site too.
                     "url": getattr(login_obj, "url", None),
                 },
             )

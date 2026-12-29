@@ -902,9 +902,7 @@ async def test_update_data_account_auth_and_cancel_preconditions(hass):
 @pytest.mark.asyncio
 async def test_update_data_cached_devices_enrichment_and_timeout_fallback(hass):
     metrics = MagicMock()
-    cached = _device(
-        ECHO, "Kitchen", ("MUSIC_SKILL", "TIMERS_AND_ALARMS", "ASCENDING_ALARM_VOLUME")
-    )
+    cached = _device(ECHO, "Kitchen", ("MUSIC_SKILL", "TIMERS_AND_ALARMS"))
     captured = await capture_setup(
         hass,
         metrics=metrics,
@@ -919,11 +917,6 @@ async def test_update_data_cached_devices_enrichment_and_timeout_fallback(hass):
     routing = alexa_media.discovery_routing(account)
     metadata = routing.device_metadata
     metadata.inventory(metadata.begin(), [cached])
-    metadata.publish(
-        "ascending_alarm",
-        metadata.begin(),
-        [{"deviceSerialNumber": ECHO, "ascendingAlarmEnabled": True}],
-    )
     metrics.api_cache.get.return_value = (routing.owner, [cached])
     account["auth_info"] = {"authenticated": True}
 

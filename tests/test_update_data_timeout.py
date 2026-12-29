@@ -1321,7 +1321,6 @@ async def test_cached_inventory_retains_client_metadata_until_success(hass, amaz
         assert client.source_list == ["Local Speaker", "Stereo"]
         assert client.extra_state_attributes["locale"] == "en-CA"
         assert client._timezone == "America/Vancouver"
-        assert client.dnd_state is True
 
         # The cached inventory has expired; AlexaPy falls back to its own list.
         # Successful optional observations still apply to the owned inventory.
@@ -1339,20 +1338,22 @@ async def test_cached_inventory_retains_client_metadata_until_success(hass, amaz
         bt.side_effect = None
         bt.return_value = _bluetooth_inventory(None)
         preferences.return_value = {"devicePreferences": []}
-        dnd.return_value = {"doNotDisturbDeviceStatusList": []}
+        dnd.return_value = {
+            "doNotDisturbDeviceStatusList": [
+                {"deviceSerialNumber": DEVICE_SERIAL, "enabled": False}
+            ]
+        }
         await coordinator._async_refresh()
         assert client.source_list == ["Local Speaker"]
         assert client.extra_state_attributes["locale"] == "en-US"
         assert client._timezone == "UTC"
-        assert client.dnd_state is None
+        assert client.dnd_state is False
 
         bt.return_value = _bluetooth_inventory("Recovered")
         preferences.return_value = configured
-        dnd.return_value = enabled
         await coordinator._async_refresh()
         assert client.source_list == ["Local Speaker", "Recovered"]
         assert client.extra_state_attributes["locale"] == "en-CA"
-        assert client.dnd_state is True
 
         older_started, release_older = asyncio.Event(), asyncio.Event()
         attempts = 0
@@ -1406,12 +1407,10 @@ async def test_cached_inventory_retains_client_metadata_until_success(hass, amaz
         bt.side_effect = None
         bt.return_value = None
         preferences.return_value = None
-        dnd.return_value = None
         invalidate_discovery_authentication(account)
         await coordinator._async_refresh()
         assert client.source_list == ["Local Speaker"]
         assert client.extra_state_attributes["locale"] == "en-US"
-        assert client.dnd_state is None
 
 
 def test_optional_metadata_is_account_owned_and_pruned():
@@ -1494,25 +1493,24 @@ def test_optional_metadata_push_omission_and_reintroduced_serial():
     started = metadata.begin()
     metadata.inventory(metadata.begin(), [{"serialNumber": "B"}])
     metadata.inventory(metadata.begin(), [{"serialNumber": "A"}, {"serialNumber": "B"}])
-    a = {"deviceSerialNumber": "A", "enabled": True}
-    b = {"deviceSerialNumber": "B", "enabled": False}
-    assert metadata.publish("dnd", started, [a, b])
-    assert metadata.accepted_rows("dnd") == [b]
+    a = {"deviceSerialNumber": "A", "locale": "en-CA"}
+    b = {"deviceSerialNumber": "B", "locale": "en-US"}
+    assert metadata.publish("preferences", started, [a, b])
+    assert metadata.read("preferences", "A") is None
+    assert metadata.read("preferences", "B") == b
 
 
 def test_project_optional_metadata_retains_and_clears():
     metadata = DeviceMetadata()
     device = {
         "serialNumber": "A",
-        "capabilities": ["TIMERS_AND_ALARMS", "ASCENDING_ALARM_VOLUME"],
+        "capabilities": ["TIMERS_AND_ALARMS"],
     }
     devices = {"switch": {}, "number": {}}
     metadata.inventory(metadata.begin(), [device])
     data = {
         "bluetooth": {"pairedDeviceList": []},
         "preferences": {"locale": "en-CA", "timeZoneId": "America/Vancouver"},
-        "dnd": {"enabled": False},
-        "ascending_alarm": {"ascendingAlarmEnabled": True},
         "notification": {"volumeLevel": 30, "softwareVersion": "1"},
     }
     for kind, fields in data.items():
@@ -1521,9 +1519,7 @@ def test_project_optional_metadata_retains_and_clears():
         )
     project_device_metadata(device, metadata, devices)
     assert device["locale"] == "en-CA"
-    assert device["dnd"] is False
     assert device["notification_volume"] == 30
-    assert device["ascending_alarm"] is True
     assert device["bluetooth_state"]["pairedDeviceList"] == []
     for kind in data:
         assert not metadata.publish(kind, metadata.begin(), None)
@@ -1534,7 +1530,7 @@ def test_project_optional_metadata_retains_and_clears():
     project_device_metadata(device, metadata, devices)
     assert device == {
         "serialNumber": "A",
-        "capabilities": ["TIMERS_AND_ALARMS", "ASCENDING_ALARM_VOLUME"],
+        "capabilities": ["TIMERS_AND_ALARMS"],
     }
 
 

@@ -54,7 +54,6 @@ from .const import (
     SERVICE_DISABLE_ALARM,
     SERVICE_ENABLE_ALARM,
 )
-from .discovery_routing import discovery_routing
 from .display import (
     DISPLAY_REGISTRATION_ATTEMPTS,
     DISPLAY_REGISTRATION_RETRY_DELAY,
@@ -507,30 +506,9 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
                 return
         except AttributeError:
             pass
-        account = None
-        routing = None
-        if self._switch_property == "dnd_state" and self.hass is not None:
-            account = get_account_or_none(
-                self.hass, self.email, getattr(self._login, "url", None)
-            )
-            if account is not None:
-                routing = discovery_routing(account)
-        owner = routing.owner if routing is not None else None
         success = await getattr(self.alexa_api, self._switch_function)(state)
         # if function returns success, make immediate state change
         if success:
-            if routing is not None:
-                if (
-                    get_account_or_none(
-                        self.hass, self.email, getattr(self._login, "url", None)
-                    )
-                    is not account
-                    or discovery_routing(account).owner is not owner
-                ):
-                    return
-                routing.device_metadata.accept_dnd(
-                    self._client.device_serial_number, state
-                )
             setattr(self._client, self._switch_property, state)
             _LOGGER.debug(
                 "Setting %s to %s",
@@ -853,10 +831,6 @@ class AscendingAlarmSwitch(SwitchDevice, AlexaMedia):
     @_catch_login_errors
     async def _set_ascending_alarm(self, enabled: bool) -> None:
         device = self._device
-        account = get_account(self.hass, self.email, getattr(self._login, "url", None))
-        routing = discovery_routing(account)
-        owner = routing.owner
-        serial = self._client.device_serial_number
         if not await AlexaAPI.set_ascending_alarm(
             self._login,
             self._client.device_serial_number,
@@ -866,16 +840,7 @@ class AscendingAlarmSwitch(SwitchDevice, AlexaMedia):
             raise HomeAssistantError(
                 f"Could not set ascending alarm on {self._client.device_name}"
             )
-        if (
-            get_account_or_none(
-                self.hass, self.email, getattr(self._login, "url", None)
-            )
-            is not account
-            or discovery_routing(account).owner is not owner
-        ):
-            return
-        routing.device_metadata.accept_ascending_alarm(serial, enabled)
-        self._device["ascending_alarm"] = enabled
+        device["ascending_alarm"] = enabled
         self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs):

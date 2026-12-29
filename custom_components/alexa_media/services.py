@@ -158,6 +158,7 @@ def local_alarm_time(value):
 
 UPDATE_ALARM_SCHEMA = vol.Schema(
     {
+        vol.Optional("sound_id"): vol.All(cv.string, vol.Strip, vol.Length(min=1)),
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
         vol.Required(ATTR_ALARM_ID): cv.string,
         vol.Required(ATTR_TIME): local_alarm_time,
@@ -168,6 +169,7 @@ UPDATE_ALARM_SCHEMA = vol.Schema(
 )
 CREATE_ALARM_SCHEMA = vol.Schema(
     {
+        vol.Optional("sound_id"): vol.All(cv.string, vol.Strip, vol.Length(min=1)),
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
         vol.Required(ATTR_TIME): cv.time,
         vol.Optional(ATTR_DAYS, default=[]): vol.All(
@@ -1143,6 +1145,36 @@ class AlexaMediaServices:
                 result[self._music_key(provider, entity)] = asset_id
         return result
 
+    async def _validate_alarm_sound(self, login, serial, sound_id) -> None:
+        """Refuse a sound the target Echo doesn't offer; Alexa would replace it."""
+        account = get_account_or_none(self.hass, login.email, login.url)
+        if sound_id.startswith("MUSIC-"):
+            alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
+            if all(alarm_sound(alarm) != sound_id for alarm in alarms.values()):
+                raise ServiceValidationError("No alarm on this Echo uses this music")
+            return
+        device = safe_get(account, ["devices", "media_player", serial], {})
+        try:
+            sounds = await AlexaAPI.get_notification_sounds(
+                login,
+                serial,
+                device.get("deviceType"),
+                device.get("softwareVersion", ""),
+            )
+        except AlexapyLoginError as err:
+            await self._report_alarm_login_error(login)
+            raise HomeAssistantError(
+                "Alexa login failed while reading the alarm sounds"
+            ) from err
+        except (AlexapyError, TimeoutError, ClientError) as err:
+            raise HomeAssistantError("Could not read the alarm sounds") from err
+        if not sounds:
+            raise HomeAssistantError("Could not read the alarm sounds. Retry shortly.")
+        if sound_id not in [s.get("id") for s in sounds if isinstance(s, dict)]:
+            raise ServiceValidationError("Unknown alarm sound for this Echo")
+        if not self._alarm_login_current(login):
+            raise HomeAssistantError("Alexa login changed. Retry the alarm action.")
+
     async def create_alarm(self, call: ServiceCall) -> bool:
         """Create an alarm on a device.
 
@@ -1158,6 +1190,9 @@ class AlexaMediaServices:
         alarm_type = call.data.get("alarm_type", "default")
         music_provider = call.data.get("music_provider")
         music_entity = call.data.get("music_entity")
+        sound_id = call.data.get("sound_id")
+        if sound_id and (alarm_type == "music" or music_provider or music_entity):
+            raise ServiceValidationError("Choose either sound_id or music parameters")
         if alarm_type == "music":
             if not music_provider or not music_entity:
                 raise ServiceValidationError(
@@ -1168,9 +1203,17 @@ class AlexaMediaServices:
         login_obj, serial, device_type, time_zone = self._resolve_alarm_device(
             entity_id, require_valid_zone=True
         )
-        alarm_when, alarm_repeat = resolve_alarm_schedule(
-            call.data.get(ATTR_TIME), days, time_zone
-        )
+        schedule = resolve_alarm_schedule(call.data.get(ATTR_TIME), days, time_zone)
+        if sound_id:
+            await self._validate_alarm_sound(login_obj, serial, sound_id)
+            # The lookup can cross midnight or the alarm time itself.
+            if schedule != resolve_alarm_schedule(
+                call.data.get(ATTR_TIME), days, time_zone
+            ):
+                raise HomeAssistantError(
+                    "The alarm date changed while reading the sounds. Retry."
+                )
+        alarm_when, alarm_repeat = schedule
         if alarm_type == "music":
             import uuid
 
@@ -1196,7 +1239,7 @@ class AlexaMediaServices:
                 device_type,
                 alarm_when,
                 alarm_repeat,
-                f"MUSIC-{music_alarm_id}" if alarm_type == "music" else None,
+                f"MUSIC-{music_alarm_id}" if alarm_type == "music" else sound_id,
             ),
             login_obj,
             serial,
@@ -1205,7 +1248,7 @@ class AlexaMediaServices:
         )
 
     async def update_alarm(self, call: ServiceCall) -> bool:
-        """Edit an active alarm without replacing its sound or music asset."""
+        """Edit an active alarm, keeping its sound unless another is chosen."""
         entity_id = call.data[ATTR_ENTITY_ID]
         await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
         login, serial, alarm, zone = self._resolve_alarm(
@@ -1240,6 +1283,9 @@ class AlexaMediaServices:
             raise ServiceValidationError("Monthly alarms cannot be edited")
 
         with self._alarm_write(serial, index):
+            if new_sound := call.data.get("sound_id"):
+                await self._validate_alarm_sound(login, serial, new_sound)
+                sound = new_sound
             await self._verify_active_alarm(login, serial, alarm, zone)
             clock = call.data[ATTR_TIME]
             if call.data.get(ATTR_DAYS) is not None:
@@ -1290,6 +1336,28 @@ class AlexaMediaServices:
             raise ServiceValidationError("Invalid alarm schedule") from err
         return next_alarm_time(clock, [], start, zone), None
 
+    async def _read_notifications(self, login, **kwargs) -> list:
+        """Read the notifications from Alexa, once more after a skipped read."""
+        try:
+            rows = await AlexaAPI.get_notifications(login, **kwargs)
+            if rows is None:
+                await asyncio.sleep(ALEXAPY_NOTIFICATION_COOLDOWN)
+                if not self._alarm_login_current(login):
+                    raise HomeAssistantError(
+                        "Alexa login changed. Retry the alarm edit."
+                    )
+                rows = await AlexaAPI.get_notifications(login, **kwargs)
+        except AlexapyLoginError as err:
+            await self._report_alarm_login_error(login)
+            raise HomeAssistantError(
+                "Alexa login failed while checking the alarm"
+            ) from err
+        except (AlexapyError, TimeoutError, ClientError) as err:
+            raise HomeAssistantError("Could not verify the alarm with Alexa") from err
+        if not isinstance(rows, list):
+            raise HomeAssistantError("Could not verify the alarm. Retry shortly.")
+        return rows
+
     async def _verify_active_alarm(self, login, serial, alarm, zone):
         """Refuse a stale selection, especially an alarm turned off in the app."""
         url = getattr(login, "url", None)
@@ -1310,24 +1378,7 @@ class AlexaMediaServices:
             "sound",
         )
         expected = deepcopy({field: alarm.get(field) for field in fields})
-        try:
-            rows = await AlexaAPI.get_notifications(login)
-            if rows is None:
-                await asyncio.sleep(ALEXAPY_NOTIFICATION_COOLDOWN)
-                if not self._alarm_login_current(login):
-                    raise HomeAssistantError(
-                        "Alexa login changed. Retry the alarm edit."
-                    )
-                rows = await AlexaAPI.get_notifications(login)
-        except AlexapyLoginError as err:
-            await self._report_alarm_login_error(login)
-            raise HomeAssistantError(
-                "Alexa login failed while checking the alarm"
-            ) from err
-        except (AlexapyError, TimeoutError, ClientError) as err:
-            raise HomeAssistantError("Could not verify the alarm with Alexa") from err
-        if not isinstance(rows, list):
-            raise HomeAssistantError("Could not verify the alarm. Retry shortly.")
+        rows = await self._read_notifications(login)
         matches = [
             row
             for row in rows
@@ -1336,6 +1387,8 @@ class AlexaMediaServices:
             and row.get("notificationIndex") == index
         ]
         current = get_account_or_none(self.hass, login.email, url)
+        # Any refresh replaces the cached alarm, so compare what it says.
+        cached = safe_get(current, ["notifications", serial, "Alarm", index])
         device_zone = safe_get(
             current, ["devices", "media_player", serial, "timeZoneId"]
         )
@@ -1344,13 +1397,13 @@ class AlexaMediaServices:
             or current is None
             or current.get("login_obj") is not login
             or {serial, "*"}.intersection(current.get("notifications_pending", set()))
-            or safe_get(current, ["notifications", serial, "Alarm", index]) is not alarm
+            or not isinstance(cached, dict)
             or device_zone != str(zone)
-            or alarm.get("notificationIndex") != index
+            or cached.get("notificationIndex") != index
             or len(matches) != 1
             or any(
                 row.get(k) != v
-                for row in (matches[0], alarm)
+                for row in (matches[0], cached)
                 for k, v in expected.items()
             )
         ):
@@ -1398,24 +1451,38 @@ class AlexaMediaServices:
         login_obj, serial, alarm, time_zone = self._resolve_alarm(
             entity_id, call.data.get(ATTR_ALARM_ID), require_valid_zone=True
         )
-        try:
-            alarm_time = datetime.time.fromisoformat(alarm["originalTime"][:8])
-            start = datetime.date.fromisoformat(alarm["originalDate"])
-        except (KeyError, TypeError, ValueError) as err:
-            raise ServiceValidationError(
-                f"Alarm {alarm.get('id')} on {entity_id} has no time"
-            ) from err
-        days = alarm_days(alarm)
-        if alarm.get("recurringPattern") and not days:
-            raise ServiceValidationError(
-                f"Can't tell when alarm {alarm.get('id')} on {entity_id} repeats"
-            )
-        when = next_alarm_time(alarm_time, days, start, time_zone)
-        with self._alarm_write(serial, alarm.get("notificationIndex")):
-            return await self._change_alarm(
-                AlexaAPI.enable_alarm(
-                    login_obj, alarm["notificationIndex"], when, alarm_sound(alarm)
+        index = alarm.get("notificationIndex")
+        with self._alarm_write(serial, index):
+            # Enabling sends the schedule and sound again, and the cached ones may
+            # predate an edit.
+            rows = await self._read_notifications(login_obj, skip_cooldown=True)
+            alarm = next(
+                (
+                    row
+                    for row in rows
+                    if isinstance(row, dict)
+                    and row.get("deviceSerialNumber") == serial
+                    and row.get("notificationIndex") == index
                 ),
+                None,
+            )
+            if alarm is None or not self._alarm_login_current(login_obj):
+                raise HomeAssistantError("The alarm changed. Refresh and retry.")
+            try:
+                alarm_time = datetime.time.fromisoformat(alarm["originalTime"][:8])
+                start = datetime.date.fromisoformat(alarm["originalDate"])
+            except (KeyError, TypeError, ValueError) as err:
+                raise ServiceValidationError(
+                    f"Alarm {alarm.get('id')} on {entity_id} has no time"
+                ) from err
+            days = alarm_days(alarm)
+            if alarm.get("recurringPattern") and not days:
+                raise ServiceValidationError(
+                    f"Can't tell when alarm {alarm.get('id')} on {entity_id} repeats"
+                )
+            when = next_alarm_time(alarm_time, days, start, time_zone)
+            return await self._change_alarm(
+                AlexaAPI.enable_alarm(login_obj, index, when, alarm_sound(alarm)),
                 login_obj,
                 serial,
                 entity_id,

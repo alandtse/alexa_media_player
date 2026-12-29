@@ -1639,6 +1639,10 @@ async def async_publish_notification_snapshot(
     ):
         return
     if defer_mobile:
+        if not accept_legacy:
+            # A superseded worker read is followed by a fresh legacy read.
+            # Do not republish the newer snapshot before that reread.
+            return
         # The legacy refresh worker must be free to read subsequent Echo pushes
         # even while mobile I/O is suspended. Coalesce requests in one task.
         account["mobile_notification_pending"] = True

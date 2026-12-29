@@ -1928,6 +1928,7 @@ async def test_superseded_snapshot_names_its_config_entry(hass):
     )
     await captured.close()
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("auth_error", [False, True])
 async def test_echo_refresh_not_blocked_by_mobile_enrichment(hass, auth_error):

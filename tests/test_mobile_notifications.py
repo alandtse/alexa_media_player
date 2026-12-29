@@ -71,6 +71,8 @@ async def test_alarm_snapshot_retained_and_recovered(monkeypatch):
 )
 async def test_timer_recovery_backoff_and_removal(monkeypatch, throttled):
     state = account()
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(amp, "time", SimpleNamespace(monotonic=lambda: clock.now))
     login = SimpleNamespace(email="test@example.com")
     deadline = (amp.dt.utcnow() + timedelta(minutes=10)).isoformat()
     state["mobile_timer_known"] = {KEY: deadline}
@@ -106,17 +108,17 @@ async def test_timer_recovery_backoff_and_removal(monkeypatch, throttled):
         )
 
     assert await refresh() == []
-    assert state["mobile_timer_retry_at"] > time.monotonic()
+    assert state["mobile_timer_retry_at"] > clock.now
     schedule.assert_called_once()
     assert await refresh() == []
     assert get_timer.await_count == 1
-    state["mobile_timer_retry_at"] = 0
+    clock.now += 65
     rows = await refresh()
     assert rows[0]["deviceSerialNumber"] == "phone"
     assert rows[0]["remainingTime"] > 0
     assert state["mobile_timer_observed"] == {"phone"}
     unsubscribe.assert_called_once()
-    state["mobile_timer_hints"][KEY] = (time.monotonic(), "DELETE")
+    state["mobile_timer_hints"][KEY] = (clock.now, "DELETE")
     assert await refresh() == []
     assert state["mobile_timer_known"] == {}
     assert state["mobile_timer_rows"] == {}
@@ -501,6 +503,57 @@ async def test_failed_timer_ids_do_not_starve_later_ids(monkeypatch, source):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("raises", [False, True])
+async def test_failed_timer_retries_respect_each_attempt_deadline(monkeypatch, raises):
+    state = account()
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(amp, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    other_id = "12345678-1234-1234-1234-123456789abd_TIMER"
+    other_key = ("phone", other_id)
+    hints = state["mobile_timer_hints"] = {KEY: (clock.now, "CREATE")}
+    monkeypatch.setattr(
+        amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
+    )
+    timer = AsyncMock(
+        side_effect=RuntimeError("temporary failure") if raises else None,
+        return_value=(500, None),
+    )
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", timer, raising=False)
+    schedule = Mock(return_value=Mock())
+    monkeypatch.setattr(amp, "async_call_later", schedule)
+
+    async def refresh():
+        return await amp.async_merge_mobile_notifications(
+            None, state, SimpleNamespace(email="test@example.com"), [], lambda: state
+        )
+
+    assert await refresh() == []
+    assert timer.await_count == 1
+    # An unsolicited push must not shorten the failed lookup's cooldown.
+    clock.now += 5
+    hints[KEY] = (clock.now, "UPDATE")
+    assert await refresh() == []
+    assert timer.await_count == 1
+    # New IDs can still be read immediately.
+    clock.now += 5
+    hints[other_key] = (clock.now, "CREATE")
+    assert await refresh() == []
+    assert [call.args[1] for call in timer.await_args_list] == [TIMER_ID, other_id]
+    clock.now = 164
+    assert await refresh() == []
+    assert timer.await_count == 2
+    clock.now = 165
+    assert await refresh() == []
+    assert [call.args[1] for call in timer.await_args_list[2:]] == [TIMER_ID]
+    assert schedule.call_args.args[1] == 10
+    clock.now = 175
+    assert await refresh() == []
+    assert [call.args[1] for call in timer.await_args_list[2:]] == [TIMER_ID, other_id]
+    assert await refresh() == []
+    assert timer.await_count == 4
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["refused", "recovered", "repeated_error"])
 @pytest.mark.parametrize("method", ["get_alarms", "get_timer"])
 async def test_mobile_worker_retries_recovered_login(monkeypatch, outcome, method):
@@ -534,8 +587,10 @@ async def test_mobile_worker_retries_recovered_login(monkeypatch, outcome, metho
 @pytest.mark.asyncio
 async def test_mobile_recovery_refresh_does_not_read_legacy(monkeypatch):
     state = account()
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(amp, "time", SimpleNamespace(monotonic=lambda: clock.now))
     state["login_obj"] = SimpleNamespace(email="test@example.com")
-    state["mobile_timer_hints"] = {KEY: (time.monotonic(), "CREATE")}
+    state["mobile_timer_hints"] = {KEY: (clock.now, "CREATE")}
     legacy = [{"type": "Reminder", "deviceSerialNumber": "echo"}]
     publish = Mock()
     hass = SimpleNamespace(async_create_task=asyncio.create_task)
@@ -560,7 +615,7 @@ async def test_mobile_recovery_refresh_does_not_read_legacy(monkeypatch):
         hass, state, state["login_obj"], legacy, lambda: state, publish
     )
     stamp = state["legacy_notification_timestamp"]
-    state["mobile_timer_retry_at"] = 0
+    clock.now += 65
     later.call_args.args[2](None)
     await state["mobile_notification_task"]
     assert timer.await_count == 2

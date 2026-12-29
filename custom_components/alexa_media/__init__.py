@@ -1843,10 +1843,13 @@ async def async_merge_mobile_notifications(
             for key in list(attempted):
                 if key not in pending:
                     attempted.pop(key)
-            if time.monotonic() >= account_dict.get("mobile_timer_retry_at", 0):
+            attempt_time = time.monotonic()
+            if attempt_time >= account_dict.get("mobile_timer_retry_at", 0):
                 batch = [key for key in pending if key not in attempted]
                 if not batch:
-                    batch = list(attempted)
+                    batch = [
+                        key for key in attempted if attempt_time - attempted[key] >= 65
+                    ]
                 for key in batch[:4]:
                     attempted.pop(key, None)
                     attempted[key] = time.monotonic()
@@ -1861,11 +1864,11 @@ async def async_merge_mobile_notifications(
                         if owned_account() is account_dict and not account_dict.get(
                             "last_called_service_unloading"
                         ):
-                            if (
-                                await async_recover_login(hass, login_obj)
-                                and on_login_recovered
-                            ):
-                                on_login_recovered()
+                            if await async_recover_login(hass, login_obj):
+                                # The worker already bounds retries after login recovery.
+                                attempted.pop(key, None)
+                                if on_login_recovered:
+                                    on_login_recovered()
                         raise
                     except AlexapyTooManyRequestsError:
                         # Host discovery can raise instead of returning HTTP 429.

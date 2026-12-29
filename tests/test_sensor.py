@@ -1019,9 +1019,45 @@ def _superseded_timers(sensor, timers, version="1", published=None):
     snapshot = {"SERIAL123": {"Timer": _timer_notifications(timers, version=version)}}
     with patch(
         "custom_components.alexa_media.sensor.get_account",
-        return_value={"notifications": {"SERIAL123": {"Timer": published or {}}}},
+        return_value={
+            "config_entry": SimpleNamespace(entry_id="entry"),
+            "notifications": {"SERIAL123": {"Timer": published or {}}},
+        },
     ):
-        sensor._handle_event({"superseded_notifications": snapshot})
+        sensor._handle_event(
+            {"superseded_notifications": snapshot, "config_entry_id": "entry"}
+        )
+
+
+def test_superseded_completion_stays_with_its_config_entry() -> None:
+    """Another site with the same email and timer ignores the late response."""
+    hass = MagicMock()
+    accounts = {}
+    sensors = {}
+    for url in ("amazon.com", "amazon.co.uk"):
+        accounts[url] = install_account(hass, "test@example.com", {}, url=url)
+        sensors[url] = _timer_sensor({"tea": TEA_MS, "pasta": 30000})
+        sensors[url]._client._login = SimpleNamespace(url=url)
+        sensors[url].hass = hass
+    snapshot = {"SERIAL123": {"Timer": _timer_notifications({"tea": 0})}}
+    us, uk = (
+        {
+            "superseded_notifications": snapshot,
+            "config_entry_id": account.config_entry.entry_id,
+        }
+        for account in accounts.values()
+    )
+
+    sensors["amazon.co.uk"]._handle_event(us)
+    assert _fired_timer_ids(sensors["amazon.co.uk"]) == []
+
+    sensors["amazon.com"]._handle_event(us)
+    sensors["amazon.com"]._handle_event(us)
+    assert _fired_timer_ids(sensors["amazon.com"]) == ["tea"]
+
+    # The sibling's response did not use up this entry's run.
+    sensors["amazon.co.uk"]._handle_event(uk)
+    assert _fired_timer_ids(sensors["amazon.co.uk"]) == ["tea", "tea"]
 
 
 @pytest.mark.parametrize(
@@ -1080,9 +1116,15 @@ def test_superseded_completion_needs_an_explicit_zero(remaining) -> None:
     if remaining == "missing":
         del timers["tea"]["remainingTime"]
 
-    with patch("custom_components.alexa_media.sensor.get_account", return_value={}):
+    with patch(
+        "custom_components.alexa_media.sensor.get_account",
+        return_value={"config_entry": SimpleNamespace(entry_id="entry")},
+    ):
         sensor._handle_event(
-            {"superseded_notifications": {"SERIAL123": {"Timer": timers}}}
+            {
+                "superseded_notifications": {"SERIAL123": {"Timer": timers}},
+                "config_entry_id": "entry",
+            }
         )
 
     assert _fired_timer_ids(sensor) == []

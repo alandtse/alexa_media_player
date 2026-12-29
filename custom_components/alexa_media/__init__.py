@@ -2338,7 +2338,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             async_dispatcher_send(
                 hass,
                 f"{DOMAIN}_{hide_email(email)}"[0:32],
-                {"superseded_notifications": notifications},
+                {
+                    "superseded_notifications": notifications,
+                    # Another config entry can listen on the same signal.
+                    "config_entry_id": config_entry.entry_id,
+                },
             )
             return False
         account_dict["notifications_read_started"] = read_started

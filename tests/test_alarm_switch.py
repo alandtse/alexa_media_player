@@ -349,3 +349,21 @@ async def test_toggle_before_media_player_added(hass, entry, account_dict):
 
     with pytest.raises(HomeAssistantError, match="not loaded yet"):
         await alarm.async_turn_off()
+
+
+async def test_switch_survives_recurrence_edit(hass, entry, account_dict):
+    """Keep the original entity and registry settings through a one-off edit."""
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    await setup_switches(hass, entry)
+    original = alarm_entity(hass, "idx-1")
+    registry = er.async_get(hass)
+    registry.async_update_entity(original, name="Morning radio")
+    for pattern in (None, "XXXX-WD"):
+        account_dict["notifications"] = snapshot(
+            {**WEEKDAYS, "recurringPattern": pattern}
+        )
+        async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+        await hass.async_block_till_done()
+        assert alarm_entity(hass, "idx-1") == original
+        assert registry.async_get(original).name == "Morning radio"
+        assert hass.states.get(original).state != "unavailable"

@@ -123,8 +123,9 @@ If the requested time has passed on the original date, Alexa uses the next
 occurrence of that time, which can move the alarm to a later date.
 Setting `days: []` schedules the next one-off occurrence of the requested time.
 This can move a future alarm to today.
-Converting a repeating alarm to a one-off this way also removes its Home
-Assistant alarm switch, so automations that use that switch stop working.
+A repeating alarm converted to a one-off keeps its registered Home Assistant
+switch while the notification index stays the same. New one-off alarms do not
+get a switch.
 Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 `everyday` presets work as for `create_alarm`. Use each preset alone.
 

@@ -101,7 +101,7 @@ def is_known_ha_bridge(appliance: dict[str, Any] | None) -> bool:
     return False
 
 
-def is_local(appliance: dict[str, Any]) -> bool:
+def is_local(appliance: dict[str, Any], *, allow_third_party: bool = True) -> bool:
     """Test whether locally connected.
 
     This is mainly present to prevent loops with the official Alexa integration.
@@ -157,7 +157,9 @@ def is_local(appliance: dict[str, Any]) -> bool:
         ):
             return False
 
-        if any(brand in manufacturer for brand in third_party_manufacturers):
+        if allow_third_party and any(
+            brand in manufacturer for brand in third_party_manufacturers
+        ):
             return True
 
     # Zigbee devices are guaranteed to be local and have a particular pattern of id
@@ -175,7 +177,7 @@ def is_alexa_guard(appliance: dict[str, Any]) -> bool:
 
 
 def is_temperature_sensor(appliance: dict[str, Any]) -> bool:
-    """Is the given appliance the temperature sensor of an Echo."""
+    """Is the given appliance a supported non-AIAQM temperature sensor."""
     return (
         is_local(appliance)
         and has_capability(appliance, "Alexa.TemperatureSensor", "temperature")
@@ -396,6 +398,8 @@ class AlexaCapabilityState(TypedDict, total=False):
 def parse_alexa_entities(
     network_details: list[dict[str, Any]] | None,
     debug: bool = False,
+    *,
+    extended_entity_discovery: bool = False,
 ) -> AlexaEntities:
     # pylint: disable=too-many-locals
     """Turn the network details into a list of useful entities with the important details extracted."""
@@ -494,6 +498,14 @@ def parse_alexa_entities(
             guards.append(processed_appliance)
 
         elif is_temperature_sensor(appliance):
+            # Native temperature sensors predate extended discovery. Skill
+            # endpoints must opt in, even when is_local() accepts their brand.
+            if not extended_entity_discovery and (
+                is_skill(appliance)
+                or appliance_id.startswith("SKILL_")
+                or not is_local(appliance, allow_third_party=False)
+            ):
+                continue
             if debug:
                 _LOGGER.debug(
                     "Added temperature sensor: %s", processed_appliance["name"]

@@ -1881,10 +1881,22 @@ async def async_merge_mobile_notifications(
                     if status in (401, 429):
                         account_dict["mobile_timer_retry_at"] = time.monotonic() + 60
                         break
+                    row = (
+                        mobile_timer_row(serial, timer_id, payload)
+                        if status == 200
+                        else None
+                    )
+                    removed = status == 404 and (
+                        key in known
+                        or key in cached
+                        or (hint and hint[1] in ("DELETE", "DELETED"))
+                    )
                     if hints.get(key) != hint:
-                        # A newer event arrived while reading.
+                        # A newer event arrived while reading. Revalidate promptly
+                        # if this lookup was authoritative, not a failure.
+                        if row is not None or removed:
+                            attempted.pop(key, None)
                         continue
-                    row = mobile_timer_row(serial, timer_id, payload)
                     if row is not None:
                         ready.add(serial)
                         observed_at = dt.utcnow()
@@ -1937,11 +1949,7 @@ async def async_merge_mobile_notifications(
                         hints.pop(key, None)
                         recovery.discard(key)
                         attempted.pop(key, None)
-                    elif status == 404 and (
-                        key in known
-                        or key in cached
-                        or (hint and hint[1] in ("DELETE", "DELETED"))
-                    ):
+                    elif removed:
                         # Invalidate the exact run synchronously, before any
                         # storage/network await can cross its deadline.
                         run = runs.pop(key, None)

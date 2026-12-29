@@ -554,6 +554,66 @@ async def test_failed_timer_retries_respect_each_attempt_deadline(monkeypatch, r
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["valid", "missing", "malformed", "failed"])
+async def test_superseded_timer_read_revalidates_overlapping_delete(
+    monkeypatch, outcome
+):
+    state = account()
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(amp, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    hints = state["mobile_timer_hints"] = {KEY: (clock.now, "CREATE")}
+    deadline = (amp.dt.utcnow() + timedelta(minutes=2)).isoformat()
+    payload = {"id": TIMER_ID, "status": "ON", "triggerTime": deadline}
+    monkeypatch.setattr(
+        amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
+    )
+    timer = AsyncMock(return_value=(200, payload))
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", timer, raising=False)
+    schedule = Mock(return_value=Mock())
+    monkeypatch.setattr(amp, "async_call_later", schedule)
+
+    async def refresh():
+        return await amp.async_merge_mobile_notifications(
+            None, state, SimpleNamespace(email="test@example.com"), [], lambda: state
+        )
+
+    assert [row["id"] for row in await refresh()] == [TIMER_ID]
+    run = state["mobile_timer_runs"][KEY]
+    hints[KEY] = (clock.now, "UPDATE")
+
+    async def overlapping_delete(_login, _timer_id):
+        hints[KEY] = (clock.now, "DELETE")
+        return {
+            "valid": (200, payload),
+            "missing": (404, None),
+            "malformed": (200, {"id": TIMER_ID}),
+            "failed": (500, None),
+        }[outcome]
+
+    timer.side_effect = overlapping_delete
+    assert [row["id"] for row in await refresh()] == [TIMER_ID]
+    assert hints[KEY][1] == "DELETE"
+    assert state["mobile_timer_runs"][KEY] is run
+    assert not run.cancelled
+    authoritative = outcome in ("valid", "missing")
+    assert (KEY not in state["mobile_timer_attempted"]) is authoritative
+    assert schedule.call_args.args[1] == (1 if authoritative else 65)
+
+    clock.now += 1
+    timer.side_effect = None
+    timer.return_value = (404, None)
+    if not authoritative:
+        assert [row["id"] for row in await refresh()] == [TIMER_ID]
+        assert timer.await_count == 2
+        clock.now += 64
+    assert await refresh() == []
+    assert timer.await_count == 3
+    assert run.cancelled
+    assert KEY not in hints
+    assert KEY not in state["mobile_timer_runs"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["refused", "recovered", "repeated_error"])
 @pytest.mark.parametrize("method", ["get_alarms", "get_timer"])
 async def test_mobile_worker_retries_recovered_login(monkeypatch, outcome, method):

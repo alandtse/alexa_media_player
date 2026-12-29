@@ -1633,6 +1633,64 @@ async def test_cold_device_recovers_after_429_with_advancing_clocks(
     assert runtime.account["last_called"]["timestamp"] == NOW
 
 
+async def test_pending_hint_keeps_deduplication_across_cooldowns(runtime, monkeypatch):
+    """Newer activity cannot evict a key still reachable by a pending hint."""
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = 100
+    clock.time.return_value = NOW / 1000
+
+    async def sleep(delay):
+        clock.monotonic.return_value += delay
+        clock.time.return_value += delay
+
+    monkeypatch.setattr(activity, "time", clock)
+    monkeypatch.setattr(
+        activity, "asyncio", SimpleNamespace(sleep=sleep, Lock=asyncio.Lock)
+    )
+    monkeypatch.setattr(activity.random, "uniform", lambda low, high: high)
+    worker = runtime.worker
+    runtime.account["activity_worker"] = worker
+    worker.watermarks[ECHO] = NOW - 1000
+    old = record(ECHO, NOW - 5000, "out of order")
+    old_key = activity.activity_key(old, activity.eligible_activity(old))
+    unrelated_key = ("UNRELATED", NOW - 5000, "unrelated")
+    runtime.account["published_activity"] = {unrelated_key}
+    retained = []
+
+    async def history(*args, **kwargs):
+        call = runtime.history.await_count
+        if call in (2, 4):
+            raise AlexapyTooManyRequestsError
+        if call in (3, 5):
+            serial = SONOS if call == 3 else "STUDIO"
+            timestamp = int(clock.time.return_value * 1000)
+            worker.hint(serial, CUSTOMER, "test")
+            return [old, record(serial, timestamp, serial)]
+        if call == 6:
+            retained.append(set(runtime.account["published_activity"]))
+        if call == 7:
+            return [old, record(ECHO, NOW, "resolved")]
+        return [old]
+
+    runtime.history.side_effect = history
+    queue(worker, ECHO, NOW)
+    await worker.task
+
+    assert clock.time.return_value > NOW / 1000 + 120
+    assert runtime.history.await_count == 7
+    assert [event["summary"] for event in voice(runtime)] == [
+        "out of order",
+        SONOS,
+        "STUDIO",
+        "resolved",
+    ]
+    assert len(retained) == 1
+    assert old_key in retained[0]
+    assert unrelated_key not in retained[0]
+    assert old_key not in runtime.account["published_activity"]
+    assert worker.watermarks[ECHO] == NOW
+
+
 async def test_failed_page_does_not_restart_exponential_backoff(runtime, monkeypatch):
     clock = Mock(wraps=time)
     clock.monotonic.return_value = 100

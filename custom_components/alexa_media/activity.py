@@ -455,6 +455,13 @@ class ActivityWorker:
             len(self.pending),
         )
 
+    def can_match_activity_key(self, key: tuple[str, int, str | None]) -> bool:
+        """Retain published keys while a pending hint could match them."""
+        return any(
+            hint.serial == key[0] and key[1] >= hint.timestamp - _HINT_TOLERANCE_MS
+            for hint in self.pending
+        )
+
     def match(
         self,
         records: list,

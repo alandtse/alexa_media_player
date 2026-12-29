@@ -414,9 +414,18 @@ async def publish_activity(hass, account, login, records, update_dnd_state) -> b
         return False
     found.sort(key=lambda pair: pair[0]["timestamp"])
     # Retain deduplication across overlapping pages, retries, and worker
-    # replacement, bounded to more than the entire live history window.
+    # replacement. A pending hint can outlive the normal window during
+    # throttling, so keep its reachable keys until that hint is retired.
     cutoff = max(key[1] for key in seen) - 120_000
-    seen.difference_update({key for key in seen if key[1] < cutoff})
+    worker = account.get("activity_worker")
+    seen.difference_update(
+        {
+            key
+            for key in seen
+            if key[1] < cutoff
+            and (worker is None or not worker.can_match_activity_key(key))
+        }
+    )
     players = tuple(
         player
         for player in account.get("entities", {}).get("media_player", {}).values()

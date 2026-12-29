@@ -680,6 +680,57 @@ def test_delete_finished_timer_preserves_completion() -> None:
     assert sorted(_fired_timer_ids(sensor)) == ["pasta", "tea"]
 
 
+@pytest.mark.parametrize("observed_zero", [False, True])
+@pytest.mark.parametrize("repeat_zero", [False, True])
+@pytest.mark.parametrize("stopped", [False, True])
+def test_finished_timer_cleanup_survives_refresh(
+    observed_zero, repeat_zero, stopped
+) -> None:
+    """Deleting a finished timer must preserve its original due callback."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    deadline = scheduler.pending[0][1]
+    finished = {**sensor._next, "remainingTime": 0}
+    if observed_zero:
+        _refresh_timers(sensor, {"tea": 0}, scheduler)
+
+    pending = sensor.begin_timer_cancellation(finished)
+    sensor.finish_timer_cancellation(pending, success=True)
+    if repeat_zero:
+        _refresh_timers(sensor, {"tea": 0}, scheduler)
+    if stopped:
+        _refresh_timers(sensor, {"tea": 0}, scheduler, status="OFF")
+    _refresh_timers(sensor, {}, scheduler)
+
+    assert [when for _, when in scheduler.pending] == [deadline]
+    assert not sensor._cancelled_timer_runs
+    scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == ["tea"]
+    assert not sensor._cleanup_retained_timers
+
+
+def test_released_old_timer_event_does_not_forget_newer_run() -> None:
+    """A refused deletion releases an old run without rearming a newer one."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    pending = sensor.begin_timer_cancellation(sensor._next)
+    scheduler.run_pending()
+    assert not _fired_timer_ids(sensor)
+
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version="2")
+    scheduler.run_pending()
+    sensor.finish_timer_cancellation(pending, success=False)
+    for version in ("2", "1"):
+        _refresh_timers(sensor, {"tea": 0}, scheduler, version=version)
+        _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=version)
+        scheduler.run_pending()
+
+    assert [
+        call.kwargs["event_data"]["event"][1]["version"]
+        for call in sensor.hass.bus.fire.call_args_list
+    ] == ["2", "1"]
+
+
 def test_acknowledged_timer_delete_does_not_suppress_new_run() -> None:
     """Only the deleted version is suppressed."""
     scheduler = _FakeScheduler()

@@ -1114,6 +1114,10 @@ class AlexaMediaServices:
             success = await request
             if reconcile_on_error and success is False:
                 refresh_on_failure = True
+        except asyncio.CancelledError:
+            if reconcile_on_error:
+                refresh_on_failure = True
+            raise
         except AlexapyLoginError as err:
             refresh_on_failure = False
             await self._report_alarm_login_error(login_obj)

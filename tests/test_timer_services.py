@@ -143,6 +143,40 @@ async def test_ambiguous_timer_delete_requests_refresh(error):
 
 
 @pytest.mark.asyncio
+async def test_cancelled_timer_delete_requests_refresh():
+    """Reconcile an interrupted DELETE without swallowing task cancellation."""
+    services, login, schedule = make_services()
+    add_timer(services)
+    sensor = MagicMock()
+    get_account(services.hass, EMAIL)["entities"]["sensor"] = {
+        SERIAL: {"Timer": sensor}
+    }
+    request_sent = asyncio.Event()
+
+    async def interrupted_delete(_login, _notification):
+        request_sent.set()
+        await asyncio.Event().wait()
+
+    with patch.object(
+        AlexaAPI, "delete_notification", autospec=True, side_effect=interrupted_delete
+    ) as delete:
+        task = asyncio.create_task(services.delete_timer(call(timer_id="timer-1")))
+        await asyncio.wait_for(request_sent.wait(), timeout=1)
+        task.cancel("timer request cancelled")
+        with pytest.raises(asyncio.CancelledError, match="timer request cancelled"):
+            await task
+
+    assert task.cancelled()
+    delete.assert_awaited_once_with(login, TIMER)
+    sensor.finish_timer_cancellation.assert_called_once_with(
+        sensor.begin_timer_cancellation.return_value, success=False
+    )
+    schedule.assert_called_once_with(
+        services.hass, EMAIL, device_serial=SERIAL, reason="delete_timer", url=login.url
+    )
+
+
+@pytest.mark.asyncio
 async def test_delete_timer_refreshes_only_selected_marketplace(
     hass, enable_custom_integrations
 ):

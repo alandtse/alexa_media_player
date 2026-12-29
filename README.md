@@ -118,6 +118,11 @@ data:
   time: "08:30:00"
 ```
 
+`create_alarm` and `update_alarm` accept an optional `sound_id`: a tone ID from
+the `sound_ids` attribute of the Echo's alarm sound select, or `MUSIC-<UUID>` for
+music that an alarm on the same Echo already uses. Without it, an edited alarm
+keeps its sound and a new alarm uses the default.
+
 Omitting `days` or setting `days: null` keeps the existing recurrence and a future one-off date.
 If the requested time has passed on the original date, Alexa uses the next
 occurrence of that time, which can move the alarm to a later date.

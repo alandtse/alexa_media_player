@@ -255,6 +255,11 @@ async def test_turn_alarm_off_and_on(hass, entry, account_dict, alarm_services):
     with (
         patch.object(AlexaAPI, "disable_alarm", AsyncMock(return_value=True)) as off,
         patch.object(AlexaAPI, "enable_alarm", AsyncMock(return_value=True)) as on,
+        patch.object(
+            AlexaAPI,
+            "get_notifications",
+            return_value=[{**WEEKDAYS, "deviceSerialNumber": SERIAL}],
+        ),
     ):
         await alarm_switch.async_turn_off()
         off.assert_awaited_once_with(account_dict["login_obj"], "idx-1")

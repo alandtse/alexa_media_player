@@ -95,8 +95,10 @@ therefore be misattributed.
 
 Mobile timer reads depend on notification push hints. New hints are retried
 within a bounded 120-second window; sustained throttling can prevent discovery
-until another push arrives. Persisted IDs are revalidated after restart, but
-timers created while AMP is offline cannot be enumerated. Expiry events are
+until another push arrives. Persisted IDs with an unexpired saved deadline are
+revalidated after restart. Timers created while AMP is offline cannot be
+enumerated, and timers extended while offline are not recovered if their saved
+deadline has already passed at restart. Expiry events are
 based on last verified runs; cancellation confirmed before expiry suppresses
 the event, but a delayed or failed confirmation can leave the result uncertain.
 
@@ -141,6 +143,10 @@ not yet available in Alexa Voice History. Home Assistant can deliver state and
 event updates after the action returns. An unchanged result emits no Last Called
 change event.
 
+Automatic Last Called updates fall back to polling when the HTTP/2 stream
+disconnects or goes stale. Keepalives count as stream activity, but they
+don't reset the ten-minute timeout after the last push command.
+
 ## Editing an active alarm
 
 Use the alarm's ID or notification index from the next-alarm sensor's
@@ -155,13 +161,19 @@ data:
   time: "08:30:00"
 ```
 
+`create_alarm` and `update_alarm` accept an optional `sound_id`: a tone ID from
+the `sound_ids` attribute of the Echo's alarm sound select, or `MUSIC-<UUID>` for
+music that an alarm on the same Echo already uses. Without it, an edited alarm
+keeps its sound and a new alarm uses the default.
+
 Omitting `days` or setting `days: null` keeps the existing recurrence and a future one-off date.
 If the requested time has passed on the original date, Alexa uses the next
 occurrence of that time, which can move the alarm to a later date.
 Setting `days: []` schedules the next one-off occurrence of the requested time.
 This can move a future alarm to today.
-Converting a repeating alarm to a one-off this way also removes its Home
-Assistant alarm switch, so automations that use that switch stop working.
+A repeating alarm converted to a one-off keeps its registered Home Assistant
+switch while the notification index stays the same. New one-off alarms do not
+get a switch.
 Individual weekdays and the `today`, `tomorrow`, `weekdays`, `weekends` and
 `everyday` presets work as for `create_alarm`. Use each preset alone.
 

@@ -106,7 +106,6 @@ from .const import (
     LAST_CALLED_RETRY_LIMIT,
     LAST_CALLED_STALE_FUDGE_MS,
     LAST_CALLED_SUCCESS_PACE_S,
-    LAST_PING_MAX_AGE_SECONDS,
     LAST_PUSH_INACTIVITY_SECONDS,
     LOGIN_MAX_WAIT_S,
     MIN_TIME_BETWEEN_FORCED_SCANS,
@@ -331,25 +330,18 @@ def _push_healthy(account: dict) -> bool:
     if int(account.get("http2error") or 0) >= HTTP2_ERROR_THRESHOLD:
         return False
 
-    last_push = float(account.get("last_push_activity") or 0.0)
-    if last_push and (time.time() - last_push) > LAST_PUSH_INACTIVITY_SECONDS:
+    # AlexaPy counts keepalives as stream activity. They don't prove that
+    # useful pushes are arriving, so retain the separate command check.
+    now = time.time()
+    last_push = account.get("last_push_activity")
+    if last_push and now - float(last_push) > LAST_PUSH_INACTIVITY_SECONDS:
         return False
 
-    # If we have a recent ping, that's a strong positive.
-    last_ping_dt = getattr(http2, "_last_ping", None)  # private, best-effort
-    if last_ping_dt:
-        try:
-            age = time.time() - last_ping_dt.timestamp()
-            # ping is ~299s; allow generous slack for scheduler jitter.
-            if age <= LAST_PING_MAX_AGE_SECONDS:
-                return True
-            # If ping is *very* stale, treat as suspicious but not definitive.
-            # Don't force False here unless you also have other negative signals.
-        except Exception as exc:  # pylint: disable=broad-except
-            _LOGGER.debug("Could not evaluate http2 ping age: %s", exc)
-
-    # Unknown state: object exists and client isn't closed -> assume usable.
-    return True
+    last_activity = http2.last_activity
+    return (
+        last_activity is None
+        or now - last_activity.timestamp() <= LAST_PUSH_INACTIVITY_SECONDS
+    )
 
 
 def _network_allowed(login_obj) -> bool:
@@ -2187,6 +2179,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     debug=account_data["options"].get(
                                         CONF_DEBUG, False
                                     ),
+                                    extended_entity_discovery=bool(
+                                        extended_entity_discovery
+                                    ),
                                 )
                                 account_data["devices"].update(alexa_entities)
                                 if use_graphql:
@@ -2734,7 +2729,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 async_dispatcher_send(
                     hass,
                     f"{DOMAIN}_{hide_email(email)}"[0:32],
-                    {"superseded_notifications": notifications},
+                    {
+                        "superseded_notifications": notifications,
+                        # Another config entry can listen on the same signal.
+                        "config_entry_id": config_entry.entry_id,
+                    },
                 )
                 return
             account_dict["notifications"] = notifications
@@ -3509,9 +3508,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         _LOGGER.debug("%s: get_dnd_state failed: dnd:%s", hide_email(email), dnd)
 
-    # A set alone cannot distinguish a second request for the same Echo.
-    refresh_revision = 0
-
     def _schedule_notifications_refresh(
         hass,
         email: str,
@@ -3524,12 +3520,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         we always refresh the full notifications payload once.
         """
 
-        nonlocal refresh_revision
         account = _owned_account()
         if not account:
             return
 
-        refresh_revision += 1
+        # The pending set alone cannot show a second request for the same Echo.
+        account["notifications_requested"].set()
         if device_serial:
             account["notifications_pending"].add(device_serial)
         else:
@@ -3559,19 +3555,27 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         - Uses alexapy.AlexaAPI.get_notifications(login)
         - Retries a few times if we only get None (cooldown/throttle)
+        - Reads again if a newer read was published before this one answered
         - Clears notifications_pending when successful or when we give up
         """
         account = _owned_account()
         if not account:
             return
-        login = account.get("login_obj")
-        if not login:
+        if not account.get("login_obj"):
             return
 
+        # A relogin keeps this worker but replaces the function that wakes it.
+        requested = account["notifications_requested"]
         try:
             retries = 0
-            while account.get("notifications_pending"):
-                revision = refresh_revision
+            reread_after = 0.0
+            while (
+                account.get("notifications_pending")
+                or account.get("notifications_read_started", 0.0) < reread_after
+            ):
+                requested.clear()
+                # A relogin can replace it while this worker waits.
+                login = account["login_obj"]
                 read_started = time.monotonic()
                 known = account.get("notifications", {})
                 try:
@@ -3584,22 +3588,40 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     )
                     data = None
 
+                published = False
                 if data is not None:
                     # A later read may no longer contain this dismissal.
-                    await process_notifications(
+                    published = await process_notifications(
                         login,
                         raw_notifications=data,
                         read_started=read_started,
                         known=known,
                     )
 
-                if revision != refresh_revision:
+                if requested.is_set():
                     # Publish usable data but keep the newer request pending.
                     retries = 0
                     continue
                 if data is not None:
                     account["notifications_retry_count"] = 0
                     account["notifications_pending"].clear()
+
+                    if not published:
+                        # The published read started after the push, but it can
+                        # still miss a change that only this response showed.
+                        retries = 0
+                        reread_after = time.monotonic()
+                        _LOGGER.debug(
+                            "%s: Notifications refresh was superseded; "
+                            "reading again in at most %.1fs",
+                            hide_email(email),
+                            NOTIFY_REFRESH_BACKOFF,
+                        )
+                        with contextlib.suppress(TimeoutError):
+                            await asyncio.wait_for(
+                                requested.wait(), NOTIFY_REFRESH_BACKOFF
+                            )
+                        continue
 
                     _LOGGER.debug(
                         "%s: Refreshed notifications snapshot (pending cleared)",
@@ -3619,7 +3641,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     )
                     account["notifications_pending"].clear()
                     return
-                if not account["notifications_pending"]:
+                if not account["notifications_pending"] and not reread_after:
                     # Nothing to do anymore, bail early
                     break
 
@@ -3634,7 +3656,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 )
                 await asyncio.sleep(NOTIFY_REFRESH_BACKOFF)
 
-                if revision != refresh_revision:
+                if requested.is_set():
                     retries = 0
 
         finally:

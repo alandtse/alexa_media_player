@@ -125,7 +125,12 @@ from .helpers import (
     report_relogin_required,
     safe_get,
 )
-from .last_called import is_dnd_voice_toggle, publish_activity, refresh_last_called
+from .last_called import (
+    is_dnd_voice_toggle,
+    publish_activity,
+    refresh_last_called,
+    schedule_last_called_publication_retry,
+)
 from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
 from .runtime_data import AlexaRuntimeData
@@ -1539,6 +1544,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 },
             )
 
+        # Resume bounded publication recovery even with healthy HTTP/2 push.
+        schedule_last_called_publication_retry(hass, account, login_obj)
         if first_run or not _push_healthy(account):
             if network_allowed(login_obj):
                 if not first_run and (
@@ -2682,6 +2689,7 @@ async def async_unload_entry(hass, entry) -> bool:
     account["deferred_dnd_tasks"] = set()
     for task_key in (
         "activity_task",
+        "last_called_publication_task",
         "last_called_probe_task",
         "last_called_poll_task",
         "notifications_refresh_task",
@@ -2824,10 +2832,11 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
         worker.stop()
         if worker.task is not None:
             await asyncio.gather(worker.task, return_exceptions=True)
-    if init_task := account.pop("last_called_init_task", None):
-        if not init_task.done():
-            init_task.cancel()
-            await asyncio.gather(init_task, return_exceptions=True)
+    for task_key in ("last_called_init_task", "last_called_publication_task"):
+        if task := account.pop(task_key, None):
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
     login_obj = account.get("login_obj")
     if login_obj is not None:
         try:

@@ -31,6 +31,57 @@ from .helpers import get_account_or_none, is_http2_enabled, last_called_player
 from .notify import async_refresh_notify_targets
 
 _LOGGER = logging.getLogger(__name__)
+_NOTIFY_RETRY_DELAYS = (1, 2, 4)
+_NOTIFY_RETRY_TIMEOUT = 10
+
+
+def schedule_last_called_publication_retry(hass, account, login) -> None:
+    """Retry the accepted selection without fetching or replaying activity."""
+    if not account.get("last_called_notify_pending") or account.get(
+        "last_called_unloading"
+    ):
+        return
+    task = account.get("last_called_publication_task")
+    if task is not None and not task.done():
+        return
+
+    async def retry():
+        try:
+            for delay in _NOTIFY_RETRY_DELAYS:
+                await asyncio.sleep(delay)
+                if (
+                    account.get("last_called_unloading")
+                    or account.get("login_obj") is not login
+                    or get_account_or_none(
+                        hass, login.email, getattr(login, "url", None)
+                    )
+                    is not account
+                    or not account.get("last_called_notify_pending")
+                ):
+                    return
+                try:
+                    async with asyncio.timeout(_NOTIFY_RETRY_TIMEOUT):
+                        await publish_last_called(
+                            hass,
+                            login.email,
+                            account["last_called"],
+                            account=account,
+                            login_obj=login,
+                        )
+                except TimeoutError:
+                    _LOGGER.debug(
+                        "%s: Last Called publication retry timed out",
+                        hide_email(login.email),
+                    )
+                if not account.get("last_called_notify_pending"):
+                    return
+        finally:
+            if account.get("last_called_publication_task") is asyncio.current_task():
+                account.pop("last_called_publication_task", None)
+
+    account["last_called_publication_task"] = hass.async_create_background_task(
+        retry(), f"{DOMAIN}_last_called_publication_{hide_email(login.email)}"
+    )
 
 
 def is_dnd_voice_toggle(last_called: dict) -> bool:
@@ -132,7 +183,9 @@ async def publish_last_called(
                     hide_email(email),
                     type(error).__name__,
                 )
+                schedule_last_called_publication_retry(hass, account, login_obj)
                 return
+            account.pop("last_called_notify_refresh_pending", None)
 
         if not account_is_live():
             return

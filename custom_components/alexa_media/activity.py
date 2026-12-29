@@ -455,7 +455,12 @@ class ActivityWorker:
             len(self.pending),
         )
 
-    def match(self, records: list, covered: tuple[ActivityHint, ...]) -> list[dict]:
+    def match(
+        self,
+        records: list,
+        covered: tuple[ActivityHint, ...],
+        cold_floor: int | None = None,
+    ) -> list[dict]:
         """Match the live queue; retire non-wake matches after traversal."""
         oldest_first = sorted(
             (
@@ -468,7 +473,8 @@ class ActivityWorker:
         matched = []
         unresolved = []
         outcome = "miss"
-        cold_floor = int(time.time() * 1000) - _INITIAL_WATERMARK_MS
+        if cold_floor is None:
+            cold_floor = int(time.time() * 1000) - _INITIAL_WATERMARK_MS
         for hint in self.pending:
             floor = self.watermarks.get(hint.serial, cold_floor)
             found = [
@@ -560,6 +566,7 @@ class ActivityWorker:
         first_success = None
         learned = False
         finished = False
+        cold_floor = None
         _LOGGER.debug(
             "%s: Activity cycle started: interval=%.2f s pending=%d",
             self.email,
@@ -577,6 +584,8 @@ class ActivityWorker:
                             continue
                     self.deadline = None
                     covered = tuple(self.pending)
+                    if cold_floor is None:
+                        cold_floor = int(time.time() * 1000) - _INITIAL_WATERMARK_MS
                     records = await self.read_page()
                     attempts += 1
                     if (
@@ -592,7 +601,7 @@ class ActivityWorker:
                         is not self.account
                     ):
                         return
-                    matched = self.match(records, covered)
+                    matched = self.match(records, covered, cold_floor)
                     # A completed read owns the next retry, including when a push
                     # proposed a deadline while the request was in flight.
                     self.deadline = (
@@ -626,6 +635,7 @@ class ActivityWorker:
                 if not self.pending:
                     break
                 # A push accepted during timing persistence belongs to a new cycle.
+                cold_floor = None
                 attempts = 0
                 first_success = None
                 learned = False

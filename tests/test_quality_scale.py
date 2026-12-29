@@ -838,13 +838,19 @@ async def test_unloading_one_last_called_account_keeps_waiting_for_the_other():
     hass.async_create_task.side_effect = asyncio.create_task
     services = AlexaMediaServices(hass, functions={"update_last_called": refresh})
     task = asyncio.create_task(services.last_call_handler(MagicMock(data={})))
-    await asyncio.gather(*(event.wait() for event in started.values()))
     try:
+        await asyncio.wait_for(
+            asyncio.gather(*(event.wait() for event in started.values())), 2
+        )
         refresh_task = first["service_update_last_called_task"]
         refresh_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await refresh_task
         assert not task.done()
+    except BaseException:
+        task.cancel()
+        raise
     finally:
         release.set()
-        await task
+        await asyncio.gather(task, return_exceptions=True)
+    await task

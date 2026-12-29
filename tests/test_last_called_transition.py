@@ -10,7 +10,7 @@ import pytest
 from pytest_homeassistant_custom_component.common import async_capture_events
 from runtime_test_helpers import install_account
 
-from custom_components.alexa_media import async_unload_entry
+from custom_components.alexa_media import async_unload_entry, last_called
 from custom_components.alexa_media.activity import ActivityWorker
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.last_called import (
@@ -184,20 +184,32 @@ async def test_unload_suppresses_pending_dispatch(hass, account, monkeypatch):
 
     monkeypatch.setattr(notify, "async_register_services", register)
     first = asyncio.create_task(publish(hass, runtime, "PREVIOUS", TIMESTAMP))
-    await entered.wait()
-    second = asyncio.create_task(publish(hass, runtime, "CURRENT", TIMESTAMP + 1))
-    await asyncio.sleep(0)
-    runtime["login_obj"].save_cookiefile = AsyncMock()
-    runtime["login_obj"].close = AsyncMock()
-    monkeypatch.setattr(hass.config_entries, "async_forward_entry_unload", AsyncMock())
-    entry = runtime.config_entry
-    unloading = asyncio.create_task(async_unload_entry(hass, entry))
-    await asyncio.sleep(0)
-    assert runtime["last_called_unloading"]
-    assert not unloading.done()
-    release.set()
-    await asyncio.gather(first, second)
-    assert await unloading
+    tasks = [first]
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        second = asyncio.create_task(publish(hass, runtime, "CURRENT", TIMESTAMP + 1))
+        tasks.append(second)
+        await asyncio.sleep(0)
+        runtime["login_obj"].save_cookiefile = AsyncMock()
+        runtime["login_obj"].close = AsyncMock()
+        monkeypatch.setattr(
+            hass.config_entries, "async_forward_entry_unload", AsyncMock()
+        )
+        entry = runtime.config_entry
+        unloading = asyncio.create_task(async_unload_entry(hass, entry))
+        tasks.append(unloading)
+        await asyncio.sleep(0)
+        assert runtime["last_called_unloading"]
+        assert not unloading.done()
+        release.set()
+        await asyncio.gather(first, second)
+        assert await unloading
+    finally:
+        release.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     await hass.async_block_till_done()
 
     assert runtime["last_called"]["serialNumber"] == "PREVIOUS"
@@ -402,6 +414,7 @@ async def test_failed_notify_registration_defers_only_last_called(
     assert len(active) == 1
     assert active[0].data["entity_id"] == current.entity_id
 
+    retry_task = runtime["last_called_publication_task"]
     monkeypatch.setattr(notify, "async_register_services", register)
     await publish(hass, runtime, "CURRENT", TIMESTAMP - 1)
     assert not called
@@ -417,3 +430,111 @@ async def test_failed_notify_registration_defers_only_last_called(
     await hass.async_block_till_done()
     assert len(called) == 1
     assert len(active) == 1
+    await asyncio.wait_for(retry_task, 2)
+    assert "last_called_publication_task" not in runtime
+
+
+async def test_deferred_publication_recovers_without_activity_replay(
+    hass, account, monkeypatch
+):
+    """Recover an accepted selection without replaying voice or activity events."""
+    runtime, previous, _, notify = account
+    called = async_capture_events(hass, EVENT)
+    voice = async_capture_events(hass, "alexa_media_voice_command")
+    active = async_capture_events(hass, "alexa_media_activity")
+    register = notify.async_register_services
+    attempt = AsyncMock(side_effect=[RuntimeError("temporary failure"), None])
+
+    async def retry_registration():
+        await attempt()
+        await register()
+
+    monkeypatch.setattr(notify, "async_register_services", retry_registration)
+    monkeypatch.setattr(last_called, "_NOTIFY_RETRY_DELAYS", (0,))
+    records = [
+        {
+            "deviceSerialNumber": "PREVIOUS",
+            "creationTimestamp": TIMESTAMP,
+            "description": {"summary": "first command"},
+            "utteranceType": "GENERAL",
+        }
+    ]
+    await publish_activity(hass, runtime, runtime["login_obj"], records, AsyncMock())
+    task = runtime["last_called_publication_task"]
+    assert runtime["last_called_notify_pending"]
+    await asyncio.wait_for(task, 2)
+    await publish_activity(hass, runtime, runtime["login_obj"], records, AsyncMock())
+    await hass.async_block_till_done()
+    assert attempt.await_count == 2
+    assert "last_called_notify_pending" not in runtime
+    assert "last_called_publication_task" not in runtime
+    assert notify.registered_targets["alexa_media_last_called"] == "PREVIOUS"
+    assert len(called) == len(voice) == len(active) == 1
+    assert called[0].data["entity_id"] == previous.entity_id
+
+
+async def test_deferred_publication_bounded_and_cancelled_on_unload(
+    hass, account, monkeypatch
+):
+    """Exhaust a retry batch, restart from cache, then cancel on unload."""
+    runtime, _, _, notify = account
+    attempt = AsyncMock(side_effect=RuntimeError("registration failed"))
+    monkeypatch.setattr(notify, "async_register_services", attempt)
+    monkeypatch.setattr(last_called, "_NOTIFY_RETRY_DELAYS", (0, 0))
+    await publish(hass, runtime, "CURRENT", TIMESTAMP)
+    await asyncio.wait_for(runtime["last_called_publication_task"], 2)
+    assert attempt.await_count == 3
+    assert runtime["last_called_notify_pending"]
+    assert "last_called_publication_task" not in runtime
+
+    monkeypatch.setattr(last_called, "_NOTIFY_RETRY_DELAYS", (60,))
+    last_called.schedule_last_called_publication_retry(
+        hass, runtime, runtime["login_obj"]
+    )
+    task = runtime["last_called_publication_task"]
+    last_called.schedule_last_called_publication_retry(
+        hass, runtime, runtime["login_obj"]
+    )
+    assert runtime["last_called_publication_task"] is task
+    runtime["login_obj"].save_cookiefile = AsyncMock()
+    runtime["login_obj"].close = AsyncMock()
+    monkeypatch.setattr(hass.config_entries, "async_forward_entry_unload", AsyncMock())
+    assert await async_unload_entry(hass, runtime.config_entry)
+    assert task.cancelled()
+    assert attempt.await_count == 3
+
+
+async def test_cached_notify_failure_keeps_last_active_and_retries(
+    hass, account, monkeypatch
+):
+    """Retry unchanged aliases from a non-winning player without replaying events."""
+    runtime, previous, current, notify = account
+    runtime["last_called"] = {
+        "serialNumber": "APP_CURRENT",
+        "timestamp": TIMESTAMP,
+        "summary": "voice",
+    }
+    runtime["last_active"] = {
+        "serialNumber": "APP_CURRENT",
+        "timestamp": TIMESTAMP + 1,
+        "summary": None,
+        "response": None,
+        "utterance_type": "ROUTINES_3P",
+    }
+    register = notify.async_register_services
+    attempt = AsyncMock(side_effect=RuntimeError("registration failed"))
+    monkeypatch.setattr(notify, "async_register_services", attempt)
+
+    await previous._reconcile_last_called(runtime)
+    attempt.assert_awaited_once()
+    assert current.extra_state_attributes["last_active"] is True
+    assert current.extra_state_attributes["last_called"] is True
+    assert runtime["last_called_notify_refresh_pending"]
+
+    monkeypatch.setattr(notify, "async_register_services", register)
+    previous._capabilities = []
+    previous.schedule_update_ha_state = Mock()
+    # An ordinary refresh, with no changed alias, must retry registration.
+    await previous.refresh(skip_api=True)
+    assert "last_called_notify_refresh_pending" not in runtime
+    assert notify.registered_targets["alexa_media_last_called"] == "CURRENT"

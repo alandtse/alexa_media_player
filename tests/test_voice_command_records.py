@@ -1604,6 +1604,35 @@ async def test_direct_ambiguous_no_result_preserves_backoff(runtime):
     assert "activity_429_backoff" not in runtime.account
 
 
+async def test_cold_device_recovers_after_429_with_advancing_clocks(
+    runtime, monkeypatch
+):
+    """A retained hint does not age out while waiting for its first valid page."""
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = 100
+    clock.time.return_value = NOW / 1000
+
+    async def sleep(delay):
+        clock.monotonic.return_value += delay
+        clock.time.return_value += delay
+
+    monkeypatch.setattr(activity, "time", clock)
+    monkeypatch.setattr(
+        activity, "asyncio", SimpleNamespace(sleep=sleep, Lock=asyncio.Lock)
+    )
+    monkeypatch.setattr(activity.random, "uniform", lambda low, high: low)
+    runtime.history.side_effect = [
+        AlexapyTooManyRequestsError,
+        [record(ECHO, NOW, "recovered")],
+    ]
+    queue(runtime.worker, ECHO, NOW)
+    await runtime.worker.task
+    assert clock.time.return_value >= NOW / 1000 + 30
+    assert runtime.history.await_count == 2
+    assert [event["summary"] for event in voice(runtime)] == ["recovered"]
+    assert runtime.account["last_called"]["timestamp"] == NOW
+
+
 async def test_failed_page_does_not_restart_exponential_backoff(runtime, monkeypatch):
     clock = Mock(wraps=time)
     clock.monotonic.return_value = 100

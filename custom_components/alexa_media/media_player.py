@@ -452,8 +452,22 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             ]
             for player in changed:
                 player.async_write_ha_state()
-            if changed or winner is self:
-                await async_refresh_notify_targets(self.hass)
+            if (
+                changed
+                or winner is self
+                or account.get("last_called_notify_refresh_pending")
+            ):
+                account["last_called_notify_refresh_pending"] = True
+                try:
+                    await async_refresh_notify_targets(self.hass)
+                except Exception as error:
+                    _LOGGER.warning(
+                        "%s: Cached Last Called notify refresh failed (%s)",
+                        self.account,
+                        type(error).__name__,
+                    )
+                else:
+                    account.pop("last_called_notify_refresh_pending", None)
 
         if payload := account.get("last_active"):
             players = tuple(
@@ -929,6 +943,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         skip_api (bool): Whether to only due a device json update and not hit the API
 
         """
+        aliases_changed = False
         if device is not None:
             self._device_name = device["accountName"]
             self._device_family = device["deviceFamily"]
@@ -967,17 +982,19 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         self.account,
                         ex,
                     )
-            if aliases_changed and self.hass and self.last_called_ready:
-                if (account := self._account_record()) is not None:
-                    async with account.setdefault(
-                        "last_called_transition_lock", asyncio.Lock()
+        if self.hass and self.last_called_ready:
+            if (account := self._account_record()) is not None and (
+                aliases_changed or account.get("last_called_notify_refresh_pending")
+            ):
+                async with account.setdefault(
+                    "last_called_transition_lock", asyncio.Lock()
+                ):
+                    if (
+                        self._account_record() is account
+                        and not account.get("last_called_unloading")
+                        and account.get("login_obj") is self._login
                     ):
-                        if (
-                            self._account_record() is account
-                            and not account.get("last_called_unloading")
-                            and account.get("login_obj") is self._login
-                        ):
-                            await self._reconcile_last_called(account)
+                        await self._reconcile_last_called(account)
         session = None
         api_call = False
         if self.available:

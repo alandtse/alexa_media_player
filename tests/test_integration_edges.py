@@ -884,6 +884,7 @@ async def test_retire_runtime_account_cancels_tasks_and_swallows_close_errors():
     task = asyncio.create_task(_wait_forever())
     init_task = asyncio.create_task(_wait_forever())
     refresh_task = asyncio.create_task(_wait_forever())
+    mobile_task = asyncio.create_task(_wait_forever())
     await asyncio.sleep(0)
     login = MagicMock()
     login.close = AsyncMock(side_effect=RuntimeError("close failed"))
@@ -891,6 +892,7 @@ async def test_retire_runtime_account_cancels_tasks_and_swallows_close_errors():
     account["deferred_dnd_tasks"] = {task}
     account["notifications_init_task"] = init_task
     account["notifications_refresh_task"] = refresh_task
+    account["mobile_notification_task"] = mobile_task
     entry.runtime_data = account
 
     await alexa_media._retire_runtime_account(MagicMock(), EMAIL, entry)
@@ -899,6 +901,8 @@ async def test_retire_runtime_account_cancels_tasks_and_swallows_close_errors():
     assert account["deferred_dnd_tasks"] == set()
     assert init_task.cancelled()
     assert refresh_task.cancelled()
+    assert mobile_task.cancelled()
+    assert account["mobile_notification_task"] is None
     assert account["notifications_init_task"] is None
     assert account["notifications_refresh_task"] is None
     assert entry.runtime_data is None
@@ -1923,3 +1927,69 @@ async def test_superseded_snapshot_names_its_config_entry(hass):
         },
     )
     await captured.close()
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auth_error", [False, True])
+async def test_echo_refresh_not_blocked_by_mobile_enrichment(hass, auth_error):
+    """A second Echo change must publish while the mobile read is suspended."""
+    captured = await capture_setup(hass)
+    account = captured.account
+    account["devices"]["media_player"]["phone"] = {alexa_media.MOBILE_APP: True}
+    schedule = account["schedule_notifications_refresh"]
+    started = asyncio.Event()
+    release = asyncio.Event()
+    first = {
+        "deviceSerialNumber": ECHO,
+        "type": "Reminder",
+        "notificationIndex": "reminder",
+        "version": "1",
+    }
+    second = {**first, "version": "2"}
+
+    async def enrich(*_args):
+        started.set()
+        await release.wait()
+        if auth_error:
+            raise AlexapyLoginError("mobile authentication failed")
+        return []
+
+    try:
+        with (
+            patch.object(
+                alexa_media.AlexaAPI,
+                "get_notifications",
+                AsyncMock(side_effect=[[first], [second]]),
+            ) as read,
+            patch.object(
+                alexa_media,
+                "async_merge_mobile_notifications",
+                AsyncMock(side_effect=enrich),
+            ) as mobile,
+        ):
+            schedule(hass, EMAIL, device_serial=ECHO)
+            await asyncio.wait_for(started.wait(), timeout=1)
+            mobile_task = account.get("mobile_notification_task")
+
+            schedule(hass, EMAIL, device_serial=ECHO)
+            legacy_task = account["notifications_refresh_task"]
+            await asyncio.wait_for(legacy_task, timeout=1)
+            assert read.await_count == 2
+            assert account["notifications"][ECHO]["Reminder"]["reminder"] == second
+            assert mobile_task is not None
+            assert account["mobile_notification_task"] is mobile_task
+            assert not mobile_task.done()
+            assert not account["notifications_pending"]
+
+            release.set()
+            await asyncio.wait_for(mobile_task, timeout=1)
+            assert account["notifications"][ECHO]["Reminder"]["reminder"] == second
+            assert mobile.await_count == (1 if auth_error else 2)
+    finally:
+        release.set()
+        for key in ("notifications_refresh_task", "mobile_notification_task"):
+            task = account.get(key)
+            if task is not None and not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        await captured.close()

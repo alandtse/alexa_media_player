@@ -1622,6 +1622,7 @@ async def async_publish_notification_snapshot(
     publish,
     *,
     accept_legacy=True,
+    defer_mobile=False,
 ):
     """Publish legacy data immediately and enrich the latest snapshot separately."""
     if owned_account() is not account or account.get("last_called_service_unloading"):
@@ -1637,8 +1638,41 @@ async def async_publish_notification_snapshot(
         device.get(MOBILE_APP) for device in account["devices"]["media_player"].values()
     ):
         return
-    # Mobile reads remain ordered; they cannot hold back successful legacy
-    # reads or overwrite a newer legacy response after suspending.
+    if defer_mobile:
+        # The legacy refresh worker must be free to read subsequent Echo pushes
+        # even while mobile I/O is suspended. Coalesce requests in one task.
+        account["mobile_notification_pending"] = True
+        task = account.get("mobile_notification_task")
+        if task is None or task.done():
+            account["mobile_notification_task"] = hass.async_create_task(
+                _run_mobile_notification_refresh(hass, account, owned_account, publish)
+            )
+        return
+    await _async_enrich_notification_snapshot(
+        hass, account, login, owned_account, publish
+    )
+
+
+async def _run_mobile_notification_refresh(hass, account, owned_account, publish):
+    """Refresh mobile data independently of the legacy notification worker."""
+    while (
+        owned_account() is account
+        and not account.get("last_called_service_unloading")
+        and account.pop("mobile_notification_pending", False)
+    ):
+        try:
+            await _async_enrich_notification_snapshot(
+                hass, account, account["login_obj"], owned_account, publish
+            )
+        except AlexapyLoginError:
+            # The mobile read already reported the authentication failure.
+            return
+
+
+async def _async_enrich_notification_snapshot(
+    hass, account, login, owned_account, publish
+):
+    """Serialize enrichment and apply it to the latest accepted legacy snapshot."""
     async with account.setdefault("mobile_notification_lock", asyncio.Lock()):
         if owned_account() is not account or account.get(
             "last_called_service_unloading"
@@ -2637,6 +2671,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         raw_notifications=None,
         read_started: float = 0.0,
         known: dict | None = None,
+        *,
+        defer_mobile: bool = False,
     ) -> bool:
         """Process raw notifications json.
 
@@ -2767,6 +2803,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             _owned_account,
             publish,
             accept_legacy=not superseded,
+            defer_mobile=defer_mobile,
         )
         return not superseded
 
@@ -3596,6 +3633,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         raw_notifications=data,
                         read_started=read_started,
                         known=known,
+                        defer_mobile=True,
                     )
 
                 if requested.is_set():
@@ -4435,6 +4473,7 @@ async def async_unload_entry(hass, entry) -> bool:
     for task_key in (
         "notifications_refresh_task",
         "notifications_init_task",
+        "mobile_notification_task",
         "last_called_init_task",
         "service_update_last_called_task",
     ):
@@ -4572,7 +4611,11 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
     account["last_called_service_unloading"] = True
     notification_tasks = [
         task
-        for key in ("notifications_init_task", "notifications_refresh_task")
+        for key in (
+            "notifications_init_task",
+            "notifications_refresh_task",
+            "mobile_notification_task",
+        )
         if (task := account.get(key)) is not None and not task.done()
     ]
     for task in notification_tasks:
@@ -4591,6 +4634,7 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
             await task
     account["notifications_init_task"] = None
     account["notifications_refresh_task"] = None
+    account["mobile_notification_task"] = None
     entry.runtime_data = None
     if unsub := account.pop("mobile_timer_recovery_unsub", None):
         unsub()

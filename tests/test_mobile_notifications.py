@@ -559,3 +559,55 @@ async def test_mobile_recovery_refresh_does_not_read_legacy(monkeypatch):
     assert timestamp == stamp
     assert rows[0] == legacy[0]
     assert rows[1]["id"] == TIMER_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("throttled", [False, True])
+async def test_unattempted_timer_backlog_drains_before_hints_expire(
+    monkeypatch, throttled
+):
+    state = account()
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(amp, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    ids = [f"{index:08d}-1234-1234-1234-123456789abc_TIMER" for index in range(13)]
+    state["mobile_timer_hints"] = {
+        ("phone", timer_id): (clock.now, "CREATE") for timer_id in reversed(ids)
+    }
+    deadline = (amp.dt.utcnow() + timedelta(minutes=10)).isoformat()
+    requested = []
+
+    async def lookup(_login, timer_id):
+        requested.append(timer_id)
+        if throttled and len(requested) == 1:
+            return 429, None
+        return 200, {"id": timer_id, "status": "ON", "triggerTime": deadline}
+
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", lookup, raising=False)
+    monkeypatch.setattr(
+        amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
+    )
+    schedule = Mock(return_value=Mock())
+    monkeypatch.setattr(amp, "async_call_later", schedule)
+    mobile_refresh = Mock()
+    state["schedule_mobile_notification_refresh"] = mobile_refresh
+
+    async def refresh():
+        return await amp.async_merge_mobile_notifications(
+            None, state, SimpleNamespace(email="test@example.com"), [], lambda: state
+        )
+
+    await refresh()
+    assert len(requested) == (1 if throttled else 4)
+    assert schedule.call_args.args[1] == (65 if throttled else 1)
+    while state["mobile_timer_hints"]:
+        _, delay, action = schedule.call_args.args
+        clock.now += delay
+        action(None)
+        mobile_refresh.assert_called()
+        await refresh()
+        assert clock.now - 100 < 120
+        if state["mobile_timer_hints"]:
+            assert schedule.call_args.args[1] == 1
+    assert set(requested) == set(ids)
+    assert len(requested) == len(ids) + int(throttled)
+    assert len(state["mobile_timer_rows"]) == len(ids)

@@ -763,9 +763,10 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._tracker: Optional[Callable] = None
         self._expired_trackers: dict[str, Callable] = {}
         self._deadline_retained_timers: dict[str, str | None] = {}
+        self._cleanup_retained_timers: set[str] = set()
         self._expired_timer_versions: dict[str, str | None] = {}
-        # Version of the last run that fired, by timer id.
-        self._fired_timer_runs: dict[str, str] = {}
+        # Remember completed versioned runs even if callbacks fire out of order.
+        self._fired_timer_runs: dict[tuple[str, str], None] = {}
         self._cancelled_timer_runs: dict[tuple[str, str | None], None] = {}
         self._pending_timer_cancellations: dict[
             tuple[str, str | None], _PendingTimerCancellation
@@ -932,6 +933,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         tracker, self._tracker = self._tracker, None
         if cancel := self._expired_trackers.pop(timer_id, None):
             cancel()
+        self._cleanup_retained_timers.discard(timer_id)
         self._expired_trackers[timer_id] = tracker
         self._expired_timer_versions[timer_id] = version
         if deadline_retained:
@@ -959,6 +961,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             else:
                 self._expired_trackers.pop(timer_id, None)
                 self._deadline_retained_timers.pop(timer_id, None)
+                self._cleanup_retained_timers.discard(timer_id)
                 self._expired_timer_versions.pop(timer_id, None)
             self._trigger_timer_event(time_date, event)
 
@@ -977,11 +980,24 @@ class AlexaMediaNotificationSensor(SensorEntity):
         for timer_id in list(self._expired_trackers):
             retained = timer_id in self._deadline_retained_timers
             pending_version = self._expired_timer_versions.get(timer_id)
+            if timer_id in self._cleanup_retained_timers:
+                # Cleanup may omit the finished run or report it as stopped.
+                # Neither invalidates the known completion of that version.
+                reported = next(
+                    (timer for _, timer in self._all if timer.get("id") == timer_id),
+                    None,
+                )
+                if reported is None or (
+                    reported.get("version") == pending_version
+                    and (reported.get(self._sensor_property) or 0) <= 0
+                ):
+                    continue
             zero_timer = self._timer_at_zero(timer_id)
             if zero_timer is not None:
                 self._deadline_retained_timers.pop(timer_id, None)
                 if zero_timer.get("version") != pending_version:
                     self._expired_timer_versions.pop(timer_id, None)
+                    self._cleanup_retained_timers.discard(timer_id)
                     self._expired_trackers.pop(timer_id)()
                 continue
             still_omitted = retained and not any(
@@ -990,6 +1006,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             if still_omitted:
                 continue
             self._deadline_retained_timers.pop(timer_id, None)
+            self._cleanup_retained_timers.discard(timer_id)
             self._expired_timer_versions.pop(timer_id, None)
             self._expired_trackers.pop(timer_id)()
 
@@ -1010,6 +1027,27 @@ class AlexaMediaNotificationSensor(SensorEntity):
     def begin_timer_cancellation(self, timer: dict) -> _PendingTimerCancellation | None:
         """Hold a due event while the deletion outcome is unknown."""
         if not self._can_cancel_timer(timer):
+            timer_id, version = timer.get("id"), timer.get("version")
+            remaining = timer.get("remainingTime")
+            if (
+                self._type == "Timer"
+                and timer_id is not None
+                and isinstance(remaining, (int, float))
+                and remaining <= 0
+            ):
+                # Cleanup of a known-finished run must not drop its due event
+                # when the deletion refresh omits the notification.
+                if (
+                    self._tracker
+                    and self._next
+                    and self._timer_run_key(self._next) == (timer_id, version)
+                ):
+                    self._keep_expired_timer_event(timer_id, version=version)
+                if (
+                    timer_id in self._expired_trackers
+                    and self._expired_timer_versions.get(timer_id) == version
+                ):
+                    self._cleanup_retained_timers.add(timer_id)
             return None
         pending = _PendingTimerCancellation(timer.copy())
         self._pending_timer_cancellations[self._timer_run_key(timer)] = pending
@@ -1056,6 +1094,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         ):
             self._expired_trackers.pop(timer_id)()
             self._deadline_retained_timers.pop(timer_id, None)
+            self._cleanup_retained_timers.discard(timer_id)
             self._expired_timer_versions.pop(timer_id, None)
 
     def _forget_removed_versionless_cancellations(self) -> None:
@@ -1091,10 +1130,10 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 return
         # Without an id or a version one run cannot be told apart from another.
         if self._type == "Timer" and timer_id is not None and version is not None:
-            if self._fired_timer_runs.get(timer_id) == version:
+            run = (timer_id, version)
+            if run in self._fired_timer_runs:
                 return
-            self._fired_timer_runs.pop(timer_id, None)
-            self._fired_timer_runs[timer_id] = version
+            self._fired_timer_runs[run] = None
             if len(self._fired_timer_runs) > _MAX_FIRED_TIMER_RUNS:
                 del self._fired_timer_runs[next(iter(self._fired_timer_runs))]
         self._trigger_event(time_date, event=event)
@@ -1109,13 +1148,6 @@ class AlexaMediaNotificationSensor(SensorEntity):
             if item[1] is not self._prior_value
             and (item[1].get(self._sensor_property) or 0) > 0
         }
-        # A refresh without the timer says nothing about a later stale reading,
-        # so a fired run is only forgotten once the timer shows another version.
-        for item in self._all:
-            timer_id, version = item[1].get("id"), item[1].get("version")
-            fired = self._fired_timer_runs.get(timer_id)
-            if fired is not None and version is not None and fired != version:
-                del self._fired_timer_runs[timer_id]
         for item in self._active:
             # A stale reading keeps the version of the run that already fired;
             # restarting the timer changes it.
@@ -1496,6 +1528,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             cancel()
         self._expired_trackers.clear()
         self._deadline_retained_timers.clear()
+        self._cleanup_retained_timers.clear()
         self._expired_timer_versions.clear()
         self._pending_timer_cancellations.clear()
 

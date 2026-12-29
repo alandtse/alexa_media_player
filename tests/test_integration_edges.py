@@ -149,7 +149,7 @@ def test_push_healthy_variants(monkeypatch):
 
     http2 = MagicMock()
     http2.client.is_closed = False
-    http2._last_ping = None
+    http2.last_activity = None
     account = {"http2": http2}
     assert alexa_media._push_healthy(account) is True
 
@@ -162,18 +162,18 @@ def test_push_healthy_variants(monkeypatch):
     account["last_push_activity"] = now - 1
     assert alexa_media._push_healthy(account) is True
 
-    http2._last_ping = SimpleNamespace(timestamp=lambda: now - 10)
-    assert alexa_media._push_healthy(account) is True
+    # A keepalive alone cannot supersede the last command's age.
+    http2.last_activity = dt_util.utc_from_timestamp(now)
+    account["last_push_activity"] = now - alexa_media.LAST_PUSH_INACTIVITY_SECONDS - 1
+    assert alexa_media._push_healthy(account) is False
 
-    http2._last_ping = SimpleNamespace(
-        timestamp=lambda: now - alexa_media.LAST_PING_MAX_AGE_SECONDS - 10
+    # A stalled stream also needs polling before the first command arrives.
+    account["last_push_activity"] = 0
+    http2.last_activity = dt_util.utc_from_timestamp(
+        now - alexa_media.LAST_PUSH_INACTIVITY_SECONDS - 1
     )
-    assert alexa_media._push_healthy(account) is True
-
-    def _bad_timestamp():
-        raise RuntimeError("broken")
-
-    http2._last_ping = SimpleNamespace(timestamp=_bad_timestamp)
+    assert alexa_media._push_healthy(account) is False
+    http2.last_activity = dt_util.utc_from_timestamp(now)
     assert alexa_media._push_healthy(account) is True
 
 

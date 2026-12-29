@@ -104,6 +104,10 @@ not yet available in Alexa Voice History. Home Assistant can deliver state and
 event updates after the action returns. An unchanged result emits no Last Called
 change event.
 
+Automatic Last Called updates fall back to polling when the HTTP/2 stream
+disconnects or goes stale. Keepalives count as stream activity, but they
+don't reset the ten-minute timeout after the last push command.
+
 ## Editing an active alarm
 
 Use the alarm's ID or notification index from the next-alarm sensor's

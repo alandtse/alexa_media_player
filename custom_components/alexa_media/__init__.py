@@ -104,7 +104,6 @@ from .const import (
     LAST_CALLED_RETRY_LIMIT,
     LAST_CALLED_STALE_FUDGE_MS,
     LAST_CALLED_SUCCESS_PACE_S,
-    LAST_PING_MAX_AGE_SECONDS,
     LAST_PUSH_INACTIVITY_SECONDS,
     LOGIN_MAX_WAIT_S,
     MIN_TIME_BETWEEN_FORCED_SCANS,
@@ -316,25 +315,18 @@ def _push_healthy(account: dict) -> bool:
     if int(account.get("http2error") or 0) >= HTTP2_ERROR_THRESHOLD:
         return False
 
-    last_push = float(account.get("last_push_activity") or 0.0)
-    if last_push and (time.time() - last_push) > LAST_PUSH_INACTIVITY_SECONDS:
+    # AlexaPy counts keepalives as stream activity. They don't prove that
+    # useful pushes are arriving, so retain the separate command check.
+    now = time.time()
+    last_push = account.get("last_push_activity")
+    if last_push and now - float(last_push) > LAST_PUSH_INACTIVITY_SECONDS:
         return False
 
-    # If we have a recent ping, that's a strong positive.
-    last_ping_dt = getattr(http2, "_last_ping", None)  # private, best-effort
-    if last_ping_dt:
-        try:
-            age = time.time() - last_ping_dt.timestamp()
-            # ping is ~299s; allow generous slack for scheduler jitter.
-            if age <= LAST_PING_MAX_AGE_SECONDS:
-                return True
-            # If ping is *very* stale, treat as suspicious but not definitive.
-            # Don't force False here unless you also have other negative signals.
-        except Exception as exc:  # pylint: disable=broad-except
-            _LOGGER.debug("Could not evaluate http2 ping age: %s", exc)
-
-    # Unknown state: object exists and client isn't closed -> assume usable.
-    return True
+    last_activity = http2.last_activity
+    return (
+        last_activity is None
+        or now - last_activity.timestamp() <= LAST_PUSH_INACTIVITY_SECONDS
+    )
 
 
 def _network_allowed(login_obj) -> bool:

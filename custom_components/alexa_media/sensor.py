@@ -7,6 +7,7 @@ For more details about this platform, please refer to the documentation at
 https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers-needed/58639
 """
 
+from dataclasses import dataclass
 import datetime
 import logging
 from typing import Callable, ClassVar, Optional
@@ -79,6 +80,16 @@ _ABSOLUTE_ZERO = {"CELSIUS": -273.15, "FAHRENHEIT": -459.67, "KELVIN": 0}
 # Fired timer runs are remembered after Amazon stops reporting the timer, so
 # keep only the most recent ones.
 _MAX_FIRED_TIMER_RUNS = 50
+
+
+@dataclass
+class _PendingTimerCancellation:
+    """One timer deletion awaiting Amazon's response."""
+
+    timer: dict
+    due: tuple | None = None
+    removed: bool = False
+    detached: bool = False
 
 
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
@@ -756,6 +767,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
         # Version of the last run that fired, by timer id.
         self._fired_timer_runs: dict[str, str] = {}
         self._cancelled_timer_runs: dict[tuple[str, str | None], None] = {}
+        self._pending_timer_cancellations: dict[
+            tuple[str, str | None], _PendingTimerCancellation
+        ] = {}
         self._running_timer_runs: dict[str, str] = {}
         self._prior_amz_id: Optional[str] = None
         self._dismissed: Optional[datetime.datetime] = None
@@ -984,18 +998,48 @@ class AlexaMediaNotificationSensor(SensorEntity):
         """Identify a timer run when Amazon supplies an identity."""
         return timer.get("id") or timer.get("notificationIndex"), timer.get("version")
 
+    def _can_cancel_timer(self, timer: dict) -> bool:
+        """Distinguish a running timer from cleanup of an already-finished one."""
+        remaining = timer.get("remainingTime")
+        return (
+            self._type == "Timer"
+            and self._timer_run_key(timer)[0] is not None
+            and not (isinstance(remaining, (int, float)) and remaining <= 0)
+        )
+
+    def begin_timer_cancellation(self, timer: dict) -> _PendingTimerCancellation | None:
+        """Hold a due event while the deletion outcome is unknown."""
+        if not self._can_cancel_timer(timer):
+            return None
+        pending = _PendingTimerCancellation(timer.copy())
+        self._pending_timer_cancellations[self._timer_run_key(timer)] = pending
+        return pending
+
+    def finish_timer_cancellation(self, pending, *, success: bool) -> None:
+        """Discard a held completion on success, otherwise publish it once."""
+        if pending is None:
+            return
+        key = self._timer_run_key(pending.timer)
+        if self._pending_timer_cancellations.get(key) is not pending:
+            return
+        del self._pending_timer_cancellations[key]
+        if success:
+            if not pending.detached:
+                self.mark_timer_cancelled(pending.timer)
+                # A versionless run may already have disappeared during the write.
+                if key[1] is None and not any(
+                    self._timer_run_key(timer) == key for _, timer in self._all
+                ):
+                    self._cancelled_timer_runs.pop(key, None)
+        elif pending.due is not None:
+            self._trigger_timer_event(*pending.due)
+
     def mark_timer_cancelled(self, timer: dict) -> None:
         """Suppress events for an acknowledged cancellation, even before refresh."""
+        if not self._can_cancel_timer(timer):
+            return
         key = self._timer_run_key(timer)
         timer_id, version = key
-        remaining = timer.get("remainingTime")
-        if (
-            self._type != "Timer"
-            or timer_id is None
-            or (isinstance(remaining, (int, float)) and remaining <= 0)
-        ):
-            # Deleting an already-finished timer is cleanup, not cancellation.
-            return
         self._cancelled_timer_runs.pop(key, None)
         self._cancelled_timer_runs[key] = None
         if len(self._cancelled_timer_runs) > _MAX_FIRED_TIMER_RUNS:
@@ -1020,15 +1064,31 @@ class AlexaMediaNotificationSensor(SensorEntity):
         for key in list(self._cancelled_timer_runs):
             if key[1] is None and key not in present:
                 self._cancelled_timer_runs.pop(key)
+        for key, pending in self._pending_timer_cancellations.items():
+            if key[1] is not None:
+                continue
+            if key not in present:
+                pending.removed = True
+            elif pending.removed and any(
+                self._timer_run_key(timer) == key
+                and (timer.get("remainingTime") or 0) > 0
+                for _, timer in self._all
+            ):
+                # A new versionless run must not inherit the old in-flight gate.
+                pending.detached = True
 
     def _trigger_timer_event(self, time_date, event) -> None:
         """Fire the event of a notification once for the run it ended."""
         timer_id, version = event[1].get("id"), event[1].get("version")
-        if (
-            self._type == "Timer"
-            and self._timer_run_key(event[1]) in self._cancelled_timer_runs
-        ):
-            return
+        if self._type == "Timer":
+            key = self._timer_run_key(event[1])
+            if key in self._cancelled_timer_runs:
+                return
+            pending = self._pending_timer_cancellations.get(key)
+            if pending is not None and not pending.detached:
+                if pending.due is None:
+                    pending.due = (time_date, event)
+                return
         # Without an id or a version one run cannot be told apart from another.
         if self._type == "Timer" and timer_id is not None and version is not None:
             if self._fired_timer_runs.get(timer_id) == version:
@@ -1437,6 +1497,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._expired_trackers.clear()
         self._deadline_retained_timers.clear()
         self._expired_timer_versions.clear()
+        self._pending_timer_cancellations.clear()
 
     @callback
     def _handle_event(self, event):

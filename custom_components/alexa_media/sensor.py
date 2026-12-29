@@ -1693,7 +1693,6 @@ class TimerSensor(AlexaMediaNotificationSensor):
         self._mobile_timer_events: dict[
             tuple[str, datetime.datetime], tuple[Callable, MobileTimerRun]
         ] = {}
-        self._mobile_timer_fired: dict[str, datetime.datetime] = {}
         # Class info
         self._type = "Timer"
         super().__init__(
@@ -1766,7 +1765,7 @@ class TimerSensor(AlexaMediaNotificationSensor):
 
     def _ensure_mobile_timer_event(self, key, event, run) -> None:
         """Reuse the same run's tracker and replace only a superseded run."""
-        if run.cancelled or self._mobile_timer_fired.get(key[0]) == key[1]:
+        if run.cancelled or run.fired:
             return
         previous = self._mobile_timer_events.get(key)
         if previous is not None:
@@ -1817,7 +1816,7 @@ class TimerSensor(AlexaMediaNotificationSensor):
 
     def _schedule_mobile_timer_event(self, key, event, run) -> None:
         """Emit the observed run at its absolute deadline exactly once."""
-        timer_id, deadline = key
+        _, deadline = key
 
         @callback
         def _fire(time_date) -> None:
@@ -1825,12 +1824,9 @@ class TimerSensor(AlexaMediaNotificationSensor):
             if current is None or current[0] is not cancel:
                 return
             del self._mobile_timer_events[key]
-            if run.cancelled:
+            if run.cancelled or run.fired:
                 return
-            self._mobile_timer_fired.pop(timer_id, None)
-            self._mobile_timer_fired[timer_id] = deadline
-            if len(self._mobile_timer_fired) > _MAX_FIRED_TIMER_RUNS:
-                del self._mobile_timer_fired[next(iter(self._mobile_timer_fired))]
+            run.fired = True
             self._trigger_event(time_date, event)
 
         cancel = async_track_point_in_utc_time(self.hass, _fire, deadline)

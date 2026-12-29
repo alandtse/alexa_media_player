@@ -137,6 +137,7 @@ from .metrics import AlexaMetrics, get_metrics
 from .mobile_app import (
     MOBILE_ALARM_SOURCE,
     MOBILE_APP,
+    MOBILE_TIMER_SOURCE,
     MobileTimerRun,
     expand_mobile_apps,
     merge_mobile_alarm_rows,
@@ -1717,16 +1718,32 @@ async def _async_enrich_notification_snapshot(
         await async_merge_mobile_notifications(
             hass, account, login, [], owned_account, on_login_recovered
         )
-        if (
-            owned_account() is account
-            and not account.get("last_called_service_unloading")
-            and "legacy_notification_timestamp" in account
+        if owned_account() is not account or account.get(
+            "last_called_service_unloading"
         ):
+            return
+        if "legacy_notification_timestamp" in account:
             publish(
                 merge_cached_mobile_notifications(
                     account, account["legacy_notification_rows"]
                 ),
                 account["legacy_notification_timestamp"],
+            )
+        else:
+            # A direct mobile push may precede the first legacy snapshot.
+            # Retain any existing non-mobile rows, without claiming a legacy read.
+            previous = account.get("notifications") or {}
+            legacy = [
+                row
+                for serial, kinds in previous.items()
+                if serial != "process_timestamp"
+                for rows in kinds.values()
+                for row in rows.values()
+                if not (row.get(MOBILE_TIMER_SOURCE) or row.get(MOBILE_ALARM_SOURCE))
+            ]
+            publish(
+                merge_cached_mobile_notifications(account, legacy),
+                previous.get("process_timestamp") or dt.utcnow(),
             )
 
 
@@ -2738,6 +2755,80 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 {"alarm_dismissed": after},
             )
 
+    def publish_notifications(
+        raw_notifications, process_timestamp, *, stale=False, known=None
+    ):
+        """Publish a snapshot without suspending; reconcile stale dismissals only."""
+        account_dict = account_data
+        current = account_dict.get("notifications", {})
+        previous = (known or {}) if stale else current
+        notifications = {"process_timestamp": process_timestamp}
+
+        if raw_notifications is not None:
+            for notification in raw_notifications:
+                n_dev_id = notification.get("deviceSerialNumber")
+                if n_dev_id is None:
+                    continue
+                n_type = notification.get("type")
+                if n_type is None:
+                    continue
+                if n_type == "MusicAlarm":
+                    n_type = "Alarm"
+                n_id = notification["notificationIndex"]
+                if n_type == "Alarm" and not notification.get(MOBILE_ALARM_SOURCE):
+                    n_date = notification.get("originalDate")
+                    n_time = notification.get("originalTime")
+                    notification["date_time"] = (
+                        f"{n_date} {n_time}" if n_date and n_time else None
+                    )
+                    previous_alarm = safe_get(
+                        previous, [n_dev_id, "Alarm", n_id], {}
+                    )
+                    if not previous_alarm.get(MOBILE_ALARM_SOURCE):
+                        _report_dismissal(previous_alarm, notification, stale)
+                    if stale:
+                        # Either response can hold the step the other missed.
+                        newer = safe_get(current, [n_dev_id, "Alarm", n_id], {})
+                        if not newer.get(MOBILE_ALARM_SOURCE):
+                            _report_dismissal(newer, notification, True)
+                            _report_dismissal(notification, newer, True)
+
+                if n_dev_id not in notifications:
+                    notifications[n_dev_id] = {}
+                if n_type not in notifications[n_dev_id]:
+                    notifications[n_dev_id][n_type] = {}
+                notifications[n_dev_id][n_type][n_id] = notification
+
+        if stale:
+            _LOGGER.debug(
+                "%s: Ignoring notifications older than the current snapshot",
+                hide_email(email),
+            )
+            async_dispatcher_send(
+                hass,
+                f"{DOMAIN}_{hide_email(email)}"[0:32],
+                {
+                    "superseded_notifications": notifications,
+                    # Another config entry can listen on the same signal.
+                    "config_entry_id": config_entry.entry_id,
+                },
+            )
+            return
+        account_dict["notifications"] = notifications
+        _LOGGER.debug(
+            "%s: Updated %s notifications for %s devices at %s",
+            hide_email(email),
+            len(raw_notifications) if raw_notifications is not None else 0,
+            len(notifications),
+            dt.as_local(account_dict["notifications"]["process_timestamp"]),
+        )
+        # Notify sensors that the notifications snapshot has been refreshed
+        async_dispatcher_send(
+            hass,
+            f"{DOMAIN}_{hide_email(email)}"[0:32],
+            {"notifications_refreshed": True},
+        )
+
     @_catch_login_errors
     async def process_notifications(
         login_obj,
@@ -2789,83 +2880,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         # may complete after a subsequent legacy read.
         superseded = read_started < account_dict.get("notifications_read_started", 0.0)
 
-        def publish(raw_notifications, process_timestamp, *, stale=False):
-            """Publish a snapshot without suspending; reconcile stale dismissals only."""
-            current = account_dict.get("notifications", {})
-            previous = (known or {}) if stale else current
-            notifications = {"process_timestamp": process_timestamp}
-
-            if raw_notifications is not None:
-                for notification in raw_notifications:
-                    n_dev_id = notification.get("deviceSerialNumber")
-                    if n_dev_id is None:
-                        continue
-                    n_type = notification.get("type")
-                    if n_type is None:
-                        continue
-                    if n_type == "MusicAlarm":
-                        n_type = "Alarm"
-                    n_id = notification["notificationIndex"]
-                    if n_type == "Alarm" and not notification.get(MOBILE_ALARM_SOURCE):
-                        n_date = notification.get("originalDate")
-                        n_time = notification.get("originalTime")
-                        notification["date_time"] = (
-                            f"{n_date} {n_time}" if n_date and n_time else None
-                        )
-                        previous_alarm = safe_get(
-                            previous, [n_dev_id, "Alarm", n_id], {}
-                        )
-                        if not previous_alarm.get(MOBILE_ALARM_SOURCE):
-                            _report_dismissal(previous_alarm, notification, stale)
-                        if stale:
-                            # Either response can hold the step the other missed.
-                            newer = safe_get(current, [n_dev_id, "Alarm", n_id], {})
-                            if not newer.get(MOBILE_ALARM_SOURCE):
-                                _report_dismissal(newer, notification, True)
-                                _report_dismissal(notification, newer, True)
-
-                    if n_dev_id not in notifications:
-                        notifications[n_dev_id] = {}
-                    if n_type not in notifications[n_dev_id]:
-                        notifications[n_dev_id][n_type] = {}
-                    notifications[n_dev_id][n_type][n_id] = notification
-
-            if stale:
-                _LOGGER.debug(
-                    "%s: Ignoring notifications older than the current snapshot",
-                    hide_email(email),
-                )
-                async_dispatcher_send(
-                    hass,
-                    f"{DOMAIN}_{hide_email(email)}"[0:32],
-                    {
-                        "superseded_notifications": notifications,
-                        # Another config entry can listen on the same signal.
-                        "config_entry_id": config_entry.entry_id,
-                    },
-                )
-                return
-            account_dict["notifications"] = notifications
-            _LOGGER.debug(
-                "%s: Updated %s notifications for %s devices at %s",
-                hide_email(email),
-                len(raw_notifications) if raw_notifications is not None else 0,
-                len(notifications),
-                dt.as_local(account_dict["notifications"]["process_timestamp"]),
-            )
-            # Notify sensors that the notifications snapshot has been refreshed
-            async_dispatcher_send(
-                hass,
-                f"{DOMAIN}_{hide_email(email)}"[0:32],
-                {"notifications_refreshed": True},
-            )
-
         if _owned_account() is not account_dict or account_dict.get(
             "last_called_service_unloading"
         ):
             return False
         if superseded:
-            publish(raw_notifications, dt.utcnow(), stale=True)
+            publish_notifications(
+                raw_notifications, dt.utcnow(), stale=True, known=known
+            )
         else:
             account_dict["notifications_read_started"] = read_started
         await async_publish_notification_snapshot(
@@ -2874,7 +2896,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             login_obj,
             raw_notifications,
             _owned_account,
-            publish,
+            publish_notifications,
             accept_legacy=not superseded,
             defer_mobile=defer_mobile,
         )
@@ -4165,6 +4187,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         )
                         while len(hints) > 32:
                             hints.pop(next(iter(hints)))
+                        _schedule_mobile_notification_refresh(
+                            hass, account, _owned_account, publish_notifications
+                        )
                     # Notification/alarm state changed on this device.
                     # Queue a refresh with backoff to ride out alexa-side cooldowns.
                     _schedule_notifications_refresh(
@@ -4393,6 +4418,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # Initialize the per-account probe worker exactly once here (not per push message).
     _init_last_called_probe_worker(account_data)
     await async_load_mobile_timer_ids(hass, account_data, config_entry.entry_id)
+
+    # A timer push can arrive before the first successful legacy read.
+    def schedule_mobile():
+        _schedule_mobile_notification_refresh(
+            hass, account_data, _owned_account, publish_notifications
+        )
+
+    account_data["schedule_mobile_notification_refresh"] = schedule_mobile
 
     _t = time.monotonic()
     http2_enabled = account_data["http2"] = await http2_connect()

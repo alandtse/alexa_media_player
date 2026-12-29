@@ -406,6 +406,7 @@ class MobileTimerRun:
 
     deadline: datetime
     cancelled: bool = False
+    fired: bool = False
 
 
 def mobile_timer_row(serial, timer_id, payload):

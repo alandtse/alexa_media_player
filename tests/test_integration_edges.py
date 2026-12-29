@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 from datetime import datetime, timedelta
+from json import dumps
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
@@ -35,6 +36,7 @@ from runtime_test_helpers import install_account
 
 import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media.const import CONF_DEBUG, DATA_ALEXAMEDIA, DOMAIN
+from custom_components.alexa_media.mobile_app import ANDROID_TYPE
 from custom_components.alexa_media.runtime_data import AlexaRuntimeData
 from custom_components.alexa_media.sensor import AlarmSensor, TimerSensor
 
@@ -1985,6 +1987,106 @@ async def test_echo_refresh_not_blocked_by_mobile_enrichment(hass, auth_error):
             await asyncio.wait_for(mobile_task, timeout=1)
             assert account["notifications"][ECHO]["Reminder"]["reminder"] == second
             assert mobile.await_count == (1 if auth_error else 2)
+    finally:
+        release.set()
+        for key in ("notifications_refresh_task", "mobile_notification_task"):
+            task = account.get(key)
+            if task is not None and not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        await captured.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_legacy", [False, True])
+async def test_mobile_timer_push_does_not_wait_for_legacy(hass, has_legacy):
+    """A phone hint must reach its direct API even if the legacy API fails."""
+    captured = await capture_setup(hass, http2_client=_FakeHTTP2)
+    account = captured.account
+    timer_id = "12345678-1234-1234-1234-123456789abc_TIMER"
+    deadline = (dt_util.utcnow() + timedelta(minutes=1)).isoformat()
+    legacy = {
+        "deviceSerialNumber": ECHO,
+        "type": "Reminder",
+        "notificationIndex": "reminder",
+        "version": "1",
+    }
+    if has_legacy:
+        process = _closure_value(
+            _closure_value(
+                account["schedule_notifications_refresh"], "_run_notifications_refresh"
+            ),
+            "process_notifications",
+        )
+        await process(captured.login, [legacy], read_started=1.0)
+    stamp = account.get("legacy_notification_timestamp")
+    account["devices"]["media_player"]["phone"] = {
+        alexa_media.MOBILE_APP: True,
+        "deviceType": ANDROID_TYPE,
+    }
+    account["entities"]["media_player"]["phone"] = MagicMock()
+    account["mobile_timer_store"] = None
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def failed_legacy(_login):
+        started.set()
+        await release.wait()
+        return None
+
+    payload = {
+        "dopplerId": {"deviceSerialNumber": "phone", "deviceType": ANDROID_TYPE},
+        "notificationId": timer_id,
+        "eventType": "CREATE",
+    }
+    message = {
+        "directive": {
+            "payload": {
+                "renderingUpdates": [
+                    {
+                        "resourceMetadata": dumps(
+                            {
+                                "command": "PUSH_NOTIFICATION_CHANGE",
+                                "payload": dumps(payload),
+                            }
+                        )
+                    }
+                ]
+            }
+        }
+    }
+
+    try:
+        with (
+            patch.object(alexa_media.AlexaAPI, "get_notifications", failed_legacy),
+            patch.object(alexa_media.AlexaAPI, "get_alarms", AsyncMock(return_value=[])),
+            patch.object(
+                alexa_media.AlexaAPI,
+                "get_timer",
+                AsyncMock(
+                    return_value=(
+                        200,
+                        {"id": timer_id, "status": "ON", "triggerTime": deadline},
+                    )
+                ),
+            ) as get_timer,
+            patch.object(alexa_media, "NOTIFY_REFRESH_MAX_RETRIES", 0),
+        ):
+            await _FakeHTTP2.last.msg_callback(message)
+            await asyncio.wait_for(started.wait(), timeout=1)
+            await asyncio.wait_for(account["mobile_notification_task"], timeout=1)
+            get_timer.assert_awaited_once_with(captured.login, timer_id)
+            assert account["notifications"]["phone"]["Timer"][timer_id]["id"] == timer_id
+            assert account.get("legacy_notification_timestamp") == stamp
+            if has_legacy:
+                assert account["notifications"][ECHO]["Reminder"]["reminder"] == legacy
+                assert account["legacy_notification_rows"] == [legacy]
+            else:
+                assert "legacy_notification_rows" not in account
+            release.set()
+            await asyncio.wait_for(account["notifications_refresh_task"], timeout=1)
+            assert account["notifications"]["phone"]["Timer"][timer_id]["id"] == timer_id
     finally:
         release.set()
         for key in ("notifications_refresh_task", "mobile_notification_task"):

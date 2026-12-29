@@ -344,3 +344,27 @@ def test_confirmed_run_before_listener_registration(timer_sensor):
     callbacks[0][0](deadline)
     entity._trigger_event.assert_called_once()
     assert entity._trigger_event.call_args.args[1][1]["id"] == item["id"]
+
+
+def test_fired_guard_lives_as_long_as_confirmed_run(timer_sensor):
+    entity, clock, callbacks = timer_sensor
+    deadline = clock.now + timedelta(seconds=1)
+    rows = [row(f"timer-{index}", deadline) for index in range(51)]
+    clock.account["mobile_timer_rows"] = {("phone", item["id"]): item for item in rows}
+    clock.account["mobile_timer_runs"] = {
+        ("phone", item["id"]): mobile.MobileTimerRun(deadline) for item in rows
+    }
+    entity._sync_mobile_timer_events()
+    assert len(callbacks) == len(rows)
+    clock.now = deadline
+    for action, when, _cancel in list(callbacks):
+        action(when)
+    assert entity._trigger_event.call_count == len(rows)
+
+    # Reconciliation can run before the account prunes its expired rows.
+    entity._sync_mobile_timer_events()
+    assert len(callbacks) == len(rows)
+    assert all(run.fired for run in clock.account["mobile_timer_runs"].values())
+    for action, when, _cancel in callbacks:
+        action(when)
+    assert entity._trigger_event.call_count == len(rows)

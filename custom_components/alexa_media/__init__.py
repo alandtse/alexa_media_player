@@ -1891,10 +1891,19 @@ async def async_merge_mobile_notifications(
                         or key in cached
                         or (hint and hint[1] in ("DELETE", "DELETED"))
                     )
-                    if hints.get(key) != hint:
-                        # A newer event arrived while reading. Revalidate promptly
-                        # if this lookup was authoritative, not a failure.
-                        if row is not None or removed:
+                    current_hint = hints.get(key)
+                    if current_hint != hint:
+                        # Revalidate authoritative results promptly, including
+                        # absence when a newer hint reports deletion.
+                        if (
+                            row is not None
+                            or removed
+                            or (
+                                status == 404
+                                and current_hint
+                                and current_hint[1] in ("DELETE", "DELETED")
+                            )
+                        ):
                             attempted.pop(key, None)
                         continue
                     if row is not None:

@@ -614,6 +614,53 @@ async def test_superseded_timer_read_revalidates_overlapping_delete(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["DELETE", "DELETED", "UPDATE"])
+async def test_unconfirmed_create_superseded_during_missing_read(monkeypatch, event):
+    state = account()
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(amp, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    hints = state["mobile_timer_hints"] = {KEY: (clock.now, "CREATE")}
+    monkeypatch.setattr(
+        amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
+    )
+
+    async def overlapping_hint(_login, _timer_id):
+        hints[KEY] = (clock.now, event)
+        return 404, None
+
+    timer = AsyncMock(side_effect=overlapping_hint)
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", timer, raising=False)
+    schedule = Mock(return_value=Mock())
+    monkeypatch.setattr(amp, "async_call_later", schedule)
+
+    async def refresh():
+        return await amp.async_merge_mobile_notifications(
+            None, state, SimpleNamespace(email="test@example.com"), [], lambda: state
+        )
+
+    assert await refresh() == []
+    assert hints[KEY][1] == event
+    assert not state["mobile_timer_observed"]
+    assert not state["mobile_timer_runs"]
+    deleting = event in ("DELETE", "DELETED")
+    assert (KEY not in state["mobile_timer_attempted"]) is deleting
+    assert schedule.call_args.args[1] == (1 if deleting else 65)
+
+    clock.now += 1
+    timer.side_effect = None
+    timer.return_value = (404, None)
+    assert await refresh() == []
+    if deleting:
+        assert timer.await_count == 2
+        assert KEY not in hints
+        assert state["mobile_timer_observed"] == {"phone"}
+    else:
+        assert timer.await_count == 1
+        assert hints[KEY][1] == event
+        assert not state["mobile_timer_observed"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["refused", "recovered", "repeated_error"])
 @pytest.mark.parametrize("method", ["get_alarms", "get_timer"])
 async def test_mobile_worker_retries_recovered_login(monkeypatch, outcome, method):

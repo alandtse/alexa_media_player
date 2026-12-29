@@ -546,6 +546,50 @@ def _discovery_appliances():
     ]
 
 
+@pytest.mark.parametrize("extended", [False, True])
+@pytest.mark.parametrize(
+    ("driver_identity", "appliance_id", "connected_via"),
+    [
+        ({"namespace": "SKILL"}, "skill-temperature", None),
+        ({}, "SKILL_temperature", None),
+        ({"namespace": "SKILL"}, "SKILL_temperature", None),
+        ({}, "third-party-temperature", None),
+        ({"namespace": "SKILL"}, "skill-temperature", "Echo"),
+        ({}, "SKILL_temperature", "Echo"),
+    ],
+)
+def test_skill_temperature_respects_extended_discovery(
+    extended, driver_identity, appliance_id, connected_via
+):
+    # The SmartLife gas sensor reported in discussion #3818 advertises
+    # temperature despite being a skill-created smart-home endpoint.
+    skill_sensor = {
+        "entityId": "gas-sensor-entity",
+        "applianceId": appliance_id,
+        "friendlyName": "Gas sensor",
+        "modelName": "Gas sensor",
+        "manufacturerName": "SmartLife",
+        "friendlyDescription": "Gas sensor",
+        "driverIdentity": driver_identity,
+        "capabilities": [_cap("Alexa.TemperatureSensor", "temperature")],
+    }
+    if connected_via:
+        skill_sensor["connectedVia"] = connected_via
+    assert is_temperature_sensor(skill_sensor)
+    is_legacy_local = alexa_entity.is_local(skill_sensor, allow_third_party=False)
+    assert is_legacy_local is bool(connected_via)
+    parsed = parse_alexa_entities(
+        [*_discovery_appliances(), skill_sensor],
+        extended_entity_discovery=extended,
+    )
+    temperatures = {entity["id"]: entity for entity in parsed["temperature"]}
+    assert {"temp-entity", "temp2-entity", "aqm-entity"} <= temperatures.keys()
+    assert temperatures["aqm-entity"]["is_aiaqm"] is True
+    assert ("gas-sensor-entity" in temperatures) == extended
+    if extended:
+        assert temperatures["gas-sensor-entity"]["device_serial"] == "gas-sensor-entity"
+
+
 def test_parse_alexa_entities_covers_discovery_variants_with_debug():
     parsed = parse_alexa_entities(_discovery_appliances(), debug=True)
 

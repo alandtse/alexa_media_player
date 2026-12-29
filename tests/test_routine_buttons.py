@@ -168,7 +168,7 @@ async def test_setup_creates_button_per_enabled_routine(
     assert button.unique_id == "test-entry_routine_amzn1.alexa.automation.1"
     assert button.name == "Good morning"
     assert button.device_info["identifiers"] == {("alexa_media", "account_test-entry")}
-    assert button.entity_category is EntityCategory.CONFIG
+    assert button.entity_category is None
     assert mock_add_devices.call_args_list[0].args[1] == [button]
     assert mock_add_devices.call_args_list[1].args[1] == []
 
@@ -217,7 +217,9 @@ async def test_setup_keeps_restart_buttons_when_routines_cannot_be_fetched(
     with patch(f"{BUTTON}.ROUTINES_TIMEOUT", 0.01):
         assert await async_setup_platform(mock_hass, {"email": EMAIL}, MagicMock())
 
-    assert list(mock_account_dict["entities"]["button"]) == ["ECHO"]
+    buttons = mock_account_dict["entities"]["button"]
+    assert list(buttons) == ["ECHO"]
+    assert buttons["ECHO"].entity_category is EntityCategory.CONFIG
     relogin = call(mock_hass, mock_account_dict["login_obj"], EMAIL)
     login_failed = failure == {"side_effect": AlexapyLoginError}
     assert mock_relogin.call_args_list == ([relogin] if login_failed else [])

@@ -1207,7 +1207,7 @@ async def test_update_data_oauth_persistence_and_last_called_poll_fallback(hass)
 
     # A healthy push connection skips polling on incremental refreshes.
     account["http2"] = SimpleNamespace(
-        client=SimpleNamespace(is_closed=False), _last_ping=None
+        client=SimpleNamespace(is_closed=False), last_activity=None
     )
     account["http2error"] = 0
     account["last_push_activity"] = alexa_media.time.time()

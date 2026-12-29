@@ -226,11 +226,17 @@ async def test_confirmed_timer_stays_available_during_failed_update(
 ):
     entity, clock, _ = timer_sensor
     state = clock.account
+    start = clock.now
+    monkeypatch.setattr(
+        amp,
+        "time",
+        SimpleNamespace(monotonic=lambda: (clock.now - start).total_seconds() + 100),
+    )
     timer_id = "12345678-1234-1234-1234-123456789abc_TIMER"
     key = ("phone", timer_id)
     state["devices"] = {"media_player": {"phone": {mobile.MOBILE_APP: True}}}
-    state["mobile_timer_hints"] = {key: (time.monotonic(), "CREATE")}
-    deadline = clock.now + timedelta(minutes=1)
+    state["mobile_timer_hints"] = {key: (amp.time.monotonic(), "CREATE")}
+    deadline = clock.now + timedelta(minutes=2)
     timer = AsyncMock(
         side_effect=[
             (
@@ -255,14 +261,21 @@ async def test_confirmed_timer_stays_available_during_failed_update(
     assert not entity.available
     publish(entity, clock, *(await refresh()))
     assert entity.available
-    state["mobile_timer_hints"][key] = (time.monotonic(), "UPDATE")
+    state["mobile_timer_hints"][key] = (amp.time.monotonic(), "UPDATE")
     publish(entity, clock, *(await refresh()))
     assert entity.available
     assert entity.native_value == deadline
     assert key in state["mobile_timer_hints"]
+    clock.now += timedelta(seconds=64)
+    publish(entity, clock, *(await refresh()))
+    assert entity.available
+    assert entity.native_value == deadline
+    assert timer.await_count == 2
+    clock.now += timedelta(seconds=1)
     publish(entity, clock, *(await refresh()))
     assert entity.available
     assert entity.native_value is None
+    assert timer.await_count == 3
 
 
 @pytest.mark.asyncio

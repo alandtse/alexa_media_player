@@ -211,7 +211,7 @@ class AlexaRoutineButton(ButtonEntity):
 
     _attr_has_entity_name = True
     _attr_icon = "mdi:play-circle-outline"
-    _attr_entity_category = EntityCategory.CONFIG
+    _attr_entity_category = None
 
     def __init__(self, account_dict, config_entry, automation_id, name):
         """Initialize the Alexa routine button."""

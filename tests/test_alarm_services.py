@@ -32,6 +32,7 @@ NOW = datetime.datetime(2026, 10, 20, 7, 0)
 ALARM = {
     "id": f"{DEVICE_TYPE}-{SERIAL}-idx-1",
     "notificationIndex": "idx-1",
+    "deviceSerialNumber": SERIAL,
     "type": "Alarm",
     "originalTime": "06:30:00.000",
     "originalDate": "2026-10-01",
@@ -70,7 +71,6 @@ def call(**data):
 
 RECURRING_ALARM = {
     **ALARM,
-    "deviceSerialNumber": SERIAL,
     "deviceType": DEVICE_TYPE,
     "alarmLabel": "Weekday test alarm",
     "originalDate": "2026-10-21",
@@ -257,12 +257,20 @@ async def test_create_alarm_failed():
     ],
 )
 async def test_enable_alarm(changes, when, sound_id):
-    services, login, schedule = make_services({**ALARM, **changes})
-    with patch.object(
-        AlexaAPI, "enable_alarm", autospec=True, return_value=True
-    ) as enable:
+    """Enable with the schedule and sound in Alexa, not an older cached copy."""
+    services, login, schedule = make_services(
+        {**ALARM, "originalTime": "05:00:00.000", "sound": {"id": "old"}}
+    )
+    rows = [None, {**ALARM, "deviceSerialNumber": "OTHER"}, {**ALARM, **changes}]
+    with (
+        patch.object(AlexaAPI, "get_notifications", return_value=rows) as read,
+        patch.object(
+            AlexaAPI, "enable_alarm", autospec=True, return_value=True
+        ) as enable,
+    ):
         assert await services.enable_alarm(call(alarm_id="idx-1"))
 
+    read.assert_awaited_once_with(login, skip_cooldown=True)
     enable.assert_awaited_once_with(login, "idx-1", when, sound_id)
     schedule.assert_called_once_with(
         services.hass,
@@ -274,11 +282,33 @@ async def test_enable_alarm(changes, when, sound_id):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["missing", "unavailable", "login"])
+async def test_enable_alarm_needs_current_alarm(problem):
+    services, login, schedule = make_services()
+
+    async def read(*_, **__):
+        if problem == "login":
+            get_account(services.hass, EMAIL)["login_obj"] = MagicMock()
+        return {"missing": [], "unavailable": None}.get(problem, [ALARM])
+
+    with (
+        patch.object(AlexaAPI, "get_notifications", side_effect=read),
+        patch("custom_components.alexa_media.services.asyncio.sleep", AsyncMock()),
+        patch.object(AlexaAPI, "enable_alarm") as enable,
+        pytest.raises(HomeAssistantError),
+    ):
+        await services.enable_alarm(call(alarm_id="idx-1"))
+    enable.assert_not_awaited()
+    schedule.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("missing", ["originalTime", "originalDate"])
 async def test_enable_alarm_without_time(missing):
     alarm = {k: v for k, v in ALARM.items() if k != missing}
     services, _, schedule = make_services(alarm)
     with (
+        patch.object(AlexaAPI, "get_notifications", return_value=[alarm]),
         patch.object(AlexaAPI, "enable_alarm", autospec=True) as enable,
         pytest.raises(ServiceValidationError),
     ):
@@ -289,8 +319,10 @@ async def test_enable_alarm_without_time(missing):
 
 @pytest.mark.asyncio
 async def test_enable_alarm_unknown_repeat():
-    services, _, schedule = make_services({**ALARM, "recurringPattern": "P1M"})
+    alarm = {**ALARM, "recurringPattern": "P1M"}
+    services, _, schedule = make_services(alarm)
     with (
+        patch.object(AlexaAPI, "get_notifications", return_value=[alarm]),
         patch.object(AlexaAPI, "enable_alarm", autospec=True) as enable,
         pytest.raises(ServiceValidationError),
     ):

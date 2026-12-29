@@ -51,6 +51,7 @@ from .const import (
     ATTR_NAME,
     ATTR_NUM_ENTRIES,
     ATTR_TIME,
+    ATTR_TIMER_ID,
     CONF_INCLUDE_ALEXA_LISTS,
     DEFAULT_INCLUDE_ALEXA_LISTS,
     DOMAIN,
@@ -64,6 +65,7 @@ from .const import (
     SERVICE_DELETE_ALARM,
     SERVICE_DELETE_LIST,
     SERVICE_DELETE_SMART_HOME_GROUP,
+    SERVICE_DELETE_TIMER,
     SERVICE_DISABLE_ALARM,
     SERVICE_DISCOVER_SMART_HOME_DEVICES,
     SERVICE_ENABLE_ALARM,
@@ -182,6 +184,13 @@ ALARM_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
         vol.Required(ATTR_ALARM_ID): cv.string,
+    }
+)
+
+DELETE_TIMER_SCHEMA = vol.Schema(
+    {
+        vol.Required(ATTR_ENTITY_ID): cv.entity_id,
+        vol.Required(ATTR_TIMER_ID): cv.string,
     }
 )
 
@@ -501,6 +510,11 @@ SERVICE_DEFS: tuple[AlexaServiceDef, ...] = (
         handler="delete_alarm",
     ),
     AlexaServiceDef(
+        name=SERVICE_DELETE_TIMER,
+        schema=DELETE_TIMER_SCHEMA,
+        handler="delete_timer",
+    ),
+    AlexaServiceDef(
         name=SERVICE_SKIP_NEXT_ALARM,
         schema=ALARM_SCHEMA,
         handler="skip_next_alarm",
@@ -590,7 +604,7 @@ class AlexaMediaServices:
     ):
         self.hass = hass
         self._functions = functions if functions is not None else {}
-        self._alarm_writes: set[tuple[str, str]] = set()
+        self._notification_writes: set[tuple[str, str, str]] = set()
         # AlexaPy reads a group and writes the whole document back, so two
         # changes to one group must not overlap or the later one undoes the other.
         self._smart_home_group_locks: dict[str, asyncio.Lock] = {}
@@ -1028,40 +1042,47 @@ class AlexaMediaServices:
             raise ServiceValidationError("The Echo's timezone is invalid")
         return login_obj, serial, device_type, time_zone
 
-    def _resolve_alarm(
-        self, entity_id, alarm_id, kinds=("Alarm",), *, require_valid_zone=False
-    ):
-        """Resolve a media_player entity_id and alarm id to (login_obj, serial, alarm, time_zone).
+    def _resolve_alarm(self, entity_id, alarm_id, *, require_valid_zone=False):
+        """Resolve an alarm without searching other notification kinds."""
+        return self._resolve_notification(
+            entity_id, alarm_id, "Alarm", require_valid_zone=require_valid_zone
+        )
 
-        kinds are the notification types searched, in order: delete_alarm also
-        finds a timer, since Amazon deletes any notification the same way.
-        """
+    def _resolve_notification(
+        self, entity_id, notification_id, kind, *, require_valid_zone=False
+    ):
+        """Resolve an ID or index within one notification kind on an Echo."""
         login_obj, serial, _, time_zone = self._resolve_alarm_device(
             entity_id, require_valid_zone=require_valid_zone
         )
         account = get_account_or_none(
             self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
-        for kind in kinds:
-            alarms = safe_get(account, ["notifications", serial, kind], {})
-            for index, alarm in alarms.items():
-                if alarm_id in (index, alarm.get("id")):
-                    return login_obj, serial, alarm, time_zone
-        raise ServiceValidationError(f"Alarm {alarm_id} not found on {entity_id}")
+        notifications = safe_get(account, ["notifications", serial, kind], {})
+        for index, notification in notifications.items():
+            if notification_id in (index, notification.get("id")):
+                return login_obj, serial, notification, time_zone
+        raise ServiceValidationError(
+            f"{kind} {notification_id} not found on {entity_id}"
+        )
 
-    @contextmanager
     def _alarm_write(self, serial: str, index: str):
         """Keep edits and other writes to one alarm from overtaking each other."""
+        return self._notification_write(serial, index, "alarm")
+
+    @contextmanager
+    def _notification_write(self, serial: str, index: str, kind: str):
+        """Serialize writes to the same notification within its kind."""
         if not isinstance(index, str) or not index.strip():
-            raise ServiceValidationError("Missing or invalid alarm index")
-        key = (serial, index)
-        if key in self._alarm_writes:
-            raise HomeAssistantError("A change is already in progress for this alarm")
-        self._alarm_writes.add(key)
+            raise ServiceValidationError(f"Missing or invalid {kind} index")
+        key = (kind, serial, index)
+        if key in self._notification_writes:
+            raise HomeAssistantError(f"A change is already in progress for this {kind}")
+        self._notification_writes.add(key)
         try:
             yield
         finally:
-            self._alarm_writes.remove(key)
+            self._notification_writes.remove(key)
 
     def _alarm_login_current(self, login) -> bool:
         """Reauthentication can replace the login on the same account."""
@@ -1486,17 +1507,17 @@ class AlexaMediaServices:
             )
 
     async def delete_alarm(self, call: ServiceCall) -> bool:
-        """Delete an alarm or a timer.
+        """Delete an alarm.
 
         Arguments:
             call.ATTR_ENTITY_ID {str} -- Alexa Media Player entity.
-            call.ATTR_ALARM_ID {str} -- Alarm or timer id, or notificationIndex.
+            call.ATTR_ALARM_ID {str} -- Alarm id or notificationIndex.
 
         """
         entity_id = call.data.get(ATTR_ENTITY_ID)
         await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
         login_obj, serial, alarm, _ = self._resolve_alarm(
-            entity_id, call.data.get(ATTR_ALARM_ID), kinds=("Alarm", "Timer")
+            entity_id, call.data.get(ATTR_ALARM_ID)
         )
         # Send Amazon's own fields back. date_time is ours, and the sensors turn
         # a snoozed alarm's snoozedToTime into a datetime, which isn't JSON.
@@ -1506,22 +1527,50 @@ class AlexaMediaServices:
             if k != "date_time" and not isinstance(v, datetime.datetime)
         }
         with self._alarm_write(serial, alarm.get("notificationIndex")):
-            success = await self._change_alarm(
+            return await self._change_alarm(
                 AlexaAPI.delete_notification(login_obj, notification),
                 login_obj,
                 serial,
                 entity_id,
                 SERVICE_DELETE_ALARM,
-                reconcile_on_error=notification.get("type") == "Timer",
             )
-            if success and notification.get("type") == "Timer":
-                account = get_account_or_none(
-                    self.hass, login_obj.email, getattr(login_obj, "url", None)
+
+    async def delete_timer(self, call: ServiceCall) -> bool:
+        """Delete an Echo timer by its ID or notification index."""
+        entity_id = call.data.get(ATTR_ENTITY_ID)
+        await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
+        login_obj, serial, timer, _ = self._resolve_notification(
+            entity_id, call.data.get(ATTR_TIMER_ID), "Timer"
+        )
+        notification = {
+            k: v
+            for k, v in timer.items()
+            if k != "date_time" and not isinstance(v, datetime.datetime)
+        }
+        with self._notification_write(serial, timer.get("notificationIndex"), "timer"):
+            account = get_account_or_none(
+                self.hass, login_obj.email, getattr(login_obj, "url", None)
+            )
+            sensor = safe_get(account, ["entities", "sensor", serial, "Timer"])
+            pending = (
+                sensor.begin_timer_cancellation(notification)
+                if sensor is not None
+                else None
+            )
+            success = False
+            try:
+                success = await self._change_alarm(
+                    AlexaAPI.delete_notification(login_obj, notification),
+                    login_obj,
+                    serial,
+                    entity_id,
+                    SERVICE_DELETE_TIMER,
+                    reconcile_on_error=True,
                 )
-                sensor = safe_get(account, ["entities", "sensor", serial, "Timer"])
+                return success
+            finally:
                 if sensor is not None:
-                    sensor.mark_timer_cancelled(notification)
-            return success
+                    sensor.finish_timer_cancellation(pending, success=success)
 
     async def get_history_records(self, call: ServiceCall) -> bool:
         """Handle request to get history records and store them on the entity."""

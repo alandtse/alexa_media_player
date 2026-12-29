@@ -900,6 +900,46 @@ async def test_update_data_account_auth_and_cancel_preconditions(hass):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replace_login", [False, True])
+async def test_update_data_login_error_after_newer_routing(hass, replace_login):
+    """A newer routing publication cannot hide failure of its login owner."""
+    captured = await capture_setup(hass)
+    account = captured.account
+    login = captured.login
+    routing = alexa_media.discovery_routing(account)
+    connectivity = alexa_media.connectivity_state(account)
+    generation = connectivity.authentication_generation
+    events = []
+    hass.bus.async_listen(
+        "alexa_media_relogin_required", lambda event: events.append(event)
+    )
+
+    async def fail_after_newer_publication(*_args, **_kwargs):
+        routing.publish(account, routing.sequence + 2, [], set(), {})
+        login.status["login_successful"] = False
+        if replace_login:
+            account["login_obj"] = _make_login()
+        raise AlexapyLoginError("expired")
+
+    try:
+        with ExitStack() as stack:
+            for item in _api_patches(
+                get_devices=AsyncMock(side_effect=fail_after_newer_publication)
+            ):
+                stack.enter_context(item)
+            await captured.update_method()
+        await hass.async_block_till_done()
+        assert len(events) == (0 if replace_login else 1)
+        assert connectivity.authentication_generation == generation + (
+            0 if replace_login else 1
+        )
+        if not replace_login:
+            assert events[0].data["url"] == login.url
+    finally:
+        await captured.close()
+
+
+@pytest.mark.asyncio
 async def test_update_data_cached_devices_enrichment_and_timeout_fallback(hass):
     metrics = MagicMock()
     cached = _device(ECHO, "Kitchen", ("MUSIC_SKILL", "TIMERS_AND_ALARMS"))

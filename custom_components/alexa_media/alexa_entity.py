@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import logging
 import re
-from typing import Any, Optional, TypedDict
+from typing import Any, Optional, TypedDict, TypeVar
 
 from alexapy import AlexaAPI, AlexaLogin, hide_email
 from alexapy.errors import AlexapyConnectionError
@@ -329,8 +329,9 @@ SampleKey = tuple[str | None, str | None, str | None]
 # When a sample was last observed: monotonic seconds, then the poll that saw it.
 SampleObservation = tuple[float, int]
 ObservedSample = tuple["AlexaCapabilityState", SampleObservation]
-LightBrightnessObservations = dict[tuple[bool, bool], ObservedSample]
-LightColorObservations = dict[tuple[str, bool], ObservedSample]
+LightBrightnessObservations = dict[tuple[bool, bool, int], ObservedSample]
+LightColorObservations = dict[tuple[str, bool, int], ObservedSample]
+_LightObservationSource = TypeVar("_LightObservationSource", bool, str)
 
 
 class AlexaEntity(TypedDict):
@@ -853,6 +854,30 @@ def newest_sample(
     return current_state
 
 
+def _retain_light_observation(
+    observations: dict[tuple[_LightObservationSource, bool, int], ObservedSample],
+    source: _LightObservationSource,
+    state: AlexaCapabilityState,
+    seen: SampleObservation,
+) -> None:
+    """Keep alternatives that can outlive a higher-ranked observation."""
+    sampled_at = capability_sample_time(state)
+    group = (source, sampled_at is not None)
+    rank = (sampled_at, seen[1])
+    dominated = []
+    for key, (prior, prior_seen) in observations.items():
+        if key[:2] != group:
+            continue
+        prior_rank = (capability_sample_time(prior), prior_seen[1])
+        if prior_seen[0] >= seen[0] and prior_rank > rank:
+            return
+        if seen[0] >= prior_seen[0] and rank >= prior_rank:
+            dominated.append(key)
+    for key in dominated:
+        del observations[key]
+    observations[(*group, seen[1])] = (state, seen)
+
+
 def retain_entity_samples(
     entity_ids: Iterable[str],
     previous: AlexaEntityData | None,
@@ -972,12 +997,7 @@ def retain_entity_samples(
                         or dedicated
                     ):
                         continue
-                    # Within each source, timestamped and untimestamped samples
-                    # are ordered separately so a late poll cannot erase either.
-                    key = (nested, capability_sample_time(state) is not None)
-                    prior = brightness.get(key)
-                    if prior is None or newest_sample(*prior, state, seen_now) is state:
-                        brightness[key] = (state, seen_now)
+                    _retain_light_observation(brightness, nested, state, seen_now)
                 if brightness:
                     brightness_observations[entity_id] = brightness
             # A retained sample from the previous mode must not win mode selection.
@@ -1016,10 +1036,7 @@ def retain_entity_samples(
                     name = state["name"]
                     if name not in supported:
                         continue
-                    key = (name, capability_sample_time(state) is not None)
-                    prior = modes.get(key)
-                    if prior is None or newest_sample(*prior, state, seen_now) is state:
-                        modes[key] = (state, seen_now)
+                    _retain_light_observation(modes, name, state, seen_now)
                 if modes:
                     color_observations[entity_id] = modes
                 for key in tuple(retained):

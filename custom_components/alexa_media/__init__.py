@@ -2082,7 +2082,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     )
 
         except (AlexapyLoginError, JSONDecodeError):
-            if not account_owns_login() or routing_sequence != routing.sequence:
+            if not account_owns_login():
                 return coordinator.data
             invalidate_discovery_authentication(account)
             _LOGGER.debug(

@@ -1021,7 +1021,7 @@ async def test_nested_brightness_survives_mode_pruning(graph_ql_light, level):
         _publish_brightness_poll(light, [color, temperature], 1, start)
         assert light.coordinator.data == {"bulb": [temperature]}
         nested, seen = light.coordinator.light_brightness_observations["bulb"][
-            (True, True)
+            (True, True, 1)
         ]
         assert nested is color
         assert seen == (start, 1)
@@ -1103,6 +1103,47 @@ async def test_expiring_unaccepted_brightness_reselects_remaining_candidate(
         assert light.brightness == 153
         clock.tick(_RETAINED_SAMPLE_TTL - timedelta(seconds=1))
         assert light.brightness == 51
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completion_order", [(2, 3), (3, 2)])
+@pytest.mark.parametrize("nested", [False, True])
+async def test_same_source_alternative_outlives_preferred_light_sample(
+    graph_ql_light, completion_order, nested
+):
+    light, setter = graph_ql_light
+    with freeze_time("2026-12-04T12:00:00Z", real_asyncio=True) as clock:
+
+        def sample(level, hue):
+            if nested:
+                return _light_sample(
+                    "Color",
+                    "color",
+                    {"hue": hue, "saturation": 1, "brightness": level / 100},
+                )
+            return _light_sample("Brightness", "brightness", level)
+
+        preferred = sample(20, 0)
+        alternative = sample(60, 120)
+        alternative["timeOfSample"] = (
+            datetime.now(timezone.utc) - timedelta(seconds=10)
+        ).isoformat()
+        start = light_module.monotonic()
+        _publish_brightness_poll(light, [preferred], 1, start)
+        clock.tick(_RETAINED_SAMPLE_TTL - timedelta(seconds=1))
+        second = light_module.monotonic()
+        clock.tick(timedelta(seconds=2))
+        third = light_module.monotonic()
+        polls = {2: ([alternative], second), 3: ([], third)}
+        for sequence in completion_order:
+            samples, started = polls[sequence]
+            _publish_brightness_poll(light, samples, sequence, started)
+        assert light.brightness == 153
+        if nested:
+            assert light.coordinator.data == {"bulb": [alternative]}
+            assert light.hs_color == (120, 100)
+        await light.async_turn_on(hs_color=(240, 100))
+        assert setter.await_args.kwargs["color"][2] == 0.6
 
 
 @pytest.mark.asyncio

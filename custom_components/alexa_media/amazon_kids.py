@@ -69,6 +69,11 @@ class AmazonKidsState:
             serial, {"kids": None, "child": None, "last_child": None}
         )
 
+    def untrack(self, serial: str) -> None:
+        """Forget a device that left the account inventory."""
+        self._tracked.pop(serial, None)
+        self.devices.pop(serial, None)
+
     @callback
     def async_add_listener(self, update_callback) -> callable:
         """Register an entity callback; returns an unsubscribe function."""

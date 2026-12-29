@@ -505,13 +505,16 @@ async def test_media_teardown_uses_the_owning_entry(hass):
     entity.hass = hass
     entity._login = MagicMock(email="old@example.com", url="amazon.com")
     entity._listener = MagicMock()
+    coordinator_unsub = MagicMock()
+    entity._coordinator_unsub = coordinator_unsub
     entity.platform = SimpleNamespace(config_entry=entry)
     entity.update = MagicMock()
 
     await entity.async_will_remove_from_hass()
 
     entity._listener.assert_called_once()
-    coordinator.async_remove_listener.assert_called_once_with(entity.update)
+    coordinator_unsub.assert_called_once_with()
+    coordinator.async_remove_listener.assert_not_called()
 
 
 async def test_services_only_expose_loaded_runtime_data(hass, fake_login):

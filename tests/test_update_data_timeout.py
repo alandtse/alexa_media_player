@@ -469,8 +469,19 @@ async def test_removed_echo_rediscovered_without_reload(hass, amazon_api, caplog
             dr.async_get(hass).async_get_device(identifiers={(DOMAIN, DEVICE_SERIAL)})
             is not None
         )
+        assert DEVICE_SERIAL in account["entities"]["media_player"]
+        restored_sensors = account["entities"]["sensor"][DEVICE_SERIAL]
+        assert set(restored_sensors) == {"Alarm", "Timer"}
+        assert all(sensor.hass is hass for sensor in restored_sensors.values())
 
-        account["entities"]["media_player"].pop(DEVICE_SERIAL)
+        devices.return_value = []
+        account["new_devices"] = True
+        await account["coordinator"].async_refresh()
+        await hass.async_block_till_done()
+        assert DEVICE_SERIAL not in account["entities"]["media_player"]
+        assert DEVICE_SERIAL not in account["entities"]["sensor"]
+
+        devices.return_value = [sample]
         with (
             patch(
                 "custom_components.alexa_media.media_player.async_refresh_media_players",
@@ -482,6 +493,14 @@ async def test_removed_echo_rediscovered_without_reload(hass, amazon_api, caplog
             await account["coordinator"].async_refresh()
             await hass.async_block_till_done()
         assert "Unable to refresh forwarded media players" in caplog.text
+        assert DEVICE_SERIAL not in account["entities"]["media_player"]
+        assert DEVICE_SERIAL not in account["entities"]["sensor"]
+
+        account["new_devices"] = True
+        await account["coordinator"].async_refresh()
+        await hass.async_block_till_done()
+        assert DEVICE_SERIAL in account["entities"]["media_player"]
+        assert DEVICE_SERIAL in account["entities"]["sensor"]
     restored_device = dr.async_get(hass).async_get_device(
         identifiers={(DOMAIN, DEVICE_SERIAL)}
     )

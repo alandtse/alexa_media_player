@@ -62,6 +62,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if not account_url and discovery_info:
         account_url = safe_get(discovery_info, ["config", CONF_URL])
     account_dict = get_account(hass, account, account_url)
+    account_dict["select_add_devices"] = add_devices_callback
     login_obj = account_dict["login_obj"]
     kids_state = async_get_state(hass, account_dict, login_obj)
     media_players = account_dict["entities"]["media_player"]
@@ -117,9 +118,15 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
 
     async def _add_kids_selects() -> bool:
         selects = account_dict["entities"]["select"]
-        # A failed add is retried, so only list the selects once.
-        selects.extend([s for s in devices if s not in selects])
-        return await add_devices(hide_email(account), devices, add_devices_callback)
+        # A platform refresh recreates only the selects that are not listed yet.
+        listed = {select.unique_id for select in selects}
+        missing = [entity for entity in devices if entity.unique_id not in listed]
+        if not missing:
+            return True
+        added = await add_devices(hide_email(account), missing, add_devices_callback)
+        if added:
+            selects.extend(missing)
+        return added
 
     result = await kids_state.async_add_when_dashboard(_add_kids_selects)
     await kids_state.async_start()

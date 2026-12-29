@@ -339,6 +339,13 @@ async def test_create_temperature_sensors_echo_and_aiaqm():
     assert aqm_sensor._attr_device_info["model"] == "Indoor Air Quality Monitor"
     assert account_dict["entities"]["sensor"]["SERIAL1"]["Temperature"] is echo_sensor
     assert account_dict["entities"]["sensor"]["AIAQM1"]["Temperature"] is aqm_sensor
+    with patch(
+        "custom_components.alexa_media.sensor.parse_temperature_from_coordinator",
+        return_value={"value": 21.5, "scale": "CELSIUS"},
+    ):
+        assert await create_temperature_sensors(account_dict, entities) == []
+    assert account_dict["entities"]["sensor"]["SERIAL1"]["Temperature"] is echo_sensor
+    assert account_dict["entities"]["sensor"]["AIAQM1"]["Temperature"] is aqm_sensor
 
 
 def test_lookup_device_info_matches_echo_and_handles_missing_info():
@@ -453,6 +460,15 @@ async def test_create_air_quality_sensors_skips_bad_entries_and_creates_variants
     assert custom.icon == "mdi:molecule"
     assert custom.unique_id == "aq1_custom"
     assert custom.native_unit_of_measurement is None
+    with patch(
+        "custom_components.alexa_media.sensor.parse_air_quality_from_coordinator",
+        return_value=42,
+    ):
+        assert await create_air_quality_sensors(account_dict, entities) == []
+    assert (
+        account_dict["entities"]["sensor"]["AIAQM1"]["Air_Quality"][humidity.unique_id]
+        is humidity
+    )
 
     stored = account_dict["entities"]["sensor"]["AIAQM1"]["Air_Quality"]
     assert stored[humidity.unique_id] is humidity
@@ -567,6 +583,11 @@ def test_create_battery_sensors_skips_entities_without_battery():
     assert sensor.device_info["identifiers"] == {(ALEXA_DOMAIN, "contact2")}
     assert sensor.device_info["name"] == "Window"
     assert account_dict["entities"]["sensor"]["contact2"]["Battery"] is sensor
+    with patch(
+        "custom_components.alexa_media.sensor.parse_value_from_coordinator",
+        return_value=87,
+    ):
+        assert create_battery_sensors(account_dict, entities) == []
 
     with (
         patch(

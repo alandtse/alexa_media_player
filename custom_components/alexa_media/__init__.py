@@ -578,29 +578,114 @@ def _live_device_identifiers(
     return identifiers
 
 
-async def _async_remove_stale_sensor_entities(hass, account_data, stale_serial) -> None:
-    """Remove sensor entities and bookkeeping owned by a pruned Echo."""
+def _entity_serial(entity) -> str | None:
+    """Return the Echo serial an entity belongs to, when known."""
+    client = getattr(entity, "_client", None)
+    serial = getattr(client, "device_serial_number", None)
+    if isinstance(serial, str) and serial:
+        return serial
+    serial = getattr(entity, "_serial", None)
+    if isinstance(serial, str) and serial:
+        return serial
+    return None
+
+
+async def _async_remove_entity(entity) -> None:
+    """Remove an entity from Home Assistant if it was added."""
+    if (
+        entity is not None
+        and getattr(entity, "hass", None) is not None
+        and callable(getattr(entity, "async_remove", None))
+    ):
+        await entity.async_remove()
+
+
+async def _async_remove_entity_entries(entries) -> None:
+    """Remove entities stored directly or in nested mappings."""
+    if isinstance(entries, dict):
+        for value in list(entries.values()):
+            await _async_remove_entity_entries(value)
+        return
+    await _async_remove_entity(entries)
+
+
+async def _async_remove_stale_echo_entities(account_data, stale_serial) -> None:
+    """Remove dependent entities and bookkeeping owned by a pruned Echo."""
     entities = account_data.get("entities")
     if not isinstance(entities, dict):
         return
+
+    retired = []
     sensors = entities.get("sensor")
-    if not isinstance(sensors, dict):
-        return
-    stale_sensors = sensors.pop(stale_serial, None)
-    if stale_sensors is None:
-        return
+    if isinstance(sensors, dict):
+        stale_sensors = sensors.pop(stale_serial, None)
+        if stale_sensors is not None:
+            retired.append(stale_sensors)
 
-    async def _remove(entries) -> None:
-        if isinstance(entries, dict):
-            for value in entries.values():
-                await _remove(value)
-            return
-        if getattr(entries, "hass", None) is not None and callable(
-            getattr(entries, "async_remove", None)
-        ):
-            await entries.async_remove()
+    switches = entities.get("switch")
+    if isinstance(switches, dict):
+        stale_switches = switches.pop(stale_serial, None)
+        if stale_switches is not None:
+            retired.append(stale_switches)
 
-    await _remove(stale_sensors)
+    numbers = entities.get("number")
+    if isinstance(numbers, dict):
+        for key in (stale_serial, f"{stale_serial}_display_brightness"):
+            entity = numbers.pop(key, None)
+            if entity is not None:
+                retired.append(entity)
+
+    buttons = entities.get("button")
+    if isinstance(buttons, dict):
+        for key, entity in list(buttons.items()):
+            if key == stale_serial or _entity_serial(entity) == stale_serial:
+                retired.append(buttons.pop(key))
+
+    list_entities = []
+    for kind in ("amazon_kids_switch", "select", "binary_sensor"):
+        entries = entities.get(kind)
+        if not isinstance(entries, list):
+            continue
+        for entity in list(entries):
+            if _entity_serial(entity) == stale_serial:
+                list_entities.append((entries, entity))
+
+    for entries in retired:
+        await _async_remove_entity_entries(entries)
+    for entries, entity in list_entities:
+        await _async_remove_entity(entity)
+        with contextlib.suppress(ValueError):
+            entries.remove(entity)
+
+    devices = account_data.get("devices")
+    if isinstance(devices, dict):
+        for kind in ("switch", "number"):
+            rows = devices.get(kind)
+            if isinstance(rows, dict):
+                rows.pop(stale_serial, None)
+
+    kids_state = account_data.get("amazon_kids")
+    if callable(getattr(kids_state, "untrack", None)):
+        kids_state.untrack(stale_serial)
+
+    display_states = account_data.get("display_states")
+    if isinstance(display_states, dict):
+        display_state = display_states.pop(stale_serial, None)
+        if display_state is not None:
+            display_state.async_stop()
+    probes = account_data.get("display_probes")
+    if isinstance(probes, dict):
+        probe = probes.pop(stale_serial, None)
+        if probe is not None and not probe.done():
+            probe.cancel()
+    for key in (
+        "display_unsupported",
+        "display_probe_failed",
+        "display_probe_pending",
+    ):
+        stale_set = account_data.get(key)
+        if isinstance(stale_set, set):
+            stale_set.discard(stale_serial)
 
 
 def _select_last_called_payload_from_records(
@@ -2207,15 +2292,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     if stale_serial in current_media_serials:
                         continue
                     media_devices.pop(stale_serial, None)
+                    await _async_remove_stale_echo_entities(account_data, stale_serial)
                     stale_client = media_entities.pop(stale_serial, None)
                     if (
                         stale_client is not None
                         and getattr(stale_client, "hass", None) is not None
                     ):
                         await stale_client.async_remove()
-                    await _async_remove_stale_sensor_entities(
-                        hass, account_data, stale_serial
-                    )
                     _LOGGER.debug(
                         "%s: Media player no longer returned by Alexa; "
                         "dropping runtime entry %s",

@@ -92,6 +92,7 @@ async def test_pm10_discovery_and_state(appliance, instance):
     assert pm10.state_class == SensorStateClass.MEASUREMENT
     assert pm10.name == "PM10"
     assert pm10.unique_id == "aqm-entity_pm10"
+    assert await create_air_quality_sensors(account, [details]) == []
     for sensor in sensors:
         assert sensor.device_info["identifiers"] == {("alexa_media", "aqm-serial")}
     for metric, suffix in LEGACY.items():

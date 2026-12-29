@@ -249,6 +249,8 @@ async def create_temperature_sensors(
             )
 
         serial = temp["device_serial"]
+        if "Temperature" in account_dict["entities"]["sensor"].get(serial, {}):
+            continue
 
         # Temperature can be from an Echo OR from an AIAQM endpoint.
         # If it's AIAQM, attach the sensor to the synthetic AIAQM HA device
@@ -350,11 +352,11 @@ async def create_air_quality_sensors(
                 device_serial=serial,
                 debug=debug,
             )
-            account_dict["entities"]["sensor"].setdefault(serial, {})
-            account_dict["entities"]["sensor"][serial].setdefault("Air_Quality", {})
-            account_dict["entities"]["sensor"][serial]["Air_Quality"][
-                sensor.unique_id
-            ] = sensor
+            sensor_map = account_dict["entities"]["sensor"].setdefault(serial, {})
+            air_quality = sensor_map.setdefault("Air_Quality", {})
+            if sensor.unique_id in air_quality:
+                continue
+            air_quality[sensor.unique_id] = sensor
             devices.append(sensor)
     return devices
 
@@ -367,10 +369,11 @@ def create_battery_sensors(account_dict, binary_entities):
     for entity in binary_entities:
         if not entity.get("battery_level"):
             continue
+        sensor_map = account_dict["entities"]["sensor"].setdefault(entity["id"], {})
+        if "Battery" in sensor_map:
+            continue
         sensor = AlexaBatterySensor(coordinator, entity)
-        account_dict["entities"]["sensor"].setdefault(entity["id"], {})[
-            "Battery"
-        ] = sensor
+        sensor_map["Battery"] = sensor
         devices.append(sensor)
 
     return devices

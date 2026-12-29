@@ -136,6 +136,52 @@ async def test_setup_skips_non_kids_and_incomplete_devices_and_adds_kids_select(
     assert select_entity.unique_id == "KIDS-UID_amazon_kids_profile"
     assert runtime["entities"]["select"] == added
 
+    add.reset_mock()
+    with (
+        patch.object(select_module, "async_get_state", return_value=kids_state),
+        patch.object(
+            select_module, "add_devices", new_callable=AsyncMock, return_value=True
+        ) as add_again,
+    ):
+        assert await async_setup_platform(hass, {"email": EMAIL}, add_callback)
+    add_again.assert_not_awaited()
+    assert runtime["entities"]["select"] == added
+
+
+@pytest.mark.asyncio
+async def test_setup_kids_select_failure_does_not_record_entity():
+    """A rejected kids select stays out of runtime storage for a later retry."""
+    hass = MagicMock()
+    login = MagicMock(email=EMAIL, url="amazon.com")
+    client = make_media_client(login, "KIDS-SERIAL", "KIDS-UID")
+    account = make_account(
+        login,
+        media_players={"KIDS": client},
+        devices={
+            "KIDS": {
+                "deviceFamily": "ECHO",
+                "deviceType": "echo",
+                "capabilities": [],
+            }
+        },
+    )
+    runtime = install_account(hass, EMAIL, account)
+    kids_state = MagicMock()
+    kids_state.async_start = AsyncMock()
+
+    async def add_when_dashboard(callback):
+        return await callback()
+
+    kids_state.async_add_when_dashboard = AsyncMock(side_effect=add_when_dashboard)
+    with (
+        patch.object(select_module, "async_get_state", return_value=kids_state),
+        patch.object(
+            select_module, "add_devices", new_callable=AsyncMock, return_value=False
+        ),
+    ):
+        assert await async_setup_platform(hass, {"email": EMAIL}, MagicMock()) is False
+    assert runtime["entities"]["select"] == []
+
 
 @pytest.mark.asyncio
 async def test_setup_adds_alarm_sound_selects_and_reports_add_failure():

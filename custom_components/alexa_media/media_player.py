@@ -9,6 +9,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 
 import asyncio
 import contextlib
+import importlib
 import itertools
 import logging
 import os
@@ -122,6 +123,15 @@ _LOGGER = logging.getLogger(__name__)
 
 DEPENDENCIES = [ALEXA_DOMAIN]
 
+_DEPENDENT_REFRESH_COMPONENTS = (
+    "sensor",
+    "switch",
+    "number",
+    "select",
+    "button",
+    "binary_sensor",
+)
+
 
 async def create_www_directory(hass: HomeAssistant):
     """Create www directory."""
@@ -207,6 +217,7 @@ async def async_setup_platform(
                         media_players[parent_id]["clusterMembers"] = []
                     if key not in media_players[parent_id]["clusterMembers"]:
                         media_players[parent_id]["clusterMembers"].append(key)
+    staged_clients = {}
     for key, device in media_players.items():
         if key not in account_dict["entities"]["media_player"]:
             alexa_client = AlexaClient(
@@ -216,9 +227,7 @@ async def async_setup_platform(
             )
             await alexa_client.init(device)
             devices.append(alexa_client)
-            get_account(hass, account, account_url)["entities"]["media_player"][
-                key
-            ] = alexa_client
+            staged_clients[key] = alexa_client
         else:
             _LOGGER.debug(
                 "%s: Skipping already added device: %s:%s",
@@ -227,6 +236,8 @@ async def async_setup_platform(
                 alexa_client,
             )
     result = await add_devices(hide_email(account), devices, add_devices_callback)
+    if result:
+        account_dict["entities"]["media_player"].update(staged_clients)
     if (
         not refresh
         and result
@@ -255,6 +266,19 @@ async def async_setup_platform(
     return result
 
 
+async def _async_refresh_dependent_platforms(hass, config, account_dict) -> None:
+    """Reconcile per-Echo entities on already-forwarded dependent platforms."""
+    for component in _DEPENDENT_REFRESH_COMPONENTS:
+        adder = account_dict.get(f"{component}_add_devices")
+        if adder is None:
+            continue
+        try:
+            module = importlib.import_module(f".{component}", __package__)
+            await module.async_setup_platform(hass, config, adder)
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.exception("Unable to refresh forwarded %s platform", component)
+
+
 async def async_refresh_media_players(hass, config_entry, account_dict) -> bool:
     """Refresh an already-forwarded media player platform with current inventory."""
     adder = account_dict.get("media_player_add_devices")
@@ -263,12 +287,13 @@ async def async_refresh_media_players(hass, config_entry, account_dict) -> bool:
     refresh_config = config_entry_config(config_entry)
     refresh_config.pop(CONF_PASSWORD, None)
     try:
-        return bool(
-            await async_setup_platform(hass, refresh_config, adder, refresh=True)
-        )
+        if not await async_setup_platform(hass, refresh_config, adder, refresh=True):
+            return False
     except Exception:  # pylint: disable=broad-except
         _LOGGER.exception("Unable to refresh forwarded media players")
         return False
+    await _async_refresh_dependent_platforms(hass, refresh_config, account_dict)
+    return True
 
 
 async def async_setup_entry(hass, config_entry, async_add_devices):
@@ -399,6 +424,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._should_poll = True
         self._last_update = util.utcnow()
         self._listener = None
+        self._coordinator_unsub = None
         self._bluetooth_state = None
         self._app_device_list = None
         self._parent_clusters = None
@@ -444,19 +470,16 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         account = self._account_record()
         coordinator = account.get("coordinator") if account is not None else None
         if coordinator:
-            coordinator.async_add_listener(self.update)
+            self._coordinator_unsub = coordinator.async_add_listener(self.update)
 
     async def async_will_remove_from_hass(self):
         """Prepare to remove entity."""
         # Register event handler on bus
         self._listener()
-        account = self._account_record()
-        coordinator = account.get("coordinator") if account is not None else None
-        if coordinator:
-            try:
-                coordinator.async_remove_listener(self.update)
-            except AttributeError:
-                pass  # ignore missing listener
+        unsub = getattr(self, "_coordinator_unsub", None)
+        if callable(unsub):
+            self._coordinator_unsub = None
+            unsub()
 
     async def _handle_event(self, event):
         # pylint: disable=too-many-branches,too-many-statements

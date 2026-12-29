@@ -694,3 +694,19 @@ async def test_device_refusing_a_working_login_does_not_block_the_others(kids):
         await state.async_refresh()
     recover.assert_awaited_once_with(state.hass, state.login)
     assert [state.state(serial)["kids"] for serial in "ABC"] == [False, True, True]
+
+
+def test_amazon_kids_untrack_forgets_removed_echo(kids):
+    """Untracking drops polling and cached state for a removed device."""
+    state, _api, _ = kids
+    state.track("A", "echo")
+    state.devices["A"] = {"kids": True, "child": "kid", "last_child": "kid"}
+    state.track("B", "echo")
+
+    state.untrack("A")
+
+    assert "A" not in state._tracked
+    assert "A" not in state.devices
+    assert "B" in state._tracked
+    assert state.state("A") == {"kids": None, "child": None, "last_child": None}
+    state.untrack("missing")

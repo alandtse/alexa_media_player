@@ -73,13 +73,19 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if not account_url and discovery_info:
         account_url = safe_get(discovery_info, ["config", CONF_URL])
     account_dict = get_account(hass, account, account_url)
+    account_dict["binary_sensor_add_devices"] = add_devices_callback
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
     coordinator = account_dict["coordinator"]
 
     # Inventory has already passed AMP's device name/capability filters.
     # Discover independently of media_player entity creation or enablement.
-    discovered = set()
+    existing_binary = account_dict["entities"].setdefault("binary_sensor", [])
+    discovered = {
+        unique_id
+        for entity in existing_binary
+        if isinstance((unique_id := getattr(entity, "unique_id", None)), str)
+    }
 
     def discover_connectivity():
         entities = []
@@ -104,12 +110,15 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     binary_entities = safe_get(account_dict, ["devices", "binary_sensor"], [])
     if binary_entities and account_dict["options"].get(CONF_EXTENDED_ENTITY_DISCOVERY):
         for binary_entity in binary_entities:
+            if binary_entity["id"] in discovered:
+                continue
             _LOGGER.debug(
                 "Creating entity %s for a binary_sensor with name %s",
                 hide_serial(binary_entity["id"]),
                 binary_entity["name"],
             )
             contact_sensor = AlexaContact(coordinator, binary_entity)
+            discovered.add(contact_sensor.unique_id)
             account_dict["entities"]["binary_sensor"].append(contact_sensor)
             devices.append(contact_sensor)
 
@@ -130,6 +139,9 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
             continue
         kids_state.track(client.device_serial_number, device_type)
         kids_sensor = AmazonKidsSensor(kids_state, client)
+        if kids_sensor.unique_id in discovered:
+            continue
+        discovered.add(kids_sensor.unique_id)
         account_dict["entities"]["binary_sensor"].append(kids_sensor)
         kids_devices.append(kids_sensor)
 

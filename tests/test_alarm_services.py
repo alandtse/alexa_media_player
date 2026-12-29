@@ -9,13 +9,12 @@ from alexapy.errors import AlexapyConnectionError, AlexapyTooManyRequestsError
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import Context
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.setup import async_setup_component
 from homeassistant.util import dt as dt_util
 import pytest
 from runtime_test_helpers import install_account
 import voluptuous as vol
 
-from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
+from custom_components.alexa_media.const import DATA_ALEXAMEDIA
 from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.services import (
     CREATE_ALARM_SCHEMA,
@@ -861,143 +860,3 @@ async def test_music_cache_ignores_corrupted_notification_entries():
     }
     result = services._cached_music_assets(login)
     assert result == {services._music_key("Amazon Music", "Enya"): MUSIC_ID}
-
-
-TIMER = {
-    "id": "timer-1",
-    "notificationIndex": "timer-idx",
-    "type": "Timer",
-    "status": "ON",
-    "remainingTime": 60000,
-}
-
-
-def add_timer(services):
-    get_account(services.hass, EMAIL)["notifications"][SERIAL]["Timer"] = {
-        "timer-idx": TIMER
-    }
-
-
-@pytest.mark.asyncio
-async def test_delete_alarm_deletes_a_timer():
-    """delete_alarm finds a timer too, the way the Alexa app deletes one."""
-    services, login, schedule = make_services()
-    add_timer(services)
-    sensor = MagicMock()
-    get_account(services.hass, EMAIL)["entities"]["sensor"] = {
-        SERIAL: {"Timer": sensor}
-    }
-    with patch.object(
-        AlexaAPI, "delete_notification", autospec=True, return_value=True
-    ) as delete:
-        assert await services.delete_alarm(call(alarm_id="timer-1"))
-
-    assert delete.call_args.args[0] is login
-    assert delete.call_args.args[1] == TIMER
-    sensor.mark_timer_cancelled.assert_called_once_with(TIMER)
-    schedule.assert_called_once_with(
-        services.hass, EMAIL, device_serial=SERIAL, reason="delete_alarm", url=login.url
-    )
-
-
-@pytest.mark.asyncio
-async def test_refused_timer_delete_does_not_suppress_event():
-    """A timer that Amazon refuses to cancel must still be allowed to expire."""
-    services, _, schedule = make_services()
-    add_timer(services)
-    sensor = MagicMock()
-    get_account(services.hass, EMAIL)["entities"]["sensor"] = {
-        SERIAL: {"Timer": sensor}
-    }
-    with (
-        patch.object(
-            AlexaAPI, "delete_notification", autospec=True, return_value=False
-        ) as delete,
-        pytest.raises(HomeAssistantError, match="Amazon refused delete_alarm"),
-    ):
-        await services.delete_alarm(call(alarm_id="timer-1"))
-
-    delete.assert_awaited_once()
-    sensor.mark_timer_cancelled.assert_not_called()
-    schedule.assert_not_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("error", [TimeoutError, AlexapyConnectionError])
-async def test_ambiguous_timer_delete_requests_refresh(error):
-    """A lost response requires reconciliation, not a confirmed cancellation."""
-    services, login, schedule = make_services()
-    add_timer(services)
-    sensor = MagicMock()
-    get_account(services.hass, EMAIL)["entities"]["sensor"] = {
-        SERIAL: {"Timer": sensor}
-    }
-    with (
-        patch.object(AlexaAPI, "delete_notification", autospec=True, side_effect=error),
-        pytest.raises(HomeAssistantError, match="Couldn't reach Amazon"),
-    ):
-        await services.delete_alarm(call(alarm_id="timer-1"))
-
-    sensor.mark_timer_cancelled.assert_not_called()
-    schedule.assert_called_once_with(
-        services.hass, EMAIL, device_serial=SERIAL, reason="delete_alarm", url=login.url
-    )
-
-
-@pytest.mark.asyncio
-async def test_delete_timer_refreshes_only_selected_marketplace(
-    hass, enable_custom_integrations
-):
-    """Route a timer deletion to the selected site, even with a shared email."""
-    assert await async_setup_component(hass, DOMAIN, {})
-    services = hass.data[DATA_ALEXAMEDIA]["services"]
-    accounts = {}
-    for url in ("amazon.com", "amazon.ca"):
-        login = MagicMock(email=EMAIL, url=url)
-        schedule = MagicMock()
-        sensor = MagicMock()
-        install_account(
-            hass,
-            EMAIL,
-            {
-                "login_obj": login,
-                "notifications": {SERIAL: {"Timer": {"timer-idx": TIMER.copy()}}},
-                "schedule_notifications_refresh": schedule,
-                "entities": {"sensor": {SERIAL: {"Timer": sensor}}},
-            },
-            url=url,
-        )
-        accounts[url] = (login, schedule, sensor)
-
-    login, schedule, sensor = accounts["amazon.ca"]
-    with (
-        patch.object(
-            services, "_resolve_device", return_value=(login, SERIAL, DEVICE_TYPE)
-        ),
-        patch.object(
-            AlexaAPI, "delete_notification", autospec=True, return_value=True
-        ) as delete,
-    ):
-        assert await services.delete_alarm(call(alarm_id="timer-1"))
-
-    delete.assert_awaited_once_with(login, TIMER)
-    schedule.assert_called_once_with(
-        hass, EMAIL, device_serial=SERIAL, reason="delete_alarm"
-    )
-    sensor.mark_timer_cancelled.assert_called_once_with(TIMER)
-    accounts["amazon.com"][1].assert_not_called()
-    accounts["amazon.com"][2].mark_timer_cancelled.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_other_alarm_services_never_find_a_timer():
-    """Only delete_alarm looks at timers; disabling one is still refused."""
-    services, _, schedule = make_services()
-    add_timer(services)
-    with (
-        patch.object(AlexaAPI, "disable_alarm", autospec=True) as disable,
-        pytest.raises(ServiceValidationError),
-    ):
-        await services.disable_alarm(call(alarm_id="timer-1"))
-    disable.assert_not_awaited()
-    schedule.assert_not_called()

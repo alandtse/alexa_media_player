@@ -9,7 +9,7 @@ import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from alexapy import AlexapyLoginError
+from alexapy import AlexapyLoginError, hide_email
 from homeassistant.components.media_player.const import (
     ATTR_GROUP_MEMBERS,
     ATTR_MEDIA_ANNOUNCE,
@@ -552,6 +552,7 @@ async def test_async_setup_platform_switch_refresh_exception_sets_pending(caplog
     setup_switches.assert_awaited_once()
     assert runtime["switch_refresh_pending"]["email"] == EMAIL
     assert "Unable to refresh forwarded switches" in caplog.text
+    assert hide_email(EMAIL) in caplog.text
 
 
 @pytest.mark.asyncio

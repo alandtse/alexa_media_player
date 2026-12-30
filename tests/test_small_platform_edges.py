@@ -6,7 +6,7 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from alexapy import AlexapyConnectionError
+from alexapy import AlexapyConnectionError, hide_email
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 import pytest
 from runtime_test_helpers import install_account, remove_account
@@ -491,6 +491,7 @@ async def test_binary_sensor_refresh_helper_cleans_config_and_handles_failures(
             is False
         )
     assert "Unable to refresh forwarded binary sensors" in caplog.text
+    assert hide_email(EMAIL) in caplog.text
 
 
 def test_contact_sensor_properties_and_state():

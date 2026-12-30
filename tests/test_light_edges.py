@@ -4,6 +4,7 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from alexapy import hide_email
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
     ATTR_COLOR_TEMP_KELVIN,
@@ -167,6 +168,7 @@ async def test_light_refresh_helper_cleans_config_and_handles_failures(caplog):
             False
         )
     assert "Unable to refresh forwarded lights" in caplog.text
+    assert hide_email(EMAIL) in caplog.text
 
 
 async def test_light_setup_platform_requires_account():

@@ -125,6 +125,7 @@ from .helpers import (
     alarm_just_dismissed,
     async_recover_login,
     calculate_uuid,
+    config_entry_config,
     config_entry_option,
     get_account_for_entry_or_email,
     get_account_or_none,
@@ -1433,6 +1434,16 @@ async def async_setup_entry(hass, config_entry):
             config_entry.async_on_unload(
                 config_entry.add_update_listener(update_listener)
             )
+            saved_discovery = config_entry_option(
+                config_entry,
+                CONF_EXTENDED_ENTITY_DISCOVERY,
+                DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+            )
+            if saved_discovery != account_data["options"].get(
+                CONF_EXTENDED_ENTITY_DISCOVERY,
+                DEFAULT_EXTENDED_ENTITY_DISCOVERY,
+            ):
+                hass.config_entries.async_schedule_reload(config_entry.entry_id)
             _LOGGER.debug(
                 "[BOOT] setup_entry total: %.2fs", time.monotonic() - _boot_start
             )
@@ -1683,6 +1694,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             should_get_network = True
         first_run = account["first_run"]
         network_discovery_failed = False
+        network_inventory_updated = False
         devices = {}
         bluetooth = {}
         preferences = {}
@@ -1874,6 +1886,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                                     ),
                                 )
                                 account_data["devices"].update(alexa_entities)
+                                network_inventory_updated = True
                                 if use_graphql:
                                     polling_endpoints = sensor_polling_endpoints(
                                         endpoint_rows, alexa_entities
@@ -2155,7 +2168,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         _LOGGER.debug("[BOOT] device processing in %.2fs", time.monotonic() - _t_proc)
 
-        await _retry_pending_platform_refreshes(hass, account_data)
+        await _retry_pending_platform_refreshes(
+            hass,
+            account_data,
+            config_entry_config(config_entry) if network_inventory_updated else None,
+        )
 
         if new_alexa_clients:
             cleaned_config = config.copy()
@@ -4499,9 +4516,15 @@ async def close_connections(hass, email: str, account=None) -> None:
     )
 
 
-async def _retry_pending_switch_refresh(hass, account_data) -> None:
+async def _retry_pending_switch_refresh(hass, account_data, config=None) -> None:
     """Retry a switch refresh that failed after a new Echo was discovered."""
     pending_config = account_data.get("switch_refresh_pending")
+    if (
+        config is not None
+        and account_data.get("account_switch_forwarded")
+        and account_data.get("switch_add_devices")
+    ):
+        pending_config = pending_config or config
     if not (pending_config and account_data.get("account_switch_forwarded")):
         return
     from .switch import async_refresh_switches
@@ -4509,27 +4532,42 @@ async def _retry_pending_switch_refresh(hass, account_data) -> None:
     if await async_refresh_switches(hass, pending_config, account_data):
         account_data.pop("switch_refresh_pending", None)
     else:
+        account_data["switch_refresh_pending"] = pending_config
         _LOGGER.debug("Forwarded switch refresh retry failed")
 
 
-async def _retry_pending_platform_refreshes(hass, account_data) -> None:
-    """Retry all failed forwarded platform refreshes."""
-    await _retry_pending_switch_refresh(hass, account_data)
+async def _retry_pending_platform_refreshes(hass, account_data, config=None) -> None:
+    """Refresh forwarded platforms after discovery or retry failed refreshes."""
+    await _retry_pending_switch_refresh(hass, account_data, config)
     light_pending = account_data.get("light_refresh_pending")
+    if (
+        config is not None
+        and account_data.get("account_light_forwarded")
+        and account_data.get("light_add_devices")
+    ):
+        light_pending = light_pending or config
     if light_pending and account_data.get("account_light_forwarded"):
         from .light import async_refresh_lights
 
         if await async_refresh_lights(hass, light_pending, account_data):
             account_data.pop("light_refresh_pending", None)
         else:
+            account_data["light_refresh_pending"] = light_pending
             _LOGGER.debug("Forwarded light refresh retry failed")
     binary_pending = account_data.get("binary_sensor_refresh_pending")
+    if (
+        config is not None
+        and account_data.get("account_binary_sensor_forwarded")
+        and account_data.get("binary_sensor_add_devices")
+    ):
+        binary_pending = binary_pending or config
     if binary_pending and account_data.get("account_binary_sensor_forwarded"):
         from .binary_sensor import async_refresh_binary_sensors
 
         if await async_refresh_binary_sensors(hass, binary_pending, account_data):
             account_data.pop("binary_sensor_refresh_pending", None)
         else:
+            account_data["binary_sensor_refresh_pending"] = binary_pending
             _LOGGER.debug("Forwarded binary sensor refresh retry failed")
 
 

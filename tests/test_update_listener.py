@@ -637,6 +637,35 @@ async def test_options_saved_during_setup_retry_are_loaded(hass, fake_login):
     await hass.async_block_till_done()
 
 
+async def test_discovery_change_saved_during_setup_schedules_reload(hass, fake_login):
+    """A discovery change saved before listener registration triggers a reload."""
+    entry = _config_entry()
+    entry.add_to_hass(hass)
+
+    async def setup_with_option_change(hass_arg, entry_arg, _login):
+        hass_arg.config_entries.async_update_entry(
+            entry_arg,
+            options={CONF_EXTENDED_ENTITY_DISCOVERY: True},
+        )
+        return True
+
+    with (
+        patch(
+            "custom_components.alexa_media.setup_alexa",
+            AsyncMock(side_effect=setup_with_option_change),
+        ),
+        patch.object(
+            hass.config_entries, "async_schedule_reload", MagicMock()
+        ) as schedule_reload,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    schedule_reload.assert_called_once_with(entry.entry_id)
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
 async def test_options_saved_after_failed_setup_are_loaded_on_reload(hass, fake_login):
     """Options saved after a failed setup must be used by the next reload."""
     entry = _config_entry()

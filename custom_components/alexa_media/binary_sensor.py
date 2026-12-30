@@ -189,7 +189,10 @@ async def async_refresh_binary_sensors(hass, config, account_dict) -> bool:
     try:
         return bool(await async_setup_platform(hass, refresh_config, adder))
     except Exception:  # pylint: disable=broad-except
-        _LOGGER.exception("Unable to refresh forwarded binary sensors")
+        _LOGGER.exception(
+            "%s: Unable to refresh forwarded binary sensors",
+            hide_email(config[CONF_EMAIL]),
+        )
         return False
 
 

@@ -133,6 +133,7 @@ from .helpers import (
 )
 from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
+from .registration import async_registration_app_name
 from .runtime_data import AlexaRuntimeData
 from .services import AlexaMediaServices
 from .todo_order import async_remove_order
@@ -1160,6 +1161,7 @@ async def async_setup_entry(hass, config_entry):
                         oauth=account.get(CONF_OAUTH, {}),
                         uuid=uuid,
                         oauth_login=True,
+                        app_name=await async_registration_app_name(hass, uuid),
                     )
                     account_data["login_obj"] = login_obj
                 else:
@@ -1313,6 +1315,7 @@ async def async_setup_entry(hass, config_entry):
                 oauth=account.get(CONF_OAUTH, {}),
                 uuid=uuid,
                 oauth_login=True,
+                app_name=await async_registration_app_name(hass, uuid),
             )
         account_data["login_obj"] = login
         account_data["last_push_activity"] = 0

@@ -1146,9 +1146,10 @@ class AlexaMediaNotificationSensor(SensorEntity):
         """Return whether this timer run still matches a DELETE cancellation."""
         if self._type != "Timer" or not timer:
             return False
+        run_keys = self._timer_run_keys(timer, item_key)
         matched = {}
         touched_aliases = []
-        for key in self._timer_run_keys(timer, item_key):
+        for key in run_keys:
             run_key = (
                 key
                 if key in self._cancelled_timer_runs
@@ -1172,6 +1173,18 @@ class AlexaMediaNotificationSensor(SensorEntity):
             for run_key in matched:
                 self._forget_cancelled_timer(run_key)
             return False
+        target = next(iter(matched))
+        for key in run_keys:
+            if (
+                key in self._cancelled_timer_runs
+                or key in self._cancelled_timer_aliases
+            ):
+                continue
+            self._cancelled_timer_aliases[key] = target
+        while len(self._cancelled_timer_aliases) > _MAX_CANCELLED_TIMER_ALIASES:
+            self._cancelled_timer_aliases.pop(
+                next(iter(self._cancelled_timer_aliases)), None
+            )
         return True
 
     def _drop_stale_expired_timer_events(self) -> None:
@@ -1456,6 +1469,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 if self._prior_value is not None:
                     self._discard_pending_timer_notification(self._prior_value)
                 self._tracker()
+                self._tracker = None
             if self._attr_native_value is not None and self._status != "SNOOZED":
                 _LOGGER.debug(
                     "%s: Scheduling event in %s",

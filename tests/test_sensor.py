@@ -1882,3 +1882,43 @@ def test_temperature_sensor_update_ignores_impossible_value() -> None:
         sensor._handle_coordinator_update()
 
     assert sensor._attr_native_value is None
+
+
+def test_suppressed_timer_snapshot_retains_new_index_alias() -> None:
+    """A suppressed snapshot teaches the cancellation marker its new index."""
+    sensor = _timer_sensor({"tea": 30000})
+    sensor._cancelled_timer_runs = {"tea": "1"}
+    sensor._cancelled_timer_aliases = {"index:idx1": "tea"}
+    stale = {"id": "tea", "version": "1", "notificationIndex": "idx2"}
+
+    assert sensor._timer_run_is_cancelled(stale, "idx2")
+    assert sensor._cancelled_timer_aliases["index:idx2"] == "tea"
+    assert sensor._timer_run_is_cancelled({"version": "1"}, "idx2")
+
+
+def test_new_cancelled_alias_respects_eviction_bound() -> None:
+    """Adding an observed alias keeps the alias map bounded."""
+    sensor = _timer_sensor({"tea": 30000})
+    sensor._cancelled_timer_runs = {"tea": "1"}
+    sensor._cancelled_timer_aliases = {
+        f"index:old-{index}": "tea" for index in range(200)
+    }
+
+    assert sensor._timer_run_is_cancelled(
+        {"id": "tea", "version": "1", "notificationIndex": "idx-new"}, "idx-new"
+    )
+    assert len(sensor._cancelled_timer_aliases) == 200
+    assert "index:old-0" not in sensor._cancelled_timer_aliases
+    assert sensor._cancelled_timer_aliases["index:idx-new"] == "tea"
+
+
+def test_cancelled_next_timer_clears_tracker_after_cancelling_old_handle() -> None:
+    """Skipping a canceled replacement leaves no stale tracker handle."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"pasta": 60000}, scheduler)
+    sensor._cancelled_timer_runs = {"tea": "1"}
+
+    _refresh_timers(sensor, {"tea": 30000}, scheduler, version="1")
+
+    assert sensor._tracker is None
+    assert not scheduler.pending

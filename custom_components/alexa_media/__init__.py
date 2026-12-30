@@ -4538,6 +4538,10 @@ async def _retry_pending_switch_refresh(hass, account_data, config=None) -> None
 
 async def _retry_pending_platform_refreshes(hass, account_data, config=None) -> None:
     """Refresh forwarded platforms after discovery or retry failed refreshes."""
+    if config is not None:
+        # Credentials are only needed for initial setup, never for a deferred
+        # platform refresh persisted in runtime account data.
+        config = {key: value for key, value in config.items() if key != CONF_PASSWORD}
     await _retry_pending_switch_refresh(hass, account_data, config)
     light_pending = account_data.get("light_refresh_pending")
     if (

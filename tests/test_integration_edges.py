@@ -2058,9 +2058,14 @@ async def test_superseded_snapshot_names_its_config_entry(hass):
 
 @pytest.mark.asyncio
 async def test_retry_pending_platform_refreshes_uses_supplied_config():
-    """A discovery-triggered refresh uses current config and stores failures."""
+    """A discovery-triggered refresh strips secrets and stores failures."""
     hass = MagicMock()
-    config = {"email": "test@example.com", "url": "amazon.com"}
+    config = {
+        "email": "test@example.com",
+        "url": "amazon.com",
+        "password": "secret",
+    }
+    clean_config = {"email": "test@example.com", "url": "amazon.com"}
     account = {
         "account_switch_forwarded": True,
         "switch_add_devices": MagicMock(),
@@ -2085,9 +2090,9 @@ async def test_retry_pending_platform_refreshes_uses_supplied_config():
     ):
         await alexa_media._retry_pending_platform_refreshes(hass, account, config)
 
-    refresh_switches.assert_awaited_once_with(hass, config, account)
-    refresh_lights.assert_awaited_once_with(hass, config, account)
-    refresh_sensors.assert_awaited_once_with(hass, config, account)
+    refresh_switches.assert_awaited_once_with(hass, clean_config, account)
+    refresh_lights.assert_awaited_once_with(hass, clean_config, account)
+    refresh_sensors.assert_awaited_once_with(hass, clean_config, account)
     assert "switch_refresh_pending" not in account
     assert "light_refresh_pending" not in account
     assert "binary_sensor_refresh_pending" not in account
@@ -2108,6 +2113,14 @@ async def test_retry_pending_platform_refreshes_uses_supplied_config():
     ):
         await alexa_media._retry_pending_platform_refreshes(hass, account, config)
 
-    assert account["switch_refresh_pending"] is config
-    assert account["light_refresh_pending"] is config
-    assert account["binary_sensor_refresh_pending"] is config
+    assert account["switch_refresh_pending"] == clean_config
+    assert account["light_refresh_pending"] == clean_config
+    assert account["binary_sensor_refresh_pending"] == clean_config
+    assert all(
+        "password" not in pending
+        for pending in (
+            account["switch_refresh_pending"],
+            account["light_refresh_pending"],
+            account["binary_sensor_refresh_pending"],
+        )
+    )

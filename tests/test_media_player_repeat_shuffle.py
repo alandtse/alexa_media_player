@@ -5,7 +5,7 @@ Amazon provider reports or whether Amazon accepts a command.
 """
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.components.media_player.const import (
     MediaPlayerEntityFeature,
@@ -883,3 +883,46 @@ def test_standalone_owner_mode_clears_stale_group_view(
     assert client.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET
     assert not client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
     client.schedule_update_ha_state.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("event", "kept_feature"),
+    [
+        (
+            {
+                "dopplerId": {"deviceSerialNumber": "SERIAL"},
+                "trackOrderChanged": False,
+                "loopMode": "LOOP_QUEUE",
+            },
+            MediaPlayerEntityFeature.REPEAT_SET,
+        ),
+        (
+            {
+                "dopplerId": {"deviceSerialNumber": "SERIAL"},
+                "playBackOrder": "SHUFFLE_ALL",
+            },
+            MediaPlayerEntityFeature.SHUFFLE_SET,
+        ),
+    ],
+)
+async def test_grouped_queue_event_initializes_capabilities_from_parent(
+    client, event, kept_feature
+):
+    """First grouped queue event keeps the parent's untouched capability."""
+    parent = AlexaClient(None, client._login)
+    parent._push_shuffle_repeat_features = (
+        MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
+    )
+    client._playing_parent = parent
+    client._group_shuffle_repeat_features = None
+
+    with patch(
+        "custom_components.alexa_media.media_player.get_account",
+        return_value={"websocket_commands": {"PUSH_MEDIA_CHANGE": object()}},
+    ):
+        await client._handle_event({"queue_state": event})
+
+    assert client._group_shuffle_repeat_features == (
+        MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
+    )
+    assert client._group_shuffle_repeat_features & kept_feature

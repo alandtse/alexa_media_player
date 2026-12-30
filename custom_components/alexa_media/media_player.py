@@ -865,12 +865,18 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     and "loopMode" in queue_state
                 ):
                     self._attr_supported_features |= MediaPlayerEntityFeature.REPEAT_SET
-                    grouped = self._get_session_parent() is not None
+                    parent = self._get_session_parent()
+                    grouped = parent is not None
                     if grouped:
                         self._group_view_active = True
                         if self._group_shuffle_repeat_features is None:
+                            parent_features = (
+                                parent._effective_shuffle_repeat_features()
+                            )
+                            if not isinstance(parent_features, int):
+                                parent_features = 0
                             self._group_shuffle_repeat_features = (
-                                MediaPlayerEntityFeature(0)
+                                MediaPlayerEntityFeature(parent_features)
                             )
                         self._group_shuffle_repeat_features |= (
                             MediaPlayerEntityFeature.REPEAT_SET
@@ -900,12 +906,18 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     self._attr_supported_features |= (
                         MediaPlayerEntityFeature.SHUFFLE_SET
                     )
-                    grouped = self._get_session_parent() is not None
+                    parent = self._get_session_parent()
+                    grouped = parent is not None
                     if grouped:
                         self._group_view_active = True
                         if self._group_shuffle_repeat_features is None:
+                            parent_features = (
+                                parent._effective_shuffle_repeat_features()
+                            )
+                            if not isinstance(parent_features, int):
+                                parent_features = 0
                             self._group_shuffle_repeat_features = (
-                                MediaPlayerEntityFeature(0)
+                                MediaPlayerEntityFeature(parent_features)
                             )
                         self._group_shuffle_repeat_features |= (
                             MediaPlayerEntityFeature.SHUFFLE_SET
@@ -962,10 +974,12 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._apply_bluetooth_feature_restriction()
 
     def _restore_navigation_features(
-        self, retained_navigation: MediaPlayerEntityFeature | None
+        self,
+        retained_navigation: MediaPlayerEntityFeature | None,
+        retained_session,
     ) -> None:
         """Restore retained native navigation bits after a non-replacing read."""
-        if retained_navigation is None:
+        if retained_navigation is None or self._session is not retained_session:
             return
         self._attr_supported_features = (
             self._attr_supported_features & ~NAVIGATION_FEATURES
@@ -1217,6 +1231,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         ex,
                     )
         retained_navigation = None
+        retained_session = None
         if skip_api:
             if (
                 self._group_view_active
@@ -1236,6 +1251,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 retained_navigation = (
                     self._attr_supported_features & NAVIGATION_FEATURES
                 )
+                retained_session = self._session
             self._restore_supported_features()
         session = None
         api_call = False
@@ -1334,7 +1350,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         try:
                             session = await self._api_get_state(no_throttle=no_throttle)
                         except Exception:
-                            self._restore_navigation_features(retained_navigation)
+                            self._restore_navigation_features(
+                                retained_navigation, retained_session
+                            )
                             raise
                         _LOGGER.debug("Returned data of _api_get_state(): %s", session)
                         api_call = True
@@ -1344,7 +1362,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                             #     self.account,
                             #     self if device is None else self._device_name,
                             # )
-                            self._restore_navigation_features(retained_navigation)
+                            self._restore_navigation_features(
+                                retained_navigation, retained_session
+                            )
                             return
         if parent_modes is None and session:
             parent_modes = self._get_group_modes_for_session(session)

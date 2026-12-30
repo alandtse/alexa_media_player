@@ -1749,7 +1749,9 @@ async def test_paused_group_queue_state_keeps_native_snapshot_separate():
         }
     )
 
-    assert client._group_shuffle_repeat_features == MediaPlayerEntityFeature.SHUFFLE_SET
+    assert client._group_shuffle_repeat_features == (
+        MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
+    )
     assert client._push_shuffle_repeat_features == MediaPlayerEntityFeature.REPEAT_SET
     assert client._shuffle is True
     assert client._native_shuffle is False
@@ -2188,6 +2190,38 @@ async def test_refresh_failed_read_keeps_bluetooth_navigation_restriction(
         client._api_get_state = AsyncMock(return_value={"playerInfo": {"state": None}})
         await client.refresh(device, skip_api=False, no_throttle=True)
     assert not client.supported_features & MediaPlayerEntityFeature.SEEK
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raise_error", [False, True])
+async def test_older_refresh_does_not_overwrite_newer_navigation(raise_error):
+    """A failed older read cannot restore navigation bits over a newer session."""
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    nav = (
+        MediaPlayerEntityFeature.NEXT_TRACK
+        | MediaPlayerEntityFeature.PREVIOUS_TRACK
+        | MediaPlayerEntityFeature.SEEK
+    )
+    client._attr_supported_features = SUPPORT_ALEXA
+    old_session = {"mediaId": "old", "state": "PAUSED"}
+    client._session = old_session
+
+    async def _read(*_args, **_kwargs):
+        client._session = {"mediaId": "new", "state": "PLAYING"}
+        client._attr_supported_features = SUPPORT_ALEXA & ~nav
+        if raise_error:
+            raise RuntimeError("read failed")
+        return {"playerInfo": {"state": None}}
+
+    client._api_get_state = AsyncMock(side_effect=_read)
+    if raise_error:
+        with pytest.raises(RuntimeError, match="read failed"):
+            await client.refresh(_device(), skip_api=False, no_throttle=True)
+    else:
+        await client.refresh(_device(), skip_api=False, no_throttle=True)
+    assert not client.supported_features & nav
 
 
 @pytest.mark.asyncio

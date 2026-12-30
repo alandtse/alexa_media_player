@@ -1,6 +1,7 @@
 """Tests for the dedicated Echo timer cancellation service."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from alexapy import AlexaAPI
@@ -22,6 +23,7 @@ import voluptuous as vol
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
 from custom_components.alexa_media.helpers import get_account
+from custom_components.alexa_media.sensor import TimerSensor
 from custom_components.alexa_media.services import DELETE_TIMER_SCHEMA
 
 TIMER = {
@@ -171,6 +173,45 @@ async def test_cancelled_timer_delete_requests_refresh():
     sensor.finish_timer_cancellation.assert_called_once_with(
         sensor.begin_timer_cancellation.return_value, success=None
     )
+    schedule.assert_called_once_with(
+        services.hass, EMAIL, device_serial=SERIAL, reason="delete_timer", url=login.url
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_type", [TimeoutError, asyncio.CancelledError])
+async def test_unregistered_timer_sensor_preserves_delete_error(error_type):
+    """A disabled sensor must not mask the deletion error or retain a gate."""
+    services, login, schedule = make_services()
+    add_timer(services)
+    client = SimpleNamespace(unique_id=SERIAL, assumed_state=False)
+    sensor = TimerSensor(client, {}, EMAIL)
+    assert sensor.hass is None
+    get_account(services.hass, EMAIL)["entities"]["sensor"] = {
+        SERIAL: {"Timer": sensor}
+    }
+    error = error_type("delete response lost")
+    expected = (
+        asyncio.CancelledError
+        if isinstance(error, asyncio.CancelledError)
+        else HomeAssistantError
+    )
+    with (
+        patch.object(
+            AlexaAPI, "delete_notification", autospec=True, side_effect=error
+        ) as delete,
+        patch("custom_components.alexa_media.sensor.async_call_later") as later,
+        pytest.raises(expected) as caught,
+    ):
+        await services.delete_timer(call(timer_id="timer-1"))
+
+    if isinstance(error, asyncio.CancelledError):
+        assert caught.value is error
+    else:
+        assert caught.value.__cause__ is error
+    assert not sensor._pending_timer_cancellations
+    later.assert_not_called()
+    delete.assert_awaited_once_with(login, TIMER)
     schedule.assert_called_once_with(
         services.hass, EMAIL, device_serial=SERIAL, reason="delete_timer", url=login.url
     )

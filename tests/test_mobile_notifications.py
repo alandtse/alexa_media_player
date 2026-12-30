@@ -780,6 +780,7 @@ async def test_inventory_starts_saved_timer_recovery(
     )
     legacy_read = AsyncMock(return_value=None)
     monkeypatch.setattr(amp.AlexaAPI, "get_notifications", legacy_read, raising=False)
+    monkeypatch.setattr(amp, "async_dispatcher_send", Mock())
     state["schedule_mobile_notification_refresh"] = lambda: (
         amp._schedule_mobile_notification_refresh(hass, state, lambda: state, publish)
     )

@@ -4,7 +4,7 @@ import asyncio
 from unittest.mock import MagicMock, patch
 
 from alexapy import AlexaAPI
-from alexapy.errors import AlexapyConnectionError
+from alexapy.errors import AlexapyConnectionError, AlexapyTooManyRequestsError
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.setup import async_setup_component
 import pytest
@@ -135,7 +135,7 @@ async def test_ambiguous_timer_delete_requests_refresh(error):
 
     sensor.begin_timer_cancellation.assert_called_once_with(TIMER)
     sensor.finish_timer_cancellation.assert_called_once_with(
-        sensor.begin_timer_cancellation.return_value, success=False
+        sensor.begin_timer_cancellation.return_value, success=None
     )
     schedule.assert_called_once_with(
         services.hass, EMAIL, device_serial=SERIAL, reason="delete_timer", url=login.url
@@ -169,11 +169,36 @@ async def test_cancelled_timer_delete_requests_refresh():
     assert task.cancelled()
     delete.assert_awaited_once_with(login, TIMER)
     sensor.finish_timer_cancellation.assert_called_once_with(
-        sensor.begin_timer_cancellation.return_value, success=False
+        sensor.begin_timer_cancellation.return_value, success=None
     )
     schedule.assert_called_once_with(
         services.hass, EMAIL, device_serial=SERIAL, reason="delete_timer", url=login.url
     )
+
+
+@pytest.mark.asyncio
+async def test_throttled_timer_delete_releases_gate():
+    """A definitive rate-limit response does not leave the event gated."""
+    services, _, schedule = make_services()
+    add_timer(services)
+    sensor = MagicMock()
+    get_account(services.hass, EMAIL)["entities"]["sensor"] = {
+        SERIAL: {"Timer": sensor}
+    }
+    with (
+        patch.object(
+            AlexaAPI,
+            "delete_notification",
+            autospec=True,
+            side_effect=AlexapyTooManyRequestsError("throttled"),
+        ),
+        pytest.raises(HomeAssistantError, match="Couldn't reach Amazon"),
+    ):
+        await services.delete_timer(call(timer_id="timer-1"))
+    sensor.finish_timer_cancellation.assert_called_once_with(
+        sensor.begin_timer_cancellation.return_value, success=False
+    )
+    schedule.assert_not_called()
 
 
 @pytest.mark.asyncio

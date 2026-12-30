@@ -4,7 +4,7 @@ import asyncio
 from datetime import timedelta, timezone
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 
@@ -85,9 +85,11 @@ async def test_alarm_snapshot_retained_and_recovered(monkeypatch):
 @pytest.mark.parametrize("work", ["timer", "storage"])
 async def test_alarm_retry_does_not_postpone_pending_recovery(monkeypatch, work):
     state = account()
+    login = SimpleNamespace(email="test@example.com")
     clock = SimpleNamespace(now=100.0)
     monkeypatch.setattr(amp, "time", SimpleNamespace(monotonic=lambda: clock.now))
-    schedule = Mock(return_value=Mock())
+    unsubscribe = Mock()
+    schedule = Mock(side_effect=[unsubscribe, Mock()])
     monkeypatch.setattr(amp, "async_call_later", schedule)
     state["schedule_mobile_notification_refresh"] = Mock()
     alarms = AsyncMock(side_effect=[[], None, []])
@@ -99,12 +101,15 @@ async def test_alarm_retry_does_not_postpone_pending_recovery(monkeypatch, work)
     if work == "timer":
         state["mobile_timer_recovery"] = {KEY}
     else:
+        payload = {
+            "timers": [{"serial": KEY[0], "id": TIMER_ID, "trigger_time": deadline}]
+        }
         save = AsyncMock(side_effect=[OSError(), OSError(), OSError(), None])
         state["mobile_timer_store"] = SimpleNamespace(async_save=save)
 
     async def refresh():
         return await amp.async_merge_mobile_notifications(
-            None, state, SimpleNamespace(email="test@example.com"), [], lambda: state
+            None, state, login, [], lambda: state
         )
 
     assert await refresh() == []
@@ -117,13 +122,24 @@ async def test_alarm_retry_does_not_postpone_pending_recovery(monkeypatch, work)
     clock.now = 164.5
     assert await refresh() == []
     schedule.assert_called_once()
-    assert timer.await_count == (1 if work == "timer" else 0)
+    unsubscribe.assert_not_called()
+    if work == "timer":
+        timer.assert_awaited_once_with(login, TIMER_ID)
+    else:
+        timer.assert_not_called()
+        assert save.await_args_list == [call(payload)] * 3
+        assert "mobile_timer_saved" not in state
     assert alarms.await_count == 2
     clock.now = 165
     first_callback(None)
     state["schedule_mobile_notification_refresh"].assert_called_once()
     assert await refresh() == []
-    assert timer.await_count == (2 if work == "timer" else 0)
+    if work == "timer":
+        assert timer.await_args_list == [call(login, TIMER_ID)] * 2
+    else:
+        timer.assert_not_called()
+        assert save.await_args_list == [call(payload)] * 4
+        assert state["mobile_timer_saved"] == payload
     assert state["mobile_timer_recovery_at"] == 170
     assert schedule.call_args.args[1] == 5
     assert alarms.await_count == 2

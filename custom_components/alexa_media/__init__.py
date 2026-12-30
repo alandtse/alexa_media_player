@@ -145,14 +145,22 @@ from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
 from .registration import async_registration_app_name
 from .repairs import (
+    _LOGGER,
+    AlexaMediaServices,
+    AlexaRuntimeData,
+    .runtime_data,
+    .services,
+    .todo_order,
+    =,
+    __name__,
     async_refresh_stale_entities_issue,
+    async_remove_order,
     cancel_stale_entities_scan,
+    from,
+    import,
+    logging.getLogger,
     schedule_stale_entities_scan,
-)from .runtime_data import AlexaRuntimeData
-from .services import AlexaMediaServices
-from .todo_order import async_remove_order
-
-_LOGGER = logging.getLogger(__name__)
+)
 
 PER_TASK_API_TIMEOUT = 45
 ENTITY_POLL_TIMEOUT = 10

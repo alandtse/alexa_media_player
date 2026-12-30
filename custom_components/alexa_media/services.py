@@ -105,6 +105,10 @@ ALEXAPY_NOTIFICATION_COOLDOWN = 10
 MALFORMED_RESPONSE_ERRORS = (AttributeError, TypeError)
 
 
+class _AmbiguousNotificationWrite(HomeAssistantError):
+    """Amazon may have applied a notification change despite a lost response."""
+
+
 FORCE_LOGOUT_SCHEMA = vol.Schema(
     {vol.Optional(ATTR_EMAIL, default=[]): vol.All(cv.ensure_list, [cv.string])}
 )
@@ -1130,9 +1134,11 @@ class AlexaMediaServices:
             TimeoutError,
             ClientError,
         ) as err:
+            error_type = HomeAssistantError
             if reconcile_on_error and not isinstance(err, AlexapyTooManyRequestsError):
                 refresh_on_failure = True
-            raise HomeAssistantError(
+                error_type = _AmbiguousNotificationWrite
+            raise error_type(
                 f"Couldn't reach Amazon for {service} on {entity_id}"
             ) from err
         finally:
@@ -1630,7 +1636,7 @@ class AlexaMediaServices:
                 if sensor is not None
                 else None
             )
-            success = False
+            success: bool | None = False
             try:
                 success = await self._change_alarm(
                     AlexaAPI.delete_notification(login_obj, notification),
@@ -1641,6 +1647,9 @@ class AlexaMediaServices:
                     reconcile_on_error=True,
                 )
                 return success
+            except (asyncio.CancelledError, _AmbiguousNotificationWrite):
+                success = None
+                raise
             finally:
                 if sensor is not None:
                     sensor.finish_timer_cancellation(pending, success=success)

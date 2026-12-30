@@ -1,6 +1,7 @@
 """Tests for config_flow module."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_URL
@@ -941,8 +942,15 @@ class TestConfigFlowRegionalDomain:
             await flow.async_step_domain_mismatch({CONF_USE_REPORTED_DOMAIN: True})
             with (
                 patch(
+                    "custom_components.alexa_media.registration.async_get_integration",
+                    new_callable=AsyncMock,
+                    return_value=SimpleNamespace(name="Test Integration"),
+                ),
+                patch(
                     "custom_components.alexa_media.config_flow.calculate_uuid",
-                    AsyncMock(return_value={"uuid": "uuid"}),
+                    AsyncMock(
+                        return_value={"uuid": "1234567890abcdef1234567890ababcd"}
+                    ),
                 ),
                 patch(
                     "custom_components.alexa_media.config_flow.AlexaLogin"
@@ -977,6 +985,7 @@ class TestConfigFlowRegionalDomain:
 
         login.close.assert_not_awaited()
         new_login.assert_called_once()
+        assert new_login.call_args.kwargs["app_name"] == "Test Integration 1234****abcd"
         start_proxy.assert_awaited_once()
         assert flow.login is new_login.return_value
 

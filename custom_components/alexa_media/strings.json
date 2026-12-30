@@ -282,6 +282,20 @@
         }
       }
     },
+    "delete_timer": {
+      "name": "Delete timer",
+      "description": "Deletes an Echo timer.",
+      "fields": {
+        "entity_id": {
+          "name": "Select media player:",
+          "description": "Echo device the timer is on"
+        },
+        "timer_id": {
+          "name": "Timer ID",
+          "description": "The timer ID, from the sorted_all attribute of the device's next timer sensor"
+        }
+      }
+    },
     "list_alarms": {
       "name": "List alarms (experimental)",
       "description": "Returns cached alarm metadata for one Echo, including music station/provider.",

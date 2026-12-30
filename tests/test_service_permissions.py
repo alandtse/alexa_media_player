@@ -32,6 +32,12 @@ SERIAL = "SERIAL"
         ("disable_alarm", {"alarm_id": "idx"}, POLICY_CONTROL, "disable_alarm"),
         ("skip_next_alarm", {"alarm_id": "idx"}, POLICY_CONTROL, "skip_next_alarm"),
         ("delete_alarm", {"alarm_id": "idx"}, POLICY_CONTROL, "delete_notification"),
+        (
+            "delete_timer",
+            {"timer_id": "timer-idx"},
+            POLICY_CONTROL,
+            "delete_notification",
+        ),
         ("amazon_kids_enable", {"child": "Alex"}, POLICY_CONTROL, "enable_child_mode"),
         ("amazon_kids_disable", {}, POLICY_CONTROL, "disable_child_mode"),
         ("restore_volume", {}, POLICY_CONTROL, None),
@@ -63,7 +69,20 @@ async def test_service_entity_permissions(
         {
             "config_entry": MagicMock(state=ConfigEntryState.LOADED),
             "login_obj": login,
-            "notifications": {SERIAL: {"Alarm": {"idx": alarm}}},
+            "notifications": {
+                SERIAL: {
+                    "Alarm": {"idx": alarm},
+                    "Timer": {
+                        "timer-idx": {
+                            "id": "timer-1",
+                            "notificationIndex": "timer-idx",
+                            "type": "Timer",
+                            "status": "ON",
+                            "remainingTime": 60000,
+                        }
+                    },
+                }
+            },
             "entities": {"media_player": {SERIAL: MagicMock(unique_id=SERIAL)}},
             "devices": {
                 "media_player": {SERIAL: {"deviceType": "ECHO", "timeZoneId": "UTC"}}

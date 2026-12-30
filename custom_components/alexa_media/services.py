@@ -51,6 +51,7 @@ from .const import (
     ATTR_NAME,
     ATTR_NUM_ENTRIES,
     ATTR_TIME,
+    ATTR_TIMER_ID,
     CONF_INCLUDE_ALEXA_LISTS,
     DEFAULT_INCLUDE_ALEXA_LISTS,
     DOMAIN,
@@ -64,6 +65,7 @@ from .const import (
     SERVICE_DELETE_ALARM,
     SERVICE_DELETE_LIST,
     SERVICE_DELETE_SMART_HOME_GROUP,
+    SERVICE_DELETE_TIMER,
     SERVICE_DISABLE_ALARM,
     SERVICE_DISCOVER_SMART_HOME_DEVICES,
     SERVICE_ENABLE_ALARM,
@@ -101,6 +103,10 @@ ALEXAPY_NOTIFICATION_COOLDOWN = 10
 # AlexaPy raises these when an entry of a response is not what it expects, such
 # as null instead of a smart-home group.
 MALFORMED_RESPONSE_ERRORS = (AttributeError, TypeError)
+
+
+class _AmbiguousNotificationWrite(HomeAssistantError):
+    """Amazon may have applied a notification change despite a lost response."""
 
 
 FORCE_LOGOUT_SCHEMA = vol.Schema(
@@ -184,6 +190,13 @@ ALARM_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
         vol.Required(ATTR_ALARM_ID): cv.string,
+    }
+)
+
+DELETE_TIMER_SCHEMA = vol.Schema(
+    {
+        vol.Required(ATTR_ENTITY_ID): cv.entity_id,
+        vol.Required(ATTR_TIMER_ID): cv.string,
     }
 )
 
@@ -503,6 +516,11 @@ SERVICE_DEFS: tuple[AlexaServiceDef, ...] = (
         handler="delete_alarm",
     ),
     AlexaServiceDef(
+        name=SERVICE_DELETE_TIMER,
+        schema=DELETE_TIMER_SCHEMA,
+        handler="delete_timer",
+    ),
+    AlexaServiceDef(
         name=SERVICE_SKIP_NEXT_ALARM,
         schema=ALARM_SCHEMA,
         handler="skip_next_alarm",
@@ -592,7 +610,7 @@ class AlexaMediaServices:
     ):
         self.hass = hass
         self._functions = functions if functions is not None else {}
-        self._alarm_writes: set[tuple[str, str]] = set()
+        self._notification_writes: set[tuple[str, str, str]] = set()
         # AlexaPy reads a group and writes the whole document back, so two
         # changes to one group must not overlap or the later one undoes the other.
         self._smart_home_group_locks: dict[str, asyncio.Lock] = {}
@@ -1031,32 +1049,46 @@ class AlexaMediaServices:
         return login_obj, serial, device_type, time_zone
 
     def _resolve_alarm(self, entity_id, alarm_id, *, require_valid_zone=False):
-        """Resolve a media_player entity_id and alarm id to (login_obj, serial, alarm, time_zone)."""
+        """Resolve an alarm without searching other notification kinds."""
+        return self._resolve_notification(
+            entity_id, alarm_id, "Alarm", require_valid_zone=require_valid_zone
+        )
+
+    def _resolve_notification(
+        self, entity_id, notification_id, kind, *, require_valid_zone=False
+    ):
+        """Resolve an ID or index within one notification kind on an Echo."""
         login_obj, serial, _, time_zone = self._resolve_alarm_device(
             entity_id, require_valid_zone=require_valid_zone
         )
         account = get_account_or_none(
             self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
-        alarms = safe_get(account, ["notifications", serial, "Alarm"], {})
-        for index, alarm in alarms.items():
-            if alarm_id in (index, alarm.get("id")):
-                return login_obj, serial, alarm, time_zone
-        raise ServiceValidationError(f"Alarm {alarm_id} not found on {entity_id}")
+        notifications = safe_get(account, ["notifications", serial, kind], {})
+        for index, notification in notifications.items():
+            if notification_id in (index, notification.get("id")):
+                return login_obj, serial, notification, time_zone
+        raise ServiceValidationError(
+            f"{kind} {notification_id} not found on {entity_id}"
+        )
 
-    @contextmanager
     def _alarm_write(self, serial: str, index: str):
         """Keep edits and other writes to one alarm from overtaking each other."""
+        return self._notification_write(serial, index, "alarm")
+
+    @contextmanager
+    def _notification_write(self, serial: str, index: str, kind: str):
+        """Serialize writes to the same notification within its kind."""
         if not isinstance(index, str) or not index.strip():
-            raise ServiceValidationError("Missing or invalid alarm index")
-        key = (serial, index)
-        if key in self._alarm_writes:
-            raise HomeAssistantError("A change is already in progress for this alarm")
-        self._alarm_writes.add(key)
+            raise ServiceValidationError(f"Missing or invalid {kind} index")
+        key = (kind, serial, index)
+        if key in self._notification_writes:
+            raise HomeAssistantError(f"A change is already in progress for this {kind}")
+        self._notification_writes.add(key)
         try:
             yield
         finally:
-            self._alarm_writes.remove(key)
+            self._notification_writes.remove(key)
 
     def _alarm_login_current(self, login) -> bool:
         """Reauthentication can replace the login on the same account."""
@@ -1070,13 +1102,26 @@ class AlexaMediaServices:
                 report_relogin_required(self.hass, login, login.email)
 
     async def _change_alarm(
-        self, request, login_obj, serial, entity_id, service
+        self,
+        request,
+        login_obj,
+        serial,
+        entity_id,
+        service,
+        *,
+        reconcile_on_error=False,
     ) -> bool:
         """Send an alarm change and refresh the alarm list, or raise if it failed."""
         success = False
         refresh_on_failure = service == "update_alarm"
         try:
             success = await request
+            if reconcile_on_error and success is False:
+                refresh_on_failure = True
+        except asyncio.CancelledError:
+            if reconcile_on_error:
+                refresh_on_failure = True
+            raise
         except AlexapyLoginError as err:
             refresh_on_failure = False
             await self._report_alarm_login_error(login_obj)
@@ -1089,7 +1134,11 @@ class AlexaMediaServices:
             TimeoutError,
             ClientError,
         ) as err:
-            raise HomeAssistantError(
+            error_type = HomeAssistantError
+            if reconcile_on_error and not isinstance(err, AlexapyTooManyRequestsError):
+                refresh_on_failure = True
+                error_type = _AmbiguousNotificationWrite
+            raise error_type(
                 f"Couldn't reach Amazon for {service} on {entity_id}"
             ) from err
         finally:
@@ -1564,6 +1613,46 @@ class AlexaMediaServices:
                 entity_id,
                 SERVICE_DELETE_ALARM,
             )
+
+    async def delete_timer(self, call: ServiceCall) -> bool:
+        """Delete an Echo timer by its ID or notification index."""
+        entity_id = call.data.get(ATTR_ENTITY_ID)
+        await self._check_entity_permissions(call, (entity_id,), POLICY_CONTROL)
+        login_obj, serial, timer, _ = self._resolve_notification(
+            entity_id, call.data.get(ATTR_TIMER_ID), "Timer"
+        )
+        notification = {
+            k: v
+            for k, v in timer.items()
+            if k != "date_time" and not isinstance(v, datetime.datetime)
+        }
+        with self._notification_write(serial, timer.get("notificationIndex"), "timer"):
+            account = get_account_or_none(
+                self.hass, login_obj.email, getattr(login_obj, "url", None)
+            )
+            sensor = safe_get(account, ["entities", "sensor", serial, "Timer"])
+            pending = (
+                sensor.begin_timer_cancellation(notification)
+                if sensor is not None
+                else None
+            )
+            success: bool | None = False
+            try:
+                success = await self._change_alarm(
+                    AlexaAPI.delete_notification(login_obj, notification),
+                    login_obj,
+                    serial,
+                    entity_id,
+                    SERVICE_DELETE_TIMER,
+                    reconcile_on_error=True,
+                )
+                return success
+            except (asyncio.CancelledError, _AmbiguousNotificationWrite):
+                success = None
+                raise
+            finally:
+                if sensor is not None:
+                    sensor.finish_timer_cancellation(pending, success=success)
 
     async def get_history_records(self, call: ServiceCall) -> bool:
         """Handle request to get history records and store them on the entity."""

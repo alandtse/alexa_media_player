@@ -376,6 +376,20 @@
       },
       "name": "Delete smart-home group"
     },
+    "delete_timer": {
+      "description": "Deletes an Echo timer.",
+      "fields": {
+        "entity_id": {
+          "description": "Echo device the timer is on",
+          "name": "Select media player:"
+        },
+        "timer_id": {
+          "description": "The timer ID, from the sorted_all attribute of the device's next timer sensor",
+          "name": "Timer ID"
+        }
+      },
+      "name": "Delete timer"
+    },
     "disable_alarm": {
       "description": "Turns off an Echo alarm without deleting it.",
       "fields": {

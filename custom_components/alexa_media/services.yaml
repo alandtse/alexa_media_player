@@ -269,6 +269,25 @@ delete_alarm:
   description: Delete an Echo alarm.
   fields: *alarm_fields
 
+delete_timer:
+  name: Delete timer
+  description: Delete an Echo timer.
+  fields:
+    entity_id:
+      name: Entity
+      description: Alexa Media Player device the timer is on.
+      required: true
+      selector:
+        entity:
+          domain: media_player
+          integration: alexa_media
+    timer_id:
+      name: Timer ID
+      description: The timer ID, from the sorted_all attribute of the device's next timer sensor.
+      required: true
+      selector:
+        text:
+
 skip_next_alarm:
   name: Skip next alarm
   description: >-

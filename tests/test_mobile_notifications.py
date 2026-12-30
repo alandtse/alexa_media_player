@@ -897,6 +897,77 @@ async def test_inventory_starts_saved_timer_recovery(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("has_legacy", [False, True])
+@pytest.mark.parametrize("backoff", [False, True])
+async def test_inventory_initializes_alarms_without_saved_timers(
+    monkeypatch, has_legacy, backoff
+):
+    state = account()
+    login = state["login_obj"] = SimpleNamespace(email="test@example.com")
+    hass = SimpleNamespace(async_create_task=asyncio.create_task)
+    publish = Mock()
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(amp, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(mobile, "ZoneInfo", lambda _: timezone.utc)
+    storage = SimpleNamespace(
+        async_load=AsyncMock(return_value=mobile.serialize_mobile_timer_ids({})),
+        async_save=AsyncMock(),
+    )
+    monkeypatch.setattr(amp, "mobile_timer_store", Mock(return_value=storage))
+    alarm = {
+        "alarmToken": "alarm",
+        "endpointIds": [f"phone@{mobile.ANDROID_TYPE}"],
+        "status": "ON",
+        "trigger": {
+            "scheduledTime": "2026-12-23T18:00:00",
+            "timeZoneId": "UTC",
+        },
+    }
+    get_alarms = AsyncMock(return_value=[alarm])
+    get_timer = AsyncMock()
+    legacy_read = AsyncMock(return_value=None)
+    monkeypatch.setattr(amp.AlexaAPI, "get_alarms", get_alarms)
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", get_timer)
+    monkeypatch.setattr(amp.AlexaAPI, "get_notifications", legacy_read)
+    state["schedule_mobile_notification_refresh"] = lambda: (
+        amp._schedule_mobile_notification_refresh(hass, state, lambda: state, publish)
+    )
+    legacy = [{"type": "Reminder", "deviceSerialNumber": "echo"}]
+    stamp = amp.dt.utcnow() if has_legacy else None
+    if has_legacy:
+        state["legacy_notification_rows"] = legacy
+        state["legacy_notification_timestamp"] = stamp
+        state["legacy_notification_read_started"] = 10.0
+    await amp.async_load_mobile_timer_ids(hass, state, "entry")
+    assert not state["mobile_timer_recovery"]
+    # Inventory must not bypass an existing alarm retry deadline.
+    if backoff:
+        state["mobile_alarm_retry_at"] = 160.0
+        amp._schedule_mobile_inventory_recovery(state, {"phone"})
+        assert "mobile_notification_task" not in state
+        get_alarms.assert_not_called()
+        clock.now = 160.0
+    amp._schedule_mobile_inventory_recovery(state, {"phone"})
+    task = state["mobile_notification_task"]
+    await asyncio.wait_for(task, timeout=1)
+    get_alarms.assert_awaited_once_with(login)
+    get_timer.assert_not_called()
+    legacy_read.assert_not_called()
+    assert state["mobile_alarm_snapshot_ready"]
+    assert not state["mobile_alarm_retry_at"]
+    rows, timestamp = publish.call_args.args
+    assert rows[-1]["notificationIndex"] == "alarm"
+    assert rows[-1]["deviceSerialNumber"] == "phone"
+    assert rows[:-1] == (legacy if has_legacy else [])
+    assert timestamp == stamp
+    assert publish.call_args.kwargs == {"read_started": 10.0 if has_legacy else 0.0}
+    # A successful initial snapshot does not trigger a new read on discovery.
+    amp._schedule_mobile_inventory_recovery(state, {"phone"})
+    assert state["mobile_notification_task"] is task
+    get_alarms.assert_awaited_once_with(login)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("throttled", [False, True])
 async def test_unattempted_timer_backlog_drains_before_hints_expire(
     monkeypatch, throttled

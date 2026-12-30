@@ -1687,9 +1687,13 @@ def _schedule_mobile_notification_refresh(hass, account, owned_account, publish)
 
 
 def _schedule_mobile_inventory_recovery(account, mobile_serials):
-    """Revalidate saved timers once their mobile endpoints are discovered."""
+    """Initialize alarms and revalidate saved timers after mobile discovery."""
     if mobile_serials and (
         not account.get("mobile_timer_store_loaded")
+        or (
+            not account.get("mobile_alarm_snapshot_ready")
+            and time.monotonic() >= account.get("mobile_alarm_retry_at", 0)
+        )
         or any(
             serial in mobile_serials
             for serial, _ in account.get("mobile_timer_recovery", ())

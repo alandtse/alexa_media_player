@@ -48,6 +48,7 @@ from custom_components.alexa_media.media_player import (
     async_unload_entry,
     create_www_directory,
 )
+from custom_components.alexa_media.mobile_app import ANDROID_TYPE
 
 EMAIL = "test@example.com"
 SERIAL = "SERIAL"
@@ -1801,6 +1802,49 @@ async def test_async_update_guard_paths():
     await client.async_update()
     assert client.assumed_state is True
     assert client.available is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["session", "inventory"])
+@pytest.mark.parametrize("connection", [None, "ONLINE", "OFFLINE"])
+async def test_mobile_availability_recovers_after_account_failure(failure, connection):
+    _, runtime, client = _update_hass_and_client()
+    client._mobile_playback = mp.MobilePlayback()
+    device = _device(deviceType=ANDROID_TYPE, online=None, **{mp.MOBILE_APP: True})
+    devices = runtime["devices"]["media_player"]
+    devices[SERIAL] = device
+    await client.async_update()
+    assert client.available is True
+
+    def connectivity(value):
+        client._handle_mobile_media(
+            {
+                "player_state": {
+                    "dopplerId": {
+                        "deviceSerialNumber": SERIAL,
+                        "deviceType": ANDROID_TYPE,
+                    },
+                    "dopplerConnectionState": value,
+                }
+            }
+        )
+
+    if connection is not None:
+        connectivity(connection)
+    assert client.available is (connection != "OFFLINE")
+    if failure == "session":
+        client._login.session.closed = True
+    else:
+        devices.pop(SERIAL)
+    await client.async_update()
+    assert client.available is False
+    client._login.session.closed = False
+    devices[SERIAL] = device
+    await client.async_update()
+    assert client.available is (connection != "OFFLINE")
+    connectivity("ONLINE")
+    await client.async_update()
+    assert client.available is True
 
 
 @pytest.mark.asyncio

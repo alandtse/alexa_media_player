@@ -301,8 +301,10 @@ def test_entity_mobile_playback(monkeypatch, other_refs):
         }
     )
     assert not player._available
+    assert player._mobile_connected is False
     handle({"player_state": audio()})
     assert player._available
+    assert player._mobile_connected is True
     assert player._media_player_state == "PLAYING"
     assert player._media_vol_level is None
     assert not player._attr_supported_features
@@ -338,8 +340,10 @@ def test_entity_mobile_playback(monkeypatch, other_refs):
     assert not player._available
     handle({"player_state": audio("PAUSED", serial="wrong")})
     assert not player._available
+    assert player._mobile_connected is False
     handle({"player_state": audio("PAUSED")})
     assert player._available
+    assert player._mobile_connected is True
     assert player._player_info["last_update"] == paused_at
     handle({"player_state": audio()})
     assert player._player_info["last_update"] == clock.now

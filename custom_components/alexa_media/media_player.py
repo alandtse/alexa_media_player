@@ -389,6 +389,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._mobile_playback = (
             MobilePlayback() if device and device.get(MOBILE_APP) else None
         )
+        # Device-addressed connectivity is independent of account availability.
+        self._mobile_connected: bool | None = None
         if self._mobile_playback is not None:
             # Remote transport and volume commands have not been validated.
             self._attr_supported_features = MediaPlayerEntityFeature(0)
@@ -926,7 +928,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 and identity.get("deviceType") == self._device_type
                 and payload.get("dopplerConnectionState") in ("ONLINE", "OFFLINE")
             ):
-                self._available = payload["dopplerConnectionState"] == "ONLINE"
+                self._mobile_connected = payload["dopplerConnectionState"] == "ONLINE"
+                self._available = self._mobile_connected
                 self.schedule_update_ha_state()
                 return
             changed = playback.observe_audio(
@@ -934,6 +937,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             )
             if changed is None:
                 return
+            self._mobile_connected = True
             if not changed:
                 if not self._available:
                     self._available = True
@@ -1057,10 +1061,11 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._software_version = device["softwareVersion"]
             if self._mobile_playback is None:
                 self._available = device["online"]
-            elif self._available is None:
+            else:
                 # Registered and queryable through the account; physical phone
-                # connectivity is unknown until a device-addressed push arrives.
-                self._available = True
+                # connectivity comes from device-addressed pushes, not inventory.
+                # A recovered account must not override a confirmed OFFLINE.
+                self._available = self._mobile_connected is not False
             self._capabilities = device["capabilities"]
             self._cluster_members = device["clusterMembers"]
             self._parent_clusters = device["parentClusters"]

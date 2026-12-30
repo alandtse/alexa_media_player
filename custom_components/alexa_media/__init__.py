@@ -2856,10 +2856,17 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             )
 
     def publish_notifications(
-        raw_notifications, process_timestamp, *, stale=False, known=None
+        raw_notifications,
+        process_timestamp,
+        *,
+        stale=False,
+        known=None,
+        read_started=None,
     ):
         """Publish a snapshot without suspending; reconcile stale dismissals only."""
         account_dict = account_data
+        if read_started is None:
+            read_started = account_dict.get("notifications_read_started", 0.0)
         current = account_dict.get("notifications", {})
         previous = (known or {}) if stale else current
         notifications = (
@@ -2992,7 +2999,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             return False
         if superseded:
             publish_notifications(
-                raw_notifications, dt.utcnow(), stale=True, known=known
+                raw_notifications,
+                dt.utcnow(),
+                stale=True,
+                known=known,
+                read_started=read_started,
             )
         else:
             account_dict["notifications_read_started"] = read_started

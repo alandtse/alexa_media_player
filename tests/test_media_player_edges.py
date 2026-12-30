@@ -2834,6 +2834,9 @@ async def test_standalone_owner_command_updates_group_members():
     }
     member._playing_parent = root
     member.schedule_update_ha_state = MagicMock()
+    member._attr_supported_features = SUPPORT_ALEXA & ~(
+        MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
+    )
     with patch.object(mp, "async_dispatcher_send"):
         await root.async_set_shuffle(True)
         await root.async_set_repeat(RepeatMode.ALL)
@@ -2845,6 +2848,11 @@ async def test_standalone_owner_command_updates_group_members():
     assert member.repeat_state is True
     assert member._native_repeat is None
     assert member.repeat == RepeatMode.ALL
+    assert member.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET
+    assert member.supported_features & MediaPlayerEntityFeature.REPEAT_SET
+    assert member._group_shuffle_repeat_features == (
+        root._effective_shuffle_repeat_features()
+    )
     member.schedule_update_ha_state.assert_called()
 
 
@@ -4493,3 +4501,49 @@ def test_bluetooth_generated_number_collision_is_order_independent():
             for label, device in client._bluetooth_source_entries()
         }
         assert labels == expected
+
+
+@pytest.mark.asyncio
+async def test_handle_event_idle_parent_clears_group_view_and_features():
+    """An IDLE parent_state push restores native modes and feature bits."""
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    parent = _client(serial="PARENT", hass=hass)
+    parent._media_player_state = "PLAYING"
+    runtime["entities"]["media_player"]["PARENT"] = parent
+    client._native_shuffle = False
+    client._native_repeat = False
+    client._native_attr_repeat = RepeatMode.OFF
+    client._group_view_active = True
+    client._group_shuffle_repeat_features = (
+        MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
+    )
+    client._shuffle = True
+    client._repeat = True
+    client._attr_repeat = RepeatMode.ALL
+    client._push_shuffle_repeat_features = MediaPlayerEntityFeature.REPEAT_SET
+    client._attr_supported_features = SUPPORT_ALEXA
+
+    with patch.object(mp, "async_dispatcher_send", MagicMock()):
+        await client._handle_event(
+            {
+                "parent_state": {
+                    "dopplerId": {
+                        "deviceSerialNumber": SERIAL,
+                        "parentSerialNumber": "PARENT",
+                    },
+                    "state": "IDLE",
+                    "volume": {"muted": False, "volume": 0.4},
+                }
+            }
+        )
+
+    assert client._playing_parent is None
+    assert client._group_view_active is False
+    assert client._group_shuffle_repeat_features is None
+    assert client._shuffle is False
+    assert client._repeat is False
+    assert client._attr_repeat == RepeatMode.OFF
+    assert client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
+    assert not client.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET

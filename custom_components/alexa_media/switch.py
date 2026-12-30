@@ -533,7 +533,7 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
                     target, [] if len(chain) == 1 else chain[:-1]
                 )
                 for member in members:
-                    member._set_grouped_mode_state(self._switch_function, state)
+                    member._set_grouped_mode_state(self._switch_function, state, target)
                     member.schedule_update_ha_state()
                 target._dispatch_group_mode_change(
                     self._switch_function,

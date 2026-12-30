@@ -458,6 +458,9 @@ async def test_group_switch_routes_to_parent_and_updates_view(
     parent.alexa_api = _mock_playback_api(True)
     parent.schedule_update_ha_state = MagicMock()
     client._playing_parent = parent
+    client._attr_supported_features = SUPPORT_ALEXA & ~(
+        MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
+    )
     switch = switch_type(client)
     switch._attr_name = api_method
     switch.schedule_update_ha_state = MagicMock()
@@ -478,6 +481,11 @@ async def test_group_switch_routes_to_parent_and_updates_view(
         assert client.repeat_state is state
         assert client.repeat == RepeatMode.ALL
         assert client._native_repeat is None
+    assert client.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET
+    assert client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
+    assert client._group_shuffle_repeat_features == (
+        parent._effective_shuffle_repeat_features()
+    )
 
 
 async def test_group_switch_without_ack_refreshes_parent_and_member(client):
@@ -915,6 +923,9 @@ async def test_grouped_queue_event_initializes_capabilities_from_parent(
     )
     client._playing_parent = parent
     client._group_shuffle_repeat_features = None
+    client._attr_supported_features = SUPPORT_ALEXA & ~(
+        MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
+    )
 
     with patch(
         "custom_components.alexa_media.media_player.get_account",
@@ -926,3 +937,18 @@ async def test_grouped_queue_event_initializes_capabilities_from_parent(
         MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
     )
     assert client._group_shuffle_repeat_features & kept_feature
+
+
+@pytest.mark.asyncio
+async def test_grouped_mode_state_handles_unexpected_owner_features(client):
+    """A non-standard owner capability holder resets group mode bits safely."""
+    owner = MagicMock()
+    owner._effective_shuffle_repeat_features.return_value = None
+
+    client._set_grouped_mode_state("shuffle", True, owner)
+
+    assert client._group_shuffle_repeat_features == MediaPlayerEntityFeature(0)
+    assert not (
+        client.supported_features
+        & (MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET)
+    )

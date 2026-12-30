@@ -2012,6 +2012,7 @@ async def test_mobile_notification_push_does_not_wait_for_legacy(
 ):
     """A verified phone push refreshes mobile data even if legacy reads fail."""
     captured = await capture_setup(hass, http2_client=_FakeHTTP2)
+    captured.coordinator.async_request_refresh = AsyncMock()
     account = captured.account
     timer_id = "12345678-1234-1234-1234-123456789abc_TIMER"
     deadline = (dt_util.utcnow() + timedelta(minutes=1)).isoformat()
@@ -2110,6 +2111,10 @@ async def test_mobile_notification_push_does_not_wait_for_legacy(
                 assert not account.get("mobile_timer_hints")
                 get_alarms.assert_not_awaited()
                 get_timer.assert_not_awaited()
+                if kind == "unknown_serial":
+                    captured.coordinator.async_request_refresh.assert_awaited_once()
+                else:
+                    captured.coordinator.async_request_refresh.assert_not_awaited()
                 release.set()
                 await asyncio.wait_for(account["notifications_refresh_task"], timeout=1)
                 assert account.get("legacy_notification_timestamp") == stamp

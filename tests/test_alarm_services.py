@@ -434,7 +434,7 @@ async def test_alarm_login_error(logged_in):
             AlexaAPI, "disable_alarm", autospec=True, side_effect=AlexapyLoginError
         ),
         patch(
-            "custom_components.alexa_media.services.report_relogin_required"
+            "custom_components.alexa_media.helpers.report_relogin_required"
         ) as relogin,
         pytest.raises(HomeAssistantError),
     ):

@@ -244,7 +244,9 @@ async def test_remove_stale_echo_entities_retires_all_dependent_state():
         "display_probe_pending": pending,
     }
 
-    await alexa_media._async_remove_stale_echo_entities(account, ECHO)
+    await alexa_media._async_remove_stale_echo_entities(
+        MagicMock(async_add_executor_job=AsyncMock()), account, ECHO
+    )
 
     assert account["entities"]["sensor"] == {}
     assert account["entities"]["switch"] == {}
@@ -296,11 +298,16 @@ async def test_remove_stale_echo_entities_handles_unadded_and_missing_maps():
         },
         "devices": None,
     }
-    await alexa_media._async_remove_stale_echo_entities(account, ECHO)
+    await alexa_media._async_remove_stale_echo_entities(
+        MagicMock(async_add_executor_job=AsyncMock()), account, ECHO
+    )
     assert account["entities"]["binary_sensor"] == []
     unadded.async_remove.assert_not_called()
-    await alexa_media._async_remove_stale_echo_entities({"entities": None}, ECHO)
+    hass = MagicMock()
+    hass.async_add_executor_job = AsyncMock()
+    await alexa_media._async_remove_stale_echo_entities(hass, {"entities": None}, ECHO)
     await alexa_media._async_remove_stale_echo_entities(
+        hass,
         {
             "entities": {
                 "sensor": {ECHO: None},
@@ -312,8 +319,23 @@ async def test_remove_stale_echo_entities_handles_unadded_and_missing_maps():
         ECHO,
     )
     await alexa_media._async_remove_stale_echo_entities(
-        {"entities": {}, "amazon_kids": SimpleNamespace()}, ECHO
+        hass, {"entities": {}, "amazon_kids": SimpleNamespace()}, ECHO
     )
+
+
+@pytest.mark.asyncio
+async def test_remove_stale_echo_entities_cancels_idle_display_reload():
+    """Clearing the last pending display probe cancels the scheduled reload."""
+    unsub = MagicMock()
+    hass = MagicMock()
+    account = {
+        "entities": {},
+        "display_probe_pending": {ECHO},
+        "display_reload_unsub": unsub,
+    }
+    await alexa_media._async_remove_stale_echo_entities(hass, account, ECHO)
+    unsub.assert_called_once_with()
+    assert "display_reload_unsub" not in account
 
 
 def test_entity_backed_device_identifiers_cache_and_defensive_checks():

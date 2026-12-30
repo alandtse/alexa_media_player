@@ -82,6 +82,19 @@ _ABSOLUTE_ZERO = {"CELSIUS": -273.15, "FAHRENHEIT": -459.67, "KELVIN": 0}
 _MAX_FIRED_TIMER_RUNS = 50
 
 
+def _snapshot_sensor_entries(entries):
+    """Copy nested sensor maps so a rejected add can be rolled back."""
+    if not isinstance(entries, dict):
+        return None
+    return {key: _copy_sensor_entries(value) for key, value in entries.items()}
+
+
+def _copy_sensor_entries(value):
+    if isinstance(value, dict):
+        return {key: _copy_sensor_entries(item) for key, item in value.items()}
+    return value
+
+
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
     # pylint: disable=too-many-locals
     """Set up the Alexa sensor platform."""
@@ -108,6 +121,8 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     _LOGGER.debug("%s: Loading sensors", hide_email(account))
     if "sensor" not in account_dict["entities"]:
         get_account(hass, account, account_url)["entities"]["sensor"] = {}
+    sensor_entries = account_dict["entities"]["sensor"]
+    sensor_snapshot = _snapshot_sensor_entries(sensor_entries)
     for key, device in account_dict["devices"]["media_player"].items():
         if key not in account_dict["entities"]["media_player"]:
             _LOGGER.debug(
@@ -180,13 +195,17 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if binary_entities and account_dict["options"].get(CONF_EXTENDED_ENTITY_DISCOVERY):
         battery_sensors = create_battery_sensors(account_dict, binary_entities)
 
-    return await add_devices(
+    result = await add_devices(
         hide_email(account),
         devices + temperature_sensors + air_quality_sensors + battery_sensors,
         add_devices_callback,
         include_filter,
         exclude_filter,
     )
+    if not result and sensor_snapshot is not None:
+        sensor_entries.clear()
+        sensor_entries.update(sensor_snapshot)
+    return result
 
 
 async def async_setup_entry(hass, config_entry, async_add_devices):

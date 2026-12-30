@@ -199,6 +199,107 @@ async def test_binary_sensor_setup_refresh_skips_existing_contacts_and_kids():
     assert add.await_args_list[-1].args[1] == []
 
 
+async def test_binary_sensor_rejected_batches_are_not_cached():
+    """Rejected contact and Kids batches remain retryable on later setups."""
+    hass = _hass()
+    client = _client("echo")
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "devices": {
+                "media_player": {
+                    "echo": {
+                        "deviceFamily": "ECHO",
+                        "deviceType": "echo-type",
+                        "capabilities": [],
+                    }
+                },
+                "binary_sensor": [{"id": "contact-1", "name": "Back Door"}],
+            },
+            "entities": {"media_player": {"echo": client}, "binary_sensor": []},
+            "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+            "coordinator": MagicMock(),
+            "login_obj": MagicMock(email=EMAIL, url="amazon.com"),
+        },
+    )
+    kids = MagicMock(track=MagicMock(), async_start=AsyncMock())
+    callback = MagicMock()
+    with (
+        patch.object(binary_platform, "async_get_state", return_value=kids),
+        patch.object(
+            binary_platform,
+            "add_devices",
+            AsyncMock(side_effect=[False, True, True]),
+        ) as add,
+    ):
+        assert (
+            await binary_platform.async_setup_platform(hass, {"email": EMAIL}, callback)
+            is False
+        )
+        assert [type(entity) for entity in account["entities"]["binary_sensor"]] == [
+            AmazonKidsSensor
+        ]
+        assert (
+            await binary_platform.async_setup_platform(hass, {"email": EMAIL}, callback)
+            is True
+        )
+    assert [type(entity) for entity in account["entities"]["binary_sensor"]] == [
+        AmazonKidsSensor,
+        AlexaContact,
+    ]
+    assert add.await_count == 3
+
+
+async def test_binary_sensor_rejected_kids_batch_is_not_cached():
+    """A rejected Kids sensor batch is retried without caching rejected entities."""
+    hass = _hass()
+    client = _client("echo")
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "devices": {
+                "media_player": {
+                    "echo": {
+                        "deviceFamily": "ECHO",
+                        "deviceType": "echo-type",
+                        "capabilities": [],
+                    }
+                },
+                "binary_sensor": [],
+            },
+            "entities": {"media_player": {"echo": client}, "binary_sensor": []},
+            "options": {},
+            "coordinator": MagicMock(),
+            "login_obj": MagicMock(email=EMAIL, url="amazon.com"),
+        },
+    )
+    kids = MagicMock(track=MagicMock(), async_start=AsyncMock())
+    callback = MagicMock()
+    with (
+        patch.object(binary_platform, "async_get_state", return_value=kids),
+        patch.object(
+            binary_platform,
+            "add_devices",
+            AsyncMock(side_effect=[True, False, True, True]),
+        ) as add,
+    ):
+        assert (
+            await binary_platform.async_setup_platform(hass, {"email": EMAIL}, callback)
+            is False
+        )
+        assert account["entities"]["binary_sensor"] == []
+        assert (
+            await binary_platform.async_setup_platform(hass, {"email": EMAIL}, callback)
+            is True
+        )
+    assert [type(entity) for entity in account["entities"]["binary_sensor"]] == [
+        AmazonKidsSensor
+    ]
+    assert add.await_args_list[-1].args[1] == account["entities"]["binary_sensor"]
+
+
 async def test_binary_sensor_setup_entry_delegates_to_platform():
     """The config entry setup passes the merged config to platform setup."""
     hass = MagicMock()

@@ -119,7 +119,6 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
             )
             contact_sensor = AlexaContact(coordinator, binary_entity)
             discovered.add(contact_sensor.unique_id)
-            account_dict["entities"]["binary_sensor"].append(contact_sensor)
             devices.append(contact_sensor)
 
     # Amazon Kids (child mode) sensor per Echo device.
@@ -142,7 +141,6 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         if kids_sensor.unique_id in discovered:
             continue
         discovered.add(kids_sensor.unique_id)
-        account_dict["entities"]["binary_sensor"].append(kids_sensor)
         kids_devices.append(kids_sensor)
 
     result = await add_devices(
@@ -152,13 +150,17 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         include_filter,
         exclude_filter,
     )
+    if result and devices:
+        existing_binary.extend(devices)
     if kids_devices:
         await kids_state.async_start()
         # Already scoped via the media_player entities, so no extra name filter.
-        result = (
-            await add_devices(hide_email(account), kids_devices, add_devices_callback)
-            and result
+        kids_result = await add_devices(
+            hide_email(account), kids_devices, add_devices_callback
         )
+        if kids_result:
+            existing_binary.extend(kids_devices)
+        result = kids_result and result
     return result
 
 

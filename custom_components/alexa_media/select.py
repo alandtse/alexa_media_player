@@ -120,7 +120,20 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         selects = account_dict["entities"]["select"]
         # A platform refresh recreates only the selects that are not listed yet.
         listed = {select.unique_id for select in selects}
-        missing = [entity for entity in devices if entity.unique_id not in listed]
+        current_clients = account_dict["entities"]["media_player"]
+        current_devices = account_dict["devices"]["media_player"]
+        missing = []
+        for entity in devices:
+            if entity.unique_id in listed:
+                continue
+            serial = getattr(entity, "_serial", None)
+            client = getattr(entity, "_client", None)
+            if serial is not None and (
+                serial not in current_devices
+                or current_clients.get(serial) is not client
+            ):
+                continue
+            missing.append(entity)
         if not missing:
             return True
         added = await add_devices(hide_email(account), missing, add_devices_callback)

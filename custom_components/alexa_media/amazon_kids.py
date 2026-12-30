@@ -41,6 +41,7 @@ class AmazonKidsState:
         self.devices: dict[str, dict] = {}
         self._options: dict[str, str] = {}
         self._tracked: dict[str, str] = {}
+        self._serial_generations: dict[str, int] = {}
         self._listeners: list = []
         self._refresh_lock = asyncio.Lock()
         self._unsub = None
@@ -71,6 +72,7 @@ class AmazonKidsState:
 
     def untrack(self, serial: str) -> None:
         """Forget a device that left the account inventory."""
+        self._serial_generations[serial] = self._serial_generations.get(serial, 0) + 1
         self._tracked.pop(serial, None)
         self.devices.pop(serial, None)
 
@@ -278,10 +280,19 @@ class AmazonKidsState:
             )
         else:
             self._set_children(children or [])
-        # Snapshot: a platform still setting up may track a device meanwhile.
-        for serial, device_type in list(
-            (self._tracked if devices is None else devices).items()
-        ):
+        # Snapshot before any await: retirement or a re-track must invalidate
+        # this read even for a serial not reached until later in the loop.
+        tracked = self._tracked if devices is None else devices
+        read_snapshot = [
+            (serial, device_type, self._serial_generations.get(serial, 0))
+            for serial, device_type in list(tracked.items())
+        ]
+        for serial, device_type, generation in read_snapshot:
+            if (
+                serial not in self._tracked
+                or self._serial_generations.get(serial, 0) != generation
+            ):
+                continue
             previous = self.devices.get(serial) or {}
             kids = None
             try:
@@ -313,6 +324,11 @@ class AmazonKidsState:
                     # Child mode implies an assignment, so an empty answer is
                     # a failed lookup; keep the child last seen.
                     child = previous.get("child")
+            if (
+                serial not in self._tracked
+                or self._serial_generations.get(serial, 0) != generation
+            ):
+                continue
             self.devices[serial] = {
                 "kids": kids,
                 "child": child,

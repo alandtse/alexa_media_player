@@ -120,7 +120,12 @@ from .const import (
     STARTUP_MESSAGE,
 )
 from .coordinator import AlexaMediaCoordinator
-from .display import _DISPLAY_PENDING, _DISPLAY_RELOAD_BUDGET, _DISPLAY_RELOGIN_REPORTED
+from .display import (
+    _DISPLAY_PENDING,
+    _DISPLAY_RELOAD_BUDGET,
+    _DISPLAY_RELOGIN_REPORTED,
+    _cancel_display_reload_if_idle,
+)
 from .exceptions import TimeoutException
 from .helpers import (
     _catch_login_errors,
@@ -609,7 +614,7 @@ async def _async_remove_entity_entries(entries) -> None:
     await _async_remove_entity(entries)
 
 
-async def _async_remove_stale_echo_entities(account_data, stale_serial) -> None:
+async def _async_remove_stale_echo_entities(hass, account_data, stale_serial) -> None:
     """Remove dependent entities and bookkeeping owned by a pruned Echo."""
     entities = account_data.get("entities")
     if not isinstance(entities, dict):
@@ -686,6 +691,7 @@ async def _async_remove_stale_echo_entities(account_data, stale_serial) -> None:
         stale_set = account_data.get(key)
         if isinstance(stale_set, set):
             stale_set.discard(stale_serial)
+    _cancel_display_reload_if_idle(hass, account_data)
 
 
 def _select_last_called_payload_from_records(
@@ -2292,7 +2298,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     if stale_serial in current_media_serials:
                         continue
                     media_devices.pop(stale_serial, None)
-                    await _async_remove_stale_echo_entities(account_data, stale_serial)
+                    await _async_remove_stale_echo_entities(
+                        hass, account_data, stale_serial
+                    )
                     stale_client = media_entities.pop(stale_serial, None)
                     if (
                         stale_client is not None
@@ -2329,6 +2337,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         _LOGGER.debug("[BOOT] device processing in %.2fs", time.monotonic() - _t_proc)
 
+        if not new_alexa_clients:
+            from .media_player import async_retry_dependent_platforms
+
+            await async_retry_dependent_platforms(hass, config_entry, account_data)
         if new_alexa_clients:
             cleaned_config = config.copy()
             cleaned_config.pop(CONF_PASSWORD, None)

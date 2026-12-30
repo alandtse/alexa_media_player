@@ -89,7 +89,7 @@ async def test_setup_skips_non_kids_and_incomplete_devices_and_adds_kids_select(
     account = make_account(
         login,
         media_players={
-            "KIDS": client,
+            "KIDS-SERIAL": client,
             "IGNORED": make_media_client(login, "IGNORED-SERIAL", "IGNORED-UID"),
             "NOTYPE": make_media_client(login, "NOTYPE-SERIAL", "NOTYPE-UID"),
         },
@@ -97,7 +97,7 @@ async def test_setup_skips_non_kids_and_incomplete_devices_and_adds_kids_select(
             "IGNORED": {"deviceFamily": "TABLET", "deviceType": "TABLET"},
             "NOTYPE": {"deviceFamily": "ECHO"},
             "NOCLIENT": {"deviceFamily": "ECHO", "deviceType": "echo"},
-            "KIDS": {
+            "KIDS-SERIAL": {
                 "deviceFamily": "ECHO",
                 "deviceType": "echo",
                 "capabilities": [],
@@ -156,9 +156,9 @@ async def test_setup_kids_select_failure_does_not_record_entity():
     client = make_media_client(login, "KIDS-SERIAL", "KIDS-UID")
     account = make_account(
         login,
-        media_players={"KIDS": client},
+        media_players={"KIDS-SERIAL": client},
         devices={
-            "KIDS": {
+            "KIDS-SERIAL": {
                 "deviceFamily": "ECHO",
                 "deviceType": "echo",
                 "capabilities": [],
@@ -181,6 +181,64 @@ async def test_setup_kids_select_failure_does_not_record_entity():
     ):
         assert await async_setup_platform(hass, {"email": EMAIL}, MagicMock()) is False
     assert runtime["entities"]["select"] == []
+
+
+@pytest.mark.asyncio
+async def test_deferred_kids_select_rejects_retired_and_replaced_clients():
+    """A delayed dashboard callback only adds the current Echo client."""
+    hass = MagicMock()
+    login = MagicMock(email=EMAIL, url="amazon.com")
+    old_client = make_media_client(login, "KIDS-SERIAL", "OLD-UID")
+    account = make_account(
+        login,
+        media_players={"KIDS-SERIAL": old_client},
+        devices={
+            "KIDS-SERIAL": {
+                "deviceFamily": "ECHO",
+                "deviceType": "echo",
+                "capabilities": [],
+            }
+        },
+    )
+    runtime = install_account(hass, EMAIL, account)
+    kids_state = MagicMock()
+    kids_state.async_start = AsyncMock()
+    waiters = []
+
+    async def add_when_dashboard(callback):
+        waiters.append(callback)
+        return True
+
+    kids_state.async_add_when_dashboard = AsyncMock(side_effect=add_when_dashboard)
+    with (
+        patch.object(select_module, "async_get_state", return_value=kids_state),
+        patch.object(
+            select_module, "add_devices", new_callable=AsyncMock, return_value=True
+        ) as add,
+    ):
+        assert await async_setup_platform(hass, {"email": EMAIL}, MagicMock())
+        assert add.await_count == 0
+        runtime["entities"]["media_player"].pop("KIDS-SERIAL")
+        runtime["devices"]["media_player"].pop("KIDS-SERIAL")
+        assert await waiters[0]() is True
+        add.assert_not_awaited()
+        new_client = make_media_client(login, "KIDS-SERIAL", "NEW-UID")
+        runtime["entities"]["media_player"]["KIDS-SERIAL"] = new_client
+        runtime["devices"]["media_player"]["KIDS-SERIAL"] = {
+            "deviceFamily": "ECHO",
+            "deviceType": "echo",
+            "capabilities": [],
+        }
+        assert await waiters[0]() is True
+        add.assert_not_awaited()
+        assert await async_setup_platform(hass, {"email": EMAIL}, MagicMock())
+        assert await waiters[-1]() is True
+        assert add.await_count == 1
+        submitted = add.await_args.args[1]
+        assert [entity.unique_id for entity in submitted] == [
+            "NEW-UID_amazon_kids_profile"
+        ]
+        assert runtime["entities"]["select"] == submitted
 
 
 @pytest.mark.asyncio

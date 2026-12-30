@@ -540,6 +540,36 @@ async def test_refresh_dependent_platforms_continues_after_failure(caplog):
     assert "Unable to refresh forwarded sensor platform" in caplog.text
     sensor_module.async_setup_platform.assert_awaited_once()
     switch_module.async_setup_platform.assert_awaited_once()
+    assert runtime["dependent_platform_refresh_pending"] == {"sensor"}
+
+    switch_module.async_setup_platform = AsyncMock(return_value=False)
+    with patch.object(mp.importlib, "import_module", side_effect=import_module):
+        await mp._async_refresh_dependent_platforms(hass, {"email": EMAIL}, runtime)
+    assert runtime["dependent_platform_refresh_pending"] == {"sensor", "switch"}
+    switch_module.async_setup_platform = AsyncMock()
+
+    entry = SimpleNamespace(
+        data={CONF_EMAIL: EMAIL, CONF_PASSWORD: "secret", CONF_URL: "amazon.com"},
+        options={},
+    )
+    sensor_module.async_setup_platform = AsyncMock()
+    with patch.object(mp.importlib, "import_module", side_effect=import_module):
+        await mp.async_retry_dependent_platforms(hass, entry, runtime)
+    assert runtime["dependent_platform_refresh_pending"] == set()
+    sensor_module.async_setup_platform.assert_awaited_once()
+    assert switch_module.async_setup_platform.await_count == 1
+
+    runtime["dependent_platform_refresh_pending"] = {"sensor"}
+    runtime.pop("sensor_add_devices")
+    with patch.object(mp.importlib, "import_module", side_effect=import_module):
+        await mp.async_retry_dependent_platforms(hass, entry, runtime)
+    assert runtime["dependent_platform_refresh_pending"] == set()
+
+
+@pytest.mark.asyncio
+async def test_retry_dependent_platforms_noop_without_pending():
+    """No refresh work runs when no dependent platform failed."""
+    await mp.async_retry_dependent_platforms(MagicMock(), MagicMock(), {})
 
 
 @pytest.mark.asyncio

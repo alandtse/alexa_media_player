@@ -266,17 +266,44 @@ async def async_setup_platform(
     return result
 
 
-async def _async_refresh_dependent_platforms(hass, config, account_dict) -> None:
+_DEPENDENT_REFRESH_PENDING = "dependent_platform_refresh_pending"
+
+
+async def _async_refresh_dependent_platforms(
+    hass, config, account_dict, components=None
+) -> None:
     """Reconcile per-Echo entities on already-forwarded dependent platforms."""
-    for component in _DEPENDENT_REFRESH_COMPONENTS:
+    pending = account_dict.setdefault(_DEPENDENT_REFRESH_PENDING, set())
+    for component in (
+        _DEPENDENT_REFRESH_COMPONENTS if components is None else components
+    ):
         adder = account_dict.get(f"{component}_add_devices")
         if adder is None:
+            pending.discard(component)
             continue
         try:
             module = importlib.import_module(f".{component}", __package__)
-            await module.async_setup_platform(hass, config, adder)
+            result = await module.async_setup_platform(hass, config, adder)
         except Exception:  # pylint: disable=broad-except
+            pending.add(component)
             _LOGGER.exception("Unable to refresh forwarded %s platform", component)
+        else:
+            if result is False:
+                pending.add(component)
+            else:
+                pending.discard(component)
+
+
+async def async_retry_dependent_platforms(hass, config_entry, account_dict) -> None:
+    """Retry dependent platform refreshes that failed on an earlier pass."""
+    pending = account_dict.get(_DEPENDENT_REFRESH_PENDING)
+    if not pending:
+        return
+    refresh_config = config_entry_config(config_entry)
+    refresh_config.pop(CONF_PASSWORD, None)
+    await _async_refresh_dependent_platforms(
+        hass, refresh_config, account_dict, tuple(pending)
+    )
 
 
 async def async_refresh_media_players(hass, config_entry, account_dict) -> bool:

@@ -27,6 +27,7 @@ from custom_components.alexa_media.sensor import (
     ReminderSensor,
     TemperatureSensor,
     TimerSensor,
+    _snapshot_sensor_entries,
     async_setup_entry,
     async_setup_platform,
     async_unload_entry,
@@ -1285,3 +1286,38 @@ def test_timer_process_state_and_attributes():
     assert sensor.icon == "mdi:timer-outline"
     assert sensor.extra_state_attributes["timer"] == "Pizza"
     assert sensor._status == "ON"
+
+
+async def test_sensor_setup_failure_rolls_back_new_sensor_maps():
+    """Rejected sensor submissions restore the previous runtime sensor maps."""
+    hass = MagicMock()
+    coordinator = MagicMock()
+    existing = MagicMock()
+    account_dict = {
+        "devices": {
+            "media_player": {},
+            "binary_sensor": [{"id": "contact1", "name": "Door", "battery_level": 80}],
+        },
+        "entities": {
+            "media_player": {},
+            "sensor": {"OLD": {"Air_Quality": {"uid": existing}}},
+        },
+        "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+        "coordinator": coordinator,
+    }
+    with (
+        patch(
+            "custom_components.alexa_media.sensor.get_account",
+            return_value=account_dict,
+        ),
+        patch(
+            "custom_components.alexa_media.sensor.add_devices",
+            AsyncMock(return_value=False),
+        ),
+    ):
+        assert await async_setup_platform(hass, {"email": EMAIL}, MagicMock()) is False
+
+    assert account_dict["entities"]["sensor"] == {
+        "OLD": {"Air_Quality": {"uid": existing}}
+    }
+    assert _snapshot_sensor_entries(None) is None

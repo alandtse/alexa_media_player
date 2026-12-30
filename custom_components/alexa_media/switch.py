@@ -313,14 +313,24 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         async def async_add_kids_switches():
             kids_switches = entities["amazon_kids_switch"]
             submitted = {entity.unique_id for entity in kids_switches}
+            current_clients = entities["media_player"]
+            current_devices = account_dict["devices"]["media_player"]
             candidates = {}
             for entity in kids_devices:
-                if entity.unique_id not in submitted:
-                    candidates[id(entity)] = (
-                        entity,
-                        partial(kids_switches.append, entity),
-                    )
-                    submitted.add(entity.unique_id)
+                if entity.unique_id in submitted:
+                    continue
+                serial = getattr(entity, "_serial", None)
+                client = getattr(entity, "_client", None)
+                if serial is not None and (
+                    serial not in current_devices
+                    or current_clients.get(serial) is not client
+                ):
+                    continue
+                candidates[id(entity)] = (
+                    entity,
+                    partial(kids_switches.append, entity),
+                )
+                submitted.add(entity.unique_id)
             return await async_submit(candidates)
 
         await kids_state.async_add_when_dashboard(async_add_kids_switches)

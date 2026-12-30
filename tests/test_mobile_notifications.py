@@ -65,7 +65,8 @@ async def test_alarm_snapshot_retained_and_recovered(monkeypatch):
     clock.now += 10
     assert (await refresh())[1]["status"] == "ON"
     assert get_alarms.await_count == 2
-    assert schedule.call_args.args[1] == 50
+    schedule.assert_called_once()
+    assert state["mobile_timer_recovery_at"] == 160
     clock.now += 50
     schedule.call_args.args[2](None)
     state["schedule_mobile_notification_refresh"].assert_called_once()
@@ -77,6 +78,59 @@ async def test_alarm_snapshot_retained_and_recovered(monkeypatch):
     assert await refresh() == legacy
     assert get_alarms.await_count == 4
     assert not state["mobile_alarm_retry_at"]
+    assert "mobile_timer_recovery_unsub" not in state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work", ["timer", "storage"])
+async def test_alarm_retry_does_not_postpone_pending_recovery(monkeypatch, work):
+    state = account()
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(amp, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    schedule = Mock(return_value=Mock())
+    monkeypatch.setattr(amp, "async_call_later", schedule)
+    state["schedule_mobile_notification_refresh"] = Mock()
+    alarms = AsyncMock(side_effect=[[], None, []])
+    monkeypatch.setattr(amp.AlexaAPI, "get_alarms", alarms, raising=False)
+    timer = AsyncMock(side_effect=[(429, None), (404, None)])
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", timer, raising=False)
+    deadline = (amp.dt.utcnow() + timedelta(minutes=10)).isoformat()
+    state["mobile_timer_known"] = {KEY: deadline}
+    if work == "timer":
+        state["mobile_timer_recovery"] = {KEY}
+    else:
+        save = AsyncMock(side_effect=[OSError(), OSError(), OSError(), None])
+        state["mobile_timer_store"] = SimpleNamespace(async_save=save)
+
+    async def refresh():
+        return await amp.async_merge_mobile_notifications(
+            None, state, SimpleNamespace(email="test@example.com"), [], lambda: state
+        )
+
+    assert await refresh() == []
+    assert state["mobile_timer_recovery_at"] == 165
+    first_callback = schedule.call_args.args[2]
+    clock.now = 110
+    assert await refresh() == []
+    assert state["mobile_alarm_retry_at"] == 170
+    assert state["mobile_timer_recovery_at"] == 165
+    clock.now = 164.5
+    assert await refresh() == []
+    schedule.assert_called_once()
+    assert timer.await_count == (1 if work == "timer" else 0)
+    assert alarms.await_count == 2
+    clock.now = 165
+    first_callback(None)
+    state["schedule_mobile_notification_refresh"].assert_called_once()
+    assert await refresh() == []
+    assert timer.await_count == (2 if work == "timer" else 0)
+    assert state["mobile_timer_recovery_at"] == 170
+    assert schedule.call_args.args[1] == 5
+    assert alarms.await_count == 2
+    clock.now = 170
+    schedule.call_args.args[2](None)
+    assert await refresh() == []
+    assert alarms.await_count == 3
     assert "mobile_timer_recovery_unsub" not in state
 
 
@@ -845,7 +899,7 @@ async def test_unattempted_timer_backlog_drains_before_hints_expire(
 
     await refresh()
     assert len(requested) == (1 if throttled else 4)
-    assert schedule.call_args.args[1] == (65 if throttled else 1)
+    assert schedule.call_args.args[1] == (60 if throttled else 1)
     while state["mobile_timer_hints"]:
         _, delay, action = schedule.call_args.args
         clock.now += delay
@@ -854,7 +908,10 @@ async def test_unattempted_timer_backlog_drains_before_hints_expire(
         await refresh()
         assert clock.now - 100 < 120
         if state["mobile_timer_hints"]:
-            assert schedule.call_args.args[1] == 1
+            if throttled and len(state["mobile_timer_hints"]) == 1:
+                assert schedule.call_args.args[1] == 165 - clock.now
+            else:
+                assert schedule.call_args.args[1] == 1
     assert set(requested) == set(ids)
     assert len(requested) == len(ids) + int(throttled)
     assert len(state["mobile_timer_rows"]) == len(ids)

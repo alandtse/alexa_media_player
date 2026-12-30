@@ -2039,39 +2039,44 @@ async def async_merge_mobile_notifications(
                 key for key in recovery | hints.keys() if key[0] in mobile_devices
             }
             alarm_retry_at = account_dict.get("mobile_alarm_retry_at", 0)
-            if (pending or storage_pending or alarm_retry_at) and not account_dict.get(
-                "last_called_service_unloading"
-            ):
-                # Drain untouched batches promptly, but never bypass the shared
-                # rate-limit backoff. Failed lookups retain the slow retry cadence.
-                delay = 65
-                now = time.monotonic()
-                if now >= account_dict.get("mobile_timer_retry_at", 0):
-                    if pending.difference(attempted):
-                        delay = 1
-                    elif pending:
-                        # A backlog drain must not restart the wait for an
-                        # older failed lookup that is already due for retry.
-                        oldest_attempt = min(attempted[key] for key in pending)
-                        delay = max(1, min(65, oldest_attempt + 65 - now))
-                if alarm_retry_at:
-                    alarm_delay = max(1, alarm_retry_at - now)
-                    delay = (
-                        min(delay, alarm_delay)
-                        if pending or storage_pending
-                        else alarm_delay
-                    )
-                if account_dict.get("mobile_timer_recovery_delay") != delay and (
+            now = time.monotonic()
+            deadlines = []
+            if storage_pending:
+                storage_retry_at = account_dict.get("mobile_timer_storage_retry_at", 0)
+                if storage_retry_at <= now:
+                    storage_retry_at = now + 65
+                    account_dict["mobile_timer_storage_retry_at"] = storage_retry_at
+                deadlines.append(storage_retry_at)
+            else:
+                account_dict.pop("mobile_timer_storage_retry_at", None)
+            if pending:
+                # Untouched IDs can drain promptly; failed IDs must wait from
+                # their own attempt time. Both respect the shared 429 gate.
+                timer_retry_at = (
+                    now + 1
+                    if pending.difference(attempted)
+                    else min(attempted[key] for key in pending) + 65
+                )
+                deadlines.append(
+                    max(timer_retry_at, account_dict.get("mobile_timer_retry_at", 0))
+                )
+            if alarm_retry_at:
+                deadlines.append(alarm_retry_at)
+            if deadlines and not account_dict.get("last_called_service_unloading"):
+                recovery_at = min(deadlines)
+                if recovery_at <= now:
+                    recovery_at = now + 1
+                if account_dict.get("mobile_timer_recovery_at") != recovery_at and (
                     unsub := account_dict.pop("mobile_timer_recovery_unsub", None)
                 ):
                     unsub()
                 if not account_dict.get("mobile_timer_recovery_unsub"):
-                    account_dict["mobile_timer_recovery_delay"] = delay
+                    account_dict["mobile_timer_recovery_at"] = recovery_at
 
                     @callback
                     def retry_mobile_timer_recovery(_now):
                         account_dict.pop("mobile_timer_recovery_unsub", None)
-                        account_dict.pop("mobile_timer_recovery_delay", None)
+                        account_dict.pop("mobile_timer_recovery_at", None)
                         if (
                             owned_account() is account_dict
                             and not account_dict.get("last_called_service_unloading")
@@ -2084,10 +2089,10 @@ async def async_merge_mobile_notifications(
                             schedule()
 
                     account_dict["mobile_timer_recovery_unsub"] = async_call_later(
-                        hass, delay, retry_mobile_timer_recovery
+                        hass, recovery_at - now, retry_mobile_timer_recovery
                     )
             elif unsub := account_dict.pop("mobile_timer_recovery_unsub", None):
-                account_dict.pop("mobile_timer_recovery_delay", None)
+                account_dict.pop("mobile_timer_recovery_at", None)
                 unsub()
     return raw_notifications
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
-import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -36,7 +35,6 @@ from custom_components.alexa_media.const import (
     LOCAL_SPEAKER,
     PUBLIC_URL_ERROR_MESSAGE,
     STREAMING_ERROR_MESSAGE,
-    UPLOAD_PATH,
 )
 from custom_components.alexa_media.exceptions import TimeoutException
 from custom_components.alexa_media.helpers import get_account
@@ -46,8 +44,8 @@ from custom_components.alexa_media.media_player import (
     async_setup_entry,
     async_setup_platform,
     async_unload_entry,
-    create_www_directory,
 )
+from custom_components.alexa_media.tts_cache import TtsCacheLocation
 
 EMAIL = "test@example.com"
 SERIAL = "SERIAL"
@@ -201,32 +199,6 @@ def _track_tasks(hass):
     return tasks
 
 
-@pytest.mark.asyncio
-async def test_create_www_directory_creates_missing_and_skips_existing(tmp_path):
-    hass = MagicMock()
-    hass.config.path.side_effect = lambda part: str(tmp_path / part)
-
-    async def _run(func, *args):
-        return func(*args)
-
-    hass.async_add_executor_job = AsyncMock(side_effect=_run)
-
-    real_makedirs = os.makedirs
-    with patch.object(mp.os, "makedirs", side_effect=real_makedirs) as makedirs:
-        await create_www_directory(hass)
-        assert (tmp_path / "www").is_dir()
-        assert (tmp_path / UPLOAD_PATH).is_dir()
-        assert [call.args[0] for call in makedirs.call_args_list] == [
-            str(tmp_path / "www"),
-            str(tmp_path / UPLOAD_PATH),
-        ]
-
-        makedirs.reset_mock()
-        await create_www_directory(hass)
-        makedirs.assert_not_called()
-    assert hass.async_add_executor_job.await_count == 2
-
-
 class _FakeClient:
     created = []
 
@@ -266,7 +238,7 @@ async def test_async_setup_platform_creates_devices_and_clusters():
     config = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
 
     with (
-        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "prepare_tts_cache", AsyncMock()),
         patch.object(mp, "AlexaClient", _FakeClient),
         patch.object(mp, "add_devices", AsyncMock(return_value=True)) as add_devices,
         patch.object(mp, "DEPENDENT_ALEXA_COMPONENTS", ["media_player", "sensor"]),
@@ -319,7 +291,7 @@ async def test_async_setup_platform_uses_discovery_and_unions_cluster_members():
     }
     discovery = {"config": {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}}
     with (
-        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "prepare_tts_cache", AsyncMock()),
         patch.object(mp, "AlexaClient", _FakeClient),
         patch.object(mp, "add_devices", AsyncMock(return_value=True)),
     ):
@@ -345,7 +317,7 @@ async def test_async_setup_platform_preserves_existing_cluster_members():
         "CHILD2": _device("CHILD2", "Office", parentClusters=["PARENT"]),
     }
     with (
-        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "prepare_tts_cache", AsyncMock()),
         patch.object(mp, "AlexaClient", _FakeClient),
         patch.object(mp, "add_devices", AsyncMock(return_value=True)),
     ):
@@ -363,7 +335,7 @@ async def test_async_setup_platform_preserves_existing_cluster_members():
 @pytest.mark.asyncio
 async def test_async_setup_platform_requires_account_and_no_dependent_load():
     hass, runtime = _hass_with_account()
-    with patch.object(mp, "create_www_directory", AsyncMock()):
+    with patch.object(mp, "prepare_tts_cache", AsyncMock()):
         with pytest.raises(ConfigEntryNotReady):
             await async_setup_platform(hass, {}, MagicMock())
 
@@ -374,7 +346,7 @@ async def test_async_setup_platform_requires_account_and_no_dependent_load():
     runtime2["devices"]["media_player"] = {"EXISTING": _device("EXISTING", "Hall")}
     runtime2["entities"]["media_player"]["EXISTING"] = MagicMock()
     with (
-        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "prepare_tts_cache", AsyncMock()),
         patch.object(mp, "add_devices", AsyncMock(return_value=False)),
         patch.object(mp, "DEPENDENT_ALEXA_COMPONENTS", ["notify"]),
         patch.object(mp, "async_load_platform", MagicMock()) as load_platform,
@@ -399,7 +371,7 @@ async def test_async_setup_platform_dependent_load_when_entry_already_setup():
 
     # First platform add with existing entry setup triggers load_platform loop.
     with (
-        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "prepare_tts_cache", AsyncMock()),
         patch.object(mp, "AlexaClient", _FakeClient),
         patch.object(mp, "add_devices", AsyncMock(return_value=True)),
         patch.object(mp, "DEPENDENT_ALEXA_COMPONENTS", ["notify", "sensor"]),
@@ -2373,10 +2345,14 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
     hass, runtime = _hass_with_account()
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
-    hass.config.path.side_effect = lambda part: str(tmp_path / part)
+    location = TtsCacheLocation(tmp_path, "/local/alexa_tts", signed=False)
+    prepare_location = patch.object(
+        mp, "async_prepare_cache_location", AsyncMock(return_value=location)
+    )
     client.async_send_tts = AsyncMock()
 
     with (
+        prepare_location,
         patch.object(mp.media_source, "is_media_source_id", return_value=True),
         patch.object(
             mp.media_source,
@@ -2399,7 +2375,7 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
 
     resolve.assert_awaited_once_with(hass, "media-source://tts/abc", client.entity_id)
     process.assert_called_once_with(hass, "http://src/abc.mp3")
-    output_path = str(tmp_path / f"{UPLOAD_PATH}/abc_output.mp3")
+    output_path = str(tmp_path / "abc_output.mp3")
     # The download and ffmpeg go to the executor, never on the event loop.
     executor.assert_awaited_once_with(
         mp._fetch_tts_audio, "http://processed/abc.mp3", output_path
@@ -2413,6 +2389,7 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
     # Cached output skips download/ffmpeg.
     client.async_send_tts.reset_mock()
     with (
+        prepare_location,
         patch.object(mp.media_source, "is_media_source_id", return_value=True),
         patch.object(
             mp.media_source,
@@ -2444,6 +2421,7 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
     client.async_send_tts.reset_mock()
     failure = mp.subprocess.CalledProcessError(1, ["ffmpeg"])
     with (
+        prepare_location,
         patch.object(mp.media_source, "is_media_source_id", return_value=False),
         patch.object(mp.os.path, "exists", return_value=False),
         patch.object(mp.urllib.request, "urlretrieve"),

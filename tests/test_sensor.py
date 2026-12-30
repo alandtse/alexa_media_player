@@ -608,6 +608,79 @@ def test_in_flight_timer_delete_holds_due_event(success) -> None:
     assert _fired_timer_ids(sensor) == (["pasta"] if success else ["pasta", "tea"])
 
 
+@pytest.mark.parametrize("outcome", ["removed", "present", "replaced", "timeout"])
+def test_ambiguous_timer_delete_reconciles_held_event(outcome) -> None:
+    """Only a fresh read or the bounded fallback resolves a lost response."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    pending = sensor.begin_timer_cancellation(sensor._next)
+    scheduler.run_pending()
+    unsubscribe = MagicMock()
+    with (
+        patch("custom_components.alexa_media.sensor.monotonic", return_value=100),
+        patch(
+            "custom_components.alexa_media.sensor.async_call_later",
+            return_value=unsubscribe,
+        ) as later,
+    ):
+        sensor.finish_timer_cancellation(pending, success=None)
+    assert _fired_timer_ids(sensor) == []
+    assert later.call_args.args[1] == 60
+    timeout = later.call_args.args[2]
+    account = {"notifications_read_started": 99, "notifications": {}}
+    with (
+        patch.object(sensor, "_runtime_data", return_value=account),
+        patch.object(sensor, "schedule_update_ha_state"),
+    ):
+        # An in-flight read that started before the lost response cannot
+        # confirm a deletion, even when it omits the timer.
+        sensor._handle_event({"notifications_refreshed": True})
+        assert _fired_timer_ids(sensor) == []
+        unsubscribe.assert_not_called()
+        if outcome == "timeout":
+            timeout(None)
+        else:
+            account["notifications_read_started"] = 101
+            if outcome != "removed":
+                account["notifications"] = {
+                    "SERIAL123": {
+                        "Timer": _timer_notifications(
+                            {"tea": 0}, version="2" if outcome == "replaced" else "1"
+                        )
+                    }
+                }
+            sensor._handle_event({"notifications_refreshed": True})
+            unsubscribe.assert_called_once_with()
+        timeout(None)  # A late timeout callback cannot release the event again.
+        sensor._handle_event({"notifications_refreshed": True})
+    assert _fired_timer_ids(sensor) == (
+        ["tea"] if outcome in ("present", "timeout") else []
+    )
+    assert not sensor._pending_timer_cancellations
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_retry_ambiguous_timer_delete_preserves_gate(success) -> None:
+    """A retry must retain the original held event until it finishes."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    timer = sensor._next.copy()
+    pending = sensor.begin_timer_cancellation(timer)
+    scheduler.run_pending()
+    unsubscribe = MagicMock()
+    with patch(
+        "custom_components.alexa_media.sensor.async_call_later",
+        return_value=unsubscribe,
+    ) as later:
+        sensor.finish_timer_cancellation(pending, success=None)
+    assert sensor.begin_timer_cancellation(timer) is pending
+    unsubscribe.assert_called_once_with()
+    later.call_args.args[2](None)
+    assert _fired_timer_ids(sensor) == []
+    sensor.finish_timer_cancellation(pending, success=success)
+    assert _fired_timer_ids(sensor) == ([] if success else ["tea"])
+
+
 @pytest.mark.parametrize("finish_before_restart", [False, True])
 def test_in_flight_versionless_delete_does_not_hold_successor(
     finish_before_restart,

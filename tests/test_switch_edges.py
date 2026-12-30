@@ -394,6 +394,11 @@ def test_media_switch_handle_event_guards_and_queue_update():
 async def test_media_switch_set_guard_and_acknowledged_state():
     """A disabled switch ignores commands; a missing enabled attribute runs."""
     client = _client()
+    client._apply_owner_mode = MagicMock(
+        side_effect=lambda prop, state: setattr(client, prop, state)
+    )
+    client._get_current_group_members = MagicMock(return_value=[])
+    client._dispatch_group_mode_change = MagicMock()
     switch = ShuffleSwitch(client)
     switch._attr_name = "Shuffle"
     switch.check_login_changes = MagicMock()

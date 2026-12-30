@@ -527,21 +527,11 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
             success = await getattr(api, self._switch_function)(state)
         # if function returns success, make immediate state change
         if success:
-            if len(chain) == 1:
-                setattr(self._client, self._switch_property, state)
-                if self._switch_function in ("shuffle", "repeat"):
-                    members = target._get_current_group_members(target)
-                    for member in members:
-                        member._set_grouped_mode_state(self._switch_function, state)
-                        member.schedule_update_ha_state()
-                    target._dispatch_group_mode_change(
-                        self._switch_function,
-                        [target.device_serial_number]
-                        + [member.device_serial_number for member in members],
-                    )
-            else:
+            if self._switch_function in ("shuffle", "repeat"):
                 target._apply_owner_mode(self._switch_function, state)
-                members = target._get_current_group_members(target, chain[:-1])
+                members = target._get_current_group_members(
+                    target, [] if len(chain) == 1 else chain[:-1]
+                )
                 for member in members:
                     member._set_grouped_mode_state(self._switch_function, state)
                     member.schedule_update_ha_state()
@@ -550,6 +540,8 @@ class AlexaMediaSwitch(SwitchDevice, AlexaMedia):
                     [target.device_serial_number]
                     + [member.device_serial_number for member in members],
                 )
+            else:
+                setattr(self._client, self._switch_property, state)
             _LOGGER.debug(
                 "Setting %s to %s",
                 self.name,

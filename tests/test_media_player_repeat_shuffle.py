@@ -70,6 +70,7 @@ async def test_switch_acknowledged_update(client, switch_type, api_method, value
     client._shuffle = not value
     switch = switch_type(client)
     switch._attr_name = api_method
+    switch.schedule_update_ha_state = MagicMock()
     switch.alexa_api = _mock_playback_api(True)
     switch.schedule_update_ha_state = MagicMock()
 
@@ -459,6 +460,7 @@ async def test_group_switch_routes_to_parent_and_updates_view(
     client._playing_parent = parent
     switch = switch_type(client)
     switch._attr_name = api_method
+    switch.schedule_update_ha_state = MagicMock()
     switch.alexa_api = _mock_playback_api(True)
     switch.schedule_update_ha_state = MagicMock()
 
@@ -774,3 +776,110 @@ def test_group_mode_event_refreshes_matching_switch(client):
         {"group_mode_change": {"function": "repeat", "serials": ["OTHER"]}}
     )
     switch.schedule_update_ha_state.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "argument", "native_attr", "display_attr"),
+    [
+        ("async_set_shuffle", True, "_native_shuffle", "_shuffle"),
+        ("async_set_repeat", RepeatMode.ALL, "_native_repeat", "_repeat"),
+    ],
+)
+async def test_standalone_mode_join_during_await_preserves_inherited_view(
+    client, method, argument, native_attr, display_attr
+):
+    """A late group join keeps the inherited display while recording native mode."""
+    parent = AlexaClient(None, client._login)
+    client._playing_parent = None
+    client._get_session_parent = MagicMock(return_value=None)
+    client.schedule_update_ha_state = MagicMock()
+    setattr(client, display_attr, False)
+    client._native_shuffle = False
+    client._native_repeat = False
+    client._native_attr_repeat = RepeatMode.OFF
+    client._dispatch_group_mode_change = MagicMock()
+
+    async def _ack(*_args, **_kwargs):
+        client._playing_parent = parent
+        client._get_session_parent = MagicMock(return_value=parent)
+        return object()
+
+    client.alexa_api._post_request = AsyncMock(side_effect=_ack)
+    await getattr(client, method)(argument)
+
+    assert getattr(client, native_attr) is True
+    assert getattr(client, display_attr) is False
+    assert client._group_view_active is True
+    client._dispatch_group_mode_change.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("switch_type", "api_method", "native_attr", "display_attr"),
+    [
+        (ShuffleSwitch, "shuffle", "_native_shuffle", "_shuffle"),
+        (RepeatSwitch, "repeat", "_native_repeat", "_repeat"),
+    ],
+)
+async def test_standalone_switch_join_during_await_preserves_inherited_view(
+    client, switch_type, api_method, native_attr, display_attr
+):
+    """A standalone switch does not overwrite an inherited view after joining."""
+    parent = AlexaClient(None, client._login)
+    client._get_session_parent = MagicMock(side_effect=lambda: client._playing_parent)
+    client.schedule_update_ha_state = MagicMock()
+    setattr(client, display_attr, False)
+    client._native_shuffle = False
+    client._native_repeat = False
+    client._native_attr_repeat = RepeatMode.OFF
+    client._dispatch_group_mode_change = MagicMock()
+    switch = switch_type(client)
+    switch._attr_name = api_method
+    switch.schedule_update_ha_state = MagicMock()
+    switch.alexa_api = _mock_playback_api(True)
+    switch.alexa_api._device = SimpleNamespace(
+        device_serial_number="SERIAL", _device_type="TEST_DEVICE"
+    )
+
+    async def _ack(*_args, **_kwargs):
+        client._playing_parent = parent
+        return object()
+
+    switch.alexa_api._post_request = AsyncMock(side_effect=_ack)
+
+    await switch.async_turn_on()
+
+    assert getattr(client, native_attr) is True
+    assert getattr(client, display_attr) is False
+    assert client._group_view_active is True
+    client._dispatch_group_mode_change.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("switch_property", "state", "display_attr", "expected_mode"),
+    [
+        ("shuffle", True, "_shuffle", True),
+        ("repeat", True, "_repeat", True),
+    ],
+)
+def test_standalone_owner_mode_clears_stale_group_view(
+    client, switch_property, state, display_attr, expected_mode
+):
+    """A confirmed standalone mode drops a stale inherited group view."""
+    client._group_view_active = True
+    client._group_shuffle_repeat_features = MediaPlayerEntityFeature.REPEAT_SET
+    client._push_shuffle_repeat_features = MediaPlayerEntityFeature.SHUFFLE_SET
+    client._attr_supported_features = SUPPORT_ALEXA & ~(
+        MediaPlayerEntityFeature.SHUFFLE_SET | MediaPlayerEntityFeature.REPEAT_SET
+    )
+    client.schedule_update_ha_state = MagicMock()
+
+    client._apply_owner_mode(switch_property, state)
+
+    assert client._group_view_active is False
+    assert client._group_shuffle_repeat_features is None
+    assert getattr(client, display_attr) is expected_mode
+    assert client.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET
+    assert not client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
+    client.schedule_update_ha_state.assert_called_once()

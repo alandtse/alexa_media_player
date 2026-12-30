@@ -2137,6 +2137,60 @@ async def test_refresh_api_missing_state_returns_without_update():
 
 
 @pytest.mark.asyncio
+async def test_refresh_empty_or_failed_read_preserves_retained_navigation():
+    """Empty and failed API reads keep the retained session's nav restrictions."""
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    nav = (
+        MediaPlayerEntityFeature.NEXT_TRACK
+        | MediaPlayerEntityFeature.PREVIOUS_TRACK
+        | MediaPlayerEntityFeature.SEEK
+    )
+    client._attr_supported_features = SUPPORT_ALEXA & ~nav
+    client._session = {"mediaId": "Song", "state": "PAUSED"}
+    client._api_get_state = AsyncMock(return_value={"playerInfo": {"state": None}})
+
+    await client.refresh(_device(), skip_api=False, no_throttle=True)
+    assert not client.supported_features & nav
+
+    client._api_get_state = AsyncMock(side_effect=RuntimeError("read failed"))
+    with pytest.raises(RuntimeError, match="read failed"):
+        await client.refresh(_device(), skip_api=False, no_throttle=True)
+    assert not client.supported_features & nav
+
+    client._player_info = {"state": "PLAYING"}
+    await client.refresh(_device(), skip_api=False, no_throttle=True)
+    assert client.supported_features & nav == nav
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raise_error", [False, True])
+async def test_refresh_failed_read_keeps_bluetooth_navigation_restriction(
+    raise_error,
+):
+    """An empty or failed read does not undo an active Bluetooth restriction."""
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    client._attr_supported_features = SUPPORT_ALEXA
+    client._session = {"mediaId": "Song", "state": "PAUSED"}
+    device = _device(
+        bluetooth_state={
+            "pairedDeviceList": [{"connected": True, "profiles": ["A2DP-SOURCE"]}]
+        }
+    )
+    if raise_error:
+        client._api_get_state = AsyncMock(side_effect=RuntimeError("read failed"))
+        with pytest.raises(RuntimeError, match="read failed"):
+            await client.refresh(device, skip_api=False, no_throttle=True)
+    else:
+        client._api_get_state = AsyncMock(return_value={"playerInfo": {"state": None}})
+        await client.refresh(device, skip_api=False, no_throttle=True)
+    assert not client.supported_features & MediaPlayerEntityFeature.SEEK
+
+
+@pytest.mark.asyncio
 async def test_refresh_push_transport_selected_and_hidden():
     hass, runtime = _hass_with_account()
     client = _client(hass=hass)

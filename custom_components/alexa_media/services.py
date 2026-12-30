@@ -1095,6 +1095,7 @@ class AlexaMediaServices:
         raise ServiceValidationError(
             f"{kind} {notification_id} not found on {entity_id}"
         )
+
     def _alarm_write(self, serial: str, index: str):
         """Keep edits and other writes to one alarm from overtaking each other."""
         return self._notification_write(serial, index, "alarm")

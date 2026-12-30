@@ -900,9 +900,15 @@ async def test_unattempted_timer_backlog_drains_before_hints_expire(
     await refresh()
     assert len(requested) == (1 if throttled else 4)
     assert schedule.call_args.args[1] == (60 if throttled else 1)
+    if throttled:
+        clock.now = 159.5
+        await refresh()
+        assert len(requested) == 1
+        schedule.assert_called_once()
+        assert state["mobile_timer_recovery_at"] == 160
     while state["mobile_timer_hints"]:
-        _, delay, action = schedule.call_args.args
-        clock.now += delay
+        action = schedule.call_args.args[2]
+        clock.now = state["mobile_timer_recovery_at"]
         action(None)
         mobile_refresh.assert_called()
         await refresh()

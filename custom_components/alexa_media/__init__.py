@@ -2052,14 +2052,13 @@ async def async_merge_mobile_notifications(
             if pending:
                 # Untouched IDs can drain promptly; failed IDs must wait from
                 # their own attempt time. Both respect the shared 429 gate.
+                throttle_at = account_dict.get("mobile_timer_retry_at", 0)
                 timer_retry_at = (
-                    now + 1
+                    (throttle_at if throttle_at > now else now + 1)
                     if pending.difference(attempted)
                     else min(attempted[key] for key in pending) + 65
                 )
-                deadlines.append(
-                    max(timer_retry_at, account_dict.get("mobile_timer_retry_at", 0))
-                )
+                deadlines.append(max(timer_retry_at, throttle_at))
             if alarm_retry_at:
                 deadlines.append(alarm_retry_at)
             if deadlines and not account_dict.get("last_called_service_unloading"):

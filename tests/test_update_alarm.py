@@ -3,6 +3,8 @@
 import asyncio
 import copy
 import datetime
+import math
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from alexapy import AlexaAPI, AlexapyLoginError
@@ -114,33 +116,6 @@ async def test_registered_update_preserves_alarm(selector, music, days, expected
     assert alarm == original
 
 
-@pytest.mark.asyncio
-async def test_registered_update_refuses_disabled_alarm():
-    """The schedule endpoint would turn a disabled alarm on."""
-    alarm = {**RECURRING_ALARM, "status": "OFF", "version": "3613"}
-    services, _, refresh = services_with_timezone(alarm)
-
-    await services.register()
-    handler, schema = next(
-        (args[2], kwargs["schema"])
-        for args, kwargs in services.hass.services.async_register.call_args_list
-        if args[1] == "update_alarm"
-    )
-    data = schema(call(alarm_id=alarm["id"], time="08:30:00").data)
-    with (
-        patch.object(AlexaAPI, "get_notifications", return_value=[alarm]),
-        patch.object(
-            AlexaAPI,
-            "_alarm_request",
-            new=AsyncMock(return_value=MagicMock(status=204)),
-        ) as request,
-        pytest.raises(ServiceValidationError, match="active"),
-    ):
-        await handler(MagicMock(context=call().context, data=data))
-    request.assert_not_awaited()
-    refresh.assert_not_called()
-
-
 def edit(**data):
     return call(alarm_id="idx-1", time=datetime.time(8, 30), **data)
 
@@ -247,7 +222,7 @@ async def test_failed_alarm_request_does_not_reset_new_login(stage):
         patch.object(AlexaAPI, "get_notifications", side_effect=read),
         patch.object(AlexaAPI, "update_alarm", side_effect=write) as update,
         patch(
-            "custom_components.alexa_media.services.report_relogin_required"
+            "custom_components.alexa_media.helpers.report_relogin_required"
         ) as report,
         pytest.raises(HomeAssistantError, match="login failed"),
     ):
@@ -588,7 +563,7 @@ async def test_update_login_error_skips_refresh(logged_in):
         patch.object(AlexaAPI, "get_notifications", return_value=[RECURRING_ALARM]),
         patch.object(AlexaAPI, "update_alarm", side_effect=AlexapyLoginError) as write,
         patch(
-            "custom_components.alexa_media.services.report_relogin_required"
+            "custom_components.alexa_media.helpers.report_relogin_required"
         ) as relogin,
         pytest.raises(HomeAssistantError, match="login failed"),
     ):
@@ -764,3 +739,137 @@ async def test_unrelated_refresh_keeps_edit():
     ):
         assert await services.update_alarm(edit())
     update.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "written,disabled,attempts,error",
+    [
+        (True, [True], 1, None),
+        # Seen on an Echo: the first request after an edit returned 401.
+        (True, [AlexapyLoginError, True], 2, None),
+        (True, [AlexapyConnectionError, False], 2, "may be on"),
+        # Amazon can have applied an edit that failed here.
+        (False, [True], 1, "refused"),
+        (TimeoutError, [True], 1, "reach Amazon"),
+        (AlexapyLoginError, [True], 1, "login failed"),
+        ("hang", [True], 1, "reach Amazon"),
+        ("hang", ["hang", "hang"], 2, "may be on"),
+    ],
+)
+async def test_disabled_alarm_stays_off(written, disabled, attempts, error):
+    alarm = {**RECURRING_ALARM, "status": "OFF"}
+    services, login, refresh = services_with_timezone(alarm)
+    login.test_loggedin = AsyncMock(return_value=True)
+    restored = get_account(services.hass, login.email)["alarms_restored"]
+    key = (SERIAL, "idx-1")
+    outcomes = iter([written, *disabled])
+
+    async def request(*_):
+        assert restored[key] == math.inf
+        outcome = next(outcomes)
+        if outcome == "hang":
+            await asyncio.Event().wait()
+        if isinstance(outcome, type):
+            raise outcome
+        return outcome
+
+    with (
+        patch("custom_components.alexa_media.services.ALARM_REQUEST_TIMEOUT", 0.01),
+        patch("custom_components.alexa_media.services.asyncio.sleep", AsyncMock()),
+        patch.object(AlexaAPI, "get_notifications", return_value=[alarm]),
+        patch.object(AlexaAPI, "update_alarm", side_effect=request) as update,
+        patch.object(AlexaAPI, "disable_alarm", side_effect=request) as disable,
+    ):
+        if error:
+            with pytest.raises(HomeAssistantError, match=error):
+                await services.update_alarm(edit())
+        else:
+            assert await services.update_alarm(edit())
+    update.assert_awaited_once()
+    assert disable.await_count == attempts
+    disable.assert_awaited_with(login, "idx-1")
+    # Later reads show the real state again.
+    assert restored[key] <= time.monotonic()
+    assert bool(restored[key]) is (error != "may be on")
+    refresh.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_disable_timeout_keeps_shared_login_test():
+    """Reads that wait for the login test still get its result."""
+    alarm = {**RECURRING_ALARM, "status": "OFF"}
+    services, login, _ = services_with_timezone(alarm)
+    release = asyncio.Event()
+
+    async def check():
+        await release.wait()
+        return False
+
+    login.test_loggedin = AsyncMock(side_effect=check)
+    with (
+        patch("custom_components.alexa_media.services.ALARM_REQUEST_TIMEOUT", 0.01),
+        patch.object(AlexaAPI, "get_notifications", return_value=[alarm]),
+        patch.object(AlexaAPI, "update_alarm", return_value=True),
+        patch.object(AlexaAPI, "disable_alarm", side_effect=[AlexapyLoginError, True]),
+        patch(
+            "custom_components.alexa_media.helpers.report_relogin_required"
+        ) as report,
+    ):
+        assert await services.update_alarm(edit())
+        report.assert_not_called()
+        release.set()
+        await asyncio.sleep(0.01)
+        report.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_edit_still_disables_alarm():
+    alarm = {**RECURRING_ALARM, "status": "OFF"}
+    services, login, _ = services_with_timezone(alarm)
+    account = get_account(services.hass, login.email)
+    entered, release = asyncio.Event(), asyncio.Event()
+    replacement = MagicMock(email=login.email, url=login.url)
+
+    async def write(*_):
+        entered.set()
+        await release.wait()
+        account["login_obj"] = replacement
+        return True
+
+    with (
+        patch.object(AlexaAPI, "get_notifications", return_value=[alarm]),
+        patch.object(AlexaAPI, "update_alarm", side_effect=write),
+        patch.object(AlexaAPI, "disable_alarm", return_value=True) as disable,
+    ):
+        task = asyncio.create_task(services.update_alarm(edit()))
+        await asyncio.wait_for(entered.wait(), 2)
+        for _ in range(2):
+            task.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+        with pytest.raises(HomeAssistantError, match="in progress"):
+            await services.enable_alarm(call(alarm_id="idx-1"))
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    disable.assert_awaited_once_with(replacement, "idx-1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clock,allowed", [((7, 5), False), ((7, 6), True)])
+async def test_disabled_alarm_needs_lead_time(clock, allowed):
+    alarm = {**RECURRING_ALARM, "status": "OFF"}
+    services, _, _ = services_with_timezone(alarm)
+    data = call(alarm_id="idx-1", time=datetime.time(*clock), days=["today"])
+    with (
+        patch.object(AlexaAPI, "get_notifications", return_value=[alarm]),
+        patch.object(AlexaAPI, "update_alarm", return_value=True) as update,
+        patch.object(AlexaAPI, "disable_alarm", return_value=True),
+    ):
+        if allowed:
+            assert await services.update_alarm(data)
+        else:
+            with pytest.raises(ServiceValidationError, match="five minutes"):
+                await services.update_alarm(data)
+    assert update.await_count == allowed

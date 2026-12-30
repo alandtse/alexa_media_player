@@ -282,14 +282,15 @@ files = [
 tzdata = ">=2024.1"
 
 [[package]]
-name = "AlexaPy"
-version = "1.42.0+danielbrunt.20261229.1"
+name = "alexapy"
+version = "1.43.0"
 description = "Python API to control Amazon Echo Devices Programmatically."
 optional = false
-python-versions = ">=3.11,<4"
+python-versions = "<4,>=3.11"
 groups = ["main"]
 files = [
-    {file = "alexapy-1.42.0+danielbrunt.20261229.1-py3-none-any.whl", hash = "sha256:754022d56c79484afd8fd9efcfeb5d3a8a690e258e09c138d06f625b49bc399f"},
+    {file = "alexapy-1.43.0-py3-none-any.whl", hash = "sha256:c1f75f27bbe8843443452012f7b2447d237e8814598f64d29f57f89cba6177f0"},
+    {file = "alexapy-1.43.0.tar.gz", hash = "sha256:f6bff3561c7a2b5616baee8a614c75367c42ad27a6198e01aadfd37d935bfc3b"},
 ]
 
 [package.dependencies]
@@ -305,10 +306,6 @@ pyotp = ">=2.4"
 requests = "*"
 simplejson = "*"
 yarl = "*"
-
-[package.source]
-type = "url"
-url = "https://gitlab.com/api/v4/projects/77397322/jobs/19397483051/artifacts/dist/alexapy-1.42.0+danielbrunt.20261229.1-py3-none-any.whl"
 
 [[package]]
 name = "annotated-types"
@@ -6030,4 +6027,4 @@ ifaddr = ">=0.1.7"
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.13,<4.0"
-content-hash = "641bd82b1813c24936ce3497b4825ce0cb80d88dfa62f1a9fd0f3c5b6c46979c"
+content-hash = "1776df6860c626e4ab809de84ad9a6b1860b4a8b96e47b4335e3875a47138fc6"

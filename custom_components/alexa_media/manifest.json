@@ -9,10 +9,6 @@
   "issue_tracker": "https://github.com/alandtse/alexa_media_player/issues",
   "loggers": ["alexapy", "authcaptureproxy"],
   "quality_scale": "bronze",
-  "requirements": [
-    "alexapy@https://gitlab.com/api/v4/projects/77397322/jobs/19397483051/artifacts/dist/alexapy-1.42.0+danielbrunt.20261229.1-py3-none-any.whl#sha256=754022d56c79484afd8fd9efcfeb5d3a8a690e258e09c138d06f625b49bc399f",
-    "wrapt>=1.14.0",
-    "dictor>=0.1.12,<0.2"
-  ],
-  "version": "5.27.2"
+  "requirements": ["alexapy==1.43.0", "wrapt>=1.14.0", "dictor>=0.1.12,<0.2"],
+  "version": "5.28.0"
 }

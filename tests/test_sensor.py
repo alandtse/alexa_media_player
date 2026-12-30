@@ -2222,3 +2222,34 @@ def test_versionless_retirement_preserves_versioned_delete_marker() -> None:
     assert sensor._is_timer_cancelled(
         {"id": "tea", "notificationIndex": "idx-1", "version": "5"}
     )
+
+
+def test_service_delete_idless_versionless_timer_cancels_and_allows_restart() -> None:
+    """A service-style deletion of a key-only timer clears its old callback."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    record = {
+        "type": "Timer",
+        "status": "ON",
+        "version": None,
+        "remainingTime": TEA_MS,
+    }
+    _refresh_notifications(sensor, {"idx-1": record}, scheduler)
+    old_callback, deadline = scheduler.pending[0]
+    pending = sensor.begin_timer_cancellation(sensor._next.copy())
+
+    sensor.finish_timer_cancellation(pending, success=True, confirmed_absent=True)
+
+    assert sensor._next is None
+    assert sensor._next_item_key is None
+    assert not sensor._cancelled_timer_runs
+    assert not scheduler.pending
+    old_callback(deadline)
+    sensor.hass.bus.fire.assert_not_called()
+
+    _refresh_notifications(
+        sensor, {"idx-1": {**record, "remainingTime": 30000}}, scheduler
+    )
+    scheduler.run_pending()
+
+    assert sensor.hass.bus.fire.call_count == 1

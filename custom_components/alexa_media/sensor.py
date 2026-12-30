@@ -1288,13 +1288,15 @@ class AlexaMediaNotificationSensor(SensorEntity):
                         confirmed_absent
                         and self._next
                         and (
-                            self._timer_run_key(self._next) == key
-                            or pending_keys & set(self._timer_run_keys(self._next))
+                            self._timer_run_key(self._next, self._next_item_key) == key
+                            or pending_keys
+                            & set(self._timer_run_keys(self._next, self._next_item_key))
                         )
                     ):
                         # A coalesced restart may have an identical record.
                         # Treat it as a new selection even if _all is stale.
                         self._next = None
+                        self._next_item_key = None
         elif pending.due is not None:
             self._trigger_timer_event(*pending.due)
 
@@ -1347,7 +1349,10 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if (
             self._tracker
             and self._next
-            and (self._next is timer or self._is_timer_cancelled(self._next))
+            and (
+                self._next is timer
+                or self._is_timer_cancelled(self._next, self._next_item_key)
+            )
         ):
             tracker, self._tracker = self._tracker, None
             tracker()

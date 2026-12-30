@@ -51,7 +51,10 @@ Allows for control of Amazon Echo products as home assistant media devices with 
   device: add, rename, check off and delete items. Changes made by voice or in
   the Alexa app arrive through push while the HTTP2 push connection is up;
   without it they show up with the next poll, within 5 minutes. Disable a list
-  entity to stop reading that list. Alexa keeps every completed item, and a list shows its open items
+  entity to stop reading its items. When all lists are disabled, the integration
+  still checks for new lists once an hour. Explicit list changes can request
+  an earlier check. Normal polling resumes when a list is enabled.
+  Alexa keeps every completed item, and a list shows its open items
   and the newest completed ones: clearing the completed items removes those,
   and the next older ones show up afterwards.
   Each list also has a diagnostic "last read" sensor, disabled by default: its

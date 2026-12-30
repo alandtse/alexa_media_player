@@ -641,6 +641,7 @@ async def test_transient_failures_keep_the_cached_lists(hass, api, entry, accoun
         None if list_id == "shop-1" else deepcopy(api.items[list_id])
     )
     await coordinator.async_refresh()
+    assert coordinator.last_update_success
     assert hass.states.get(shop).state == "1"
     assert hass.states.get(custom).state == "2"
 
@@ -1136,8 +1137,9 @@ async def test_a_refused_item_read_is_retried_with_the_renewed_token(
         assert "bread" in [item["uid"] for item in await _items(hass, shop)]
 
 
+@pytest.mark.parametrize("during_validation", [True, False])
 async def test_a_renewed_token_refused_on_the_retry_reports_a_relogin(
-    hass, api, entry, account
+    hass, api, entry, account, during_validation
 ):
     """A renewed token refused at once reports a relogin, not a later poll."""
     await _load(hass, entry)
@@ -1155,6 +1157,8 @@ async def test_a_renewed_token_refused_on_the_retry_reports_a_relogin(
         return True
 
     login.refresh_access_token = AsyncMock(side_effect=_refresh)
+    if during_validation:
+        login.test_loggedin.side_effect = _refresh
     with patch(
         "custom_components.alexa_media.todo.report_relogin_required",
         return_value=True,
@@ -1167,7 +1171,7 @@ async def test_a_renewed_token_refused_on_the_retry_reports_a_relogin(
         await coordinator.async_refresh()
 
         assert api.get_lists.await_count == 2
-        assert login.refresh_access_token.await_count == 1
+        assert login.refresh_access_token.await_count == int(not during_validation)
         report.assert_called_once_with(hass, login, EMAIL, require_status=False)
         assert coordinator.last_update_success is False
         assert hass.states.get(shop).state == "1"
@@ -2530,7 +2534,7 @@ def _lists_with_a_usable_token(login):
     """Answer like AlexaPy: refuse the list API without a usable access token."""
 
     def _get_lists(_login, **kwargs):
-        if login.access_token != "renewed":  # nosec B105
+        if login.access_token != "renewed":  # nosec B105  # nosec B105
             raise AlexapyLoginError("List API requires an active OAuth session")
         return deepcopy(LISTS)
 
@@ -2931,3 +2935,169 @@ async def test_lists_without_the_sensor_platform_get_no_read_sensors(hass, api, 
 
     assert _entity_id(hass, entry, "shop-1") is not None
     assert _sensor_id(hass, entry, "shop-1") is None
+
+
+async def test_inventory_failure_invalidates_confirmation(hass, api, entry, account):
+    """Keep the items and timestamp, but require confirmation before changes."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    before = coordinator.data["shop-1"]
+    api.get_lists.side_effect = AlexapyConnectionError("down")
+    await coordinator.async_refresh()
+    kept = coordinator.data["shop-1"]
+    assert not kept.confirmed
+    assert kept.items == before.items
+    assert kept.read_at == before.read_at
+
+
+async def test_all_item_reads_failed(hass, api, entry, account):
+    """Inventory discovery survives a complete item outage."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    before = coordinator.data["shop-1"]
+    api.get_list_items_page.side_effect = AlexapyConnectionError("down")
+    await coordinator.async_refresh()
+    assert not coordinator.last_update_success
+    assert coordinator.data["shop-1"].items == before.items
+    assert not coordinator.data["shop-1"].confirmed
+    api.get_lists.side_effect = lambda login: []
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    assert coordinator.data == {}
+
+
+async def test_real_401_gate_does_not_block_other_lists(hass, api, entry, account):
+    """AlexaPy rejects requests locally after a server refusal."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = _expired_login(account, True)
+    login.expires_in = time.time() + 3600
+
+    async def validate():
+        login.status["login_successful"] = True
+        return True
+
+    async def page(login, list_id, **kwargs):
+        if not login.status["login_successful"]:
+            raise AlexapyLoginError("Login unsuccessful")
+        if list_id == "shop-1":
+            login.status["login_successful"] = False
+            raise AlexapyLoginError("401")
+        return {"itemInfoList": deepcopy(api.items[list_id])}
+
+    login.test_loggedin.side_effect = validate
+    api.get_list_items_page.side_effect = page
+    with patch(
+        "custom_components.alexa_media.todo.report_relogin_required", return_value=True
+    ) as report:
+        for _ in range(3):
+            await coordinator.async_refresh()
+            assert coordinator.last_update_success
+            assert coordinator.data["custom-1"].confirmed
+            assert not coordinator.data["shop-1"].confirmed
+        report.assert_called_once()
+        login.refresh_access_token.assert_awaited_once()
+
+
+async def test_refusal_after_token_replacement(hass, api, entry, account):
+    """A delayed response must not renew the replacement token."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = _expired_login(account, True)
+    login.expires_in = time.time() + 3600
+    login.test_loggedin.return_value = True
+
+    async def inventory(login):
+        if login.access_token != "replacement":  # nosec B105
+            login.access_token = "replacement"  # nosec B105
+            raise AlexapyLoginError("401")
+        return deepcopy(LISTS)
+
+    api.get_lists.side_effect = inventory
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    login.refresh_access_token.assert_not_awaited()
+
+
+async def test_login_replaced_during_renewal(hass, api, entry, account):
+    """A successful renewal of a former login cannot authorize a retry."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = _expired_login(account, True)
+    login.test_loggedin.return_value = True
+
+    async def renew():
+        account["login_obj"] = MagicMock()
+        login.access_token = "replacement"  # nosec B105
+        login.expires_in = time.time() + 3600
+        return True
+
+    login.refresh_access_token.side_effect = renew
+    assert not await coordinator.async_report_login_error(login)
+
+
+async def test_report_during_order_save(hass, api, entry, account):
+    """An earlier successful read cannot clear a newer report."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = account["login_obj"]
+
+    async def save(*args):
+        await coordinator.async_report_login_error(login)
+
+    with (
+        patch.object(coordinator.order, "async_reconcile", side_effect=save),
+        patch(
+            "custom_components.alexa_media.todo.report_relogin_required",
+            return_value=True,
+        ) as report,
+    ):
+        await coordinator.async_refresh()
+        await coordinator.async_report_login_error(login)
+        report.assert_called_once()
+
+
+async def test_local_rejection_revalidates_without_renewal(hass, api, entry, account):
+    """A locally blocked request did not present its token to Amazon."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = _expired_login(account, True)
+    login.expires_in = time.time() + 3600
+    login.status["login_successful"] = False
+
+    async def validate():
+        login.status["login_successful"] = True
+        return True
+
+    async def inventory(login):
+        if not login.status["login_successful"]:
+            raise AlexapyLoginError("Login unsuccessful")
+        return deepcopy(LISTS)
+
+    login.test_loggedin.side_effect = validate
+    api.get_lists.side_effect = inventory
+    await coordinator.async_refresh()
+    assert coordinator.last_update_success
+    login.refresh_access_token.assert_not_awaited()
+
+
+async def test_second_page_refuses_current_token(hass, api, entry, account):
+    """The second page uses a different token from the first one."""
+    await _load(hass, entry)
+    coordinator = account[ACCOUNT_KEY]
+    login = _expired_login(account, True)
+    login.test_loggedin.return_value = True
+    login.expires_in = time.time() + 3600
+
+    async def page(login, list_id, *, next_token, **kwargs):
+        if list_id == "shop-1" and login.access_token != "renewed":  # nosec B105
+            if next_token:
+                raise AlexapyLoginError("401")
+            login.access_token = "second"  # nosec B105
+            return {"itemInfoList": [], "nextToken": "next"}
+        return {"itemInfoList": deepcopy(api.items[list_id])}
+
+    api.get_list_items_page.side_effect = page
+    await coordinator.async_refresh()
+    assert coordinator.data["shop-1"].confirmed
+    login.refresh_access_token.assert_awaited_once()

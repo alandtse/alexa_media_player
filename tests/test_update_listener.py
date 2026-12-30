@@ -616,7 +616,7 @@ async def test_setup_attempt_clears_display_probe_failure(hass):
     assert "display_probe_failed" not in account
 
 
-def test_clear_display_relogin_marker():
+def test_clear_relogin_markers():
     """A successful account login lets a later display failure report again."""
     entry = _config_entry()
     account = AlexaRuntimeData(config_entry=entry)
@@ -626,7 +626,9 @@ def test_clear_display_relogin_marker():
     hass.data = {}
     hass.config_entries.async_entries.return_value = [entry]
 
-    alexa_media._clear_display_relogin_marker(hass, "test@example.com")
+    account["alexa_lists"] = MagicMock()
+    alexa_media._clear_relogin_markers(hass, "test@example.com")
+    account["alexa_lists"].reset_login_error.assert_called_once()
 
     assert account["display_relogin_reported"] is False
 

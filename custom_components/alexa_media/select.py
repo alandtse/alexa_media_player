@@ -228,6 +228,7 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
     _attr_translation_key = "alarm_sound"
     _attr_icon = "mdi:alarm-note"
     _attr_entity_category = EntityCategory.CONFIG
+    _unrecorded_attributes = frozenset({"sound_ids"})
 
     def __init__(self, client) -> None:
         """Initialize the Alexa select."""
@@ -253,6 +254,11 @@ class AlexaAlarmSoundSelect(SelectEntity, AlexaMedia):
     def options(self) -> list[str]:
         """Return the names of the sounds."""
         return list(dict.fromkeys(self._sounds.values()))
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        """Return the sound ids that the alarm services take."""
+        return {"sound_ids": dict(self._sounds)}
 
     @property
     def current_option(self) -> str | None:

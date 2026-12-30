@@ -106,6 +106,11 @@ create_alarm:
   name: Create alarm
   description: Create an alarm on an Echo.
   fields:
+    sound_id:
+      name: Alarm sound ID
+      description: Tone ID from the Echo sound catalog or MUSIC- asset ID from its cached alarms.
+      selector:
+        text:
     entity_id:
       name: Entity
       description: Alexa Media Player device to set the alarm on.
@@ -168,8 +173,13 @@ create_alarm:
 
 update_alarm:
   name: Update alarm
-  description: Change an active Echo alarm's time or recurrence, keeping its tone, music or radio selection. Disabled alarms cannot be edited.
+  description: Change an Echo alarm's time or recurrence, keeping its tone, music or radio selection unless sound_id is set. Amazon turns a disabled alarm on for a moment, so its new time must be more than five minutes ahead.
   fields:
+    sound_id:
+      name: Alarm sound ID
+      description: Tone ID from the Echo sound catalog or MUSIC- asset ID from its cached alarms.
+      selector:
+        text:
     entity_id:
       name: Entity
       description: Alexa Media Player device the alarm belongs to.
@@ -258,6 +268,25 @@ delete_alarm:
   name: Delete alarm
   description: Delete an Echo alarm.
   fields: *alarm_fields
+
+delete_timer:
+  name: Delete timer
+  description: Delete an Echo timer.
+  fields:
+    entity_id:
+      name: Entity
+      description: Alexa Media Player device the timer is on.
+      required: true
+      selector:
+        entity:
+          domain: media_player
+          integration: alexa_media
+    timer_id:
+      name: Timer ID
+      description: The timer ID, from the sorted_all attribute of the device's next timer sensor.
+      required: true
+      selector:
+        text:
 
 skip_next_alarm:
   name: Skip next alarm

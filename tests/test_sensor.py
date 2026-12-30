@@ -591,6 +591,283 @@ def test_cancelled_timer_does_not_fire_its_event(after, status) -> None:
     sensor.hass.bus.fire.assert_not_called()
 
 
+@pytest.mark.parametrize("success", [False, True])
+def test_in_flight_timer_delete_holds_due_event(success) -> None:
+    """A due callback waits for the deletion outcome; unrelated timers can fire."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 60000}, scheduler)
+    pending = sensor.begin_timer_cancellation(sensor._next)
+    scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == []
+    _refresh_timers(sensor, {"tea": 0, "pasta": 16000}, scheduler)
+    scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == ["pasta"]
+
+    sensor.finish_timer_cancellation(pending, success=success)
+
+    assert _fired_timer_ids(sensor) == (["pasta"] if success else ["pasta", "tea"])
+
+
+@pytest.mark.parametrize("outcome", ["removed", "present", "replaced", "timeout"])
+def test_ambiguous_timer_delete_reconciles_held_event(outcome) -> None:
+    """Only a fresh read or the bounded fallback resolves a lost response."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    pending = sensor.begin_timer_cancellation(sensor._next)
+    scheduler.run_pending()
+    unsubscribe = MagicMock()
+    with (
+        patch("custom_components.alexa_media.sensor.monotonic", return_value=100),
+        patch(
+            "custom_components.alexa_media.sensor.async_call_later",
+            return_value=unsubscribe,
+        ) as later,
+    ):
+        sensor.finish_timer_cancellation(pending, success=None)
+    assert _fired_timer_ids(sensor) == []
+    assert later.call_args.args[1] == 60
+    timeout = later.call_args.args[2]
+    account = {"notifications_read_started": 99, "notifications": {}}
+    with (
+        patch.object(sensor, "_runtime_data", return_value=account),
+        patch.object(sensor, "schedule_update_ha_state"),
+    ):
+        # An in-flight read that started before the lost response cannot
+        # confirm a deletion, even when it omits the timer.
+        sensor._handle_event({"notifications_refreshed": True})
+        assert _fired_timer_ids(sensor) == []
+        unsubscribe.assert_not_called()
+        if outcome == "timeout":
+            timeout(None)
+        else:
+            account["notifications_read_started"] = 101
+            if outcome != "removed":
+                account["notifications"] = {
+                    "SERIAL123": {
+                        "Timer": _timer_notifications(
+                            {"tea": 0}, version="2" if outcome == "replaced" else "1"
+                        )
+                    }
+                }
+            sensor._handle_event({"notifications_refreshed": True})
+            unsubscribe.assert_called_once_with()
+        timeout(None)  # A late timeout callback cannot release the event again.
+        sensor._handle_event({"notifications_refreshed": True})
+    assert _fired_timer_ids(sensor) == (
+        ["tea"] if outcome in ("present", "timeout") else []
+    )
+    assert not sensor._pending_timer_cancellations
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_retry_ambiguous_timer_delete_preserves_gate(success) -> None:
+    """A retry must retain the original held event until it finishes."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    timer = sensor._next.copy()
+    pending = sensor.begin_timer_cancellation(timer)
+    scheduler.run_pending()
+    unsubscribe = MagicMock()
+    with patch(
+        "custom_components.alexa_media.sensor.async_call_later",
+        return_value=unsubscribe,
+    ) as later:
+        sensor.finish_timer_cancellation(pending, success=None)
+    assert sensor.begin_timer_cancellation(timer) is pending
+    unsubscribe.assert_called_once_with()
+    later.call_args.args[2](None)
+    assert _fired_timer_ids(sensor) == []
+    sensor.finish_timer_cancellation(pending, success=success)
+    assert _fired_timer_ids(sensor) == ([] if success else ["tea"])
+
+
+@pytest.mark.parametrize("remaining", [TEA_MS, TEA_MS - 1000])
+def test_ambiguous_versionless_delete_retires_marker_before_restart(remaining) -> None:
+    """A coalesced removal and restart must not inherit the old callback or marker."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=None)
+    old_callback, deadline = scheduler.pending[0]
+    pending = sensor.begin_timer_cancellation(sensor._next)
+    unsubscribe = MagicMock()
+    with (
+        patch("custom_components.alexa_media.sensor.monotonic", return_value=100),
+        patch(
+            "custom_components.alexa_media.sensor.async_call_later",
+            return_value=unsubscribe,
+        ),
+    ):
+        sensor.finish_timer_cancellation(pending, success=None)
+
+    account = {"notifications_read_started": 101, "notifications": {}}
+    with (
+        patch.object(sensor, "_runtime_data", return_value=account),
+        patch.object(sensor, "schedule_update_ha_state"),
+    ):
+        sensor._handle_event({"notifications_refreshed": True})
+        # The published read is fresh, but the queued sensor update has
+        # not processed the removal yet.
+        assert sensor._all[0][1]["id"] == "tea"
+        assert not sensor._pending_timer_cancellations
+        assert ("tea", None) not in sensor._cancelled_timer_runs
+        assert not scheduler.pending
+        unsubscribe.assert_called_once_with()
+
+        # Only the restarted record reaches the sensor update.
+        _refresh_timers(sensor, {"tea": remaining}, scheduler, version=None)
+        assert len(scheduler.pending) == 1
+        old_callback(deadline)
+        sensor.hass.bus.fire.assert_not_called()
+        scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
+def test_timer_cancellation_does_not_schedule_recovery_without_hass() -> None:
+    """An unregistered sensor must not retain or schedule cancellation tracking."""
+    sensor = _timer_sensor({"tea": TEA_MS})
+    timer = sensor._next.copy()
+    pending = sensor.begin_timer_cancellation(timer)
+    sensor.hass = None
+    with patch("custom_components.alexa_media.sensor.async_call_later") as later:
+        sensor.finish_timer_cancellation(pending, success=None)
+        assert sensor.begin_timer_cancellation(timer) is None
+        later.assert_not_called()
+    assert not sensor._pending_timer_cancellations
+
+
+@pytest.mark.parametrize("finish_before_restart", [False, True])
+def test_in_flight_versionless_delete_does_not_hold_successor(
+    finish_before_restart,
+) -> None:
+    """A timer restarted after disappearance does not inherit a pending write."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=None)
+    pending = sensor.begin_timer_cancellation(sensor._next)
+    scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == []
+    _refresh_timers(sensor, {}, scheduler, version=None)
+    if finish_before_restart:
+        sensor.finish_timer_cancellation(pending, success=True)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=None)
+    scheduler.run_pending()
+    if not finish_before_restart:
+        sensor.finish_timer_cancellation(pending, success=True)
+
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_acknowledged_timer_delete_suppresses_pending_event(retained) -> None:
+    """An acknowledged delete wins even while a stale callback is pending."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 60000}, scheduler)
+    cancelled = sensor._next.copy()
+    if retained:
+        _refresh_timers(sensor, {"tea": 0, "pasta": 16000}, scheduler)
+
+    sensor.mark_timer_cancelled(cancelled)
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == (["pasta"] if retained else [])
+
+
+def test_versionless_timer_delete_does_not_suppress_restarted_run() -> None:
+    """A queued callback stays suppressed after its marker is retired."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=None)
+    # Capture a callback that was already queued when the timer was cancelled.
+    old_callback, deadline = scheduler.pending[0]
+    sensor.mark_timer_cancelled(sensor._next)
+    # An unchanged or updated stale record must not rearm the cancelled run.
+    _refresh_timers(sensor, {"tea": 30000}, scheduler, version=None)
+    assert not scheduler.pending
+    _refresh_timers(sensor, {}, scheduler, version=None)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=None)
+    old_callback(deadline)
+    scheduler.run_pending()
+    sensor._timestamp += AFTER_DEADLINE
+    _refresh_timers(sensor, {}, scheduler, version=None)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=None)
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == ["tea", "tea"]
+
+
+def test_delete_finished_timer_preserves_completion() -> None:
+    """Deleting a visible zero-time timer is cleanup, not cancellation."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 60000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 16000}, scheduler)
+    finished = sensor._timer_at_zero("tea")
+    sensor.mark_timer_cancelled(finished)
+    scheduler.run_pending()
+
+    assert sorted(_fired_timer_ids(sensor)) == ["pasta", "tea"]
+
+
+@pytest.mark.parametrize("observed_zero", [False, True])
+@pytest.mark.parametrize("repeat_zero", [False, True])
+@pytest.mark.parametrize("stopped", [False, True])
+def test_finished_timer_cleanup_survives_refresh(
+    observed_zero, repeat_zero, stopped
+) -> None:
+    """Deleting a finished timer must preserve its original due callback."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    deadline = scheduler.pending[0][1]
+    finished = {**sensor._next, "remainingTime": 0}
+    if observed_zero:
+        _refresh_timers(sensor, {"tea": 0}, scheduler)
+
+    pending = sensor.begin_timer_cancellation(finished)
+    sensor.finish_timer_cancellation(pending, success=True)
+    if repeat_zero:
+        _refresh_timers(sensor, {"tea": 0}, scheduler)
+    if stopped:
+        _refresh_timers(sensor, {"tea": 0}, scheduler, status="OFF")
+    _refresh_timers(sensor, {}, scheduler)
+
+    assert [when for _, when in scheduler.pending] == [deadline]
+    assert not sensor._cancelled_timer_runs
+    scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == ["tea"]
+    assert not sensor._cleanup_retained_timers
+
+
+def test_released_old_timer_event_does_not_forget_newer_run() -> None:
+    """A refused deletion releases an old run without rearming a newer one."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    pending = sensor.begin_timer_cancellation(sensor._next)
+    scheduler.run_pending()
+    assert not _fired_timer_ids(sensor)
+
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version="2")
+    scheduler.run_pending()
+    sensor.finish_timer_cancellation(pending, success=False)
+    for version in ("2", "1"):
+        _refresh_timers(sensor, {"tea": 0}, scheduler, version=version)
+        _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=version)
+        scheduler.run_pending()
+
+    assert [
+        call.kwargs["event_data"]["event"][1]["version"]
+        for call in sensor.hass.bus.fire.call_args_list
+    ] == ["2", "1"]
+
+
+def test_acknowledged_timer_delete_does_not_suppress_new_run() -> None:
+    """Only the deleted version is suppressed."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    sensor.mark_timer_cancelled(sensor._next)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version="2")
+    scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
 @pytest.mark.parametrize("ran_before_refresh", [True, False])
 def test_timer_reaching_zero_after_its_deadline_fires_once(
     ran_before_refresh,
@@ -1019,9 +1296,55 @@ def _superseded_timers(sensor, timers, version="1", published=None):
     snapshot = {"SERIAL123": {"Timer": _timer_notifications(timers, version=version)}}
     with patch(
         "custom_components.alexa_media.sensor.get_account",
-        return_value={"notifications": {"SERIAL123": {"Timer": published or {}}}},
+        return_value={
+            "config_entry": SimpleNamespace(entry_id="entry"),
+            "notifications": {"SERIAL123": {"Timer": published or {}}},
+        },
     ):
-        sensor._handle_event({"superseded_notifications": snapshot})
+        sensor._handle_event(
+            {"superseded_notifications": snapshot, "config_entry_id": "entry"}
+        )
+
+
+def test_superseded_completion_stays_with_its_config_entry() -> None:
+    """Another site with the same email and timer ignores the late response."""
+    hass = MagicMock()
+    accounts = {}
+    sensors = {}
+    for url in ("amazon.com", "amazon.co.uk"):
+        accounts[url] = install_account(hass, "test@example.com", {}, url=url)
+        sensors[url] = _timer_sensor({"tea": TEA_MS, "pasta": 30000})
+        sensors[url]._client._login = SimpleNamespace(url=url)
+        sensors[url].hass = hass
+    snapshot = {"SERIAL123": {"Timer": _timer_notifications({"tea": 0})}}
+    us, uk = (
+        {
+            "superseded_notifications": snapshot,
+            "config_entry_id": account.config_entry.entry_id,
+        }
+        for account in accounts.values()
+    )
+
+    sensors["amazon.co.uk"]._handle_event(us)
+    assert _fired_timer_ids(sensors["amazon.co.uk"]) == []
+
+    sensors["amazon.com"]._handle_event(us)
+    sensors["amazon.com"]._handle_event(us)
+    assert _fired_timer_ids(sensors["amazon.com"]) == ["tea"]
+
+    # The sibling's response did not use up this entry's run.
+    sensors["amazon.co.uk"]._handle_event(uk)
+    assert _fired_timer_ids(sensors["amazon.co.uk"]) == ["tea", "tea"]
+
+
+def test_acknowledged_timer_delete_suppresses_superseded_completion() -> None:
+    """A delayed response at zero must not resurrect a cancelled run."""
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 30000})
+    sensor.mark_timer_cancelled(
+        next(timer for _, timer in sensor._all if timer["id"] == "tea")
+    )
+    _superseded_timers(sensor, {"tea": 0})
+    assert _fired_timer_ids(sensor) == []
 
 
 @pytest.mark.parametrize(
@@ -1080,12 +1403,44 @@ def test_superseded_completion_needs_an_explicit_zero(remaining) -> None:
     if remaining == "missing":
         del timers["tea"]["remainingTime"]
 
-    with patch("custom_components.alexa_media.sensor.get_account", return_value={}):
+    with patch(
+        "custom_components.alexa_media.sensor.get_account",
+        return_value={"config_entry": SimpleNamespace(entry_id="entry")},
+    ):
         sensor._handle_event(
-            {"superseded_notifications": {"SERIAL123": {"Timer": timers}}}
+            {
+                "superseded_notifications": {"SERIAL123": {"Timer": timers}},
+                "config_entry_id": "entry",
+            }
         )
 
     assert _fired_timer_ids(sensor) == []
+
+
+@pytest.mark.parametrize("remaining", [False, float("nan"), float("-inf")])
+def test_superseded_completion_rejects_malformed_remaining_time(remaining) -> None:
+    """A malformed remaining time neither fires nor consumes the run."""
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 30000})
+
+    _superseded_timers(sensor, {"tea": remaining})
+
+    assert _fired_timer_ids(sensor) == []
+
+    _superseded_timers(sensor, {"tea": 0})
+    _superseded_timers(sensor, {"tea": 0})
+
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
+def test_superseded_completion_accepts_a_huge_negative_integer() -> None:
+    """An integer too large for a float is still compared as a number."""
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 30000})
+
+    _superseded_timers(sensor, {"tea": -(10**309)})
+    assert _fired_timer_ids(sensor) == ["tea"]
+    _superseded_timers(sensor, {"tea": 0})
+
+    assert _fired_timer_ids(sensor) == ["tea"]
 
 
 @pytest.mark.parametrize(

@@ -40,7 +40,7 @@
           "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
           "email": "Amazon account email address.",
           "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
-          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors, battery sensors and third-party skill temperature sensors exposed by Alexa.",
           "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
           "hass_url": "Local URL Home Assistant uses to reach the Alexa login proxy. Leave empty to detect it automatically.",
           "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
@@ -105,7 +105,7 @@
           "debug": "Enables very verbose, trace-level logging for advanced troubleshooting.\nNot recommended for normal operation due to increased log volume.\nEnsure logger levels are set to DEBUG for full output.",
           "otp_secret": "Example: 35T5 LQSY I5IO 3EFQ LGAJ I6YB JWBY JJPR PYT7 XPPW IDAK SQBJ CVXA",
           "exclude_devices": "Comma-separated device names to exclude. A device matching this list is excluded even when it also matches include_devices.",
-          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors and battery sensors exposed by Alexa.",
+          "extended_entity_discovery": "Enable discovery of lights, switches, contact sensors, battery sensors and third-party skill temperature sensors exposed by Alexa.",
           "include_alexa_lists": "Discover and synchronize Alexa shopping, to-do and custom lists. Disable to prevent list-related API requests.",
           "include_devices": "Comma-separated device names to include. Leave empty to include every device.",
           "public_url": "External URL shared with external services. Leave empty to keep it unset.",
@@ -198,6 +198,10 @@
       "name": "Create alarm",
       "description": "Creates an alarm on an Echo.",
       "fields": {
+        "sound_id": {
+          "name": "Alarm sound ID",
+          "description": "Tone ID from the Echo sound catalog or MUSIC- asset ID from its cached alarms."
+        },
         "entity_id": {
           "name": "Select media player:",
           "description": "Echo device to set the alarm on"
@@ -275,6 +279,20 @@
         "alarm_id": {
           "name": "Alarm ID",
           "description": "The alarm's id, from the sorted_all attribute of the device's next alarm sensor"
+        }
+      }
+    },
+    "delete_timer": {
+      "name": "Delete timer",
+      "description": "Deletes an Echo timer.",
+      "fields": {
+        "entity_id": {
+          "name": "Select media player:",
+          "description": "Echo device the timer is on"
+        },
+        "timer_id": {
+          "name": "Timer ID",
+          "description": "The timer ID, from the sorted_all attribute of the device's next timer sensor"
         }
       }
     },
@@ -437,8 +455,12 @@
     },
     "update_alarm": {
       "name": "Update alarm",
-      "description": "Change an active Echo alarm's time or recurrence, keeping its tone, music or radio selection. Disabled alarms cannot be edited.",
+      "description": "Change an Echo alarm's time or recurrence, keeping its tone, music or radio selection unless sound_id is set. Amazon turns a disabled alarm on for a moment, so its new time must be more than five minutes ahead.",
       "fields": {
+        "sound_id": {
+          "name": "Alarm sound ID",
+          "description": "Tone ID from the Echo sound catalog or MUSIC- asset ID from its cached alarms."
+        },
         "entity_id": {
           "name": "Entity",
           "description": "Alexa Media Player device the alarm belongs to."

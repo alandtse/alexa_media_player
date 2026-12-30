@@ -116,6 +116,7 @@ SERVICE_CREATE_ALARM = "create_alarm"
 SERVICE_ENABLE_ALARM = "enable_alarm"
 SERVICE_DISABLE_ALARM = "disable_alarm"
 SERVICE_DELETE_ALARM = "delete_alarm"
+SERVICE_DELETE_TIMER = "delete_timer"
 SERVICE_SKIP_NEXT_ALARM = "skip_next_alarm"
 SERVICE_GET_SMART_HOME_GROUPS = "get_smart_home_groups"
 SERVICE_CREATE_SMART_HOME_GROUP = "create_smart_home_group"
@@ -159,7 +160,6 @@ NOTIFY_REFRESH_MAX_RETRIES = 3
 # push-health magic numbers
 HTTP2_ERROR_THRESHOLD = 5
 LAST_PUSH_INACTIVITY_SECONDS = 600.0
-LAST_PING_MAX_AGE_SECONDS = 900.0
 
 RECURRING_PATTERN = {
     None: "Never Repeat",
@@ -205,6 +205,7 @@ ATTR_ENTITY_ID = "entity_id"
 ATTR_NUM_ENTRIES = "entries"
 ATTR_CHILD = "child"
 ATTR_ALARM_ID = "alarm_id"
+ATTR_TIMER_ID = "timer_id"
 ATTR_TIME = "time"
 ATTR_DAYS = "days"
 ATTR_NAME = "name"

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import datetime
 import logging
 import math
+from time import monotonic
 from typing import Callable, ClassVar, Optional
 
 from homeassistant.components.sensor import (
@@ -29,7 +30,7 @@ from homeassistant.exceptions import ConfigEntryNotReady, NoEntitySpecifiedError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import EntityCategory
-from homeassistant.helpers.event import async_track_point_in_utc_time
+from homeassistant.helpers.event import async_call_later, async_track_point_in_utc_time
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import dt
 from packaging import version
@@ -81,6 +82,7 @@ _ABSOLUTE_ZERO = {"CELSIUS": -273.15, "FAHRENHEIT": -459.67, "KELVIN": 0}
 # Fired timer runs are remembered after Amazon stops reporting the timer, so
 # keep only the most recent ones.
 _MAX_FIRED_TIMER_RUNS = 50
+_TIMER_CANCELLATION_RECONCILE_TIMEOUT = 60
 
 
 @dataclass
@@ -91,6 +93,15 @@ class _PendingTimerCancellation:
     due: tuple | None = None
     removed: bool = False
     detached: bool = False
+    reconcile_after: float | None = None
+    cancel_reconciliation: Callable[[], None] | None = None
+
+    def stop_reconciliation(self) -> None:
+        """Disarm a pending reconciliation timeout."""
+        cancel, self.cancel_reconciliation = self.cancel_reconciliation, None
+        self.reconcile_after = None
+        if cancel is not None:
+            cancel()
 
 
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
@@ -1050,16 +1061,43 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 ):
                     self._cleanup_retained_timers.add(timer_id)
             return None
+        key = self._timer_run_key(timer)
+        pending = self._pending_timer_cancellations.get(key)
+        if pending is not None and pending.reconcile_after is not None:
+            if not pending.detached and not (key[1] is None and pending.removed):
+                # Retrying an unresolved deletion must keep its held event.
+                pending.stop_reconciliation()
+                return pending
+            pending.detached = True
+            self.finish_timer_cancellation(pending, success=True)
         pending = _PendingTimerCancellation(timer.copy())
-        self._pending_timer_cancellations[self._timer_run_key(timer)] = pending
+        self._pending_timer_cancellations[key] = pending
         return pending
 
-    def finish_timer_cancellation(self, pending, *, success: bool) -> None:
-        """Discard a held completion on success, otherwise publish it once."""
+    def finish_timer_cancellation(self, pending, *, success: bool | None) -> None:
+        """Resolve a deletion, or hold its event until reconciliation."""
         if pending is None:
             return
         key = self._timer_run_key(pending.timer)
         if self._pending_timer_cancellations.get(key) is not pending:
+            return
+        pending.stop_reconciliation()
+        if success is None:
+            pending.reconcile_after = monotonic()
+
+            @callback
+            def reconciliation_timeout(_now) -> None:
+                if pending.cancel_reconciliation is not cancel:
+                    return
+                pending.cancel_reconciliation = None
+                # No fresh snapshot confirmed removal. Fail open once rather
+                # than suppressing the expiration indefinitely.
+                self.finish_timer_cancellation(pending, success=False)
+
+            cancel = async_call_later(
+                self.hass, _TIMER_CANCELLATION_RECONCILE_TIMEOUT, reconciliation_timeout
+            )
+            pending.cancel_reconciliation = cancel
             return
         del self._pending_timer_cancellations[key]
         if success:
@@ -1072,6 +1110,32 @@ class AlexaMediaNotificationSensor(SensorEntity):
                     self._cancelled_timer_runs.pop(key, None)
         elif pending.due is not None:
             self._trigger_timer_event(*pending.due)
+
+    def _reconcile_timer_cancellations(self) -> None:
+        """Resolve ambiguous deletions from a read started after the write."""
+        if not any(
+            pending.reconcile_after is not None
+            for pending in self._pending_timer_cancellations.values()
+        ):
+            return
+        read_started = self._runtime_data().get("notifications_read_started", 0.0)
+        timers = self._published_timers()
+        for key, pending in list(self._pending_timer_cancellations.items()):
+            if (
+                pending.reconcile_after is None
+                or read_started < pending.reconcile_after
+            ):
+                continue
+            matching = [timer for timer in timers if self._timer_run_key(timer) == key]
+            if (
+                key[1] is None
+                and pending.removed
+                and any((timer.get("remainingTime") or 0) > 0 for timer in matching)
+            ):
+                pending.detached = True
+            self.finish_timer_cancellation(
+                pending, success=pending.detached or not matching
+            )
 
     def mark_timer_cancelled(self, timer: dict) -> None:
         """Suppress events for an acknowledged cancellation, even before refresh."""
@@ -1537,6 +1601,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._deadline_retained_timers.clear()
         self._cleanup_retained_timers.clear()
         self._expired_timer_versions.clear()
+        for pending in self._pending_timer_cancellations.values():
+            pending.stop_reconciliation()
         self._pending_timer_cancellations.clear()
 
     @callback
@@ -1558,6 +1624,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             _LOGGER.debug("Force-refreshing notification sensor %s", self)
             if self._type == "Timer":
                 # Another snapshot may be published before this one is processed.
+                self._reconcile_timer_cancellations()
                 self._remember_running_timer_runs(self._published_timers())
             self.schedule_update_ha_state(True)
             return

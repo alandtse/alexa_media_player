@@ -2004,12 +2004,23 @@ async def test_echo_refresh_not_blocked_by_mobile_enrichment(hass, auth_error):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("has_legacy", [False, True])
-async def test_mobile_timer_push_does_not_wait_for_legacy(hass, has_legacy):
-    """A phone hint must reach its direct API even if the legacy API fails."""
+@pytest.mark.parametrize(
+    "kind", ["timer", "alarm", "invalid_timer", "wrong_type", "unknown_serial"]
+)
+async def test_mobile_notification_push_does_not_wait_for_legacy(
+    hass, has_legacy, kind
+):
+    """A verified phone push refreshes mobile data even if legacy reads fail."""
     captured = await capture_setup(hass, http2_client=_FakeHTTP2)
     account = captured.account
     timer_id = "12345678-1234-1234-1234-123456789abc_TIMER"
     deadline = (dt_util.utcnow() + timedelta(minutes=1)).isoformat()
+    alarm = {
+        "endpointIds": [f"phone@{ANDROID_TYPE}"],
+        "alarmToken": "alarm-token",
+        "status": "ON",
+        "trigger": {"scheduledTime": deadline, "timeZoneId": "UTC"},
+    }
     legacy = {
         "deviceSerialNumber": ECHO,
         "type": "Reminder",
@@ -2046,8 +2057,15 @@ async def test_mobile_timer_push_does_not_wait_for_legacy(hass, has_legacy):
         return None
 
     payload = {
-        "dopplerId": {"deviceSerialNumber": "phone", "deviceType": ANDROID_TYPE},
-        "notificationId": timer_id,
+        "dopplerId": {
+            "deviceSerialNumber": "unknown" if kind == "unknown_serial" else "phone",
+            "deviceType": "other" if kind == "wrong_type" else ANDROID_TYPE,
+        },
+        "notificationId": {
+            "timer": timer_id,
+            "alarm": alarm["alarmToken"],
+            "invalid_timer": "invalid_TIMER",
+        }.get(kind, timer_id),
         "eventType": "CREATE",
     }
     message = {
@@ -2071,8 +2089,8 @@ async def test_mobile_timer_push_does_not_wait_for_legacy(hass, has_legacy):
         with (
             patch.object(alexa_media.AlexaAPI, "get_notifications", failed_legacy),
             patch.object(
-                alexa_media.AlexaAPI, "get_alarms", AsyncMock(return_value=[])
-            ),
+                alexa_media.AlexaAPI, "get_alarms", AsyncMock(return_value=[alarm])
+            ) as get_alarms,
             patch.object(
                 alexa_media.AlexaAPI,
                 "get_timer",
@@ -2087,11 +2105,28 @@ async def test_mobile_timer_push_does_not_wait_for_legacy(hass, has_legacy):
         ):
             await _FakeHTTP2.last.msg_callback(message)
             await asyncio.wait_for(started.wait(), timeout=1)
+            if kind in ("wrong_type", "unknown_serial"):
+                assert account.get("mobile_notification_task") is None
+                assert not account.get("mobile_timer_hints")
+                get_alarms.assert_not_awaited()
+                get_timer.assert_not_awaited()
+                release.set()
+                await asyncio.wait_for(account["notifications_refresh_task"], timeout=1)
+                assert account.get("legacy_notification_timestamp") == stamp
+                return
             await asyncio.wait_for(account["mobile_notification_task"], timeout=1)
-            get_timer.assert_awaited_once_with(captured.login, timer_id)
-            assert (
-                account["notifications"]["phone"]["Timer"][timer_id]["id"] == timer_id
-            )
+            get_alarms.assert_awaited_once_with(captured.login)
+            if kind == "timer":
+                get_timer.assert_awaited_once_with(captured.login, timer_id)
+                assert (
+                    account["notifications"]["phone"]["Timer"][timer_id]["id"]
+                    == timer_id
+                )
+            else:
+                get_timer.assert_not_awaited()
+                assert not account.get("mobile_timer_hints")
+            alarm_row = account["notifications"]["phone"]["Alarm"]["alarm-token"]
+            assert alarm_row["status"] == "ON"
             assert account.get("legacy_notification_timestamp") == stamp
             assert account["notifications"].get("process_timestamp") == stamp
             assert ReminderSensor.available.fget(reminder) is has_legacy
@@ -2104,8 +2139,13 @@ async def test_mobile_timer_push_does_not_wait_for_legacy(hass, has_legacy):
             release.set()
             await asyncio.wait_for(account["notifications_refresh_task"], timeout=1)
             assert (
-                account["notifications"]["phone"]["Timer"][timer_id]["id"] == timer_id
+                account["notifications"]["phone"]["Alarm"]["alarm-token"] == alarm_row
             )
+            if kind == "timer":
+                assert (
+                    account["notifications"]["phone"]["Timer"][timer_id]["id"]
+                    == timer_id
+                )
     finally:
         release.set()
         for key in ("notifications_refresh_task", "mobile_notification_task"):

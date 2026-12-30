@@ -373,8 +373,8 @@ def merge_mobile_alarm_rows(legacy, mobile):
 MOBILE_TIMER_SOURCE = "_mobile_timer_v1"
 
 
-def mobile_timer_identity(payload, devices):
-    """Accept a timer ID only from an independently discovered Android endpoint."""
+def mobile_notification_serial(payload, devices):
+    """Verify the source of a notification push as a discovered Android endpoint."""
     if not isinstance(payload, dict):
         return None
     identity = payload.get("dopplerId")
@@ -382,15 +382,23 @@ def mobile_timer_identity(payload, devices):
         return None
     serial = identity.get("deviceSerialNumber")
     device_type = identity.get("deviceType")
-    timer_id = payload.get("notificationId")
     if (
         not isinstance(serial, str)
         or device_type != ANDROID_TYPE
-        or not isinstance(timer_id, str)
-        or not timer_id.endswith("_TIMER")
         or not devices.get(serial, {}).get(MOBILE_APP)
         or devices[serial].get("deviceType") != device_type
     ):
+        return None
+    return serial
+
+
+def mobile_timer_identity(payload, devices):
+    """Accept a timer ID only from an independently discovered Android endpoint."""
+    serial = mobile_notification_serial(payload, devices)
+    if serial is None:
+        return None
+    timer_id = payload.get("notificationId")
+    if not isinstance(timer_id, str) or not timer_id.endswith("_TIMER"):
         return None
     try:
         if str(UUID(timer_id[:-6])) != timer_id[:-6].lower():

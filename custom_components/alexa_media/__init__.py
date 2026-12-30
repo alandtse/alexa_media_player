@@ -143,6 +143,7 @@ from .mobile_app import (
     merge_mobile_alarm_rows,
     merge_mobile_timer_rows,
     mobile_alarm_rows,
+    mobile_notification_serial,
     mobile_timer_identity,
     mobile_timer_row,
     restore_mobile_timer_ids,
@@ -4238,9 +4239,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         )
 
                 elif command == "PUSH_NOTIFICATION_CHANGE":
-                    timer_key = mobile_timer_identity(
-                        json_payload, account["devices"]["media_player"]
-                    )
+                    devices = account["devices"]["media_player"]
+                    timer_key = mobile_timer_identity(json_payload, devices)
                     if timer_key:
                         hints = account.setdefault("mobile_timer_hints", {})
                         hints[timer_key] = (
@@ -4249,6 +4249,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         )
                         while len(hints) > 32:
                             hints.pop(next(iter(hints)))
+                    if mobile_notification_serial(json_payload, devices) is not None:
                         _schedule_mobile_notification_refresh(
                             hass, account, _owned_account, publish_notifications
                         )

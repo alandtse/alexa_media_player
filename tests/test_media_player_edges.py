@@ -438,7 +438,13 @@ async def test_async_setup_platform_refreshes_forwarded_light_and_binary_sensors
     runtime["light_add_devices"] = MagicMock()
     runtime["account_binary_sensor_forwarded"] = True
     runtime["binary_sensor_add_devices"] = MagicMock()
-    config = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
+    config = {
+        CONF_EMAIL: EMAIL,
+        CONF_URL: "amazon.com",
+        "password": "secret",
+        "otp_secret": "OTP",
+        "oauth": {"access_token": "token"},
+    }
 
     with (
         patch.object(mp, "create_www_directory", AsyncMock()),
@@ -463,7 +469,7 @@ async def test_async_setup_platform_refreshes_forwarded_light_and_binary_sensors
         passed = setup.await_args.args[1]
         assert passed[CONF_EMAIL] == EMAIL
         assert passed[CONF_URL] == "amazon.com"
-        assert "password" not in passed
+        assert not ({"password", "otp_secret", "oauth"} & set(passed))
     if refresh_ok:
         assert "Unable to refresh forwarded lights" not in caplog.text
         assert "Unable to refresh forwarded binary sensors" not in caplog.text
@@ -474,6 +480,13 @@ async def test_async_setup_platform_refreshes_forwarded_light_and_binary_sensors
         assert "Unable to refresh forwarded binary sensors; will retry" in caplog.text
         assert runtime["light_refresh_pending"]["email"] == EMAIL
         assert runtime["binary_sensor_refresh_pending"]["email"] == EMAIL
+        assert not (
+            {"password", "otp_secret", "oauth"} & set(runtime["light_refresh_pending"])
+        )
+        assert not (
+            {"password", "otp_secret", "oauth"}
+            & set(runtime["binary_sensor_refresh_pending"])
+        )
 
 
 @pytest.mark.asyncio
@@ -486,7 +499,13 @@ async def test_async_setup_platform_switch_refresh_failure_retains_pending(caplo
     runtime["entities"]["media_player"] = {"OLD": MagicMock()}
     runtime["account_switch_forwarded"] = True
     runtime["switch_add_devices"] = MagicMock()
-    config = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
+    config = {
+        CONF_EMAIL: EMAIL,
+        CONF_URL: "amazon.com",
+        "password": "secret",
+        "otp_secret": "OTP",
+        "oauth": {"access_token": "token"},
+    }
 
     with (
         patch.object(mp, "create_www_directory", AsyncMock()),
@@ -503,6 +522,9 @@ async def test_async_setup_platform_switch_refresh_failure_retains_pending(caplo
 
     setup_switches.assert_awaited_once()
     assert runtime["switch_refresh_pending"]["email"] == EMAIL
+    assert not (
+        {"password", "otp_secret", "oauth"} & set(runtime["switch_refresh_pending"])
+    )
     assert "Unable to refresh forwarded switches; will retry" in caplog.text
 
     # Even with no newly added media player, retained pending work retries.

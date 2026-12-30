@@ -405,6 +405,11 @@ async def test_no_echo_setup_loads_mapped_light_and_contact_sensor(hass, amazon_
     }
     assert "light-1" in unique_ids
     assert "contact-1" in unique_ids
+    switch_entity_id = registry.async_get_entity_id(
+        "switch", DOMAIN, f"{entry.entry_id}_connected_devices"
+    )
+    assert switch_entity_id is not None
+    assert hass.states.get(switch_entity_id).state == "on"
 
 
 async def test_pruning_preserves_standalone_switch_without_echoes(hass, amazon_api):

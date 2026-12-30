@@ -131,6 +131,7 @@ from .helpers import (
     get_account_or_none,
     hide_email,
     iter_accounts,
+    platform_refresh_config,
     report_relogin_required,
     safe_get,
 )
@@ -2168,12 +2169,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         _LOGGER.debug("[BOOT] device processing in %.2fs", time.monotonic() - _t_proc)
 
-        await _retry_pending_platform_refreshes(
-            hass,
-            account_data,
-            config_entry_config(config_entry) if network_inventory_updated else None,
-        )
-
         if new_alexa_clients:
             cleaned_config = config.copy()
             cleaned_config.pop(CONF_PASSWORD, None)
@@ -2193,6 +2188,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 raise ConfigEntryNotReady(
                     f"Timeout while loading platforms: {ex}"
                 ) from ex
+
+        await _retry_pending_platform_refreshes(
+            hass,
+            account_data,
+            config_entry_config(config_entry) if network_inventory_updated else None,
+        )
 
         account_data["new_devices"] = False
         # prune stale devices only when network discovery did not fail
@@ -4541,7 +4542,7 @@ async def _retry_pending_platform_refreshes(hass, account_data, config=None) -> 
     if config is not None:
         # Credentials are only needed for initial setup, never for a deferred
         # platform refresh persisted in runtime account data.
-        config = {key: value for key, value in config.items() if key != CONF_PASSWORD}
+        config = platform_refresh_config(config)
     await _retry_pending_switch_refresh(hass, account_data, config)
     light_pending = account_data.get("light_refresh_pending")
     if (

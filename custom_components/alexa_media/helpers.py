@@ -16,14 +16,20 @@ from typing import Any, Callable, Optional, TypeVar, overload
 from alexapy import AlexaAPI, AlexapyLoginCloseRequested, AlexapyLoginError, hide_email
 from alexapy.alexalogin import AlexaLogin
 from dictor import dictor
-from homeassistant.const import CONF_EMAIL, CONF_URL
+from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_URL
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConditionErrorMessage
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.instance_id import async_get as async_get_instance_id
 import wrapt
 
-from .const import CONFIG_ENTRY_OPTION_KEYS, DATA_ALEXAMEDIA, EXCEPTION_TEMPLATE
+from .const import (
+    CONF_OAUTH,
+    CONF_OTPSECRET,
+    CONFIG_ENTRY_OPTION_KEYS,
+    DATA_ALEXAMEDIA,
+    EXCEPTION_TEMPLATE,
+)
 
 _LOGGER = logging.getLogger(__name__)
 ArgType = TypeVar("ArgType")
@@ -34,6 +40,20 @@ def config_entry_option(config_entry, key: str, default: Any | None = None) -> A
     if key in config_entry.options:
         return config_entry.options[key]
     return config_entry.data.get(key, default)
+
+
+SENSITIVE_PLATFORM_CONFIG_KEYS = frozenset((CONF_PASSWORD, CONF_OAUTH, CONF_OTPSECRET))
+
+
+def platform_refresh_config(config: Any) -> dict:
+    """Return a platform setup config without credentials."""
+    if not isinstance(config, dict):
+        return {}
+    return {
+        key: value
+        for key, value in config.items()
+        if key not in SENSITIVE_PLATFORM_CONFIG_KEYS
+    }
 
 
 def entry_runtime_data(config_entry) -> Any | None:

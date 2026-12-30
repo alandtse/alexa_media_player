@@ -333,6 +333,8 @@ async def test_refresh_switch_helper_requires_adder_and_cleans_config():
     config = {
         "email": EMAIL,
         "password": "secret",
+        "otp_secret": "OTP",
+        "oauth": {"access_token": "token"},
         "url": "amazon.com",
     }  # noqa: S105  # nosec B105
     with patch.object(
@@ -342,7 +344,7 @@ async def test_refresh_switch_helper_requires_adder_and_cleans_config():
 
     passed = setup.await_args.args[1]
     assert passed["email"] == EMAIL
-    assert "password" not in passed
+    assert not ({"password", "otp_secret", "oauth"} & set(passed))
     assert config["password"] == "secret"
 
 

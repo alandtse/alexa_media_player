@@ -33,13 +33,7 @@ from homeassistant.components.media_player.const import (
     MediaType,
     RepeatMode,
 )
-from homeassistant.const import (
-    CONF_EMAIL,
-    CONF_NAME,
-    CONF_PASSWORD,
-    CONF_URL,
-    STATE_UNAVAILABLE,
-)
+from homeassistant.const import CONF_EMAIL, CONF_NAME, CONF_URL, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import (
     ConfigEntryNotReady,
@@ -90,6 +84,7 @@ from .helpers import (
     is_http2_enabled,
     iter_account_records,
     last_called_target_key,
+    platform_refresh_config,
     report_relogin_required,
     safe_get,
 )
@@ -248,7 +243,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         refresh_config[CONF_EMAIL] = account
         if account_url:
             refresh_config[CONF_URL] = account_url
-        refresh_config.pop(CONF_PASSWORD, None)
+        refresh_config = platform_refresh_config(refresh_config)
     if result and account_dict.get("account_switch_forwarded") and refresh_config:
         switch_adder = account_dict.get("switch_add_devices")
         if switch_adder and (devices or switch_refresh_pending):
@@ -338,9 +333,9 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
                 entry_setup = 1
             if entry_setup or component == "notify":
                 _LOGGER.debug("%s: Loading %s", hide_email(account), component)
-                cleaned_config = config_entry_config(config_entry)
-                cleaned_config.pop(CONF_PASSWORD, None)
-                # CONF_PASSWORD contains sensitive info which is no longer needed
+                cleaned_config = platform_refresh_config(
+                    config_entry_config(config_entry)
+                )
                 hass.async_create_task(
                     async_load_platform(
                         hass,

@@ -1,4 +1,4 @@
-from homeassistant.const import CONF_PASSWORD, CONF_URL
+from homeassistant.const import CONF_URL
 
 """
 Alexa Devices Switches.
@@ -76,6 +76,7 @@ from .helpers import (
     get_account,
     get_account_for_entry_or_email,
     get_account_or_none,
+    platform_refresh_config,
     safe_get,
 )
 from .services import alarm_days
@@ -346,8 +347,7 @@ async def async_refresh_switches(hass, config, account_dict) -> bool:
     adder = account_dict.get("switch_add_devices")
     if adder is None:
         return False
-    refresh_config = dict(config)
-    refresh_config.pop(CONF_PASSWORD, None)
+    refresh_config = platform_refresh_config(config)
     try:
         return bool(await async_setup_platform(hass, refresh_config, adder))
     except Exception:  # pylint: disable=broad-except

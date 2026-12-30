@@ -14,7 +14,7 @@ from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
-from homeassistant.const import CONF_PASSWORD, CONF_URL, EntityCategory
+from homeassistant.const import CONF_URL, EntityCategory
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import slugify
@@ -39,6 +39,7 @@ from .helpers import (
     get_account,
     get_account_for_entry_or_email,
     name_passes_filter,
+    platform_refresh_config,
     safe_get,
 )
 
@@ -184,8 +185,7 @@ async def async_refresh_binary_sensors(hass, config, account_dict) -> bool:
     adder = account_dict.get("binary_sensor_add_devices")
     if adder is None:
         return False
-    refresh_config = dict(config)
-    refresh_config.pop(CONF_PASSWORD, None)
+    refresh_config = platform_refresh_config(config)
     try:
         return bool(await async_setup_platform(hass, refresh_config, adder))
     except Exception:  # pylint: disable=broad-except

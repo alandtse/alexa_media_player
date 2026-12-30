@@ -464,6 +464,8 @@ async def test_binary_sensor_refresh_helper_cleans_config_and_handles_failures(
     config = {
         "email": EMAIL,
         "password": "secret",  # noqa: S105  # nosec B105
+        "otp_secret": "OTP",
+        "oauth": {"access_token": "token"},
         "url": "amazon.com",
     }
     with patch.object(
@@ -475,7 +477,7 @@ async def test_binary_sensor_refresh_helper_cleans_config_and_handles_failures(
         )
     passed = setup.await_args.args[1]
     assert passed["email"] == EMAIL
-    assert "password" not in passed
+    assert not ({"password", "otp_secret", "oauth"} & set(passed))
     assert config["password"] == "secret"
 
     with (

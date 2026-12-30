@@ -2064,6 +2064,8 @@ async def test_retry_pending_platform_refreshes_uses_supplied_config():
         "email": "test@example.com",
         "url": "amazon.com",
         "password": "secret",
+        "otp_secret": "OTP",
+        "oauth": {"access_token": "token"},
     }
     clean_config = {"email": "test@example.com", "url": "amazon.com"}
     account = {
@@ -2117,7 +2119,7 @@ async def test_retry_pending_platform_refreshes_uses_supplied_config():
     assert account["light_refresh_pending"] == clean_config
     assert account["binary_sensor_refresh_pending"] == clean_config
     assert all(
-        "password" not in pending
+        not ({"password", "otp_secret", "oauth"} & set(pending))
         for pending in (
             account["switch_refresh_pending"],
             account["light_refresh_pending"],

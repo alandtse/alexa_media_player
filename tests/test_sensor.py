@@ -681,6 +681,60 @@ def test_retry_ambiguous_timer_delete_preserves_gate(success) -> None:
     assert _fired_timer_ids(sensor) == ([] if success else ["tea"])
 
 
+@pytest.mark.parametrize("remaining", [TEA_MS, TEA_MS - 1000])
+def test_ambiguous_versionless_delete_retires_marker_before_restart(remaining) -> None:
+    """A coalesced removal and restart must not inherit the old callback or marker."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=None)
+    old_callback, deadline = scheduler.pending[0]
+    pending = sensor.begin_timer_cancellation(sensor._next)
+    unsubscribe = MagicMock()
+    with (
+        patch("custom_components.alexa_media.sensor.monotonic", return_value=100),
+        patch(
+            "custom_components.alexa_media.sensor.async_call_later",
+            return_value=unsubscribe,
+        ),
+    ):
+        sensor.finish_timer_cancellation(pending, success=None)
+
+    account = {"notifications_read_started": 101, "notifications": {}}
+    with (
+        patch.object(sensor, "_runtime_data", return_value=account),
+        patch.object(sensor, "schedule_update_ha_state"),
+    ):
+        sensor._handle_event({"notifications_refreshed": True})
+        # The published read is fresh, but the queued sensor update has
+        # not processed the removal yet.
+        assert sensor._all[0][1]["id"] == "tea"
+        assert not sensor._pending_timer_cancellations
+        assert ("tea", None) not in sensor._cancelled_timer_runs
+        assert not scheduler.pending
+        unsubscribe.assert_called_once_with()
+
+        # Only the restarted record reaches the sensor update.
+        _refresh_timers(sensor, {"tea": remaining}, scheduler, version=None)
+        assert len(scheduler.pending) == 1
+        old_callback(deadline)
+        sensor.hass.bus.fire.assert_not_called()
+        scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
+def test_timer_cancellation_does_not_schedule_recovery_without_hass() -> None:
+    """An unregistered sensor must not retain or schedule cancellation tracking."""
+    sensor = _timer_sensor({"tea": TEA_MS})
+    timer = sensor._next.copy()
+    pending = sensor.begin_timer_cancellation(timer)
+    sensor.hass = None
+    with patch("custom_components.alexa_media.sensor.async_call_later") as later:
+        sensor.finish_timer_cancellation(pending, success=None)
+        assert sensor.begin_timer_cancellation(timer) is None
+        later.assert_not_called()
+    assert not sensor._pending_timer_cancellations
+
+
 @pytest.mark.parametrize("finish_before_restart", [False, True])
 def test_in_flight_versionless_delete_does_not_hold_successor(
     finish_before_restart,

@@ -1174,6 +1174,7 @@ async def async_setup_entry(hass, config_entry):
                     return
                 # await login_obj.login()
                 if await test_login_status(hass, config_entry, login_obj):
+                    _clear_relogin_markers(hass, email, account_data)
                     publish_authentication(account_data)
                     await setup_alexa(hass, config_entry, login_obj)
             finally:

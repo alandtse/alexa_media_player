@@ -686,6 +686,20 @@ async def test_expired_token_without_lists_is_renewed_before_the_request(
     assert seen == ["renewed"]
 
 
+async def test_same_token_renewed_before_refused_request(hass, call, amazon, accounts):
+    """A successful early renewal must not mask a later refusal."""
+    login = _renewable_login(accounts, time.time() - 60)
+    login.access_token = "renewed"  # nosec B105
+    amazon.get_lists.side_effect = AlexapyLoginError
+    with (
+        patch("custom_components.alexa_media.services.report_relogin_required"),
+        pytest.raises(HomeAssistantError, match="refused the login"),
+    ):
+        await call("get_lists")
+    assert login.refresh_access_token.await_count == 2
+    amazon.get_lists.assert_awaited_once()
+
+
 async def test_refused_token_without_lists_is_renewed_not_relogged(
     hass, call, amazon, accounts
 ):

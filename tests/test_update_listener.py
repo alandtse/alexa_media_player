@@ -527,6 +527,30 @@ async def test_relogin_rechecks_login_in_progress_after_uuid_lookup(hass, fake_l
     account.pop("relogin_pending", None)
 
 
+async def test_successful_relogin_resets_list_errors(hass, fake_login):
+    """A successful reset permits another independent list login report."""
+    entry = _config_entry()
+    assert await async_setup_component(hass, DOMAIN, {})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = MagicMock()
+    entry.runtime_data["alexa_lists"] = coordinator
+    with (
+        patch(
+            "custom_components.alexa_media.test_login_status",
+            AsyncMock(return_value=True),
+        ),
+        patch("custom_components.alexa_media.setup_alexa", AsyncMock()),
+    ):
+        hass.bus.async_fire(
+            "alexa_media_relogin_required",
+            {"email": hide_email(entry.data[CONF_EMAIL])},
+        )
+        await hass.async_block_till_done(wait_background_tasks=True)
+    coordinator.reset_login_error.assert_called_once()
+
+
 async def test_relogin_owns_login_while_resetting(hass, fake_login):
     """A relogin holds the login during reset; overlapping requests are replayed."""
     entry = _config_entry()

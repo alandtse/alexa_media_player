@@ -219,6 +219,10 @@ async def _async_renew_access_token(login, rejected: str | None) -> bool:
         async with lock if isinstance(lock, asyncio.Lock) else contextlib.nullcontext():
             if _token_replaces(login, rejected):
                 return True
+            # An expired token may be renewed with the same value. Check
+            # expiry under the lock in case it elapsed while waiting.
+            if not _access_token_usable(login):
+                rejected = None
             await login.refresh_access_token()
     return _token_replaces(login, rejected)
 
@@ -389,13 +393,16 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
                 and self._is_current_login(login)
             ):
                 self.reset_login_error()
-        # This read may have found a new list or the first lists.
-        self._set_interval(lists)
-        if requested and not succeeded:
-            # UpdateFailed normally retains the previous inventory. Discovery
-            # succeeded here, so publish the new inventory with cached items.
-            self.data = lists
-            raise UpdateFailed("Unable to read items from any requested Alexa list")
+            # This read may have found a new list or the first lists.
+            self._set_interval(lists)
+            if requested and not succeeded:
+                # UpdateFailed normally retains the previous inventory. Discovery
+                # succeeded here, so publish the new inventory with cached items.
+                self.data = lists
+                # Home Assistant skips listeners on consecutive failures.
+                if not self.last_update_success:
+                    self.async_update_listeners()
+                raise UpdateFailed("Unable to read items from any requested Alexa list")
         return lists
 
     async def _async_renew_expired_token(self, login) -> None:
@@ -430,9 +437,7 @@ class AlexaListsCoordinator(DataUpdateCoordinator[dict[str, AlexaList]]):
             return
         self._early_renewal_tried = True
         try:
-            renewed = await _async_renew_access_token(
-                login, getattr(login, "access_token", None)
-            )
+            renewed = await _async_renew_access_token(login, None)
         except (
             AlexapyError,
             ClientError,

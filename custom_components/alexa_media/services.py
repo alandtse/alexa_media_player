@@ -2067,9 +2067,7 @@ class AlexaMediaServices:
         # A renewal that failed before the request is not tried again after it.
         renewal_failed = False
         if coordinator is None and not _access_token_usable(login_obj):
-            renewal_failed = not await async_renew_refused_token(
-                login_obj, getattr(login_obj, "access_token", None)
-            )
+            renewal_failed = not await async_renew_refused_token(login_obj, None)
         rejected = list_request_token(login_obj)
         try:
             return await request(login_obj, *args, **kwargs)

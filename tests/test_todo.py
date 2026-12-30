@@ -1011,7 +1011,6 @@ async def test_a_token_that_runs_out_after_a_reported_relogin_is_renewed(
         assert login.refresh_access_token.await_count == 1
 
         for renewals in (2, 3):
-            login.access_token = "ran out"  # nosec B105
             login.expires_in = time.time() - 60
             api.items["custom-1"].append(
                 {
@@ -2534,7 +2533,7 @@ def _lists_with_a_usable_token(login):
     """Answer like AlexaPy: refuse the list API without a usable access token."""
 
     def _get_lists(_login, **kwargs):
-        if login.access_token != "renewed":  # nosec B105  # nosec B105
+        if not login.access_token or login.expires_in <= time.time():
             raise AlexapyLoginError("List API requires an active OAuth session")
         return deepcopy(LISTS)
 
@@ -2948,6 +2947,11 @@ async def test_inventory_failure_invalidates_confirmation(hass, api, entry, acco
     assert not kept.confirmed
     assert kept.items == before.items
     assert kept.read_at == before.read_at
+    shop = _entity_id(hass, entry, "shop-1")
+    entity = hass.data["entity_components"][TODO_DOMAIN].get_entity(shop)
+    assert entity.available
+    with pytest.raises(HomeAssistantError, match="unconfirmed"):
+        await entity.async_move_todo_item("milk", None)
 
 
 async def test_all_item_reads_failed(hass, api, entry, account):
@@ -2960,6 +2964,14 @@ async def test_all_item_reads_failed(hass, api, entry, account):
     assert not coordinator.last_update_success
     assert coordinator.data["shop-1"].items == before.items
     assert not coordinator.data["shop-1"].confirmed
+    api.get_lists.side_effect = lambda login: [
+        *deepcopy(LISTS),
+        {"listId": "new-1", "listType": "CUSTOM", "listName": "New", "version": 1},
+    ]
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert not coordinator.last_update_success
+    assert _entity_id(hass, entry, "new-1") is not None
     api.get_lists.side_effect = lambda login: []
     await coordinator.async_refresh()
     assert coordinator.last_update_success
@@ -3019,7 +3031,10 @@ async def test_refusal_after_token_replacement(hass, api, entry, account):
     login.refresh_access_token.assert_not_awaited()
 
 
-async def test_login_replaced_during_renewal(hass, api, entry, account):
+@pytest.mark.parametrize("during_validation", [True, False])
+async def test_login_replaced_during_renewal(
+    hass, api, entry, account, during_validation
+):
     """A successful renewal of a former login cannot authorize a retry."""
     await _load(hass, entry)
     coordinator = account[ACCOUNT_KEY]
@@ -3032,8 +3047,13 @@ async def test_login_replaced_during_renewal(hass, api, entry, account):
         login.expires_in = time.time() + 3600
         return True
 
-    login.refresh_access_token.side_effect = renew
+    if during_validation:
+        login.test_loggedin.side_effect = renew
+    else:
+        login.refresh_access_token.side_effect = renew
     assert not await coordinator.async_report_login_error(login)
+    if during_validation:
+        login.refresh_access_token.assert_not_awaited()
 
 
 async def test_report_during_order_save(hass, api, entry, account):
@@ -3100,4 +3120,16 @@ async def test_second_page_refuses_current_token(hass, api, entry, account):
     api.get_list_items_page.side_effect = page
     await coordinator.async_refresh()
     assert coordinator.data["shop-1"].confirmed
+    login.refresh_access_token.assert_awaited_once()
+
+
+async def test_refused_token_expires_before_renewal(hass, api, entry, account):
+    """A refresh can extend the lifetime without changing the token value."""
+    await _load(hass, entry)
+    login = _expired_login(account, True)
+    login.access_token = "renewed"  # nosec B105
+    login.test_loggedin.return_value = True
+    assert await account[ACCOUNT_KEY].async_report_login_error(
+        login, login.access_token
+    )
     login.refresh_access_token.assert_awaited_once()

@@ -1038,6 +1038,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
 
     def begin_timer_cancellation(self, timer: dict) -> _PendingTimerCancellation | None:
         """Hold a due event while the deletion outcome is unknown."""
+        if self.hass is None:
+            return None
         if not self._can_cancel_timer(timer):
             timer_id, version = timer.get("id"), timer.get("version")
             remaining = timer.get("remainingTime")
@@ -1074,7 +1076,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
         self._pending_timer_cancellations[key] = pending
         return pending
 
-    def finish_timer_cancellation(self, pending, *, success: bool | None) -> None:
+    def finish_timer_cancellation(
+        self, pending, *, success: bool | None, confirmed_absent: bool = False
+    ) -> None:
         """Resolve a deletion, or hold its event until reconciliation."""
         if pending is None:
             return
@@ -1082,6 +1086,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if self._pending_timer_cancellations.get(key) is not pending:
             return
         pending.stop_reconciliation()
+        if self.hass is None:
+            del self._pending_timer_cancellations[key]
+            return
         if success is None:
             pending.reconcile_after = monotonic()
 
@@ -1104,10 +1111,21 @@ class AlexaMediaNotificationSensor(SensorEntity):
             if not pending.detached:
                 self.mark_timer_cancelled(pending.timer)
                 # A versionless run may already have disappeared during the write.
-                if key[1] is None and not any(
-                    self._timer_run_key(timer) == key for _, timer in self._all
+                if key[1] is None and (
+                    confirmed_absent
+                    or not any(
+                        self._timer_run_key(timer) == key for _, timer in self._all
+                    )
                 ):
                     self._cancelled_timer_runs.pop(key, None)
+                    if (
+                        confirmed_absent
+                        and self._next
+                        and self._timer_run_key(self._next) == key
+                    ):
+                        # A coalesced restart may have an identical record.
+                        # Treat it as a new selection even if _all is stale.
+                        self._next = None
         elif pending.due is not None:
             self._trigger_timer_event(*pending.due)
 
@@ -1134,7 +1152,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
             ):
                 pending.detached = True
             self.finish_timer_cancellation(
-                pending, success=pending.detached or not matching
+                pending,
+                success=pending.detached or not matching,
+                confirmed_absent=not matching,
             )
 
     def mark_timer_cancelled(self, timer: dict) -> None:

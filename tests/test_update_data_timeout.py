@@ -17,6 +17,7 @@ from homeassistant.helpers import (
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media.const import (
     CONF_EXCLUDE_DEVICES,
     CONF_INCLUDE_ALEXA_LISTS,
@@ -140,6 +141,90 @@ async def test_get_devices_timeout_keeps_registered_devices(hass, amazon_api):
     devices.assert_awaited()
     assert entry.state is ConfigEntryState.SETUP_RETRY
     assert dr.async_get(hass).async_get(device.id) is not None
+
+
+async def test_invalid_device_fetch_keeps_devices_media_player_and_repairs(
+    hass, amazon_api
+):
+    """An invalid device inventory keeps existing entries and pending repairs."""
+    devices, network_details = amazon_api
+    entry, echo_device = _entry_with_registered_device(hass)
+    devices.return_value = [_sample_echo_device()]
+    network_details.return_value = [
+        {
+            "entityId": "light-1",
+            "applianceId": "appliance-1",
+            "friendlyName": "Hall Light",
+            "modelName": "Smart Light",
+            "manufacturerName": "Philips",
+            "applianceTypes": ["LIGHT"],
+            "capabilities": [],
+        }
+    ]
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+        AsyncMock(return_value=None),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    account = entry.runtime_data
+    existing_client = MagicMock(hass=hass)
+    existing_client.async_remove = AsyncMock()
+    account["entities"]["media_player"][DEVICE_SERIAL] = existing_client
+    registry = dr.async_get(hass)
+    stale_device = registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "STALE0000000001")},
+        name="Stale Plug",
+    )
+    stale_entity = er.async_get(hass).async_get_or_create(
+        "switch",
+        DOMAIN,
+        "stale-switch-id",
+        config_entry=entry,
+        suggested_object_id="stale_switch",
+    )
+    async_refresh_stale_entities_issue(hass, entry)
+    issue_id = f"stale_entities_{entry.entry_id}"
+    existing_issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    assert existing_issue is not None
+
+    cached_device = {
+        "serialNumber": "G090OTHER0000001",
+        "accountName": "Other Echo",
+        "capabilities": ["UNSUPPORTED"],
+        "deviceFamily": "ECHO",
+        "deviceType": "A3RMGO6LYLH7YN",
+        "softwareVersion": "1",
+        "online": True,
+        "auth_info": None,
+    }
+    with (
+        patch.object(alexa_media, "_ALEXAPY_GET_DEVICES", AlexaAPI.get_devices),
+        patch.object(
+            alexa_media,
+            "_fetch_devices_from_api",
+            AsyncMock(return_value=(None, False)),
+        ),
+        patch.object(AlexaAPI, "devices", {EMAIL: [cached_device]}),
+    ):
+        account["new_devices"] = True
+        await account["coordinator"].async_refresh()
+        await hass.async_block_till_done()
+
+    assert registry.async_get(echo_device.id) is not None
+    assert registry.async_get(stale_device.id) is not None
+    assert DEVICE_SERIAL in account["devices"]["media_player"]
+    assert account["entities"]["media_player"].get(DEVICE_SERIAL) is existing_client
+    existing_client.async_remove.assert_not_awaited()
+    assert DEVICE_SERIAL not in account.get("retired_echo_serials", set())
+    assert er.async_get(hass).async_get(stale_entity.entity_id) is not None
+    current_issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    assert current_issue is not None
+    assert current_issue.data["entity_unique_ids"] == (
+        existing_issue.data["entity_unique_ids"]
+    )
 
 
 @pytest.mark.parametrize("network_response", [None, {}, []])

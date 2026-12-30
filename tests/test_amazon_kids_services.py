@@ -118,8 +118,8 @@ async def test_mobile_kids_writes_rejected(setup, action, device_type):
             ServiceValidationError, match="not supported on Alexa mobile"
         ):
             await getattr(services, action)(call)
-    api.get_child_profiles.assert_not_awaited()
-    api.enable_child_mode.assert_not_awaited()
-    api.disable_child_mode.assert_not_awaited()
-    kids_state.async_refresh.assert_not_awaited()
-    other_state.async_refresh.assert_not_awaited()
+    api.get_child_profiles.assert_not_called()
+    api.enable_child_mode.assert_not_called()
+    api.disable_child_mode.assert_not_called()
+    kids_state.async_refresh.assert_not_called()
+    other_state.async_refresh.assert_not_called()

@@ -29,13 +29,18 @@ def account():
 async def test_alarm_snapshot_retained_and_recovered(monkeypatch):
     login = SimpleNamespace(email="test@example.com")
     state = account()
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(amp, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    schedule = Mock(return_value=Mock())
+    monkeypatch.setattr(amp, "async_call_later", schedule)
+    state["schedule_mobile_notification_refresh"] = Mock()
     alarm = {
         "alarmToken": "alarm",
         "endpointIds": [f"phone@{mobile.ANDROID_TYPE}"],
         "status": "ON",
         "trigger": {"scheduledTime": "2026-12-23T18:00:00", "timeZoneId": "UTC"},
     }
-    get_alarms = AsyncMock(side_effect=[[alarm], RuntimeError(), [], None])
+    get_alarms = AsyncMock(side_effect=[[alarm], RuntimeError(), None, []])
     monkeypatch.setattr(amp.AlexaAPI, "get_alarms", get_alarms, raising=False)
     # Avoid relying on the host's installed timezone database.
     monkeypatch.setattr(mobile, "ZoneInfo", lambda _: timezone.utc)
@@ -43,7 +48,7 @@ async def test_alarm_snapshot_retained_and_recovered(monkeypatch):
 
     async def refresh():
         return await amp.async_merge_mobile_notifications(
-            None, state, login, legacy, lambda: True
+            None, state, login, legacy, lambda: state
         )
 
     state["devices"]["media_player"].clear()
@@ -55,12 +60,24 @@ async def test_alarm_snapshot_retained_and_recovered(monkeypatch):
     assert rows[1]["deviceSerialNumber"] == "phone"
     rows[1]["status"] = "OFF"
     assert (await refresh())[1]["status"] == "ON"
-    assert state["mobile_alarm_retry_at"] > time.monotonic()
+    assert state["mobile_alarm_retry_at"] == 160
+    assert schedule.call_args.args[1] == 60
+    clock.now += 10
     assert (await refresh())[1]["status"] == "ON"
     assert get_alarms.await_count == 2
-    state["mobile_alarm_retry_at"] = 0
+    assert schedule.call_args.args[1] == 50
+    clock.now += 50
+    schedule.call_args.args[2](None)
+    state["schedule_mobile_notification_refresh"].assert_called_once()
+    assert (await refresh())[1]["status"] == "ON"
+    assert state["mobile_alarm_retry_at"] == 220
+    assert schedule.call_args.args[1] == 60
+    clock.now += 60
+    schedule.call_args.args[2](None)
     assert await refresh() == legacy
-    assert await refresh() == legacy
+    assert get_alarms.await_count == 4
+    assert not state["mobile_alarm_retry_at"]
+    assert "mobile_timer_recovery_unsub" not in state
 
 
 @pytest.mark.asyncio
@@ -732,6 +749,62 @@ async def test_mobile_recovery_refresh_does_not_read_legacy(monkeypatch):
     assert timestamp == stamp
     assert rows[0] == legacy[0]
     assert rows[1]["id"] == TIMER_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_legacy", [False, True])
+@pytest.mark.parametrize("load_fails", [False, True])
+async def test_inventory_starts_saved_timer_recovery(
+    monkeypatch, has_legacy, load_fails
+):
+    state = account()
+    devices = state["devices"]["media_player"]
+    phone = devices.pop("phone")
+    login = state["login_obj"] = SimpleNamespace(email="test@example.com")
+    hass = SimpleNamespace(async_create_task=asyncio.create_task)
+    publish = Mock()
+    deadline = (amp.dt.utcnow() + timedelta(minutes=10)).isoformat()
+    data = mobile.serialize_mobile_timer_ids({KEY: deadline})
+    storage = SimpleNamespace(
+        async_load=AsyncMock(return_value=data), async_save=AsyncMock()
+    )
+    if load_fails:
+        storage.async_load.side_effect = [OSError(), data]
+    monkeypatch.setattr(amp, "mobile_timer_store", Mock(return_value=storage))
+    timer = AsyncMock(
+        return_value=(200, {"id": TIMER_ID, "status": "ON", "triggerTime": deadline})
+    )
+    monkeypatch.setattr(amp.AlexaAPI, "get_timer", timer, raising=False)
+    monkeypatch.setattr(
+        amp.AlexaAPI, "get_alarms", AsyncMock(return_value=[]), raising=False
+    )
+    legacy_read = AsyncMock(return_value=None)
+    monkeypatch.setattr(amp.AlexaAPI, "get_notifications", legacy_read, raising=False)
+    state["schedule_mobile_notification_refresh"] = lambda: (
+        amp._schedule_mobile_notification_refresh(hass, state, lambda: state, publish)
+    )
+    if has_legacy:
+        legacy = [{"type": "Reminder", "deviceSerialNumber": "echo"}]
+        state["legacy_notification_rows"] = legacy
+        state["legacy_notification_timestamp"] = amp.dt.utcnow()
+    await amp.async_load_mobile_timer_ids(hass, state, "entry")
+    amp._schedule_mobile_inventory_recovery(state, set())
+    assert "mobile_notification_task" not in state
+    timer.assert_not_called()
+    devices["phone"] = phone
+    amp._schedule_mobile_inventory_recovery(state, {"phone"})
+    await asyncio.wait_for(state["mobile_notification_task"], timeout=1)
+    timer.assert_awaited_once_with(login, TIMER_ID)
+    legacy_read.assert_not_called()
+    assert state["mobile_timer_recovery"] == set()
+    rows, stamp = publish.call_args.args
+    assert rows[-1]["id"] == TIMER_ID
+    if has_legacy:
+        assert rows[0] == legacy[0]
+        assert stamp == state["legacy_notification_timestamp"]
+    else:
+        assert stamp is None
+        assert "legacy_notification_timestamp" not in state
 
 
 @pytest.mark.asyncio

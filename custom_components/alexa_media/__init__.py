@@ -1672,6 +1672,18 @@ def _schedule_mobile_notification_refresh(hass, account, owned_account, publish)
         )
 
 
+def _schedule_mobile_inventory_recovery(account, mobile_serials):
+    """Revalidate saved timers once their mobile endpoints are discovered."""
+    if mobile_serials and (
+        not account.get("mobile_timer_store_loaded")
+        or any(
+            serial in mobile_serials
+            for serial, _ in account.get("mobile_timer_recovery", ())
+        )
+    ):
+        account["schedule_mobile_notification_refresh"]()
+
+
 async def _run_mobile_notification_refresh(hass, account, owned_account, publish):
     """Refresh mobile data independently of the legacy notification worker."""
     retried = False
@@ -2026,7 +2038,8 @@ async def async_merge_mobile_notifications(
             pending = {
                 key for key in recovery | hints.keys() if key[0] in mobile_devices
             }
-            if (pending or storage_pending) and not account_dict.get(
+            alarm_retry_at = account_dict.get("mobile_alarm_retry_at", 0)
+            if (pending or storage_pending or alarm_retry_at) and not account_dict.get(
                 "last_called_service_unloading"
             ):
                 # Drain untouched batches promptly, but never bypass the shared
@@ -2041,6 +2054,13 @@ async def async_merge_mobile_notifications(
                         # older failed lookup that is already due for retry.
                         oldest_attempt = min(attempted[key] for key in pending)
                         delay = max(1, min(65, oldest_attempt + 65 - now))
+                if alarm_retry_at:
+                    alarm_delay = max(1, alarm_retry_at - now)
+                    delay = (
+                        min(delay, alarm_delay)
+                        if pending or storage_pending
+                        else alarm_delay
+                    )
                 if account_dict.get("mobile_timer_recovery_delay") != delay and (
                     unsub := account_dict.pop("mobile_timer_recovery_unsub", None)
                 ):
@@ -2518,6 +2538,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         new_alexa_clients = []  # list of newly discovered device names
         exclude_filter = []
         include_filter = []
+        mobile_serials = set()
 
         # Keep cached-inventory semantics when the normalized list is new.
         _used_cached_devices = _used_cached_devices or devices is previous_api_devices
@@ -2644,6 +2665,8 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
             account_data["auth_info"] = device["auth_info"] = auth_info
             account_data["devices"]["media_player"][serial] = device
+            if device.get(MOBILE_APP):
+                mobile_serials.add(serial)
 
             if serial not in existing_serials or (
                 device.get(MOBILE_APP)
@@ -2704,6 +2727,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     f"Timeout while loading platforms: {ex}"
                 ) from ex
 
+        _schedule_mobile_inventory_recovery(account_data, mobile_serials)
         account_data["new_devices"] = False
         # prune stale devices only when network discovery did not fail
         if network_discovery_failed:

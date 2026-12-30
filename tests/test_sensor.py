@@ -1715,7 +1715,7 @@ def test_delete_push_alias_survives_snapshot_identity_change() -> None:
         },
         scheduler,
     )
-    assert ("idx-2", "1") in sensor._cancelled_timer_runs
+    assert sensor._is_timer_cancelled({"notificationIndex": "idx-2", "version": "1"})
 
     _refresh_notifications(
         sensor,
@@ -1754,9 +1754,471 @@ def test_cancelled_next_timer_clears_tracker_after_cancelling_old_handle() -> No
     """Skipping a canceled replacement leaves no stale tracker handle."""
     scheduler = _FakeScheduler()
     sensor = _timer_sensor({"pasta": 60000}, scheduler)
-    sensor._cancelled_timer_runs[("tea", "1")] = None
+    sensor._remember_timer_run_cancelled(
+        {"id": "tea", "version": "1", "remainingTime": 30000}
+    )
 
     _refresh_timers(sensor, {"tea": 30000}, scheduler, version="1")
 
     assert sensor._tracker is None
     assert not scheduler.pending
+
+
+def test_delete_push_cancels_retained_timer_matched_by_notification_index() -> None:
+    """A retained timer keeps its original index and run version for DELETE."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_notifications(
+        sensor,
+        {
+            "idx-1": {
+                "id": "tea",
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": "1",
+                "remainingTime": TEA_MS,
+            },
+            "pasta-1": {
+                "id": "pasta",
+                "notificationIndex": "pasta-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": "1",
+                "remainingTime": 60000,
+            },
+        },
+        scheduler,
+    )
+    sensor._timestamp += AFTER_DEADLINE
+    _refresh_notifications(
+        sensor,
+        {
+            "pasta-1": {
+                "id": "pasta",
+                "notificationIndex": "pasta-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": "1",
+                "remainingTime": 60000,
+            }
+        },
+        scheduler,
+    )
+    assert sensor._deadline_retained_timers == {"tea": "1"}
+
+    _send_timer_delete_push(sensor, "unrelated")
+    assert sensor._deadline_retained_timers == {"tea": "1"}
+    _send_timer_delete_push(sensor, "idx-1")
+    assert not sensor._deadline_retained_timers
+    assert sensor._is_timer_cancelled(
+        {"id": "tea", "notificationIndex": "idx-1", "version": "1"}
+    )
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == ["pasta"]
+
+
+def test_delete_push_during_detached_pending_cancels_current_run() -> None:
+    """A detached old pending write must not swallow DELETE for the new run."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=None)
+    pending = sensor.begin_timer_cancellation(sensor._next)
+    with patch(
+        "custom_components.alexa_media.sensor.async_call_later",
+        return_value=MagicMock(),
+    ):
+        sensor.finish_timer_cancellation(pending, success=None)
+    _refresh_timers(sensor, {}, scheduler, version=None)
+    _refresh_timers(sensor, {"tea": 30000}, scheduler, version=None)
+    assert pending.detached
+    assert pending in sensor._pending_timer_cancellations.values()
+
+    _send_timer_delete_push(sensor, "tea")
+
+    assert not sensor._pending_timer_cancellations
+    assert not scheduler.pending
+    scheduler.run_pending()
+    sensor.hass.bus.fire.assert_not_called()
+
+
+def test_delete_push_versionless_alias_retired_before_restart() -> None:
+    """Confirmed removal forgets all identities of a versionless cancellation."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_notifications(
+        sensor,
+        {
+            "idx-1": {
+                "id": "tea",
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": None,
+                "remainingTime": TEA_MS,
+            }
+        },
+        scheduler,
+    )
+    pending = sensor.begin_timer_cancellation(sensor._next)
+    sensor.finish_timer_cancellation(pending, success=True, confirmed_absent=True)
+
+    assert not sensor._cancelled_timer_runs
+    assert not sensor._is_timer_cancelled(
+        {"notificationIndex": "idx-1", "version": None}
+    )
+    _refresh_notifications(
+        sensor,
+        {
+            "idx-1": {
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": None,
+                "remainingTime": 30000,
+            }
+        },
+        scheduler,
+    )
+    assert len(scheduler.pending) == 1
+
+
+def test_reconcile_matches_alias_when_published_identity_changes() -> None:
+    """Reconciliation recognizes a published notification index alias."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_notifications(
+        sensor,
+        {
+            "idx-1": {
+                "id": "tea",
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": "1",
+                "remainingTime": TEA_MS,
+            }
+        },
+        scheduler,
+    )
+    pending = sensor.begin_timer_cancellation(sensor._next)
+    scheduler.run_pending()
+    with (
+        patch("custom_components.alexa_media.sensor.monotonic", return_value=100),
+        patch(
+            "custom_components.alexa_media.sensor.async_call_later",
+            return_value=MagicMock(),
+        ),
+    ):
+        sensor.finish_timer_cancellation(pending, success=None)
+    account = {
+        "notifications_read_started": 101,
+        "notifications": {
+            "SERIAL123": {
+                "Timer": {
+                    "idx-1": {
+                        "notificationIndex": "idx-1",
+                        "type": "Timer",
+                        "status": "ON",
+                        "version": "1",
+                        "remainingTime": TEA_MS,
+                    }
+                }
+            }
+        },
+    }
+    with patch.object(sensor, "_runtime_data", return_value=account):
+        sensor._reconcile_timer_cancellations()
+
+    assert not sensor._pending_timer_cancellations
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
+def test_delete_marker_blocks_stale_version_and_allows_newer_run() -> None:
+    """A stale older snapshot cannot clear a newer DELETE cancellation."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version="2")
+    _send_timer_delete_push(sensor, "tea")
+    assert ("tea", "2") in sensor._cancelled_timer_runs
+
+    _refresh_timers(sensor, {"tea": TEA_MS - 1000}, scheduler, version="1")
+    assert ("tea", "2") in sensor._cancelled_timer_runs
+    sensor._timestamp += AFTER_DEADLINE
+    _refresh_timers(sensor, {"tea": 0}, scheduler, version="1")
+    scheduler.run_pending()
+    sensor.hass.bus.fire.assert_not_called()
+
+    _refresh_timers(sensor, {"tea": 30000}, scheduler, version="3")
+    sensor._timestamp += AFTER_DEADLINE
+    _refresh_timers(sensor, {"tea": 0}, scheduler, version="3")
+    scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == ["tea"]
+    assert not sensor._cancelled_timer_runs
+
+
+def test_delete_marker_versionless_allows_numeric_successor_only() -> None:
+    """Only a valid numeric newer version retires a versionless marker."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_timers(sensor, {"tea": TEA_MS}, scheduler, version=None)
+    sensor.mark_timer_cancelled(sensor._next)
+
+    assert sensor._is_timer_cancelled({"id": "tea", "version": "alpha"})
+    assert sensor._is_timer_cancelled({"id": "tea", "version": None})
+    assert not sensor._is_timer_cancelled({"id": "tea", "version": "2"})
+    assert not sensor._cancelled_timer_runs
+
+
+def test_delete_marker_keeps_newest_version_across_identity_change() -> None:
+    """A delayed DELETE cannot weaken a newer marker across timer identities."""
+    sensor = _timer_sensor({"tea": TEA_MS})
+    sensor._remember_timer_run_cancelled(
+        {"id": "tea", "notificationIndex": "idx-1", "version": "5"}, "idx-1"
+    )
+    sensor._all = [
+        (
+            "idx-1",
+            {
+                "id": "tea",
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": "2",
+            },
+        )
+    ]
+
+    _send_timer_delete_push(sensor, "idx-1")
+
+    assert ("tea", "5") in sensor._cancelled_timer_runs
+    stale = {"id": "tea", "notificationIndex": "idx-1", "version": "3"}
+    assert sensor._is_timer_cancelled(stale, "idx-1")
+    assert ("tea", "5") in sensor._cancelled_timer_runs
+    assert not sensor._is_timer_cancelled({**stale, "version": "6"}, "idx-1")
+    assert not sensor._cancelled_timer_runs
+
+
+def test_delete_marker_matches_when_id_disappears() -> None:
+    """A cancellation marker still matches a record exposing only its index."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_notifications(
+        sensor,
+        {
+            "idx-1": {
+                "id": "tea",
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": "1",
+                "remainingTime": TEA_MS,
+            }
+        },
+        scheduler,
+    )
+    _send_timer_delete_push(sensor, "idx-1")
+
+    _refresh_notifications(
+        sensor,
+        {
+            "idx-1": {
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": "1",
+                "remainingTime": TEA_MS - 1000,
+            }
+        },
+        scheduler,
+    )
+    sensor._timestamp += AFTER_DEADLINE
+    _refresh_notifications(
+        sensor,
+        {
+            "idx-1": {
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": "1",
+                "remainingTime": 0,
+            }
+        },
+        scheduler,
+    )
+    scheduler.run_pending()
+
+    sensor.hass.bus.fire.assert_not_called()
+
+
+def test_delete_cancels_unselected_timer_completion() -> None:
+    """DELETE marks a timer even when another timer is scheduled next."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": 60000, "pasta": 30000}, scheduler)
+
+    _send_timer_delete_push(sensor, "tea")
+    _refresh_timers(sensor, {"tea": 59000, "pasta": 30000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 0}, scheduler)
+    scheduler.run_pending()
+
+    assert _fired_timer_ids(sensor) == ["pasta"]
+
+
+def test_delete_cancels_idless_timer_after_equal_refresh() -> None:
+    """DELETE cancels an id-less timer after an unchanged refresh."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    record = {
+        "notificationIndex": "idx-1",
+        "type": "Timer",
+        "status": "ON",
+        "version": "1",
+        "remainingTime": TEA_MS,
+    }
+    _refresh_notifications(sensor, {"idx-1": record}, scheduler)
+    _refresh_notifications(sensor, {"idx-1": record}, scheduler)
+
+    _send_timer_delete_push(sensor, "idx-1")
+
+    assert not scheduler.pending
+    assert ("idx-1", "1") in sensor._cancelled_timer_runs
+    scheduler.run_pending()
+    sensor.hass.bus.fire.assert_not_called()
+
+
+def test_delete_markers_and_identities_are_bounded() -> None:
+    """Cancellation state stays bounded both per run and across runs."""
+    sensor = _timer_sensor({"tea": TEA_MS})
+    sensor._cancelled_timer_runs = {
+        ("old", str(index)): {"old": None} for index in range(50)
+    }
+    sensor._remember_timer_run_cancelled(
+        {"id": "tea", "notificationIndex": "idx", "version": "1"}, "idx"
+    )
+    assert len(sensor._cancelled_timer_runs) == 50
+    assert ("old", "0") not in sensor._cancelled_timer_runs
+    assert ("tea", "1") in sensor._cancelled_timer_runs
+
+    sensor = _timer_sensor({"tea": TEA_MS})
+    sensor._cancelled_timer_runs = {
+        ("tea", "1"): {
+            **{f"old-{index}": None for index in range(200)},
+            "tea": None,
+        }
+    }
+    sensor._remember_timer_run_cancelled(
+        {"id": "tea", "notificationIndex": "new", "version": "1"}, "new"
+    )
+    known = sensor._cancelled_timer_runs[("tea", "1")]
+    assert len(known) == 200
+    assert "old-0" not in known
+    assert "new" in known
+    assert sensor._is_timer_cancelled(
+        {"id": "tea", "notificationIndex": "extra", "version": "1"}, "extra"
+    )
+    known = sensor._cancelled_timer_runs[("tea", "1")]
+    assert len(known) == 200
+    assert "extra" in known
+
+
+def test_delete_markers_merge_when_aliases_meet() -> None:
+    """Separate id and index markers merge conservatively when a record has both."""
+    sensor = _timer_sensor({"tea": TEA_MS})
+    sensor._remember_timer_run_cancelled({"notificationIndex": "idx-1", "version": "4"})
+    sensor._remember_timer_run_cancelled({"id": "tea", "version": "5"})
+
+    assert len(sensor._cancelled_timer_runs) == 2
+    assert sensor._is_timer_cancelled(
+        {"id": "tea", "notificationIndex": "idx-1", "version": "3"}, "idx-1"
+    )
+    assert len(sensor._cancelled_timer_runs) == 1
+    assert ("idx-1", "5") in sensor._cancelled_timer_runs
+
+
+def test_delete_marker_keeps_non_numeric_version_conservative() -> None:
+    """Unknown version ordering stays blocked and wins marker merges."""
+    sensor = _timer_sensor({"tea": TEA_MS})
+    sensor._remember_timer_run_cancelled({"id": "tea", "version": "beta"})
+    sensor._remember_timer_run_cancelled({"id": "tea", "version": "2"})
+
+    assert ("tea", "beta") in sensor._cancelled_timer_runs
+    assert sensor._is_timer_cancelled({"id": "tea", "version": "2"})
+    assert sensor._is_timer_cancelled({"id": "tea", "version": "alpha"})
+    assert sensor._is_timer_cancelled({"id": "tea", "version": None})
+
+
+def test_timer_cancellation_helpers_ignore_timers_without_identity() -> None:
+    """Missing timer identities are rejected by cancellation helpers."""
+    sensor = _timer_sensor({"tea": TEA_MS})
+
+    assert sensor._remember_timer_run_cancelled({}) is None
+    assert sensor._timer_item_key(None) is None
+    assert sensor._timer_item_key({"id": "missing"}) is None
+    assert sensor._timer_run_keys(None) == []
+    assert sensor._timer_run_key(None) == (None, None)
+    assert not sensor._timer_runs_overlap(None, None, {}, None)
+    assert not sensor._notification_matches("tea", None)
+    assert not sensor._is_timer_cancelled(None)
+    sensor._type = "Alarm"
+    assert not sensor._is_timer_cancelled({"id": "tea", "version": "1"})
+    sensor._type = "Timer"
+    sensor._remember_timer_run_cancelled({"id": "tea", "version": "1"})
+    sensor._forget_timer_run_cancelled({"id": "tea"})
+    assert ("tea", "1") in sensor._cancelled_timer_runs
+    sensor._cancelled_timer_runs.clear()
+    sensor._remember_timer_run_cancelled({"id": "tea", "version": None})
+    sensor._forget_timer_run_cancelled({"id": "tea"})
+    assert not sensor._cancelled_timer_runs
+
+
+def test_delete_cancels_retained_timer_without_recorded_identity() -> None:
+    """A retained callback falls back to its timer id when no record exists."""
+    sensor = _timer_sensor({})
+    cancel = MagicMock()
+    sensor._expired_trackers["tea"] = cancel
+    sensor._expired_timer_versions["tea"] = "1"
+
+    _send_timer_delete_push(sensor, "tea")
+
+    cancel.assert_called_once_with()
+    assert "tea" not in sensor._expired_trackers
+    assert "tea" not in sensor._expired_timer_versions
+    assert "tea" not in sensor._expired_timer_records
+    assert sensor._is_timer_cancelled({"id": "tea", "version": "1"})
+
+
+def test_delete_push_ignores_pending_for_another_notification() -> None:
+    """A DELETE for another timer does not resolve an in-flight pending gate."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS}, scheduler)
+    pending = sensor.begin_timer_cancellation(sensor._next)
+
+    _send_timer_delete_push(sensor, "other")
+
+    assert sensor._pending_timer_cancellations.get(("tea", "1")) is pending
+
+
+def test_versionless_retirement_preserves_versioned_delete_marker() -> None:
+    """Resolving a versionless delete cannot clear a newer versioned marker."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    sensor._remember_timer_run_cancelled(
+        {"id": "tea", "notificationIndex": "idx-1", "version": "5"}
+    )
+    timer = {
+        "id": "tea",
+        "notificationIndex": "idx-1",
+        "type": "Timer",
+        "status": "ON",
+        "version": None,
+        "remainingTime": TEA_MS,
+    }
+    pending = sensor.begin_timer_cancellation(timer)
+
+    sensor.finish_timer_cancellation(pending, success=True, confirmed_absent=True)
+
+    assert ("tea", "5") in sensor._cancelled_timer_runs
+    assert sensor._is_timer_cancelled(
+        {"id": "tea", "notificationIndex": "idx-1", "version": "5"}
+    )

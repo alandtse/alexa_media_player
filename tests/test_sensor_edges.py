@@ -1321,3 +1321,29 @@ async def test_sensor_setup_failure_rolls_back_new_sensor_maps():
         "OLD": {"Air_Quality": {"uid": existing}}
     }
     assert _snapshot_sensor_entries(None) is None
+
+
+async def test_temperature_sensor_skips_retired_echo_but_keeps_others():
+    """A retired Echo row is skipped while standalone and AIAQM rows remain."""
+    account_dict = {
+        "coordinator": MagicMock(),
+        "entities": {"sensor": {}, "media_player": {}},
+        "retired_echo_serials": {"RETIRED"},
+    }
+    entities = [
+        {"id": "retired", "name": "Retired", "device_serial": "RETIRED"},
+        {"id": "standalone", "name": "Standalone", "device_serial": "STANDALONE"},
+        {
+            "id": "aqm",
+            "name": "AQM",
+            "device_serial": "AQM-SERIAL",
+            "is_aiaqm": True,
+        },
+    ]
+    with patch(
+        "custom_components.alexa_media.sensor.parse_temperature_from_coordinator",
+        return_value={"value": 20, "scale": "CELSIUS"},
+    ):
+        sensors = await create_temperature_sensors(account_dict, entities)
+    assert {sensor.alexa_entity_id for sensor in sensors} == {"standalone", "aqm"}
+    assert "RETIRED" not in account_dict["entities"]["sensor"]

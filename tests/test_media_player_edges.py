@@ -583,6 +583,7 @@ async def test_media_player_refresh_keeps_unsubmitted_clients_retryable():
         "B": _device("B", "Echo B"),
     }
     runtime["media_player_add_devices"] = MagicMock()
+    runtime["retired_echo_serials"] = {"A"}
     entry = SimpleNamespace(
         data={CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}, options={}
     )
@@ -605,11 +606,13 @@ async def test_media_player_refresh_keeps_unsubmitted_clients_retryable():
     ):
         assert await async_refresh_media_players(hass, entry, runtime) is False
         assert runtime["entities"]["media_player"] == {}
+        assert runtime["retired_echo_serials"] == {"A"}
         add_devices.assert_not_awaited()
 
         assert await async_refresh_media_players(hass, entry, runtime) is True
 
     assert set(runtime["entities"]["media_player"]) == {"A", "B"}
+    assert runtime["retired_echo_serials"] == set()
     add_devices.assert_awaited_once()
     submitted = add_devices.await_args.args[1]
     assert [client.device["serialNumber"] for client in submitted] == ["A", "B"]

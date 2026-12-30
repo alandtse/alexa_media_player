@@ -30,7 +30,11 @@ from alexapy import (
     obfuscate,
 )
 from alexapy.errors import AlexapyTooManyRequestsError
-from alexapy.helpers import delete_cookie as alexapy_delete_cookie
+from alexapy.helpers import (
+    _catch_all_exceptions,
+    delete_cookie as alexapy_delete_cookie,
+    get_json_value,
+)
 import async_timeout
 from homeassistant.components.persistent_notification import (
     async_create as async_create_persistent_notification,
@@ -145,22 +149,16 @@ from .metrics import AlexaMetrics, get_metrics
 from .notify import async_unload_entry as notify_async_unload_entry
 from .registration import async_registration_app_name
 from .repairs import (
-    _LOGGER,
-    AlexaMediaServices,
-    AlexaRuntimeData,
-    .runtime_data,
-    .services,
-    .todo_order,
-    =,
-    __name__,
     async_refresh_stale_entities_issue,
-    async_remove_order,
     cancel_stale_entities_scan,
-    from,
-    import,
-    logging.getLogger,
     schedule_stale_entities_scan,
 )
+from .runtime_data import AlexaRuntimeData
+from .services import AlexaMediaServices
+from .todo_order import async_remove_order
+
+_LOGGER = logging.getLogger(__name__)
+_ALEXAPY_GET_DEVICES = AlexaAPI.get_devices
 
 PER_TASK_API_TIMEOUT = 45
 ENTITY_POLL_TIMEOUT = 10
@@ -569,6 +567,9 @@ def _live_device_identifiers(
                 identifiers.discard(unique_id)
             if email:
                 identifiers.discard(slugify(f"{serial}_{email}"))
+    retired_serials = account_dict.get("retired_echo_serials")
+    if not isinstance(retired_serials, set):
+        retired_serials = set()
     for kind in (
         "light",
         "binary_sensor",
@@ -583,6 +584,11 @@ def _live_device_identifiers(
             continue
         for row in rows:
             if not isinstance(row, dict):
+                continue
+            if (
+                row.get("device_serial") in retired_serials
+                or row.get("id") in retired_serials
+            ):
                 continue
             for key in ("id", "device_serial"):
                 value = row.get(key)
@@ -699,6 +705,11 @@ async def _async_remove_stale_echo_entities(hass, account_data, stale_serial) ->
         stale_set = account_data.get(key)
         if isinstance(stale_set, set):
             stale_set.discard(stale_serial)
+    retired = account_data.get("retired_echo_serials")
+    if not isinstance(retired, set):
+        retired = set()
+        account_data["retired_echo_serials"] = retired
+    retired.add(stale_serial)
     _cancel_display_reload_if_idle(hass, account_data)
 
 
@@ -1410,6 +1421,7 @@ async def async_setup_entry(hass, config_entry):
         account_data = AlexaRuntimeData(config_entry=config_entry)
         config_entry.runtime_data = account_data
     account_data.config_entry = config_entry
+    account_data.pop("platforms_forwarded", None)
     account_data["setup_alexa"] = setup_alexa
     # A failed probe is remembered only for one setup attempt. The runtime data
     # survives a setup retry, so clear the memo to let it probe again.
@@ -1622,7 +1634,17 @@ async def async_setup_entry(hass, config_entry):
             _schedule_pending_relogin()
 
 
-async def _async_get_devices(hass, login):
+@_catch_all_exceptions
+async def _fetch_devices_from_api(login):
+    """Fetch device inventory and report whether Amazon returned valid data."""
+    response = await AlexaAPI._static_request(
+        "get", login, "/api/devices-v2/device", query=None
+    )
+    devices, valid = await get_json_value(response, "devices", list)
+    return devices, valid
+
+
+async def _async_get_devices(hass, login, outcome=None):
     """Fetch devices without AlexaPy's email-keyed fallback crossing accounts."""
     locks = hass.data[DATA_ALEXAMEDIA].setdefault("device_fetch_locks", {})
     async with locks.setdefault(login.email, asyncio.Lock()):
@@ -1631,7 +1653,23 @@ async def _async_get_devices(hass, login):
         # entry; drop it so an unusable response yields no devices.
         if sum(1 for email, _ in iter_accounts(hass) if email == login.email) > 1:
             AlexaAPI.devices.pop(login.email, None)
-        return await AlexaAPI.get_devices(login)
+        if AlexaAPI.get_devices is not _ALEXAPY_GET_DEVICES:
+            result = await AlexaAPI.get_devices(login)
+            if outcome is not None:
+                outcome["ok"] = True
+            return result
+        devices, valid = await _fetch_devices_from_api(login)
+        if valid and devices is not None:
+            AlexaAPI.devices[login.email] = devices
+            if outcome is not None:
+                outcome["ok"] = True
+            return devices
+        cached = AlexaAPI.devices.get(login.email)
+        if cached == []:
+            AlexaAPI.devices.pop(login.email, None)
+        if outcome is not None:
+            outcome["ok"] = False
+        return cached if cached is not None else []
 
 
 async def _retry_sleep(delay: float) -> None:
@@ -1842,6 +1880,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             should_get_network = True
         first_run = account["first_run"]
         network_discovery_failed = False
+        device_fetch_outcome = {"ok": True}
         devices = {}
         bluetooth = {}
         preferences = {}
@@ -1904,7 +1943,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             ]
         else:
             tasks = [
-                _async_get_devices(hass, login_obj),
+                _async_get_devices(hass, login_obj, device_fetch_outcome),
                 _timed(AlexaAPI.get_bluetooth(login_obj), {}, "get_bluetooth"),
                 _timed(
                     AlexaAPI.get_device_preferences(login_obj),
@@ -2301,7 +2340,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             # An empty response is only treated as authoritative for a single
             # entry per email, because AlexaPy returns an empty cache on some
             # failures after clearing the shared-email cache.
-            if (
+            if device_fetch_outcome.get("ok", False) and (
                 current_media_serials
                 or sum(
                     1
@@ -2399,10 +2438,11 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
         account_data["new_devices"] = False
         # prune stale devices only when network discovery did not fail
-        if network_discovery_failed:
+        if network_discovery_failed or not device_fetch_outcome.get("ok", False):
             _LOGGER.debug(
-                "%s: Skipping stale device pruning because network discovery failed",
+                "%s: Skipping stale device pruning because %s failed",
                 hide_email(email),
+                "network discovery" if network_discovery_failed else "device fetch",
             )
         else:
             device_registry = dr.async_get(hass)
@@ -4311,6 +4351,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         _async_update_last_called_background(hass, login_obj, email),
         f"{DOMAIN}_last_called_init",
     )
+    account_data["platforms_forwarded"] = True
 
     return True
 

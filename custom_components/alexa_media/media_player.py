@@ -186,6 +186,18 @@ def _fetch_tts_audio(media_url: str, output_file_path: str) -> None:
 
 
 # @retry_async(limit=5, delay=2, catch_exceptions=True)
+
+
+def _schedule_platform_load(hass, account_dict, coro):
+    """Schedule a dependent platform load and track pending tasks."""
+    task = hass.async_create_task(coro)
+    if isinstance(task, asyncio.Future):
+        tasks = account_dict.setdefault("platform_load_tasks", set())
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+    return task
+
+
 async def async_setup_platform(
     hass, config, add_devices_callback, discovery_info=None, *, refresh=False
 ):
@@ -238,6 +250,9 @@ async def async_setup_platform(
     result = await add_devices(hide_email(account), devices, add_devices_callback)
     if result:
         account_dict["entities"]["media_player"].update(staged_clients)
+        retired = account_dict.get("retired_echo_serials")
+        if isinstance(retired, set):
+            retired.difference_update(staged_clients)
     if (
         not refresh
         and result
@@ -254,14 +269,16 @@ async def async_setup_platform(
         for component in DEPENDENT_ALEXA_COMPONENTS:
             if component == "sensor" and account_dict.get("account_sensor_forwarded"):
                 continue
-            hass.async_create_task(
+            _schedule_platform_load(
+                hass,
+                account_dict,
                 async_load_platform(
                     hass,
                     component,
                     ALEXA_DOMAIN,
                     {CONF_NAME: ALEXA_DOMAIN, "config": config},
                     config,
-                )
+                ),
             )
     return result
 
@@ -343,14 +360,16 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
                 cleaned_config = config_entry_config(config_entry)
                 cleaned_config.pop(CONF_PASSWORD, None)
                 # CONF_PASSWORD contains sensitive info which is no longer needed
-                hass.async_create_task(
+                _schedule_platform_load(
+                    hass,
+                    account_dict,
                     async_load_platform(
                         hass,
                         component,
                         ALEXA_DOMAIN,
                         {CONF_NAME: ALEXA_DOMAIN, "config": cleaned_config},
                         cleaned_config,
-                    )
+                    ),
                 )
             else:
                 _LOGGER.debug(

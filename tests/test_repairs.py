@@ -44,7 +44,7 @@ def _entry(hass, entry_id="entry"):
         options={},
     )
     entry.add_to_hass(hass)
-    entry.runtime_data = {"should_get_network": False}
+    entry.runtime_data = {"should_get_network": False, "platforms_forwarded": True}
     return entry
 
 
@@ -201,7 +201,10 @@ async def test_refresh_stale_entities_issue_skips_incomplete_context(hass):
         data={"email": EMAIL},
         options={},
     )
-    detached_entry.runtime_data = {"should_get_network": False}
+    detached_entry.runtime_data = {
+        "should_get_network": False,
+        "platforms_forwarded": True,
+    }
     async_refresh_stale_entities_issue(hass, detached_entry)
     assert ir.async_get(hass).async_get_issue(DOMAIN, f"{ISSUE_PREFIX}detached") is None
 
@@ -468,6 +471,57 @@ async def test_stale_entities_repair_flow_revalidates_before_removal(hass):
     assert registry.async_get(disabled.entity_id) is not None
     assert registry.async_get(foreign_platform.entity_id) is not None
     assert registry.async_get(foreign_entry.entity_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_repair_defers_pending_platform_and_setup_completion(hass):
+    """Pending platform retries and incomplete setup defer removal."""
+    entry = _entry(hass)
+    stale = _registry_entity(
+        hass, entry, "sensor", DOMAIN, "stale-sensor", "stale_sensor"
+    )
+    _mock_components(hass, set())
+    entry.runtime_data["dependent_platform_refresh_pending"] = {"sensor"}
+
+    async_refresh_stale_entities_issue(hass, entry)
+    assert (
+        ir.async_get(hass).async_get_issue(DOMAIN, f"{ISSUE_PREFIX}{entry.entry_id}")
+        is None
+    )
+
+    flow = await async_create_fix_flow(
+        hass,
+        f"{ISSUE_PREFIX}{entry.entry_id}",
+        {
+            "entry_id": entry.entry_id,
+            "entity_ids": stale.entity_id,
+            "entity_unique_ids": json.dumps({stale.entity_id: "stale-sensor"}),
+        },
+    )
+    flow.hass = hass
+    await flow.async_step_init()
+    result = await flow.async_step_confirm({})
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "discovery_pending"
+    assert er.async_get(hass).async_get(stale.entity_id) is not None
+
+    entry.runtime_data["dependent_platform_refresh_pending"] = set()
+    entry.runtime_data.pop("platforms_forwarded")
+    result = await flow.async_step_confirm({})
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "discovery_pending"
+    assert er.async_get(hass).async_get(stale.entity_id) is not None
+
+    entry.runtime_data["platforms_forwarded"] = True
+    pending_task = MagicMock()
+    pending_task.done.return_value = False
+    entry.runtime_data["platform_load_tasks"] = {pending_task}
+    result = await flow.async_step_confirm({})
+    assert result["type"] == FlowResultType.ABORT
+    assert result["reason"] == "discovery_pending"
+    pending_task.done.return_value = True
+    result = await flow.async_step_confirm({})
+    assert result["type"] == FlowResultType.CREATE_ENTRY
 
 
 @pytest.mark.asyncio

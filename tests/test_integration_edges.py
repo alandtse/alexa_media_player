@@ -2188,3 +2188,86 @@ async def test_superseded_snapshot_names_its_config_entry(hass):
         },
     )
     await captured.close()
+
+
+def test_live_device_identifiers_excludes_retired_echo_cached_rows():
+    """Cached temperature rows for a retired Echo do not keep it live."""
+    entry = SimpleNamespace(entry_id="entry", data={"email": EMAIL})
+    account = {
+        "entities": {},
+        "devices": {
+            "media_player": {},
+            "temperature": [
+                {"id": "retired-temp", "device_serial": "RETIRED"},
+                {"id": "standalone-temp", "device_serial": "STANDALONE"},
+            ],
+        },
+        "retired_echo_serials": {"RETIRED"},
+    }
+    identifiers = alexa_media._live_device_identifiers(account, entry, EMAIL)
+    assert "RETIRED" not in identifiers
+    assert "retired-temp" not in identifiers
+    assert "STANDALONE" in identifiers
+    assert "standalone-temp" in identifiers
+
+
+@pytest.mark.asyncio
+async def test_async_get_devices_tracks_request_outcome_and_empty_cache():
+    """Failed reads report failure and do not leave an authoritative empty cache."""
+    hass = MagicMock()
+    hass.data = {DATA_ALEXAMEDIA: {}}
+    login = MagicMock(email=EMAIL)
+    cache = {}
+    outcome = {"ok": False}
+    with (
+        patch.object(alexa_media.AlexaAPI, "devices", cache),
+        patch.object(
+            alexa_media.AlexaAPI,
+            "_static_request",
+            AsyncMock(return_value=object()),
+        ),
+        patch(
+            "custom_components.alexa_media.get_json_value",
+            AsyncMock(return_value=([], True)),
+        ),
+    ):
+        assert await alexa_media._async_get_devices(hass, login, outcome) == []
+    assert outcome["ok"] is True
+    assert cache[EMAIL] == []
+
+    outcome = {"ok": True}
+    with (
+        patch.object(alexa_media.AlexaAPI, "devices", cache),
+        patch.object(
+            alexa_media.AlexaAPI, "_static_request", AsyncMock(return_value=None)
+        ),
+        patch(
+            "custom_components.alexa_media.get_json_value",
+            AsyncMock(return_value=(None, False)),
+        ),
+    ):
+        assert await alexa_media._async_get_devices(hass, login, outcome) == []
+    assert outcome["ok"] is False
+    assert EMAIL not in cache
+
+
+@pytest.mark.asyncio
+async def test_async_get_devices_maps_transport_errors():
+    """Connection errors keep AlexaPy's setup-retry exception mapping."""
+    from aiohttp import ClientConnectionError
+    from alexapy import AlexapyConnectionError
+
+    hass = MagicMock()
+    hass.data = {DATA_ALEXAMEDIA: {}}
+    login = MagicMock(email=EMAIL)
+    outcome = {"ok": True}
+    with (
+        patch.object(alexa_media.AlexaAPI, "devices", {}),
+        patch.object(
+            alexa_media.AlexaAPI,
+            "_static_request",
+            AsyncMock(side_effect=ClientConnectionError("boom")),
+        ),
+        pytest.raises(AlexapyConnectionError),
+    ):
+        await alexa_media._async_get_devices(hass, login, outcome)

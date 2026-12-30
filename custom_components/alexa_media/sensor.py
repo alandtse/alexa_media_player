@@ -297,6 +297,9 @@ async def create_temperature_sensors(
         # If it's AIAQM, attach the sensor to the synthetic AIAQM HA device
         # so all AIAQM entities group under one HA device.
         is_aiaqm = bool(temp.get("is_aiaqm"))
+        retired = account_dict.get("retired_echo_serials")
+        if not is_aiaqm and isinstance(retired, set) and serial in retired:
+            continue
         if is_aiaqm:
             device_ident = (ALEXA_DOMAIN, serial)
             aiaqm_device_serial = serial

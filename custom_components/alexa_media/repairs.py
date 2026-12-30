@@ -48,6 +48,12 @@ def _entity_discovery_pending(runtime_data, config_entry, registry_entry) -> boo
     """Return whether the entity belongs to discovery that has not settled."""
     if runtime_data is None:
         return False
+    pending_platforms = runtime_data.get("dependent_platform_refresh_pending")
+    if (
+        isinstance(pending_platforms, (set, list, tuple))
+        and registry_entry.domain in pending_platforms
+    ):
+        return True
     unique_id = registry_entry.unique_id
     if not isinstance(unique_id, str):
         return False
@@ -93,10 +99,20 @@ def _stale_entities_for_entry(hass: HomeAssistant, config_entry) -> dict[str, st
     return stale
 
 
+def _platform_loads_pending(runtime_data) -> bool:
+    """Return whether tracked platform-loading tasks are still running."""
+    tasks = runtime_data.get("platform_load_tasks")
+    if not isinstance(tasks, (set, list, tuple)):
+        return False
+    return any(not task.done() for task in tasks)
+
+
 def _stale_entity_scan_ready(config_entry) -> bool:
     """Return whether setup finished enough to judge entities."""
     runtime_data = getattr(config_entry, "runtime_data", None)
     if runtime_data is None:
+        return False
+    if _platform_loads_pending(runtime_data):
         return False
     return not runtime_data.get("should_get_network", True)
 
@@ -198,8 +214,10 @@ class StaleEntitiesRepairFlow(RepairsFlow):
                 return self.async_create_entry(data={})
             if not _stale_entity_scan_ready(config_entry):
                 return self.async_abort(reason="discovery_pending")
-            registry = er.async_get(self.hass)
             runtime_data = getattr(config_entry, "runtime_data", None)
+            if not (runtime_data and runtime_data.get("platforms_forwarded")):
+                return self.async_abort(reason="discovery_pending")
+            registry = er.async_get(self.hass)
             targets = []
             for entity_id, unique_id in self._targets.items():
                 entry = registry.async_get(entity_id)

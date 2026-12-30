@@ -452,24 +452,30 @@ async def test_legacy_snapshot_published_before_mobile_io(monkeypatch):
     older = [{"type": "Alarm", "deviceSerialNumber": "echo", "status": "ON"}]
     newer = [{"type": "Alarm", "deviceSerialNumber": "echo", "status": "OFF"}]
 
-    async def refresh(rows):
+    async def refresh(rows, read_started):
         await amp.async_publish_notification_snapshot(
-            None, state, login, rows, lambda: state, publish
+            None, state, login, rows, lambda: state, publish, read_started=read_started
         )
 
-    first = asyncio.create_task(refresh(older))
+    first = asyncio.create_task(refresh(older, 10.0))
     try:
         await asyncio.wait_for(entered.wait(), timeout=1)
-        publish.assert_called_once_with(older, state["legacy_notification_timestamp"])
-        second = asyncio.create_task(refresh(newer))
+        publish.assert_called_once_with(
+            older, state["legacy_notification_timestamp"], read_started=10.0
+        )
+        second = asyncio.create_task(refresh(newer, 20.0))
         try:
             await asyncio.sleep(0)
             assert publish.call_args.args[0] == newer
             receipt = publish.call_args.args[1]
+            assert state["legacy_notification_read_started"] == 20.0
+            # An unrelated account watermark must not relabel the cached rows.
+            state["notifications_read_started"] = 30.0
             blocked.set()
             await asyncio.gather(first, second)
             assert all(
-                call.args == (newer, receipt) for call in publish.call_args_list[1:]
+                call.args == (newer, receipt) and call.kwargs == {"read_started": 20.0}
+                for call in publish.call_args_list[1:]
             )
         finally:
             if not second.done():
@@ -501,8 +507,11 @@ async def test_mobile_auth_failure_does_not_discard_legacy_snapshot(monkeypatch)
             legacy,
             lambda: state,
             publish,
+            read_started=10.0,
         )
-    publish.assert_called_once_with(legacy, state["legacy_notification_timestamp"])
+    publish.assert_called_once_with(
+        legacy, state["legacy_notification_timestamp"], read_started=10.0
+    )
 
 
 @pytest.mark.asyncio
@@ -806,7 +815,13 @@ async def test_mobile_recovery_refresh_does_not_read_legacy(monkeypatch):
     monkeypatch.setattr(amp, "async_call_later", later)
 
     await amp.async_publish_notification_snapshot(
-        hass, state, state["login_obj"], legacy, lambda: state, publish
+        hass,
+        state,
+        state["login_obj"],
+        legacy,
+        lambda: state,
+        publish,
+        read_started=10.0,
     )
     stamp = state["legacy_notification_timestamp"]
     clock.now += 65
@@ -817,6 +832,7 @@ async def test_mobile_recovery_refresh_does_not_read_legacy(monkeypatch):
     assert state["legacy_notification_rows"] == legacy
     rows, timestamp = publish.call_args.args
     assert timestamp == stamp
+    assert publish.call_args.kwargs == {"read_started": 10.0}
     assert rows[0] == legacy[0]
     assert rows[1]["id"] == TIMER_ID
 
@@ -858,6 +874,7 @@ async def test_inventory_starts_saved_timer_recovery(
         legacy = [{"type": "Reminder", "deviceSerialNumber": "echo"}]
         state["legacy_notification_rows"] = legacy
         state["legacy_notification_timestamp"] = amp.dt.utcnow()
+        state["legacy_notification_read_started"] = 10.0
     await amp.async_load_mobile_timer_ids(hass, state, "entry")
     amp._schedule_mobile_inventory_recovery(state, set())
     assert "mobile_notification_task" not in state
@@ -869,6 +886,7 @@ async def test_inventory_starts_saved_timer_recovery(
     legacy_read.assert_not_called()
     assert state["mobile_timer_recovery"] == set()
     rows, stamp = publish.call_args.args
+    assert publish.call_args.kwargs == {"read_started": 10.0 if has_legacy else 0.0}
     assert rows[-1]["id"] == TIMER_ID
     if has_legacy:
         assert rows[0] == legacy[0]

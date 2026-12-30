@@ -1956,14 +1956,26 @@ async def test_superseded_snapshot_names_its_config_entry(hass):
         ),
         "process_notifications",
     )
-    account["notifications_read_started"] = 2.0
+    account["notifications_read_started"] = 3.0
+    account["alarms_restored"][ECHO, "wake"] = 2.0
     published = account["notifications"] = {}
+    alarm = {
+        "deviceSerialNumber": ECHO,
+        "type": "Alarm",
+        "notificationIndex": "wake",
+        "status": "ON",
+        "version": "1",
+    }
 
     with patch.object(alexa_media, "async_dispatcher_send") as send:
-        assert not await process_notifications(captured.login, [], read_started=1.0)
+        assert not await process_notifications(
+            captured.login, [alarm], read_started=1.0
+        )
 
     assert account["notifications"] is published
-    assert account["notifications_read_started"] == 2.0
+    assert account["notifications_read_started"] == 3.0
+    stale = send.call_args.args[2]["superseded_notifications"]
+    assert stale[ECHO]["Alarm"]["wake"]["status"] == "OFF"
     send.assert_called_once_with(
         hass,
         ANY,

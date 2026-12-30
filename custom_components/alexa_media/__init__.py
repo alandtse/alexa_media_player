@@ -1634,6 +1634,7 @@ async def async_publish_notification_snapshot(
     owned_account,
     publish,
     *,
+    read_started,
     accept_legacy=True,
     defer_mobile=False,
 ):
@@ -1643,9 +1644,11 @@ async def async_publish_notification_snapshot(
     if accept_legacy:
         account["legacy_notification_rows"] = raw_notifications
         account["legacy_notification_timestamp"] = dt.utcnow()
+        account["legacy_notification_read_started"] = read_started
         publish(
             merge_cached_mobile_notifications(account, raw_notifications),
             account["legacy_notification_timestamp"],
+            read_started=read_started,
         )
     if not any(
         device.get(MOBILE_APP) for device in account["devices"]["media_player"].values()
@@ -1752,6 +1755,7 @@ async def _async_enrich_notification_snapshot(
                     account, account["legacy_notification_rows"]
                 ),
                 account["legacy_notification_timestamp"],
+                read_started=account["legacy_notification_read_started"],
             )
         else:
             # A direct mobile push may precede the first legacy snapshot.
@@ -1768,6 +1772,7 @@ async def _async_enrich_notification_snapshot(
             publish(
                 merge_cached_mobile_notifications(account, legacy),
                 previous.get("process_timestamp"),
+                read_started=account.get("notifications_read_started", 0.0),
             )
 
 
@@ -2859,14 +2864,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         raw_notifications,
         process_timestamp,
         *,
+        read_started,
         stale=False,
         known=None,
-        read_started=None,
     ):
         """Publish a snapshot without suspending; reconcile stale dismissals only."""
         account_dict = account_data
-        if read_started is None:
-            read_started = account_dict.get("notifications_read_started", 0.0)
         current = account_dict.get("notifications", {})
         previous = (known or {}) if stale else current
         notifications = (
@@ -3014,6 +3017,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             raw_notifications,
             _owned_account,
             publish_notifications,
+            read_started=read_started,
             accept_legacy=not superseded,
             defer_mobile=defer_mobile,
         )

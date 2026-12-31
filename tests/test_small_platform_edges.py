@@ -464,8 +464,8 @@ async def test_binary_sensor_refresh_helper_cleans_config_and_handles_failures(
     config = {
         "email": EMAIL,
         "password": "secret",  # noqa: S105  # nosec B105
-        "otp_secret": "OTP",
-        "oauth": {"access_token": "token"},
+        "otp_secret": "OTP",  # noqa: S105  # nosec B105
+        "oauth": {"access_token": "token"},  # noqa: S105  # nosec B105
         "url": "amazon.com",
     }
     with patch.object(

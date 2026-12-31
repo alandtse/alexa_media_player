@@ -332,11 +332,11 @@ async def test_refresh_switch_helper_requires_adder_and_cleans_config():
     account = {"switch_add_devices": MagicMock()}
     config = {
         "email": EMAIL,
-        "password": "secret",
-        "otp_secret": "OTP",
-        "oauth": {"access_token": "token"},
+        "password": "secret",  # noqa: S105  # nosec B105
+        "otp_secret": "OTP",  # noqa: S105  # nosec B105
+        "oauth": {"access_token": "token"},  # noqa: S105  # nosec B105
         "url": "amazon.com",
-    }  # noqa: S105  # nosec B105
+    }
     with patch.object(
         switch_platform, "async_setup_platform", AsyncMock(return_value=True)
     ) as setup:

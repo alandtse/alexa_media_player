@@ -2063,9 +2063,9 @@ async def test_retry_pending_platform_refreshes_uses_supplied_config():
     config = {
         "email": "test@example.com",
         "url": "amazon.com",
-        "password": "secret",
-        "otp_secret": "OTP",
-        "oauth": {"access_token": "token"},
+        "password": "secret",  # noqa: S105  # nosec B105
+        "otp_secret": "OTP",  # noqa: S105  # nosec B105
+        "oauth": {"access_token": "token"},  # noqa: S105  # nosec B105
     }
     clean_config = {"email": "test@example.com", "url": "amazon.com"}
     account = {

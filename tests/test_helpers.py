@@ -676,9 +676,9 @@ def test_platform_refresh_config_omits_credentials():
     config = {
         "email": "test@example.com",
         "url": "amazon.com",
-        "password": "secret",
-        "otp_secret": "OTP",
-        "oauth": {"access_token": "token"},
+        "password": "secret",  # noqa: S105  # nosec B105
+        "otp_secret": "OTP",  # noqa: S105  # nosec B105
+        "oauth": {"access_token": "token"},  # noqa: S105  # nosec B105
         "include_devices": "Kitchen",
     }
 

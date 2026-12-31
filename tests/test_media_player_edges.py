@@ -404,9 +404,9 @@ async def test_async_setup_platform_dependent_load_when_entry_already_setup():
     config = {
         CONF_EMAIL: EMAIL,
         CONF_URL: "amazon.com",
-        "password": "secret",
-        "otp_secret": "OTP",
-        "oauth": {"access_token": "token"},
+        "password": "secret",  # noqa: S105  # nosec B105
+        "otp_secret": "OTP",  # noqa: S105  # nosec B105
+        "oauth": {"access_token": "token"},  # noqa: S105  # nosec B105
     }
 
     # First platform add with existing entry setup triggers load_platform loop.
@@ -458,9 +458,9 @@ async def test_async_setup_platform_refreshes_forwarded_light_and_binary_sensors
     config = {
         CONF_EMAIL: EMAIL,
         CONF_URL: "amazon.com",
-        "password": "secret",
-        "otp_secret": "OTP",
-        "oauth": {"access_token": "token"},
+        "password": "secret",  # noqa: S105  # nosec B105
+        "otp_secret": "OTP",  # noqa: S105  # nosec B105
+        "oauth": {"access_token": "token"},  # noqa: S105  # nosec B105
     }
 
     with (
@@ -519,9 +519,9 @@ async def test_async_setup_platform_switch_refresh_failure_retains_pending(caplo
     config = {
         CONF_EMAIL: EMAIL,
         CONF_URL: "amazon.com",
-        "password": "secret",
-        "otp_secret": "OTP",
-        "oauth": {"access_token": "token"},
+        "password": "secret",  # noqa: S105  # nosec B105
+        "otp_secret": "OTP",  # noqa: S105  # nosec B105
+        "oauth": {"access_token": "token"},  # noqa: S105  # nosec B105
     }
 
     with (

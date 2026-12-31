@@ -560,6 +560,21 @@ async def test_global_last_called_update_discards_a_replaced_runtime() -> None:
 
 
 @pytest.mark.asyncio
+async def test_retire_runtime_clears_email_device_cache() -> None:
+    """Retiring failed entry runtime clears the email-keyed device fallback."""
+    hass = MagicMock()
+    login = MagicMock(close=AsyncMock())
+    account = install_account(hass, EMAIL, {"login_obj": login}, url="amazon.com")
+    entry = account.config_entry
+
+    with patch.object(alexa_media.AlexaAPI, "devices", {EMAIL: ["stale"]}):
+        await alexa_media._retire_runtime_account(hass, EMAIL, entry)
+
+    assert entry.runtime_data is None
+    assert EMAIL not in alexa_media.AlexaAPI.devices
+
+
+@pytest.mark.asyncio
 async def test_unload_clears_email_device_cache() -> None:
     """Unloading one of two same-email entries drops the shared cache."""
     hass = MagicMock()

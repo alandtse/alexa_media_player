@@ -2170,9 +2170,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         _LOGGER.debug("[BOOT] device processing in %.2fs", time.monotonic() - _t_proc)
 
         if new_alexa_clients:
-            cleaned_config = config.copy()
-            cleaned_config.pop(CONF_PASSWORD, None)
-            # CONF_PASSWORD contains sensitive info which is no longer needed
             # Load multiple platforms in parallel using async_forward_entry_setups
             _LOGGER.debug("Loading platforms: %s", ", ".join(ALEXA_COMPONENTS))
             try:

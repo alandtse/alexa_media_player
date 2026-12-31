@@ -226,7 +226,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
 
         sensor_adder = account_dict.get("sensor_add_devices")
         if sensor_adder:
-            await setup_sensors(hass, config, sensor_adder)
+            await setup_sensors(hass, platform_refresh_config(config), sensor_adder)
     switch_refresh_pending = account_dict.get("switch_refresh_pending")
     refresh_config = None
     if result and (
@@ -286,6 +286,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
                 )
     if result and entry_setup:
         _LOGGER.debug("Detected config entry already setup, using load platform")
+        cleaned_config = platform_refresh_config(config)
         for component in DEPENDENT_ALEXA_COMPONENTS:
             if component == "sensor" and account_dict.get("account_sensor_forwarded"):
                 continue
@@ -302,8 +303,8 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
                     hass,
                     component,
                     ALEXA_DOMAIN,
-                    {CONF_NAME: ALEXA_DOMAIN, "config": config},
-                    config,
+                    {CONF_NAME: ALEXA_DOMAIN, "config": cleaned_config},
+                    cleaned_config,
                 )
             )
     return result

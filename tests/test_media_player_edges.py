@@ -398,9 +398,16 @@ async def test_async_setup_platform_dependent_load_when_entry_already_setup():
     runtime["devices"]["media_player"] = {"NEW": _device("NEW", "Kitchen")}
     runtime["entities"]["media_player"] = {"OLD": MagicMock()}
     runtime["account_sensor_forwarded"] = True
+    runtime["sensor_add_devices"] = MagicMock()
     runtime["account_light_forwarded"] = True
     runtime["account_binary_sensor_forwarded"] = True
-    config = {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}
+    config = {
+        CONF_EMAIL: EMAIL,
+        CONF_URL: "amazon.com",
+        "password": "secret",
+        "otp_secret": "OTP",
+        "oauth": {"access_token": "token"},
+    }
 
     # First platform add with existing entry setup triggers load_platform loop.
     with (
@@ -415,12 +422,22 @@ async def test_async_setup_platform_dependent_load_when_entry_already_setup():
         patch.object(
             mp, "async_load_platform", MagicMock(return_value="task")
         ) as load_platform,
+        patch(
+            "custom_components.alexa_media.sensor.async_setup_platform",
+            AsyncMock(),
+        ) as setup_sensors,
     ):
         await async_setup_platform(hass, config, MagicMock())
 
     # Forwarded platforms are skipped; only notify uses async_load_platform.
     assert load_platform.call_count == 1
     assert load_platform.call_args.args[1] == "notify"
+    for passed in (
+        load_platform.call_args.args[3]["config"],
+        load_platform.call_args.args[4],
+        setup_sensors.await_args.args[1],
+    ):
+        assert not ({"password", "otp_secret", "oauth"} & set(passed))
 
 
 @pytest.mark.asyncio

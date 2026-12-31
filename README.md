@@ -222,6 +222,11 @@ response_variable: new_list
 - `alexa_media_notification_event`: fired when an alarm, timer or reminder is
   due.
 
+If the outcome of a `delete_timer` request is uncertain, the action reports an error
+and holds the affected timer's expiration event until a fresh notification
+snapshot reconciles it. If no fresh snapshot arrives within 60 seconds, a held
+expiration event is released rather than suppressed indefinitely.
+
 There are no integration-specific conditions.
 
 # Installation and Configuration

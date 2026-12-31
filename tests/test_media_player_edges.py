@@ -428,7 +428,15 @@ async def test_media_player_refresh_helper_handles_missing_adder_and_errors(capl
         },
         options={},
     )
-    assert await async_refresh_media_players(hass, entry, {}) is False
+    missing_account = {}
+    assert await async_refresh_media_players(hass, entry, missing_account) is False
+    assert "media_player" in missing_account["dependent_platform_refresh_pending"]
+    assert {
+        "sensor",
+        "switch",
+        "light",
+        "alarm_control_panel",
+    } <= missing_account["dependent_platform_refresh_pending"]
 
     account = {"media_player_add_devices": MagicMock()}
     with (
@@ -444,6 +452,7 @@ async def test_media_player_refresh_helper_handles_missing_adder_and_errors(capl
     assert setup.await_args.args[2] is account["media_player_add_devices"]
     assert setup.await_args.kwargs["refresh"] is True
     refresh_dependents.assert_awaited_once_with(hass, passed, account)
+    assert "media_player" not in account["dependent_platform_refresh_pending"]
 
     account["media_player_add_devices"] = MagicMock()
     with patch.object(
@@ -451,7 +460,9 @@ async def test_media_player_refresh_helper_handles_missing_adder_and_errors(capl
     ) as setup_false:
         assert await async_refresh_media_players(hass, entry, account) is False
     setup_false.assert_awaited_once()
+    assert "media_player" in account["dependent_platform_refresh_pending"]
 
+    account["dependent_platform_refresh_pending"].discard("media_player")
     with (
         patch.object(
             mp,
@@ -461,6 +472,7 @@ async def test_media_player_refresh_helper_handles_missing_adder_and_errors(capl
         caplog.at_level(logging.ERROR, logger=mp.__name__),
     ):
         assert await async_refresh_media_players(hass, entry, account) is False
+    assert "media_player" in account["dependent_platform_refresh_pending"]
     assert "Unable to refresh forwarded media players" in caplog.text
 
 
@@ -520,8 +532,13 @@ async def test_refresh_dependent_platforms_continues_after_failure(caplog):
         "sensor_add_devices": MagicMock(),
         "switch_add_devices": MagicMock(),
     }
+
+    async def fail_sensor(*_args, **_kwargs):
+        assert "sensor" in runtime["dependent_platform_refresh_pending"]
+        raise RuntimeError("sensor failed")
+
     sensor_module = SimpleNamespace(
-        async_setup_platform=AsyncMock(side_effect=RuntimeError("sensor failed"))
+        async_setup_platform=AsyncMock(side_effect=fail_sensor)
     )
     switch_module = SimpleNamespace(async_setup_platform=AsyncMock())
 
@@ -537,6 +554,8 @@ async def test_refresh_dependent_platforms_continues_after_failure(caplog):
     ):
         await mp._async_refresh_dependent_platforms(hass, {"email": EMAIL}, runtime)
 
+    assert "light" in mp._DEPENDENT_REFRESH_COMPONENTS
+    assert "alarm_control_panel" in mp._DEPENDENT_REFRESH_COMPONENTS
     assert "Unable to refresh forwarded sensor platform" in caplog.text
     sensor_module.async_setup_platform.assert_awaited_once()
     switch_module.async_setup_platform.assert_awaited_once()
@@ -563,7 +582,7 @@ async def test_refresh_dependent_platforms_continues_after_failure(caplog):
     runtime.pop("sensor_add_devices")
     with patch.object(mp.importlib, "import_module", side_effect=import_module):
         await mp.async_retry_dependent_platforms(hass, entry, runtime)
-    assert runtime["dependent_platform_refresh_pending"] == set()
+    assert runtime["dependent_platform_refresh_pending"] == {"sensor"}
 
 
 @pytest.mark.asyncio
@@ -3685,3 +3704,35 @@ def test_bluetooth_generated_number_collision_is_order_independent():
             for label, device in client._bluetooth_source_entries()
         }
         assert labels == expected
+
+
+@pytest.mark.asyncio
+async def test_schedule_platform_load_tracks_completion_and_failure():
+    """Platform loads stay pending until the platform marks itself ready."""
+    hass, runtime = _hass_with_account(consume_tasks=False)
+
+    async def succeeds():
+        return True
+
+    task = mp._schedule_platform_load(hass, runtime, "sensor", succeeds())
+    await task
+    await asyncio.sleep(0)
+    assert "sensor" in runtime["dependent_platform_refresh_pending"]
+    assert task not in runtime["platform_load_tasks"]
+
+    async def fails():
+        raise RuntimeError("platform failed")
+
+    failed = mp._schedule_platform_load(hass, runtime, "switch", fails())
+    with pytest.raises(RuntimeError, match="platform failed"):
+        await failed
+    await asyncio.sleep(0)
+    assert "switch" in runtime["dependent_platform_refresh_pending"]
+    assert failed not in runtime["platform_load_tasks"]
+
+    from custom_components.alexa_media.helpers import mark_platform_ready
+
+    mark_platform_ready(runtime, "sensor")
+    mark_platform_ready(runtime, "missing")
+    assert "sensor" not in runtime["dependent_platform_refresh_pending"]
+    assert "switch" in runtime["dependent_platform_refresh_pending"]

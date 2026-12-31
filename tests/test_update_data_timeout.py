@@ -70,13 +70,20 @@ class FakeAlexaLogin:
 @pytest.fixture
 def amazon_api():
     """Patch the Amazon login layer and every Alexa API call the first refresh makes."""
+    devices = AsyncMock(return_value=[])
+
+    async def fetch_devices(_login):
+        return await devices(_login), True
+
     with (
         patch("custom_components.alexa_media.AlexaLogin", FakeAlexaLogin),
         patch(
             "custom_components.alexa_media.HTTP2EchoClient",
             MagicMock(return_value=MagicMock(async_run=AsyncMock())),
         ),
-        patch.object(AlexaAPI, "get_devices", AsyncMock(return_value=[])) as devices,
+        patch.object(
+            alexa_media, "_fetch_devices_from_api", AsyncMock(side_effect=fetch_devices)
+        ),
         patch.object(AlexaAPI, "get_bluetooth", AsyncMock(return_value={})),
         patch.object(AlexaAPI, "get_device_preferences", AsyncMock(return_value={})),
         patch.object(AlexaAPI, "get_dnd_state", AsyncMock(return_value={})),
@@ -201,7 +208,6 @@ async def test_invalid_device_fetch_keeps_devices_media_player_and_repairs(
         "auth_info": None,
     }
     with (
-        patch.object(alexa_media, "_ALEXAPY_GET_DEVICES", AlexaAPI.get_devices),
         patch.object(
             alexa_media,
             "_fetch_devices_from_api",

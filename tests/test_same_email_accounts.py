@@ -127,18 +127,14 @@ async def test_device_fallback_does_not_cross_sites(shared, monkeypatch) -> None
     for url in SITES if shared else SITES[:1]:
         install_account(hass, EMAIL, {}, url=url)
     cache = {EMAIL: ["sibling device"]}
-    seen = []
-
-    async def _get_devices(login):
-        seen.append(cache.get(login.email))
-        return []
-
     monkeypatch.setattr(alexa_media.AlexaAPI, "devices", cache)
-    monkeypatch.setattr(alexa_media.AlexaAPI, "get_devices", _get_devices)
+    monkeypatch.setattr(
+        alexa_media, "_fetch_devices_from_api", AsyncMock(return_value=(None, False))
+    )
 
-    await alexa_media._async_get_devices(hass, MagicMock(email=EMAIL))
+    result = await alexa_media._async_get_devices(hass, MagicMock(email=EMAIL))
 
-    assert seen == [None if shared else ["sibling device"]]
+    assert result == ([] if shared else ["sibling device"])
 
 
 @pytest.mark.asyncio
@@ -561,3 +557,22 @@ async def test_global_last_called_update_discards_a_replaced_runtime() -> None:
 
     assert us.get("last_called") is None
     dispatch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unload_clears_email_device_cache() -> None:
+    """Unloading one of two same-email entries drops the shared cache."""
+    hass = MagicMock()
+    account = install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.com")
+    entry = account.config_entry
+
+    with (
+        patch.object(alexa_media.AlexaAPI, "devices", {EMAIL: ["stale sibling"]}),
+        patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
+        patch("custom_components.alexa_media.DEPENDENT_ALEXA_COMPONENTS", []),
+        patch(
+            "custom_components.alexa_media.close_connections", new_callable=AsyncMock
+        ),
+    ):
+        assert await alexa_media.async_unload_entry(hass, entry)
+        assert EMAIL not in alexa_media.AlexaAPI.devices

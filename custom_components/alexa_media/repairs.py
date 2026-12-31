@@ -114,6 +114,8 @@ def _stale_entity_scan_ready(config_entry) -> bool:
         return False
     if _platform_loads_pending(runtime_data):
         return False
+    if not runtime_data.get("platforms_forwarded"):
+        return False
     return not runtime_data.get("should_get_network", True)
 
 

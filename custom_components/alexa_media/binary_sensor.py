@@ -38,6 +38,7 @@ from .helpers import (
     config_entry_config,
     get_account,
     get_account_for_entry_or_email,
+    mark_platform_ready,
     safe_get,
 )
 
@@ -161,6 +162,8 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         if kids_result:
             existing_binary.extend(kids_devices)
         result = kids_result and result
+    if result:
+        mark_platform_ready(account_dict, "binary_sensor")
     return result
 
 

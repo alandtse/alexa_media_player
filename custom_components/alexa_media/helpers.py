@@ -36,6 +36,13 @@ def config_entry_option(config_entry, key: str, default: Any | None = None) -> A
     return config_entry.data.get(key, default)
 
 
+def mark_platform_ready(account, component: str) -> None:
+    """Clear a dependent platform's pending marker after setup succeeds."""
+    pending = account.get("dependent_platform_refresh_pending")
+    if isinstance(pending, set):
+        pending.discard(component)
+
+
 def entry_runtime_data(config_entry) -> Any | None:
     """Return the runtime data stored on a config entry, if any."""
     return getattr(config_entry, "runtime_data", None)

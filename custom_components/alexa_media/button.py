@@ -32,6 +32,7 @@ from .helpers import (
     get_account,
     get_account_for_entry_or_email,
     hide_email,
+    mark_platform_ready,
     report_relogin_required,
     safe_get,
 )
@@ -121,6 +122,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     )
     if added:
         buttons.update(staged)
+        mark_platform_ready(account_dict, "button")
     return added
 
 

@@ -11,6 +11,7 @@ import asyncio
 from collections.abc import AsyncIterator
 import contextlib
 from datetime import datetime, timedelta
+import inspect
 from json import JSONDecodeError, loads
 import logging
 import os
@@ -158,7 +159,6 @@ from .services import AlexaMediaServices
 from .todo_order import async_remove_order
 
 _LOGGER = logging.getLogger(__name__)
-_ALEXAPY_GET_DEVICES = AlexaAPI.get_devices
 
 PER_TASK_API_TIMEOUT = 45
 ENTITY_POLL_TIMEOUT = 10
@@ -705,6 +705,30 @@ async def _async_remove_stale_echo_entities(hass, account_data, stale_serial) ->
         stale_set = account_data.get(key)
         if isinstance(stale_set, set):
             stale_set.discard(stale_serial)
+    retire_alarm_switches = account_data.get("retire_alarm_switches")
+    if callable(retire_alarm_switches):
+        result = retire_alarm_switches(stale_serial)
+        if inspect.isawaitable(result):
+            await result
+    notifications = account_data.get("notifications")
+    if isinstance(notifications, dict):
+        notifications.pop(stale_serial, None)
+    connectivity = account_data.get("echo_connectivity")
+    discard_connectivity = getattr(connectivity, "discard", None)
+    if callable(discard_connectivity):
+        discard_connectivity(stale_serial)
+    for cache_key in ("last_volumes", "last_equalizer"):
+        cache = account_data.get(cache_key)
+        if isinstance(cache, dict):
+            cache.pop(stale_serial, None)
+    restored = account_data.get("alarms_restored")
+    if isinstance(restored, dict):
+        for key in [key for key in restored if stale_serial in key]:
+            restored.pop(key, None)
+    dismissals = account_data.get("reported_dismissals")
+    if isinstance(dismissals, set):
+        for key in [key for key in dismissals if stale_serial in key]:
+            dismissals.discard(key)
     retired = account_data.get("retired_echo_serials")
     if not isinstance(retired, set):
         retired = set()
@@ -1653,11 +1677,6 @@ async def _async_get_devices(hass, login, outcome=None):
         # entry; drop it so an unusable response yields no devices.
         if sum(1 for email, _ in iter_accounts(hass) if email == login.email) > 1:
             AlexaAPI.devices.pop(login.email, None)
-        if AlexaAPI.get_devices is not _ALEXAPY_GET_DEVICES:
-            result = await AlexaAPI.get_devices(login)
-            if outcome is not None:
-                outcome["ok"] = True
-            return result
         devices, valid = await _fetch_devices_from_api(login)
         if valid and devices is not None:
             AlexaAPI.devices[login.email] = devices
@@ -2014,13 +2033,16 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     # Record API call metrics
                     if metrics:
                         metrics.record_api_call("initial_fetch", fetch_time)
-                        # Cache devices for faster next boot.
-                        # Skip if devices is empty (timed-out fallback) to avoid
-                        # caching a stale empty list that would persist across boots.
-                        if not _used_cached_devices and devices:
-                            metrics.api_cache.cache_set(
-                                f"{cache_key_prefix}_devices", devices
-                            )
+                        cache_key = f"{cache_key_prefix}_devices"
+                        if not _used_cached_devices and device_fetch_outcome.get(
+                            "ok", False
+                        ):
+                            if devices:
+                                metrics.api_cache.cache_set(cache_key, devices)
+                            else:
+                                # An authoritative empty inventory must replace
+                                # any older non-empty cache entry.
+                                metrics.api_cache.invalidate(cache_key)
 
                     _t_post = time.monotonic()
                     if should_get_network:
@@ -4381,6 +4403,9 @@ async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry"""
     email = entry.data["email"]
     _LOGGER.debug("Unloading entry: %s", hide_email(email))
+    # The email-keyed AlexaPy cache may belong to a sibling entry on another
+    # site; never let it survive this entry's unload as a fallback.
+    AlexaAPI.devices.pop(email, None)
     account = getattr(entry, "runtime_data", None)
     if account is None:
         account = get_account_or_none(hass, email, entry.data.get(CONF_URL))

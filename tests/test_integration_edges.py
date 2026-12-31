@@ -215,7 +215,21 @@ async def test_remove_stale_echo_entities_retires_all_dependent_state():
     finished_probe.done.return_value = True
     kids_state = MagicMock()
     pending = {ECHO, "OTHER"}
+    retire_alarm_switches = AsyncMock()
+    notifications = {
+        "process_timestamp": object(),
+        ECHO: {"Alarm": {"idx": {}}},
+        "OTHER": {"Alarm": {}},
+    }
+    connectivity_state = SimpleNamespace(discard=MagicMock())
     account = {
+        "notifications": notifications,
+        "echo_connectivity": connectivity_state,
+        "last_volumes": {ECHO: {"volume": 1}, "OTHER": {"volume": 2}},
+        "last_equalizer": {ECHO: {"bands": []}, "OTHER": {"bands": [1]}},
+        "alarms_restored": {(ECHO, "idx"): 1.0, ("OTHER", "idx"): 1.0},
+        "reported_dismissals": {(ECHO, "idx", 1), ("OTHER", "idx", 1)},
+        "retire_alarm_switches": retire_alarm_switches,
         "entities": {
             "sensor": {ECHO: {"Alarm": sensor, "Nested": {"Timer": nested_sensor}}},
             "switch": {ECHO: {"shuffle": switch}},
@@ -279,6 +293,14 @@ async def test_remove_stale_echo_entities_retires_all_dependent_state():
     assert account["display_unsupported"] == set()
     assert account["display_probe_failed"] == set()
     assert pending == {"OTHER"}
+    retire_alarm_switches.assert_awaited_once_with(ECHO)
+    assert ECHO not in notifications
+    assert "OTHER" in notifications
+    connectivity_state.discard.assert_called_once_with(ECHO)
+    assert ECHO not in account["last_volumes"]
+    assert ECHO not in account["last_equalizer"]
+    assert all(ECHO not in key for key in account["alarms_restored"])
+    assert all(ECHO not in key for key in account["reported_dismissals"])
 
 
 @pytest.mark.asyncio

@@ -123,6 +123,7 @@ _LOGGER = logging.getLogger(__name__)
 
 DEPENDENCIES = [ALEXA_DOMAIN]
 
+_DEPENDENT_REFRESH_PENDING = "dependent_platform_refresh_pending"
 _DEPENDENT_REFRESH_COMPONENTS = (
     "sensor",
     "switch",
@@ -130,6 +131,8 @@ _DEPENDENT_REFRESH_COMPONENTS = (
     "select",
     "button",
     "binary_sensor",
+    "light",
+    "alarm_control_panel",
 )
 
 
@@ -188,13 +191,25 @@ def _fetch_tts_audio(media_url: str, output_file_path: str) -> None:
 # @retry_async(limit=5, delay=2, catch_exceptions=True)
 
 
-def _schedule_platform_load(hass, account_dict, coro):
-    """Schedule a dependent platform load and track pending tasks."""
+def _schedule_platform_load(hass, account_dict, component, coro):
+    """Schedule a dependent platform load and track its completion."""
+    pending = account_dict.setdefault(_DEPENDENT_REFRESH_PENDING, set())
+    pending.add(component)
     task = hass.async_create_task(coro)
     if isinstance(task, asyncio.Future):
         tasks = account_dict.setdefault("platform_load_tasks", set())
         tasks.add(task)
-        task.add_done_callback(tasks.discard)
+
+        def _done(completed):
+            tasks.discard(completed)
+            if completed.cancelled():
+                pending.add(component)
+                return
+            error = completed.exception()
+            if error is not None:
+                pending.add(component)
+
+        task.add_done_callback(_done)
     return task
 
 
@@ -272,6 +287,7 @@ async def async_setup_platform(
             _schedule_platform_load(
                 hass,
                 account_dict,
+                component,
                 async_load_platform(
                     hass,
                     component,
@@ -283,7 +299,11 @@ async def async_setup_platform(
     return result
 
 
-_DEPENDENT_REFRESH_PENDING = "dependent_platform_refresh_pending"
+def _mark_media_player_pending(account_dict) -> None:
+    """Mark media-player/dependent refreshes pending until one succeeds."""
+    pending = account_dict.setdefault(_DEPENDENT_REFRESH_PENDING, set())
+    pending.add("media_player")
+    pending.update(_DEPENDENT_REFRESH_COMPONENTS)
 
 
 async def _async_refresh_dependent_platforms(
@@ -296,8 +316,10 @@ async def _async_refresh_dependent_platforms(
     ):
         adder = account_dict.get(f"{component}_add_devices")
         if adder is None:
-            pending.discard(component)
+            # Keep an already-pending component pending until its callback is
+            # available; unforwarded components are simply skipped.
             continue
+        pending.add(component)
         try:
             module = importlib.import_module(f".{component}", __package__)
             result = await module.async_setup_platform(hass, config, adder)
@@ -316,10 +338,15 @@ async def async_retry_dependent_platforms(hass, config_entry, account_dict) -> N
     pending = account_dict.get(_DEPENDENT_REFRESH_PENDING)
     if not pending:
         return
+    components = tuple(
+        component for component in pending if component in _DEPENDENT_REFRESH_COMPONENTS
+    )
+    if not components:
+        return
     refresh_config = config_entry_config(config_entry)
     refresh_config.pop(CONF_PASSWORD, None)
     await _async_refresh_dependent_platforms(
-        hass, refresh_config, account_dict, tuple(pending)
+        hass, refresh_config, account_dict, components
     )
 
 
@@ -327,15 +354,20 @@ async def async_refresh_media_players(hass, config_entry, account_dict) -> bool:
     """Refresh an already-forwarded media player platform with current inventory."""
     adder = account_dict.get("media_player_add_devices")
     if adder is None:
+        _mark_media_player_pending(account_dict)
         return False
     refresh_config = config_entry_config(config_entry)
     refresh_config.pop(CONF_PASSWORD, None)
     try:
         if not await async_setup_platform(hass, refresh_config, adder, refresh=True):
+            _mark_media_player_pending(account_dict)
             return False
     except Exception:  # pylint: disable=broad-except
         _LOGGER.exception("Unable to refresh forwarded media players")
+        _mark_media_player_pending(account_dict)
         return False
+    pending = account_dict.setdefault(_DEPENDENT_REFRESH_PENDING, set())
+    pending.discard("media_player")
     await _async_refresh_dependent_platforms(hass, refresh_config, account_dict)
     return True
 
@@ -363,6 +395,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
                 _schedule_platform_load(
                     hass,
                     account_dict,
+                    component,
                     async_load_platform(
                         hass,
                         component,

@@ -33,6 +33,7 @@ from .helpers import (
     config_entry_config,
     get_account,
     get_account_for_entry_or_email,
+    mark_platform_ready,
     safe_get,
 )
 
@@ -168,6 +169,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         setup_tasks = account_dict.setdefault("display_setup_tasks", set())
         setup_tasks.add(display_task)
         display_task.add_done_callback(setup_tasks.discard)
+    mark_platform_ready(account_dict, "number")
     return True
 
 

@@ -16,6 +16,7 @@ from pytest_homeassistant_custom_component.common import (
 )
 from runtime_test_helpers import install_account
 
+import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media import switch
 from custom_components.alexa_media.const import DOMAIN
 from custom_components.alexa_media.services import AlexaMediaServices
@@ -372,3 +373,30 @@ async def test_switch_survives_recurrence_edit(hass, entry, account_dict):
         assert alarm_entity(hass, "idx-1") == original
         assert registry.async_get(original).name == "Morning radio"
         assert hass.states.get(original).state != "unavailable"
+
+
+async def test_retired_echo_removes_and_recreates_alarm_switches(
+    hass, entry, account_dict
+):
+    """Pruning an Echo removes its alarm switches and rediscovery recreates them."""
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    platform = await setup_switches(hass, entry)
+    entity_id = alarm_entity(hass, "idx-1")
+    assert entity_id is not None
+    client = account_dict["entities"]["media_player"].pop(SERIAL)
+
+    await alexa_media._async_remove_stale_echo_entities(hass, account_dict, SERIAL)
+    await hass.async_block_till_done()
+
+    assert alarm_entity(hass, "idx-1") is None
+    assert entity_id not in platform.entities
+    assert SERIAL not in account_dict.get("notifications", {})
+
+    account_dict["entities"]["media_player"][SERIAL] = client
+    account_dict["notifications"] = snapshot(WEEKDAYS)
+    async_dispatcher_send(hass, SIGNAL, {"notifications_refreshed": True})
+    await hass.async_block_till_done()
+
+    restored = alarm_entity(hass, "idx-1")
+    assert restored is not None
+    assert hass.states.get(restored).state == "on"

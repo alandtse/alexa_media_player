@@ -36,6 +36,7 @@ from .helpers import (
     config_entry_config,
     get_account,
     get_account_for_entry_or_email,
+    mark_platform_ready,
     safe_get,
 )
 
@@ -143,6 +144,8 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
 
     result = await kids_state.async_add_when_dashboard(_add_kids_selects)
     await kids_state.async_start()
+    if result:
+        mark_platform_ready(account_dict, "select")
     return result
 
 

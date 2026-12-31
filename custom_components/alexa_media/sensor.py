@@ -69,6 +69,7 @@ from .helpers import (
     get_account,
     get_account_for_entry_or_email,
     is_http2_enabled,
+    mark_platform_ready,
     safe_get,
 )
 from .services import alarm_days
@@ -227,6 +228,8 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if not result and sensor_snapshot is not None:
         sensor_entries.clear()
         sensor_entries.update(sensor_snapshot)
+    if result:
+        mark_platform_ready(account_dict, "sensor")
     return result
 
 

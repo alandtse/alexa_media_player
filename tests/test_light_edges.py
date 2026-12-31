@@ -522,3 +522,37 @@ def test_light_available_follows_coordinator():
     }
     coordinator.last_update_success = False
     assert light.available is False
+
+
+async def test_light_setup_skips_existing_entities_and_marks_ready():
+    """Refreshing lights does not duplicate existing entities and clears pending."""
+    hass = MagicMock()
+    hass.config.as_dict.return_value = {"components": set()}
+    account = _account(
+        [
+            {
+                "id": "light-1",
+                "name": "Desk Lamp",
+                "is_hue_v1": False,
+                "brightness": True,
+                "color": False,
+                "color_temperature": False,
+            }
+        ]
+    )
+    account["entities"]["light"] = [MagicMock(alexa_entity_id="light-1")]
+    account["dependent_platform_refresh_pending"] = {"light"}
+
+    with (
+        patch("custom_components.alexa_media.light.get_account", return_value=account),
+        patch(
+            "custom_components.alexa_media.light.add_devices",
+            AsyncMock(return_value=True),
+        ) as add_devices,
+    ):
+        assert await light_platform.async_setup_platform(
+            hass, {"email": EMAIL}, MagicMock()
+        )
+
+    assert add_devices.call_args.args[1] == []
+    assert account["dependent_platform_refresh_pending"] == set()

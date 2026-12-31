@@ -379,10 +379,25 @@ async def test_retired_echo_removes_and_recreates_alarm_switches(
     hass, entry, account_dict
 ):
     """Pruning an Echo removes its alarm switches and rediscovery recreates them."""
-    account_dict["notifications"] = snapshot(WEEKDAYS)
+    other_client = SimpleNamespace(
+        unique_id="OTHER",
+        device_serial_number="OTHER",
+        available=True,
+        entity_id="media_player.other_echo",
+        _login=SimpleNamespace(email=EMAIL),
+    )
+    account_dict["entities"]["media_player"]["OTHER"] = other_client
+    notifications = snapshot(WEEKDAYS)
+    notifications["OTHER"] = {"Alarm": {"idx-9": {**WEEKDAYS, "id": "idx-9"}}}
+    account_dict["notifications"] = notifications
     platform = await setup_switches(hass, entry)
     entity_id = alarm_entity(hass, "idx-1")
     assert entity_id is not None
+    registry = er.async_get(hass)
+    other_entity_id = registry.async_get_entity_id(
+        "switch", DOMAIN, "OTHER_alarm_idx-9"
+    )
+    assert other_entity_id is not None
     client = account_dict["entities"]["media_player"].pop(SERIAL)
 
     await alexa_media._async_remove_stale_echo_entities(hass, account_dict, SERIAL)
@@ -391,6 +406,9 @@ async def test_retired_echo_removes_and_recreates_alarm_switches(
     assert alarm_entity(hass, "idx-1") is None
     assert entity_id not in platform.entities
     assert SERIAL not in account_dict.get("notifications", {})
+    assert registry.async_get_entity_id("switch", DOMAIN, "OTHER_alarm_idx-9") == (
+        other_entity_id
+    )
 
     account_dict["entities"]["media_player"][SERIAL] = client
     account_dict["notifications"] = snapshot(WEEKDAYS)

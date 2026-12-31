@@ -3730,6 +3730,17 @@ async def test_schedule_platform_load_tracks_completion_and_failure():
     assert "switch" in runtime["dependent_platform_refresh_pending"]
     assert failed not in runtime["platform_load_tasks"]
 
+    async def hangs():
+        await asyncio.Event().wait()
+
+    cancelled = mp._schedule_platform_load(hass, runtime, "select", hangs())
+    await asyncio.sleep(0)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    await asyncio.sleep(0)
+    assert "select" in runtime["dependent_platform_refresh_pending"]
+
     from custom_components.alexa_media.helpers import mark_platform_ready
 
     mark_platform_ready(runtime, "sensor")

@@ -217,8 +217,6 @@ class StaleEntitiesRepairFlow(RepairsFlow):
             if not _stale_entity_scan_ready(config_entry):
                 return self.async_abort(reason="discovery_pending")
             runtime_data = getattr(config_entry, "runtime_data", None)
-            if not (runtime_data and runtime_data.get("platforms_forwarded")):
-                return self.async_abort(reason="discovery_pending")
             registry = er.async_get(self.hass)
             targets = []
             for entity_id, unique_id in self._targets.items():

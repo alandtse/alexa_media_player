@@ -4401,7 +4401,8 @@ async def _async_update_last_called_background(
 
 async def _clear_device_cache(hass, email: str) -> None:
     """Clear AlexaPy's shared email cache while serialized with active fetches."""
-    integration_data = hass.data.get(DATA_ALEXAMEDIA, {})
+    data = getattr(hass, "data", None)
+    integration_data = data.get(DATA_ALEXAMEDIA, {}) if isinstance(data, dict) else {}
     fetch_lock = integration_data.get("device_fetch_locks", {}).get(email)
     if isinstance(fetch_lock, asyncio.Lock):
         async with fetch_lock:

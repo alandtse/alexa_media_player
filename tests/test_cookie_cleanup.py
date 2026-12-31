@@ -1,13 +1,14 @@
 """Regression tests for cookie cleanup without a Home Assistant runtime."""
 
 import ast
+import asyncio
 import logging
 import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from alexapy import AlexaLogin, hide_email
+from alexapy import AlexaAPI, AlexaLogin, hide_email
 from alexapy.helpers import delete_cookie
 import pytest
 
@@ -20,10 +21,14 @@ def removal_context(tmp_path):
     hooks = {
         node.name: node
         for node in tree.body
-        if getattr(node, "name", "") in ("async_remove_entry", "_stop_display_recovery")
+        if getattr(node, "name", "")
+        in ("async_remove_entry", "_stop_display_recovery", "_clear_device_cache")
     }
     namespace = {
         "AlexaLogin": Mock(return_value=SimpleNamespace(delete_cookiefile=AsyncMock())),
+        "AlexaAPI": AlexaAPI,
+        "DATA_ALEXAMEDIA": "alexa_media",
+        "asyncio": asyncio,
         "hide_email": hide_email,
         "DOMAIN": "alexa_media",
         "_LOGGER": logging.getLogger("cookie_removal_test"),
@@ -45,7 +50,11 @@ def removal_context(tmp_path):
     exec(  # nosec B102: execute only the repository hook to isolate HA imports
         compile(
             ast.Module(
-                body=[hooks["_stop_display_recovery"], hooks["async_remove_entry"]],
+                body=[
+                    hooks["_clear_device_cache"],
+                    hooks["_stop_display_recovery"],
+                    hooks["async_remove_entry"],
+                ],
                 type_ignores=[],
             ),
             str(source),

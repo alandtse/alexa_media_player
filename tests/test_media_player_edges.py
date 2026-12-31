@@ -4523,9 +4523,11 @@ async def test_handle_event_idle_parent_clears_group_view_and_features():
     client._repeat = True
     client._attr_repeat = RepeatMode.ALL
     client._push_shuffle_repeat_features = MediaPlayerEntityFeature.REPEAT_SET
-    client._attr_supported_features = SUPPORT_ALEXA
+    client._attr_supported_features = SUPPORT_ALEXA & ~(
+        MediaPlayerEntityFeature.NEXT_TRACK
+    )
 
-    with patch.object(mp, "async_dispatcher_send", MagicMock()):
+    with patch.object(mp, "async_dispatcher_send", MagicMock()) as dispatch:
         await client._handle_event(
             {
                 "parent_state": {
@@ -4547,3 +4549,13 @@ async def test_handle_event_idle_parent_clears_group_view_and_features():
     assert client._attr_repeat == RepeatMode.OFF
     assert client.supported_features & MediaPlayerEntityFeature.REPEAT_SET
     assert not client.supported_features & MediaPlayerEntityFeature.SHUFFLE_SET
+    assert client.supported_features & MediaPlayerEntityFeature.NEXT_TRACK
+    mode_events = [
+        call.args[2]["group_mode_change"]
+        for call in dispatch.call_args_list
+        if "group_mode_change" in call.args[2]
+    ]
+    assert mode_events == [
+        {"function": "shuffle", "serials": [SERIAL]},
+        {"function": "repeat", "serials": [SERIAL]},
+    ]

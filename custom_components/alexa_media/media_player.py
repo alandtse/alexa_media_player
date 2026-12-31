@@ -622,11 +622,22 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     )
                     or self._get_session_parent() is None
                 ):
-                    self._clear_group_view()
-                    self._preserve_shuffle_repeat_features_from(
-                        self._effective_shuffle_repeat_features()
+                    had_group_view = (
+                        self._group_view_active
+                        or self._group_shuffle_repeat_features is not None
                     )
-                    self._apply_bluetooth_feature_restriction()
+                    self._clear_group_view()
+                    if had_group_view:
+                        self._restore_supported_features()
+                        for switch_property in ("shuffle", "repeat"):
+                            self._dispatch_group_mode_change(
+                                switch_property, [self.device_serial_number]
+                            )
+                    else:
+                        self._preserve_shuffle_repeat_features_from(
+                            self._effective_shuffle_repeat_features()
+                        )
+                        self._apply_bluetooth_feature_restriction()
                 info_changed = True
         if not event_serial:
             return

@@ -589,6 +589,11 @@ async def test_refresh_dependent_platforms_continues_after_failure(caplog):
 async def test_retry_dependent_platforms_noop_without_pending():
     """No refresh work runs when no dependent platform failed."""
     await mp.async_retry_dependent_platforms(MagicMock(), MagicMock(), {})
+    runtime = {"dependent_platform_refresh_pending": {"media_player"}}
+    with patch.object(mp.importlib, "import_module") as import_module:
+        await mp.async_retry_dependent_platforms(MagicMock(), MagicMock(), runtime)
+    import_module.assert_not_called()
+    assert runtime["dependent_platform_refresh_pending"] == {"media_player"}
 
 
 @pytest.mark.asyncio

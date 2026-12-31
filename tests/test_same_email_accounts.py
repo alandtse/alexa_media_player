@@ -582,3 +582,48 @@ async def test_unload_clears_email_device_cache() -> None:
     ):
         assert await alexa_media.async_unload_entry(hass, entry)
         assert EMAIL not in alexa_media.AlexaAPI.devices
+
+
+@pytest.mark.asyncio
+async def test_unload_waits_for_inflight_device_fetch_before_clearing_cache() -> None:
+    """Cache teardown waits for the per-email fetch lock."""
+    hass = MagicMock()
+    account = install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.com")
+    entry = account.config_entry
+    lock = asyncio.Lock()
+    await lock.acquire()
+    hass.data = {DATA_ALEXAMEDIA: {"device_fetch_locks": {EMAIL: lock}}}
+
+    async def release_lock():
+        await asyncio.sleep(0)
+        lock.release()
+
+    with (
+        patch.object(alexa_media.AlexaAPI, "devices", {EMAIL: ["stale"]}),
+        patch("custom_components.alexa_media.ALEXA_COMPONENTS", []),
+        patch("custom_components.alexa_media.DEPENDENT_ALEXA_COMPONENTS", []),
+        patch("custom_components.alexa_media.close_connections", AsyncMock()),
+    ):
+        unload = asyncio.create_task(alexa_media.async_unload_entry(hass, entry))
+        await asyncio.sleep(0)
+        assert not unload.done()
+        await release_lock()
+        assert await unload
+        assert EMAIL not in alexa_media.AlexaAPI.devices
+
+
+@pytest.mark.asyncio
+async def test_unload_without_runtime_still_clears_device_cache() -> None:
+    """A failed setup with no runtime record still clears the email cache."""
+    hass = MagicMock()
+    hass.data = {DATA_ALEXAMEDIA: {}}
+    entry = MagicMock(
+        data={"email": EMAIL, "url": "amazon.com"},
+        runtime_data=None,
+    )
+    with (
+        patch.object(alexa_media.AlexaAPI, "devices", {EMAIL: ["stale"]}),
+        patch.object(alexa_media, "get_account_or_none", return_value=None),
+    ):
+        assert await alexa_media.async_unload_entry(hass, entry)
+    assert EMAIL not in alexa_media.AlexaAPI.devices

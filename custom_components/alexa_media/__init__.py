@@ -4399,6 +4399,17 @@ async def _async_update_last_called_background(
         )
 
 
+async def _clear_device_cache(hass, email: str) -> None:
+    """Clear AlexaPy's shared email cache while serialized with active fetches."""
+    integration_data = hass.data.get(DATA_ALEXAMEDIA, {})
+    fetch_lock = integration_data.get("device_fetch_locks", {}).get(email)
+    if isinstance(fetch_lock, asyncio.Lock):
+        async with fetch_lock:
+            AlexaAPI.devices.pop(email, None)
+    else:
+        AlexaAPI.devices.pop(email, None)
+
+
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry"""
     email = entry.data["email"]
@@ -4408,6 +4419,7 @@ async def async_unload_entry(hass, entry) -> bool:
         account = get_account_or_none(hass, email, entry.data.get(CONF_URL))
     if account is None:
         # A failed setup may have left no runtime record for this entry.
+        await _clear_device_cache(hass, email)
         return True
     # Unload the Alexa lists first: if that fails, the account stays loaded,
     # because the list entities still use it.
@@ -4535,12 +4547,7 @@ async def async_unload_entry(hass, entry) -> bool:
     # The email-keyed AlexaPy cache may belong to a sibling entry on another
     # site; clear it only after all platform/task teardown and serialize with
     # any device fetch still holding the per-email lock.
-    fetch_lock = integration_data.get("device_fetch_locks", {}).get(email)
-    if fetch_lock is not None:
-        async with fetch_lock:
-            AlexaAPI.devices.pop(email, None)
-    else:
-        AlexaAPI.devices.pop(email, None)
+    await _clear_device_cache(hass, email)
     flow_key = f"{email} - {entry.data.get(CONF_URL)}"
     flows_to_remove = []
     if integration_data.get("config_flows"):
@@ -4658,6 +4665,7 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
                 hide_email(email),
                 err,
             )
+    await _clear_device_cache(hass, email)
 
 
 def _stop_display_recovery(hass, email: str, entry, *, clear_caches=False) -> None:
@@ -4727,6 +4735,7 @@ async def async_remove_entry(hass, entry) -> bool:
         _pop_relogin_listeners(hass, email, account)
     _stop_display_recovery(hass, email, entry, clear_caches=True)
     await _retire_runtime_account(hass, email, entry)
+    await _clear_device_cache(hass, email)
     _LOGGER.debug("Removing config entry: %s", hide_email(email))
     config_entries = getattr(hass, "config_entries", None)
     if config_entries is not None and any(

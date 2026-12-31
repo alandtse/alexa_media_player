@@ -3741,6 +3741,15 @@ async def test_schedule_platform_load_tracks_completion_and_failure():
     await asyncio.sleep(0)
     assert "select" in runtime["dependent_platform_refresh_pending"]
 
+    async def notify_fails():
+        raise RuntimeError("notify failed")
+
+    notify_task = mp._schedule_platform_load(hass, runtime, "notify", notify_fails())
+    with pytest.raises(RuntimeError, match="notify failed"):
+        await notify_task
+    await asyncio.sleep(0)
+    assert "notify" not in runtime["dependent_platform_refresh_pending"]
+
     from custom_components.alexa_media.helpers import mark_platform_ready
 
     mark_platform_ready(runtime, "sensor")

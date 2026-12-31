@@ -204,13 +204,12 @@ def _schedule_platform_load(hass, account_dict, component, coro):
 
         def _done(completed):
             tasks.discard(completed)
-            if not track_pending:
-                return
             if completed.cancelled():
-                pending.add(component)
+                if track_pending:
+                    pending.add(component)
                 return
             error = completed.exception()
-            if error is not None:
+            if track_pending and error is not None:
                 pending.add(component)
 
         task.add_done_callback(_done)

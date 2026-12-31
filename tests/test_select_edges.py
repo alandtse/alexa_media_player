@@ -646,3 +646,25 @@ async def test_alarm_select_option_success_and_failure():
     set_failed.assert_awaited_once_with(login, "SOUND-SERIAL", "TYPE", "s1")
     assert entity.current_option == "Two"
     entity.async_write_ha_state.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_setup_clears_pending_marker_without_devices():
+    """A successful empty select setup clears its pending refresh marker."""
+    hass = MagicMock()
+    login = MagicMock(email=EMAIL, url="amazon.com")
+    runtime = install_account(
+        hass,
+        EMAIL,
+        {
+            **make_account(login),
+            "dependent_platform_refresh_pending": {"select"},
+        },
+    )
+
+    result = await async_setup_platform(
+        hass, {CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}, MagicMock()
+    )
+
+    assert result is True
+    assert runtime["dependent_platform_refresh_pending"] == set()

@@ -556,3 +556,48 @@ async def test_light_setup_skips_existing_entities_and_marks_ready():
 
     assert add_devices.call_args.args[1] == []
     assert account["dependent_platform_refresh_pending"] == set()
+
+
+async def test_light_rejected_add_keeps_storage_empty_for_retry():
+    """A rejected add does not record lights or clear the pending marker."""
+    hass = MagicMock()
+    hass.config.as_dict.return_value = {"components": set()}
+    account = _account(
+        [
+            {
+                "id": "light-1",
+                "name": "Desk Lamp",
+                "is_hue_v1": False,
+                "brightness": True,
+                "color": False,
+                "color_temperature": False,
+            }
+        ]
+    )
+    account["dependent_platform_refresh_pending"] = {"light"}
+
+    with (
+        patch("custom_components.alexa_media.light.get_account", return_value=account),
+        patch(
+            "custom_components.alexa_media.light.add_devices",
+            AsyncMock(side_effect=[False, True]),
+        ) as add_devices,
+    ):
+        assert (
+            await light_platform.async_setup_platform(
+                hass, {"email": EMAIL}, MagicMock()
+            )
+            is False
+        )
+        assert account["entities"]["light"] == []
+        assert account["dependent_platform_refresh_pending"] == {"light"}
+        assert (
+            await light_platform.async_setup_platform(
+                hass, {"email": EMAIL}, MagicMock()
+            )
+            is True
+        )
+
+    assert len(account["entities"]["light"]) == 1
+    assert account["dependent_platform_refresh_pending"] == set()
+    assert add_devices.await_count == 2

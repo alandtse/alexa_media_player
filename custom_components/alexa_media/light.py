@@ -99,7 +99,6 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
                     light_entity["name"],
                 )
                 light = AlexaLight(coordinator, account_dict["login_obj"], light_entity)
-                account_dict["entities"]["light"].append(light)
                 devices.append(light)
             else:
                 _LOGGER.debug(
@@ -115,6 +114,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         exclude_filter,
     )
     if result:
+        account_dict["entities"]["light"].extend(devices)
         mark_platform_ready(account_dict, "light")
     return result
 

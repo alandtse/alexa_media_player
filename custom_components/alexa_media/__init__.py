@@ -4403,9 +4403,6 @@ async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry"""
     email = entry.data["email"]
     _LOGGER.debug("Unloading entry: %s", hide_email(email))
-    # The email-keyed AlexaPy cache may belong to a sibling entry on another
-    # site; never let it survive this entry's unload as a fallback.
-    AlexaAPI.devices.pop(email, None)
     account = getattr(entry, "runtime_data", None)
     if account is None:
         account = get_account_or_none(hass, email, entry.data.get(CONF_URL))
@@ -4535,6 +4532,15 @@ async def async_unload_entry(hass, entry) -> bool:
     # Clean up config flows in progress. Another entry can share the email on a
     # different Amazon site, so match the owning entry instead of the email.
     integration_data = hass.data.get(DATA_ALEXAMEDIA, {})
+    # The email-keyed AlexaPy cache may belong to a sibling entry on another
+    # site; clear it only after all platform/task teardown and serialize with
+    # any device fetch still holding the per-email lock.
+    fetch_lock = integration_data.get("device_fetch_locks", {}).get(email)
+    if fetch_lock is not None:
+        async with fetch_lock:
+            AlexaAPI.devices.pop(email, None)
+    else:
+        AlexaAPI.devices.pop(email, None)
     flow_key = f"{email} - {entry.data.get(CONF_URL)}"
     flows_to_remove = []
     if integration_data.get("config_flows"):

@@ -563,7 +563,13 @@ async def test_global_last_called_update_discards_a_replaced_runtime() -> None:
 async def test_unload_clears_email_device_cache() -> None:
     """Unloading one of two same-email entries drops the shared cache."""
     hass = MagicMock()
-    account = install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.com")
+    install_account(hass, EMAIL, {"login_obj": MagicMock()}, url="amazon.co.uk")
+    account = install_account(
+        hass,
+        EMAIL,
+        {"login_obj": MagicMock()},
+        url="amazon.com",
+    )
     entry = account.config_entry
 
     with (

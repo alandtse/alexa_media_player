@@ -101,11 +101,6 @@ async def async_setup_platform(
         account_dict["entities"]["alarm_control_panel"]
     ):
         devices.append(alexa_client)
-        (
-            get_account(hass, account, account_url)["entities"]["alarm_control_panel"][
-                alexa_client.unique_id
-            ]
-        ) = alexa_client
     else:
         _LOGGER.debug(
             "%s: Skipping already added device: %s", hide_email(account), alexa_client
@@ -118,6 +113,10 @@ async def async_setup_platform(
         exclude_filter,
     )
     if result:
+        if devices:
+            (
+                account_dict["entities"]["alarm_control_panel"][alexa_client.unique_id]
+            ) = alexa_client
         mark_platform_ready(account_dict, "alarm_control_panel")
     return result
 

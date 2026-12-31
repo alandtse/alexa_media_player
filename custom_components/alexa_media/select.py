@@ -115,6 +115,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account_dict["entities"]["select"].extend(bluetooth_selects)
 
     if not devices:
+        mark_platform_ready(account_dict, "select")
         return True
 
     async def _add_kids_selects() -> bool:

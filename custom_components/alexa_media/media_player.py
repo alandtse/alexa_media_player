@@ -193,8 +193,10 @@ def _fetch_tts_audio(media_url: str, output_file_path: str) -> None:
 
 def _schedule_platform_load(hass, account_dict, component, coro):
     """Schedule a dependent platform load and track its completion."""
+    track_pending = component in _DEPENDENT_REFRESH_COMPONENTS
     pending = account_dict.setdefault(_DEPENDENT_REFRESH_PENDING, set())
-    pending.add(component)
+    if track_pending:
+        pending.add(component)
     task = hass.async_create_task(coro)
     if isinstance(task, asyncio.Future):
         tasks = account_dict.setdefault("platform_load_tasks", set())
@@ -202,6 +204,8 @@ def _schedule_platform_load(hass, account_dict, component, coro):
 
         def _done(completed):
             tasks.discard(completed)
+            if not track_pending:
+                return
             if completed.cancelled():
                 pending.add(component)
                 return

@@ -1923,7 +1923,11 @@ class AlarmSensor(AlexaMediaNotificationSensor):
             self._account,
             getattr(getattr(self._client, "_login", None), "url", None),
         )
-        return bool(account and account.get("mobile_alarm_snapshot_ready"))
+        return bool(
+            account
+            and self._client.device_serial_number
+            in account.get("mobile_alarm_observed", ())
+        )
 
 
 class TimerSensor(AlexaMediaNotificationSensor):

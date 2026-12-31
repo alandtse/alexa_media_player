@@ -34,6 +34,25 @@ def test_notification_sensor_uses_its_client_marketplace_for_polling():
     assert sensor.should_poll is False
 
 
+def test_mobile_alarm_sensor_requires_endpoint_specific_coverage():
+    hass = MagicMock()
+    account = install_account(
+        hass, "test@example.com", {"mobile_alarm_observed": set()}
+    )
+    phone = object.__new__(AlarmSensor)
+    phone.hass = hass
+    phone._mobile_alarm = True
+    phone._account = "test@example.com"
+    phone._client = SimpleNamespace(
+        device_serial_number="phone", _login=SimpleNamespace(url="amazon.com")
+    )
+    assert phone.available is False
+    account["mobile_alarm_observed"] = {"other"}
+    assert phone.available is False
+    account["mobile_alarm_observed"] = {"phone", "other"}
+    assert phone.available is True
+
+
 class TestUpdateRecurringAlarm:
     """Test the _update_recurring_alarm method of AlexaMediaNotificationSensor.
 

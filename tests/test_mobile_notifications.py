@@ -56,7 +56,7 @@ async def test_alarm_snapshot_retained_and_recovered(monkeypatch):
     get_alarms.assert_not_awaited()
     state.update(account())
     rows = await refresh()
-    assert state["mobile_alarm_snapshot_ready"]
+    assert state["mobile_alarm_observed"] == {"phone"}
     assert rows[1]["deviceSerialNumber"] == "phone"
     rows[1]["status"] = "OFF"
     assert (await refresh())[1]["status"] == "ON"
@@ -953,7 +953,7 @@ async def test_inventory_initializes_alarms_without_saved_timers(
     get_alarms.assert_awaited_once_with(login)
     get_timer.assert_not_called()
     legacy_read.assert_not_called()
-    assert state["mobile_alarm_snapshot_ready"]
+    assert state["mobile_alarm_observed"] == {"phone"}
     assert not state["mobile_alarm_retry_at"]
     rows, timestamp = publish.call_args.args
     assert rows[-1]["notificationIndex"] == "alarm"
@@ -965,6 +965,102 @@ async def test_inventory_initializes_alarms_without_saved_timers(
     amp._schedule_mobile_inventory_recovery(state, {"phone"})
     assert state["mobile_notification_task"] is task
     get_alarms.assert_awaited_once_with(login)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_read", [False, True])
+async def test_new_mobile_alarm_serial_requires_its_own_successful_read(
+    monkeypatch, during_read
+):
+    state = account()
+    devices = state["devices"]["media_player"]
+    state["mobile_timer_store_loaded"] = True
+    login = state["login_obj"] = SimpleNamespace(email="test@example.com")
+    hass = SimpleNamespace(async_create_task=asyncio.create_task)
+    publish = Mock()
+    legacy = [{"type": "Reminder", "deviceSerialNumber": "echo"}]
+    stamp = amp.dt.utcnow()
+    state.update(
+        legacy_notification_rows=legacy,
+        legacy_notification_timestamp=stamp,
+        legacy_notification_read_started=10.0,
+    )
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(amp, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    unsubscribe = Mock()
+    later = Mock(return_value=unsubscribe)
+    monkeypatch.setattr(amp, "async_call_later", later)
+    monkeypatch.setattr(mobile, "ZoneInfo", lambda _: timezone.utc)
+    first_started = asyncio.Event()
+    release = asyncio.Event()
+    alarm = {
+        "alarmToken": "alarm",
+        "endpointIds": [f"phone@{mobile.ANDROID_TYPE}"],
+        "status": "ON",
+        "trigger": {"scheduledTime": "2026-12-23T18:00:00", "timeZoneId": "UTC"},
+    }
+    responses = iter(([alarm], None, []))
+
+    async def read_alarms(_login):
+        response = next(responses)
+        if response == [alarm]:
+            first_started.set()
+            await release.wait()
+        return response
+
+    get_alarms = AsyncMock(side_effect=read_alarms)
+    legacy_read = AsyncMock(return_value=None)
+    monkeypatch.setattr(amp.AlexaAPI, "get_alarms", get_alarms)
+    monkeypatch.setattr(amp.AlexaAPI, "get_notifications", legacy_read)
+    state["schedule_mobile_notification_refresh"] = lambda: (
+        amp._schedule_mobile_notification_refresh(hass, state, lambda: state, publish)
+    )
+    amp._schedule_mobile_inventory_recovery(state, {"phone"})
+    task = state["mobile_notification_task"]
+    try:
+        await asyncio.wait_for(first_started.wait(), timeout=1)
+        if during_read:
+            devices["phone2"] = devices["phone"].copy()
+            assert not state.get("mobile_alarm_observed")
+            amp._schedule_mobile_inventory_recovery(state, {"phone", "phone2"})
+            assert state["mobile_notification_task"] is task
+        release.set()
+        await asyncio.wait_for(task, timeout=1)
+        if not during_read:
+            assert state["mobile_alarm_observed"] == {"phone"}
+            devices["phone2"] = devices["phone"].copy()
+            amp._schedule_mobile_inventory_recovery(state, {"phone", "phone2"})
+            assert state["mobile_notification_task"] is not task
+            await asyncio.wait_for(state["mobile_notification_task"], timeout=1)
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    assert get_alarms.await_args_list == [call(login), call(login)]
+    assert state["mobile_alarm_observed"] == {"phone"}
+    rows, timestamp = publish.call_args.args
+    assert rows[0] == legacy[0]
+    assert rows[1]["deviceSerialNumber"] == "phone"
+    assert timestamp == stamp
+    assert state["mobile_alarm_retry_at"] == 160.0
+    assert later.call_args.args[1] == 60.0
+
+    task = state["mobile_notification_task"]
+    clock.now = 159.0
+    amp._schedule_mobile_inventory_recovery(state, {"phone", "phone2"})
+    assert state["mobile_notification_task"] is task
+    unsubscribe.assert_not_called()
+    later.assert_called_once()
+    clock.now = 160.0
+    later.call_args.args[2](None)
+    await asyncio.wait_for(state["mobile_notification_task"], timeout=1)
+    assert get_alarms.await_args_list == [call(login)] * 3
+    assert state["mobile_alarm_observed"] == {"phone", "phone2"}
+    assert publish.call_args.args == (legacy, stamp)
+    assert publish.call_args.kwargs == {"read_started": 10.0}
+    legacy_read.assert_not_called()
 
 
 @pytest.mark.asyncio

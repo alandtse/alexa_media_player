@@ -1691,7 +1691,7 @@ def _schedule_mobile_inventory_recovery(account, mobile_serials):
     if mobile_serials and (
         not account.get("mobile_timer_store_loaded")
         or (
-            not account.get("mobile_alarm_snapshot_ready")
+            mobile_serials.difference(account.get("mobile_alarm_observed", ()))
             and time.monotonic() >= account.get("mobile_alarm_retry_at", 0)
         )
         or any(
@@ -1820,7 +1820,9 @@ async def async_merge_mobile_notifications(
                 account_dict["mobile_alarm_retry_at"] = time.monotonic() + 60
             else:
                 account_dict["mobile_alarm_retry_at"] = 0
-                account_dict["mobile_alarm_snapshot_ready"] = True
+                # Coverage belongs to the inventory captured before the read,
+                # not endpoints discovered while the request was in flight.
+                account_dict["mobile_alarm_observed"] = set(mobile_devices)
                 account_dict["mobile_alarm_rows"] = mobile
 
         # Preserve the last complete newer snapshot on a failed/partial read.

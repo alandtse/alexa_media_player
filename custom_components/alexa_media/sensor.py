@@ -71,6 +71,12 @@ from .helpers import (
     is_http2_enabled,
     safe_get,
 )
+from .mobile_app import (
+    MOBILE_ALARM_SOURCE,
+    MOBILE_APP,
+    MOBILE_TIMER_SOURCE,
+    MobileTimerRun,
+)
 from .services import alarm_days
 
 _LOGGER = logging.getLogger(__name__)
@@ -144,7 +150,23 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
                 notifications = account_dict.get("notifications") or {}
                 key_notifications = notifications.get(key, {})
                 n_type_dict = key_notifications.get(n_type, {})
-                if (
+                if n_type == "Alarm" and device.get(MOBILE_APP):
+                    alexa_client = class_(
+                        account_dict["entities"]["media_player"][key],
+                        n_type_dict,
+                        account,
+                        debug=debug,
+                        mobile_alarm=True,
+                    )
+                elif n_type == "Timer" and device.get(MOBILE_APP):
+                    alexa_client = class_(
+                        account_dict["entities"]["media_player"][key],
+                        n_type_dict,
+                        account,
+                        debug=debug,
+                        mobile_timer=True,
+                    )
+                elif (
                     n_type in ("Alarm", "Timer")
                     and "TIMERS_AND_ALARMS" in device["capabilities"]
                 ):
@@ -154,12 +176,13 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
                         account,
                         debug=debug,
                     )
-                elif n_type in ("Reminder") and "REMINDERS" in device["capabilities"]:
+                elif n_type == "Reminder" and "REMINDERS" in device["capabilities"]:
                     alexa_client = class_(
                         account_dict["entities"]["media_player"][key],
                         n_type_dict,
                         account,
                         debug=debug,
+                        mobile_reminder=bool(device.get(MOBILE_APP)),
                     )
                 else:
                     continue
@@ -855,6 +878,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
     def _is_active_notification(self, item, _now):
         """Return whether a notification should be considered active."""
         status = item[1].get("status")
+        if item[1].get(MOBILE_TIMER_SOURCE):
+            trigger = dt.parse_datetime(item[1]["triggerTime"])
+            return status == "ON" and trigger is not None and trigger > _now
         if status == "ON":
             return True
 
@@ -911,7 +937,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
             (
                 item[1]
                 for item in self._active
-                if (item[1].get(self._sensor_property) or 0) > 0
+                if item[1].get(MOBILE_TIMER_SOURCE)
+                or (item[1].get(self._sensor_property) or 0) > 0
             ),
             None,
         )
@@ -925,6 +952,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 item[1]
                 for item in self._active
                 if item[1].get("id") == timer_id
+                and not item[1].get(MOBILE_TIMER_SOURCE)
                 and (item[1].get(self._sensor_property) or 0) <= 0
             ),
             None,
@@ -1231,6 +1259,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             item[1].get("id")
             for item in previous_active
             if item[1] is not self._prior_value
+            and not item[1].get(MOBILE_TIMER_SOURCE)
             and (item[1].get(self._sensor_property) or 0) > 0
         }
         for item in self._active:
@@ -1405,7 +1434,12 @@ class AlexaMediaNotificationSensor(SensorEntity):
             (alarm[1] for alarm in self._all if alarm[1].get("id") == self._amz_id),
             None,
         )
-        if alarm_just_dismissed(alarm, self._status, self._version):
+        if (
+            alarm
+            and not alarm.get(MOBILE_ALARM_SOURCE)
+            and not alarm.get(MOBILE_TIMER_SOURCE)
+            and alarm_just_dismissed(alarm, self._status, self._version)
+        ):
             self._dismissed = dt.now().isoformat()
 
         previous_value = self._attr_native_value
@@ -1496,6 +1530,9 @@ class AlexaMediaNotificationSensor(SensorEntity):
         ):
             return value
         naive_time = dt.parse_datetime(value[1][self._sensor_property])
+        if value[1].get(MOBILE_ALARM_SOURCE) and naive_time and naive_time.tzinfo:
+            value[1][self._sensor_property] = naive_time
+            return value
         timezone = dt.get_time_zone(
             self._client._timezone  # pylint: disable=protected-access
         )
@@ -1533,6 +1570,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
         if self._sensor_property == "remainingTime":
             return value
         next_item = value[1]
+        if next_item.get(MOBILE_TIMER_SOURCE):
+            return value
         alarm = next_item[self._sensor_property]
         reminder = None
         recurrence = []
@@ -1638,6 +1677,11 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 return
         except AttributeError:
             pass
+
+        if "mobile_timer_confirmed" in event:
+            if self._type == "Timer" and self._mobile_timer:
+                self._observe_mobile_timer(*event["mobile_timer_confirmed"])
+            return
 
         # Global refresh: any time we rebuild the notifications snapshot
         if "notifications_refreshed" in event:
@@ -1850,8 +1894,11 @@ class AlarmSensor(AlexaMediaNotificationSensor):
 
     _attr_translation_key = "next_alarm"
 
-    def __init__(self, client, n_json, account, debug: bool = False):
+    def __init__(
+        self, client, n_json, account, debug: bool = False, *, mobile_alarm=False
+    ):
         """Initialize the Alexa sensor."""
+        self._mobile_alarm = mobile_alarm
         # Class info
         self._type = "Alarm"
         super().__init__(
@@ -1864,14 +1911,38 @@ class AlarmSensor(AlexaMediaNotificationSensor):
             debug=debug,
         )
 
+    @property
+    def available(self) -> bool:
+        """Cloud alarm availability does not depend on phone playback."""
+        if not self._mobile_alarm:
+            return super().available
+        if not getattr(self, "hass", None):
+            return False
+        account = get_account(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        )
+        return bool(
+            account
+            and self._client.device_serial_number
+            in account.get("mobile_alarm_observed", ())
+        )
+
 
 class TimerSensor(AlexaMediaNotificationSensor):
     """Representation of a Alexa Timer sensor."""
 
     _attr_translation_key = "next_timer"
 
-    def __init__(self, client, n_json, account, debug: bool = False):
+    def __init__(
+        self, client, n_json, account, debug: bool = False, *, mobile_timer=False
+    ):
         """Initialize the Alexa sensor."""
+        self._mobile_timer = mobile_timer
+        self._mobile_timer_events: dict[
+            tuple[str, datetime.datetime], tuple[Callable, MobileTimerRun]
+        ] = {}
         # Class info
         self._type = "Timer"
         super().__init__(
@@ -1888,7 +1959,157 @@ class TimerSensor(AlexaMediaNotificationSensor):
             debug=debug,
         )
 
+    @property
+    def available(self) -> bool:
+        """Do not claim startup timer discovery before a successful direct read."""
+        if not self._mobile_timer:
+            return super().available
+        if not getattr(self, "hass", None):
+            return False
+        account = get_account(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        )
+        serial = self._client.device_serial_number
+        if not account or serial not in account.get("mobile_timer_observed", set()):
+            return False
+        # A failed refresh cannot invalidate an already verified active timer.
+        now = dt.utcnow()
+        if any(
+            key[0] == serial and dt.parse_datetime(row["triggerTime"]) > now
+            for key, row in account.get("mobile_timer_rows", {}).items()
+        ):
+            return True
+        return not any(
+            key[0] == serial
+            for key in (
+                account.get("mobile_timer_recovery", set())
+                | account.get("mobile_timer_hints", {}).keys()
+            )
+        )
+
+    def _schedule_event(self, event, when) -> None:
+        """Leave direct-read mobile runs to the per-timer scheduler."""
+        if not (self._mobile_timer and event[1].get(MOBILE_TIMER_SOURCE)):
+            super()._schedule_event(event, when)
+
+    def _process_raw_notifications(self):
+        super()._process_raw_notifications()
+        if self._mobile_timer:
+            self._sync_mobile_timer_events()
+
+    def _observe_mobile_timer(self, owner, key, row, run) -> None:
+        """Schedule an exact confirmed run without waiting for a snapshot."""
+        serial, timer_id = key
+        if serial != self._client.device_serial_number or run.cancelled:
+            return
+        account = get_account(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        )
+        if owner is not account or account.get("last_called_service_unloading"):
+            return
+        self._ensure_mobile_timer_event((timer_id, run.deadline), (timer_id, row), run)
+
+    def _ensure_mobile_timer_event(self, key, event, run) -> None:
+        """Reuse the same run's tracker and replace only a superseded run."""
+        if run.cancelled or run.fired:
+            return
+        previous = self._mobile_timer_events.get(key)
+        if previous is not None:
+            if previous[1] is run:
+                return
+            previous[0]()
+        self._schedule_mobile_timer_event(key, event, run)
+
+    def _sync_mobile_timer_events(self) -> None:
+        """Reconcile trackers with authoritative runs, not stale published rows."""
+        now = dt.utcnow()
+        account = get_account(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        )
+        runs = account.get("mobile_timer_runs", {}) if account else {}
+        serial = self._client.device_serial_number
+        for key, (cancel, run) in list(self._mobile_timer_events.items()):
+            timer_id, deadline = key
+            # A verified run may precede publication. Do not cancel it just
+            # because the preceding sensor snapshot does not contain it.
+            if run.cancelled or (
+                deadline > now and runs.get((serial, timer_id)) is not run
+            ):
+                del self._mobile_timer_events[key]
+                cancel()
+
+        # An expired confirmation may have been retired before registration.
+        due = account.get("mobile_timer_due", {}) if account else {}
+        for (device_serial, timer_id, deadline), (row, run) in due.items():
+            if device_serial == serial:
+                self._ensure_mobile_timer_event(
+                    (timer_id, deadline), (timer_id, {**row, "remainingTime": 0}), run
+                )
+
+        # A confirmation may precede listener registration and publication.
+        # Seed from authoritative rows paired with their exact run guards.
+        rows = account.get("mobile_timer_rows", {}) if account else {}
+        for (device_serial, timer_id), row in rows.items():
+            if device_serial != serial:
+                continue
+            deadline = dt.as_utc(dt.parse_datetime(row["triggerTime"]))
+            run = runs.get((serial, timer_id))
+            if run is not None and run.deadline == deadline:
+                event = (
+                    timer_id,
+                    {
+                        **row,
+                        "remainingTime": max(
+                            0, int((deadline - now).total_seconds() * 1000)
+                        ),
+                    },
+                )
+                self._ensure_mobile_timer_event((timer_id, deadline), event, run)
+
+    def _schedule_mobile_timer_event(self, key, event, run) -> None:
+        """Emit the observed run at its absolute deadline exactly once."""
+        _, deadline = key
+
+        @callback
+        def _fire(time_date) -> None:
+            current = self._mobile_timer_events.get(key)
+            if current is None or current[0] is not cancel:
+                return
+            del self._mobile_timer_events[key]
+            if run.cancelled or run.fired:
+                return
+            run.fired = True
+            self._trigger_event(time_date, event)
+
+        cancel = async_track_point_in_utc_time(self.hass, _fire, deadline)
+        self._mobile_timer_events[key] = (cancel, run)
+
+    def _cancel_mobile_timer_events(self) -> None:
+        """Discard pending callbacks when the entity unloads."""
+        events = list(self._mobile_timer_events.values())
+        self._mobile_timer_events.clear()
+        for cancel, _run in events:
+            cancel()
+
+    async def async_will_remove_from_hass(self):
+        """Cancel per-timer callbacks in addition to the legacy trackers."""
+        self._cancel_mobile_timer_events()
+        await super().async_will_remove_from_hass()
+
+    def _trigger_event(self, time_date, event=None) -> None:
+        super()._trigger_event(time_date, event)
+        if self._mobile_timer:
+            self.schedule_update_ha_state(True)
+
     def _process_state(self, value) -> Optional[datetime.datetime]:
+        if value and value.get(MOBILE_TIMER_SOURCE):
+            return dt.as_local(dt.parse_datetime(value["triggerTime"]))
         return (
             dt.as_local(
                 self._timestamp
@@ -1931,8 +2152,11 @@ class ReminderSensor(AlexaMediaNotificationSensor):
 
     _attr_translation_key = "next_reminder"
 
-    def __init__(self, client, n_json, account, debug: bool = False):
+    def __init__(
+        self, client, n_json, account, debug: bool = False, *, mobile_reminder=False
+    ):
         """Initialize the Alexa sensor."""
+        self._mobile_reminder = mobile_reminder
         self._type = "Reminder"
         super().__init__(
             client,
@@ -1955,6 +2179,22 @@ class ReminderSensor(AlexaMediaNotificationSensor):
             )
             if value
             else None
+        )
+
+    @property
+    def available(self) -> bool:
+        """Mobile reminders depend on the legacy cloud snapshot, not playback."""
+        if not self._mobile_reminder:
+            return super().available
+        if not getattr(self, "hass", None):
+            return False
+        account = get_account(
+            self.hass,
+            self._account,
+            getattr(getattr(self._client, "_login", None), "url", None),
+        )
+        return bool(
+            account and (account.get("notifications") or {}).get("process_timestamp")
         )
 
     @property

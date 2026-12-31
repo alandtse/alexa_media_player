@@ -97,6 +97,7 @@ from .helpers import (
     report_relogin_required,
     safe_get,
 )
+from .mobile_app import ANDROID_TYPE, MOBILE_ALARM_SOURCE, MOBILE_APP, REGISTRATION_TYPE
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -961,6 +962,10 @@ class AlexaMediaServices:
         login_obj, serial, device_type = self._resolve_device(entity_id)
         if not login_obj:
             return False
+        if device_type in (ANDROID_TYPE, REGISTRATION_TYPE):
+            raise ServiceValidationError(
+                "Amazon Kids writes are not supported on Alexa mobile endpoints"
+            )
         child_id = await self._resolve_child_id(login_obj, child)
         if not child_id:
             return False
@@ -982,6 +987,10 @@ class AlexaMediaServices:
         login_obj, serial, device_type = self._resolve_device(entity_id)
         if not login_obj:
             return False
+        if device_type in (ANDROID_TYPE, REGISTRATION_TYPE):
+            raise ServiceValidationError(
+                "Amazon Kids writes are not supported on Alexa mobile endpoints"
+            )
         await AlexaAPI.disable_child_mode(login_obj, serial, device_type)
         _LOGGER.debug("Disabled Amazon Kids on %s", entity_id)
         await self._async_refresh_kids(login_obj)
@@ -1033,7 +1042,9 @@ class AlexaMediaServices:
                 raise ServiceValidationError(message)
             raise HomeAssistantError(message)
 
-    def _resolve_alarm_device(self, entity_id, *, require_valid_zone=False):
+    def _resolve_alarm_device(
+        self, entity_id, *, writable=False, require_valid_zone=False
+    ):
         """Resolve a media_player entity_id to (login_obj, serial, device_type, time_zone)."""
         login_obj, serial, device_type = self._resolve_device(entity_id)
         if not login_obj:
@@ -1041,10 +1052,12 @@ class AlexaMediaServices:
         account = get_account_or_none(
             self.hass, login_obj.email, getattr(login_obj, "url", None)
         )
-        time_zone_id = safe_get(
-            account,
-            ["devices", "media_player", serial, "timeZoneId"],
-        )
+        device = safe_get(account, ["devices", "media_player", serial], {}) or {}
+        if writable and device.get(MOBILE_APP):
+            raise ServiceValidationError(
+                "Alarm writes are not supported on Alexa mobile endpoints"
+            )
+        time_zone_id = device.get("timeZoneId")
         time_zone = None
         if isinstance(time_zone_id, str) and time_zone_id:
             try:
@@ -1066,7 +1079,7 @@ class AlexaMediaServices:
     ):
         """Resolve an ID or index within one notification kind on an Echo."""
         login_obj, serial, _, time_zone = self._resolve_alarm_device(
-            entity_id, require_valid_zone=require_valid_zone
+            entity_id, writable=True, require_valid_zone=require_valid_zone
         )
         account = get_account_or_none(
             self.hass, login_obj.email, getattr(login_obj, "url", None)
@@ -1074,6 +1087,10 @@ class AlexaMediaServices:
         notifications = safe_get(account, ["notifications", serial, kind], {})
         for index, notification in notifications.items():
             if notification_id in (index, notification.get("id")):
+                if kind == "Alarm" and notification.get(MOBILE_ALARM_SOURCE):
+                    raise ServiceValidationError(
+                        "Projected mobile alarms are read-only"
+                    )
                 return login_obj, serial, notification, time_zone
         raise ServiceValidationError(
             f"{kind} {notification_id} not found on {entity_id}"
@@ -1256,7 +1273,7 @@ class AlexaMediaServices:
         elif music_provider or music_entity:
             raise ServiceValidationError("Music parameters require alarm_type: music")
         login_obj, serial, device_type, time_zone = self._resolve_alarm_device(
-            entity_id, require_valid_zone=True
+            entity_id, writable=True, require_valid_zone=True
         )
         schedule = resolve_alarm_schedule(call.data.get(ATTR_TIME), days, time_zone)
         if sound_id:

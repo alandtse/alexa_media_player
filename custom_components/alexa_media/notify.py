@@ -20,6 +20,7 @@ from homeassistant.components.notify import (
     SERVICE_NOTIFY,
     BaseNotificationService,
 )
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.group import expand_entity_ids
 import voluptuous as vol
 
@@ -36,6 +37,7 @@ from .helpers import (
     last_called_target_key,
     retry_async,
 )
+from .mobile_app import ANDROID_TYPE, REGISTRATION_TYPE
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -202,7 +204,7 @@ class AlexaNotificationService(BaseNotificationService):
         """Return a list of Alexa devices."""
         devices = []
         for _, account_dict in iter_accounts(self.hass):
-            devices = devices + list(account_dict["entities"]["media_player"].values())
+            devices.extend(account_dict["entities"]["media_player"].values())
         return devices
 
     @staticmethod
@@ -300,9 +302,21 @@ class AlexaNotificationService(BaseNotificationService):
             expanded_targets.append(target)
 
         entities = self.convert(expanded_targets, type_="entities")
+        data_type = data.get("type", "tts")
+        # Validate all resolved targets before creating any delivery tasks.
+        # The iOS device type also identifies AMP's emulated registration;
+        # this check does not discover or promote that registration as a phone.
+        # Use the device type, not the Android playback implementation.
+        if data_type in ("tts", "announce", "dropin_notification") and any(
+            getattr(entity, "_device_type", None) in (ANDROID_TYPE, REGISTRATION_TYPE)
+            for entity in entities
+        ):
+            raise ServiceValidationError(
+                f"Alexa mobile app endpoints do not support {data_type} "
+                "notifications. Use type: push instead."
+            )
         tasks = []
         for account, account_dict in iter_accounts(self.hass):
-            data_type = data.get("type", "tts")
             for alexa in account_dict["entities"]["media_player"].values():
                 if data_type == "tts":
                     targets = self.convert(

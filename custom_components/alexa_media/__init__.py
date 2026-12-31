@@ -49,7 +49,9 @@ from homeassistant.data_entry_flow import UnknownFlow
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.issue_registry import IssueSeverity, async_create_issue
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.loader import async_get_integration
 from homeassistant.util import dt, slugify
@@ -132,6 +134,21 @@ from .helpers import (
     safe_get,
 )
 from .metrics import AlexaMetrics, get_metrics
+from .mobile_app import (
+    MOBILE_ALARM_SOURCE,
+    MOBILE_APP,
+    MOBILE_TIMER_SOURCE,
+    MobileTimerRun,
+    expand_mobile_apps,
+    merge_mobile_alarm_rows,
+    merge_mobile_timer_rows,
+    mobile_alarm_rows,
+    mobile_notification_serial,
+    mobile_timer_identity,
+    mobile_timer_row,
+    restore_mobile_timer_ids,
+    serialize_mobile_timer_ids,
+)
 from .notify import async_unload_entry as notify_async_unload_entry
 from .registration import async_registration_app_name
 from .runtime_data import AlexaRuntimeData
@@ -1541,6 +1558,566 @@ async def _run_deferred_dnd_update(
             deferred_tasks.discard(asyncio.current_task())
 
 
+def mobile_timer_store(hass, entry_id):
+    """Create versioned storage scoped to this config entry."""
+    return Store(hass, 1, f"{DOMAIN}.{entry_id}.mobile_timers")
+
+
+async def async_load_mobile_timer_ids(hass, account, entry_id):
+    """Seed recovery IDs but never expose persisted state as confirmed."""
+    if account.get("mobile_timer_store_loaded"):
+        return
+    account["mobile_timer_entry_id"] = entry_id
+    store = mobile_timer_store(hass, entry_id)
+    try:
+        data = await store.async_load()
+    except Exception as exc:
+        _LOGGER.warning("Mobile timer storage load failed: %s", type(exc).__name__)
+        return
+    account["mobile_timer_store_loaded"] = True
+    restored = restore_mobile_timer_ids(data, dt.utcnow())
+    account["mobile_timer_store"] = store
+    known = account.setdefault("mobile_timer_known", {})
+    recovery = account.setdefault("mobile_timer_recovery", set())
+    recovery.update(key for key in restored if key not in known)
+    account["mobile_timer_known"] = {**restored, **known}
+    # Compare against the original data so expired records are removed on refresh.
+    account["mobile_timer_saved"] = data
+    _LOGGER.debug("Mobile timer storage: %s IDs to revalidate", len(restored))
+
+
+async def async_save_mobile_timer_ids(account):
+    """Persist confirmed identities after changes; retry storage errors later."""
+    store = account.get("mobile_timer_store")
+    if store is None:
+        return
+    data = serialize_mobile_timer_ids(account.get("mobile_timer_known", {}))
+    if data == account.get("mobile_timer_saved"):
+        return
+    try:
+        await store.async_save(data)
+    except Exception as exc:
+        _LOGGER.warning("Mobile timer storage save failed: %s", type(exc).__name__)
+        return
+    account["mobile_timer_saved"] = data
+
+
+def merge_cached_mobile_notifications(account, raw_notifications):
+    """Project the latest confirmed mobile rows without awaiting I/O."""
+    mobile_devices = {
+        serial
+        for serial, device in account["devices"]["media_player"].items()
+        if device.get(MOBILE_APP)
+    }
+    if not mobile_devices:
+        return raw_notifications
+    alarms = [
+        row.copy()
+        for row in account.get("mobile_alarm_rows", [])
+        if row["deviceSerialNumber"] in mobile_devices
+    ]
+    timers = {
+        key: row
+        for key, row in account.get("mobile_timer_rows", {}).items()
+        if key[0] in mobile_devices
+    }
+    return merge_mobile_timer_rows(
+        merge_mobile_alarm_rows(raw_notifications, alarms), timers, dt.utcnow()
+    )
+
+
+async def async_publish_notification_snapshot(
+    hass,
+    account,
+    login,
+    raw_notifications,
+    owned_account,
+    publish,
+    *,
+    read_started,
+    accept_legacy=True,
+    defer_mobile=False,
+):
+    """Publish legacy data immediately and enrich the latest snapshot separately."""
+    if owned_account() is not account or account.get("last_called_service_unloading"):
+        return
+    if accept_legacy:
+        account["legacy_notification_rows"] = raw_notifications
+        account["legacy_notification_timestamp"] = dt.utcnow()
+        account["legacy_notification_read_started"] = read_started
+        publish(
+            merge_cached_mobile_notifications(account, raw_notifications),
+            account["legacy_notification_timestamp"],
+            read_started=read_started,
+        )
+    if not any(
+        device.get(MOBILE_APP) for device in account["devices"]["media_player"].values()
+    ):
+        return
+    if defer_mobile and not accept_legacy:
+        # A superseded worker read is followed by a fresh legacy read.
+        # Do not republish the newer snapshot before that reread.
+        return
+
+    # Recovery callbacks must not depend on another successful legacy read.
+    def schedule_mobile():
+        _schedule_mobile_notification_refresh(hass, account, owned_account, publish)
+
+    account["schedule_mobile_notification_refresh"] = schedule_mobile
+    if defer_mobile:
+        # The legacy refresh worker must be free to read subsequent Echo pushes
+        # even while mobile I/O is suspended. Coalesce requests in one task.
+        schedule_mobile()
+        return
+    await _async_enrich_notification_snapshot(
+        hass, account, login, owned_account, publish
+    )
+
+
+def _schedule_mobile_notification_refresh(hass, account, owned_account, publish):
+    """Coalesce mobile reads without requiring a legacy snapshot refresh."""
+    if owned_account() is not account or account.get("last_called_service_unloading"):
+        return
+    account["mobile_notification_pending"] = True
+    task = account.get("mobile_notification_task")
+    if task is None or task.done():
+        account["mobile_notification_task"] = hass.async_create_task(
+            _run_mobile_notification_refresh(hass, account, owned_account, publish)
+        )
+
+
+def _schedule_mobile_inventory_recovery(account, mobile_serials):
+    """Initialize alarms and revalidate saved timers after mobile discovery."""
+    if mobile_serials and (
+        not account.get("mobile_timer_store_loaded")
+        or (
+            mobile_serials.difference(account.get("mobile_alarm_observed", ()))
+            and time.monotonic() >= account.get("mobile_alarm_retry_at", 0)
+        )
+        or any(
+            serial in mobile_serials
+            for serial, _ in account.get("mobile_timer_recovery", ())
+        )
+    ):
+        account["schedule_mobile_notification_refresh"]()
+
+
+async def _run_mobile_notification_refresh(hass, account, owned_account, publish):
+    """Refresh mobile data independently of the legacy notification worker."""
+    retried = False
+    recovered = False
+
+    def mark_recovered():
+        nonlocal recovered
+        recovered = True
+
+    while (
+        owned_account() is account
+        and not account.get("last_called_service_unloading")
+        and account.pop("mobile_notification_pending", False)
+    ):
+        recovered = False
+        try:
+            await _async_enrich_notification_snapshot(
+                hass,
+                account,
+                account["login_obj"],
+                owned_account,
+                publish,
+                mark_recovered,
+            )
+        except AlexapyLoginError:
+            # Retry once after a verified recovery, including interrupted work
+            # for which no subsequent push has arrived.
+            if not recovered or retried:
+                return
+            retried = True
+            account["mobile_notification_pending"] = True
+        else:
+            retried = False
+
+
+async def _async_enrich_notification_snapshot(
+    hass, account, login, owned_account, publish, on_login_recovered=None
+):
+    """Serialize enrichment and apply it to the latest accepted legacy snapshot."""
+    async with account.setdefault("mobile_notification_lock", asyncio.Lock()):
+        if owned_account() is not account or account.get(
+            "last_called_service_unloading"
+        ):
+            return
+        await async_merge_mobile_notifications(
+            hass, account, login, [], owned_account, on_login_recovered
+        )
+        if owned_account() is not account or account.get(
+            "last_called_service_unloading"
+        ):
+            return
+        if "legacy_notification_timestamp" in account:
+            publish(
+                merge_cached_mobile_notifications(
+                    account, account["legacy_notification_rows"]
+                ),
+                account["legacy_notification_timestamp"],
+                read_started=account["legacy_notification_read_started"],
+            )
+        else:
+            # A direct mobile push may precede the first legacy snapshot.
+            # Retain any existing non-mobile rows, without claiming a legacy read.
+            previous = account.get("notifications") or {}
+            legacy = [
+                row
+                for serial, kinds in previous.items()
+                if serial != "process_timestamp"
+                for rows in kinds.values()
+                for row in rows.values()
+                if not (row.get(MOBILE_TIMER_SOURCE) or row.get(MOBILE_ALARM_SOURCE))
+            ]
+            publish(
+                merge_cached_mobile_notifications(account, legacy),
+                previous.get("process_timestamp"),
+                read_started=account.get("notifications_read_started", 0.0),
+            )
+
+
+async def async_merge_mobile_notifications(
+    hass,
+    account_dict,
+    login_obj,
+    raw_notifications,
+    owned_account,
+    on_login_recovered=None,
+):
+    """Merge confirmed Android alerts into the legacy notification snapshot."""
+    email = login_obj.email
+    # Independent Android alarms are not included in the legacy snapshot.
+    mobile_devices = {
+        serial: device
+        for serial, device in account_dict["devices"]["media_player"].items()
+        if device.get(MOBILE_APP)
+    }
+    if mobile_devices:
+        mobile = None
+        if time.monotonic() >= account_dict.get("mobile_alarm_retry_at", 0):
+            try:
+                async with asyncio.timeout(10):
+                    mobile = mobile_alarm_rows(
+                        await AlexaAPI.get_alarms(login_obj), mobile_devices
+                    )
+            except AlexapyLoginError:
+                if owned_account() is account_dict and not account_dict.get(
+                    "last_called_service_unloading"
+                ):
+                    if (
+                        await async_recover_login(hass, login_obj)
+                        and on_login_recovered
+                    ):
+                        on_login_recovered()
+                raise
+            except Exception as exc:
+                _LOGGER.debug("Mobile alarms read failed: %s", type(exc).__name__)
+            if mobile is None:
+                account_dict["mobile_alarm_retry_at"] = time.monotonic() + 60
+            else:
+                account_dict["mobile_alarm_retry_at"] = 0
+                # Coverage belongs to the inventory captured before the read,
+                # not endpoints discovered while the request was in flight.
+                account_dict["mobile_alarm_observed"] = set(mobile_devices)
+                account_dict["mobile_alarm_rows"] = mobile
+
+        # Preserve the last complete newer snapshot on a failed/partial read.
+        # Keep separate copies because the legacy sensor normalizes rows in place.
+        cached_mobile = [
+            row.copy()
+            for row in account_dict.get("mobile_alarm_rows", [])
+            if row["deviceSerialNumber"] in mobile_devices
+        ]
+        raw_notifications = merge_mobile_alarm_rows(raw_notifications, cached_mobile)
+    # Timers are not enumerated by the legacy API. Revalidate saved
+    # identities on startup and use push hints for new/changed timers.
+    if mobile_devices:
+        lock = account_dict.setdefault("mobile_timer_lock", asyncio.Lock())
+        async with lock:
+            entry_id = account_dict.get("mobile_timer_entry_id")
+            if entry_id and not account_dict.get("mobile_timer_store_loaded"):
+                await async_load_mobile_timer_ids(hass, account_dict, entry_id)
+            hints = account_dict.setdefault("mobile_timer_hints", {})
+            cached = account_dict.setdefault("mobile_timer_rows", {})
+            ready = account_dict.setdefault("mobile_timer_observed", set())
+            known = account_dict.setdefault("mobile_timer_known", {})
+            recovery = account_dict.setdefault("mobile_timer_recovery", set())
+            runs = account_dict.setdefault("mobile_timer_runs", {})
+            due = account_dict.setdefault("mobile_timer_due", {})
+
+            def timer_sensor_enabled(serial):
+                sensor = (
+                    account_dict.get("entities", {})
+                    .get("sensor", {})
+                    .get(serial, {})
+                    .get("Timer")
+                )
+                return getattr(sensor, "enabled", True)
+
+            def retain_due(key, run, observed_at):
+                """Keep an unconsumed completion separate from active rows."""
+                row = cached.get(key)
+                if (
+                    run.deadline <= observed_at
+                    and not run.cancelled
+                    and not run.fired
+                    and key[0] in mobile_devices
+                    and timer_sensor_enabled(key[0])
+                    and row is not None
+                    and dt.parse_datetime(row["triggerTime"]) == run.deadline
+                ):
+                    due[(*key, run.deadline)] = (row, run)
+
+            now = dt.utcnow()
+            for key, (_, run) in list(due.items()):
+                if (
+                    run.fired
+                    or run.cancelled
+                    or key[0] not in mobile_devices
+                    or not timer_sensor_enabled(key[0])
+                ):
+                    due.pop(key)
+            for key, run in list(runs.items()):
+                if run.deadline <= now or key[0] not in mobile_devices:
+                    retain_due(key, run, now)
+                    runs.pop(key)
+                    if run.deadline > now:
+                        run.cancelled = True
+            for key, deadline in list(known.items()):
+                if dt.parse_datetime(deadline) <= now:
+                    known.pop(key, None)
+                    recovery.discard(key)
+                    cached.pop(key, None)
+            for key, row in list(cached.items()):
+                if (
+                    key[0] not in mobile_devices
+                    or dt.parse_datetime(row["triggerTime"]) <= now
+                ):
+                    cached.pop(key, None)
+            for key, hint in list(hints.items()):
+                if time.monotonic() - hint[0] > 120:
+                    hints.pop(key, None)
+            pending = [
+                key
+                for key in dict.fromkeys([*reversed(hints), *sorted(recovery)])
+                if key[0] in mobile_devices
+            ]
+            # Drain unattempted keys before retrying failures in attempt order.
+            # A throttled lookup counts as attempted; untouched keys do not.
+            attempted = account_dict.setdefault("mobile_timer_attempted", {})
+            for key in list(attempted):
+                if key not in pending:
+                    attempted.pop(key)
+            attempt_time = time.monotonic()
+            if attempt_time >= account_dict.get("mobile_timer_retry_at", 0):
+                batch = [key for key in pending if key not in attempted]
+                if not batch:
+                    batch = [
+                        key for key in attempted if attempt_time - attempted[key] >= 65
+                    ]
+                for key in batch[:4]:
+                    attempted.pop(key, None)
+                    attempted[key] = time.monotonic()
+                    serial, timer_id = key
+                    hint = hints.get(key)
+                    try:
+                        async with asyncio.timeout(10):
+                            status, payload = await AlexaAPI.get_timer(
+                                login_obj, timer_id
+                            )
+                    except AlexapyLoginError:
+                        if owned_account() is account_dict and not account_dict.get(
+                            "last_called_service_unloading"
+                        ):
+                            if await async_recover_login(hass, login_obj):
+                                # The worker already bounds retries after login recovery.
+                                attempted.pop(key, None)
+                                if on_login_recovered:
+                                    on_login_recovered()
+                        raise
+                    except AlexapyTooManyRequestsError:
+                        # Host discovery can raise instead of returning HTTP 429.
+                        status, payload = 429, None
+                    except Exception as exc:
+                        _LOGGER.debug(
+                            "Mobile timer lookup failed: %s", type(exc).__name__
+                        )
+                        continue
+                    if status in (401, 429):
+                        account_dict["mobile_timer_retry_at"] = time.monotonic() + 60
+                        break
+                    row = (
+                        mobile_timer_row(serial, timer_id, payload)
+                        if status == 200
+                        else None
+                    )
+                    removed = status == 404 and (
+                        key in known
+                        or key in cached
+                        or (hint and hint[1] in ("DELETE", "DELETED"))
+                    )
+                    current_hint = hints.get(key)
+                    if current_hint != hint:
+                        # Revalidate authoritative results promptly, including
+                        # absence when a newer hint reports deletion.
+                        if (
+                            row is not None
+                            or removed
+                            or (
+                                status == 404
+                                and current_hint
+                                and current_hint[1] in ("DELETE", "DELETED")
+                            )
+                        ):
+                            attempted.pop(key, None)
+                        continue
+                    if row is not None:
+                        ready.add(serial)
+                        observed_at = dt.utcnow()
+                        deadline = (
+                            dt.parse_datetime(row["triggerTime"])
+                            if row["status"] == "ON"
+                            else None
+                        )
+                        run = runs.get(key)
+                        if deadline is not None and deadline > observed_at:
+                            if run is None or run.deadline != deadline:
+                                if run is not None:
+                                    retain_due(key, run, observed_at)
+                                    if run.deadline > observed_at:
+                                        run.cancelled = True
+                                runs[key] = MobileTimerRun(deadline)
+                            cached[key] = row
+                            known[key] = row["triggerTime"]
+                            # Schedule the verified run before any more reads or
+                            # storage I/O can cross its absolute expiry.
+                            if (
+                                hass is not None
+                                and owned_account() is account_dict
+                                and not account_dict.get(
+                                    "last_called_service_unloading"
+                                )
+                            ):
+                                async_dispatcher_send(
+                                    hass,
+                                    f"{DOMAIN}_{hide_email(email)}"[0:32],
+                                    {
+                                        "mobile_timer_confirmed": (
+                                            account_dict,
+                                            key,
+                                            merge_mobile_timer_rows(
+                                                [], {key: row}, observed_at
+                                            )[0],
+                                            runs[key],
+                                        )
+                                    },
+                                )
+                        else:
+                            if run is not None:
+                                retain_due(key, run, observed_at)
+                                runs.pop(key)
+                                if run.deadline > observed_at and row["status"] not in (
+                                    "EXPIRED",
+                                    "COMPLETED",
+                                ):
+                                    run.cancelled = True
+                            cached.pop(key, None)
+                            known.pop(key, None)
+                        hints.pop(key, None)
+                        recovery.discard(key)
+                        attempted.pop(key, None)
+                    elif removed:
+                        # Invalidate the exact run synchronously, before any
+                        # storage/network await can cross its deadline.
+                        run = runs.pop(key, None)
+                        if run is not None:
+                            observed_at = dt.utcnow()
+                            retain_due(key, run, observed_at)
+                            if run.deadline > observed_at:
+                                run.cancelled = True
+                        cached.pop(key, None)
+                        known.pop(key, None)
+                        hints.pop(key, None)
+                        recovery.discard(key)
+                        attempted.pop(key, None)
+                        ready.add(serial)
+            await async_save_mobile_timer_ids(account_dict)
+            raw_notifications = merge_mobile_timer_rows(
+                raw_notifications, cached, dt.utcnow()
+            )
+            # Retry a failed/partial recovery even if no new push arrives,
+            # using the independent mobile notification refresh worker.
+            storage = account_dict.get("mobile_timer_store")
+            storage_pending = (
+                storage is not None
+                and serialize_mobile_timer_ids(known)
+                != account_dict.get("mobile_timer_saved")
+            ) or (entry_id and not account_dict.get("mobile_timer_store_loaded"))
+            pending = {
+                key for key in recovery | hints.keys() if key[0] in mobile_devices
+            }
+            alarm_retry_at = account_dict.get("mobile_alarm_retry_at", 0)
+            now = time.monotonic()
+            deadlines = []
+            if storage_pending:
+                storage_retry_at = account_dict.get("mobile_timer_storage_retry_at", 0)
+                if storage_retry_at <= now:
+                    storage_retry_at = now + 65
+                    account_dict["mobile_timer_storage_retry_at"] = storage_retry_at
+                deadlines.append(storage_retry_at)
+            else:
+                account_dict.pop("mobile_timer_storage_retry_at", None)
+            if pending:
+                # Untouched IDs can drain promptly; failed IDs must wait from
+                # their own attempt time. Both respect the shared 429 gate.
+                throttle_at = account_dict.get("mobile_timer_retry_at", 0)
+                timer_retry_at = (
+                    (throttle_at if throttle_at > now else now + 1)
+                    if pending.difference(attempted)
+                    else min(attempted[key] for key in pending) + 65
+                )
+                deadlines.append(max(timer_retry_at, throttle_at))
+            if alarm_retry_at:
+                deadlines.append(alarm_retry_at)
+            if deadlines and not account_dict.get("last_called_service_unloading"):
+                recovery_at = min(deadlines)
+                if recovery_at <= now:
+                    recovery_at = now + 1
+                if account_dict.get("mobile_timer_recovery_at") != recovery_at and (
+                    unsub := account_dict.pop("mobile_timer_recovery_unsub", None)
+                ):
+                    unsub()
+                if not account_dict.get("mobile_timer_recovery_unsub"):
+                    account_dict["mobile_timer_recovery_at"] = recovery_at
+
+                    @callback
+                    def retry_mobile_timer_recovery(_now):
+                        account_dict.pop("mobile_timer_recovery_unsub", None)
+                        account_dict.pop("mobile_timer_recovery_at", None)
+                        if (
+                            owned_account() is account_dict
+                            and not account_dict.get("last_called_service_unloading")
+                            and (
+                                schedule := account_dict.get(
+                                    "schedule_mobile_notification_refresh"
+                                )
+                            )
+                        ):
+                            schedule()
+
+                    account_dict["mobile_timer_recovery_unsub"] = async_call_later(
+                        hass, recovery_at - now, retry_mobile_timer_recovery
+                    )
+            elif unsub := account_dict.pop("mobile_timer_recovery_unsub", None):
+                account_dict.pop("mobile_timer_recovery_at", None)
+                unsub()
+    return raw_notifications
+
+
 async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
     # pylint: disable=too-many-statements,too-many-locals
     """Set up a alexa api based on host parameter."""
@@ -1987,7 +2564,17 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         new_alexa_clients = []  # list of newly discovered device names
         exclude_filter = []
         include_filter = []
+        mobile_serials = set()
 
+        # Keep cached-inventory semantics when the normalized list is new.
+        _used_cached_devices = _used_cached_devices or devices is previous_api_devices
+        devices = expand_mobile_apps(
+            devices,
+            getattr(login_obj, "uuid", None),
+            notification_states,
+            ascending_alarm_states,
+            account_data["devices"]["media_player"],
+        )
         for device in devices:
             serial = device["serialNumber"]
             dev_name = device["accountName"]
@@ -2005,6 +2592,9 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         account_data["excluded"][app["serialNumber"]] = device
                 account_data["excluded"][serial] = device
                 continue
+
+            if device.get(MOBILE_APP):
+                account_data["excluded"].pop(serial, None)
 
             if (
                 dev_name not in include_filter
@@ -2048,11 +2638,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         break
 
             # A failed read keeps the last state
-            if ascending_alarm_states is None:
+            # Android configuration was already normalized using exact identity.
+            if not device.get(MOBILE_APP) and ascending_alarm_states is None:
                 last = account_data["devices"]["media_player"].get(serial, {})
                 if "ascending_alarm" in last:
                     device["ascending_alarm"] = last["ascending_alarm"]
-            else:
+            elif not device.get(MOBILE_APP):
                 device.pop("ascending_alarm", None)
                 if "ASCENDING_ALARM_VOLUME" in device.get("capabilities", []):
                     for dev in ascending_alarm_states:
@@ -2063,15 +2654,33 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             device["ascending_alarm"] = dev["ascendingAlarmEnabled"]
                             break
 
-            # Cached devices keep the last volume, so drop it if this refresh has none
+            # Keep verified mobile configuration on a failed/partial refresh.
             device.pop("notification_volume", None)
+            if device.get(MOBILE_APP):
+                last = account_data["devices"]["media_player"].get(serial, {})
+                for key in ("notification_volume", "notification_software_version"):
+                    if key in last:
+                        device[key] = last[key]
             # Speaker groups report a volume too, but can't ring alarms
-            if "TIMERS_AND_ALARMS" in device.get("capabilities", []):
+            if device.get(MOBILE_APP) or "TIMERS_AND_ALARMS" in device.get(
+                "capabilities", []
+            ):
                 for dev in notification_states or []:
                     if (
-                        dev.get("deviceSerialNumber") == serial
+                        isinstance(dev, dict)
+                        and dev.get("deviceSerialNumber") == serial
                         and "volumeLevel" in dev
                         and "softwareVersion" in dev
+                        and (
+                            not device.get(MOBILE_APP)
+                            or (
+                                dev.get("deviceType") == device["deviceType"]
+                                and type(dev["volumeLevel"]) is int
+                                and 0 <= dev["volumeLevel"] <= 100
+                                and isinstance(dev["softwareVersion"], str)
+                                and dev["softwareVersion"]
+                            )
+                        )
                     ):
                         device["notification_volume"] = dev["volumeLevel"]
                         device["notification_software_version"] = dev["softwareVersion"]
@@ -2082,8 +2691,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
             account_data["auth_info"] = device["auth_info"] = auth_info
             account_data["devices"]["media_player"][serial] = device
+            if device.get(MOBILE_APP):
+                mobile_serials.add(serial)
 
-            if serial not in existing_serials:
+            if serial not in existing_serials or (
+                device.get(MOBILE_APP)
+                and serial not in account_data["entities"]["media_player"]
+            ):
                 new_alexa_clients.append(dev_name)
             elif (
                 serial in existing_serials
@@ -2139,6 +2753,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     f"Timeout while loading platforms: {ex}"
                 ) from ex
 
+        _schedule_mobile_inventory_recovery(account_data, mobile_serials)
         account_data["new_devices"] = False
         # prune stale devices only when network discovery did not fail
         if network_discovery_failed:
@@ -2251,12 +2866,99 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 {"alarm_dismissed": after},
             )
 
+    def publish_notifications(
+        raw_notifications,
+        process_timestamp,
+        *,
+        read_started,
+        stale=False,
+        known=None,
+    ):
+        """Publish a snapshot without suspending; reconcile stale dismissals only."""
+        account_dict = account_data
+        current = account_dict.get("notifications", {})
+        previous = (known or {}) if stale else current
+        notifications = (
+            {"process_timestamp": process_timestamp}
+            if process_timestamp is not None
+            else {}
+        )
+
+        if raw_notifications is not None:
+            for notification in raw_notifications:
+                n_dev_id = notification.get("deviceSerialNumber")
+                if n_dev_id is None:
+                    continue
+                n_type = notification.get("type")
+                if n_type is None:
+                    continue
+                if n_type == "MusicAlarm":
+                    n_type = "Alarm"
+                n_id = notification["notificationIndex"]
+                if n_type == "Alarm" and not notification.get(MOBILE_ALARM_SOURCE):
+                    restored = account_dict["alarms_restored"].get((n_dev_id, n_id), 0)
+                    if read_started < restored:
+                        # An edit turned this disabled alarm on for a moment.
+                        notification["status"] = "OFF"
+                    n_date = notification.get("originalDate")
+                    n_time = notification.get("originalTime")
+                    notification["date_time"] = (
+                        f"{n_date} {n_time}" if n_date and n_time else None
+                    )
+                    previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
+                    if not previous_alarm.get(MOBILE_ALARM_SOURCE):
+                        _report_dismissal(previous_alarm, notification, stale)
+                    if stale:
+                        # Either response can hold the step the other missed.
+                        newer = safe_get(current, [n_dev_id, "Alarm", n_id], {})
+                        if not newer.get(MOBILE_ALARM_SOURCE):
+                            _report_dismissal(newer, notification, True)
+                            _report_dismissal(notification, newer, True)
+
+                if n_dev_id not in notifications:
+                    notifications[n_dev_id] = {}
+                if n_type not in notifications[n_dev_id]:
+                    notifications[n_dev_id][n_type] = {}
+                notifications[n_dev_id][n_type][n_id] = notification
+
+        if stale:
+            _LOGGER.debug(
+                "%s: Ignoring notifications older than the current snapshot",
+                hide_email(email),
+            )
+            async_dispatcher_send(
+                hass,
+                f"{DOMAIN}_{hide_email(email)}"[0:32],
+                {
+                    "superseded_notifications": notifications,
+                    # Another config entry can listen on the same signal.
+                    "config_entry_id": config_entry.entry_id,
+                },
+            )
+            return
+        account_dict["notifications"] = notifications
+        _LOGGER.debug(
+            "%s: Updated %s notifications for %s devices at %s",
+            hide_email(email),
+            len(raw_notifications) if raw_notifications is not None else 0,
+            len(notifications),
+            dt.as_local(process_timestamp) if process_timestamp is not None else None,
+        )
+        # Notify sensors that the notifications snapshot has been refreshed
+        async_dispatcher_send(
+            hass,
+            f"{DOMAIN}_{hide_email(email)}"[0:32],
+            {"notifications_refreshed": True},
+        )
+
     @_catch_login_errors
     async def process_notifications(
         login_obj,
         raw_notifications=None,
         read_started: float = 0.0,
         known: dict | None = None,
+        *,
+        defer_mobile: bool = False,
     ) -> bool:
         """Process raw notifications json.
 
@@ -2296,81 +2998,36 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 # Keep the last snapshot, or every alarm would look deleted.
                 return False
 
-        # The poll and the push refresh can overlap, so a slow response may
-        # arrive after a newer one.
+        # Preserve upstream request ordering even though mobile enrichment
+        # may complete after a subsequent legacy read.
         superseded = read_started < account_dict.get("notifications_read_started", 0.0)
-        current = account_dict.get("notifications", {})
-        previous = (known or {}) if superseded else current
-        notifications = {"process_timestamp": dt.utcnow()}
 
-        if raw_notifications is not None:
-            for notification in raw_notifications:
-                n_dev_id = notification.get("deviceSerialNumber")
-                if n_dev_id is None:
-                    # skip notifications untied to a device for now
-                    # https://github.com/alandtse/alexa_media_player/issues/633#issuecomment-610705651
-                    continue
-                n_type = notification.get("type")
-                if n_type is None:
-                    continue
-                if n_type == "MusicAlarm":
-                    n_type = "Alarm"
-                n_id = notification["notificationIndex"]
-                if n_type == "Alarm":
-                    restored = account_dict["alarms_restored"].get((n_dev_id, n_id), 0)
-                    if read_started < restored:
-                        # An edit turned this disabled alarm on for a moment.
-                        notification["status"] = "OFF"
-                    n_date = notification.get("originalDate")
-                    n_time = notification.get("originalTime")
-                    notification["date_time"] = (
-                        f"{n_date} {n_time}" if n_date and n_time else None
-                    )
-                    previous_alarm = safe_get(previous, [n_dev_id, "Alarm", n_id], {})
-                    _report_dismissal(previous_alarm, notification, superseded)
-                    if superseded:
-                        # Either response can hold the step the other missed.
-                        newer = safe_get(current, [n_dev_id, "Alarm", n_id], {})
-                        _report_dismissal(newer, notification, True)
-                        _report_dismissal(notification, newer, True)
-
-                if n_dev_id not in notifications:
-                    notifications[n_dev_id] = {}
-                if n_type not in notifications[n_dev_id]:
-                    notifications[n_dev_id][n_type] = {}
-                notifications[n_dev_id][n_type][n_id] = notification
-
-        if superseded:
-            _LOGGER.debug(
-                "%s: Ignoring notifications older than the current snapshot",
-                hide_email(email),
-            )
-            async_dispatcher_send(
-                hass,
-                f"{DOMAIN}_{hide_email(email)}"[0:32],
-                {
-                    "superseded_notifications": notifications,
-                    # Another config entry can listen on the same signal.
-                    "config_entry_id": config_entry.entry_id,
-                },
-            )
+        if _owned_account() is not account_dict or account_dict.get(
+            "last_called_service_unloading"
+        ):
             return False
-        account_dict["notifications_read_started"] = read_started
-        account_dict["notifications"] = notifications
-        _LOGGER.debug(
-            "%s: Updated %s notifications for %s devices at %s",
-            hide_email(email),
-            len(raw_notifications) if raw_notifications is not None else 0,
-            len(notifications),
-            dt.as_local(account_dict["notifications"]["process_timestamp"]),
-        )
-        # Notify sensors that the notifications snapshot has been refreshed
-        async_dispatcher_send(
+        if superseded:
+            publish_notifications(
+                raw_notifications,
+                dt.utcnow(),
+                stale=True,
+                known=known,
+                read_started=read_started,
+            )
+        else:
+            account_dict["notifications_read_started"] = read_started
+        await async_publish_notification_snapshot(
             hass,
-            f"{DOMAIN}_{hide_email(email)}"[0:32],
-            {"notifications_refreshed": True},
+            account_dict,
+            login_obj,
+            raw_notifications,
+            _owned_account,
+            publish_notifications,
+            read_started=read_started,
+            accept_legacy=not superseded,
+            defer_mobile=defer_mobile,
         )
-        return True
+        return not superseded
 
     # ---------------------------------------------------------------------
     # Near-real-time last_called probing (customer history), single worker
@@ -3198,6 +3855,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         raw_notifications=data,
                         read_started=read_started,
                         known=known,
+                        defer_mobile=True,
                     )
 
                 if requested.is_set():
@@ -3535,7 +4193,10 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         async_dispatcher_send(
                             hass,
                             f"{DOMAIN}_{hide_email(email)}"[0:32],
-                            {"now_playing": json_payload},
+                            {
+                                "now_playing": json_payload,
+                                "source_entry_id": config_entry.entry_id,
+                            },
                         )
 
                 elif command == "PUSH_VOLUME_CHANGE":
@@ -3664,6 +4325,20 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         )
 
                 elif command == "PUSH_NOTIFICATION_CHANGE":
+                    devices = account["devices"]["media_player"]
+                    timer_key = mobile_timer_identity(json_payload, devices)
+                    if timer_key:
+                        hints = account.setdefault("mobile_timer_hints", {})
+                        hints[timer_key] = (
+                            time.monotonic(),
+                            json_payload.get("eventType"),
+                        )
+                        while len(hints) > 32:
+                            hints.pop(next(iter(hints)))
+                    if mobile_notification_serial(json_payload, devices) is not None:
+                        _schedule_mobile_notification_refresh(
+                            hass, account, _owned_account, publish_notifications
+                        )
                     # Notification/alarm state changed on this device.
                     # Queue a refresh with backoff to ride out alexa-side cooldowns.
                     _schedule_notifications_refresh(
@@ -3990,6 +4665,15 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
 
     # Initialize the per-account probe worker exactly once here (not per push message).
     _init_last_called_probe_worker(account_data)
+    await async_load_mobile_timer_ids(hass, account_data, config_entry.entry_id)
+
+    # A timer push can arrive before the first successful legacy read.
+    def schedule_mobile():
+        _schedule_mobile_notification_refresh(
+            hass, account_data, _owned_account, publish_notifications
+        )
+
+    account_data["schedule_mobile_notification_refresh"] = schedule_mobile
 
     _t = time.monotonic()
     http2_enabled = account_data["http2"] = await http2_connect()
@@ -4116,6 +4800,8 @@ async def async_unload_entry(hass, entry) -> bool:
     # this function. A failed list unload returned above and keeps reconnects.
     account["http2_reconnect_stopped"] = True
     account["last_called_service_unloading"] = True
+    if unsub := account.pop("mobile_timer_recovery_unsub", None):
+        unsub()
     _pop_relogin_listeners(hass, email, account)
     # Cancel the display retry before the first await so it cannot queue a
     # second reload while this unload is waiting on other tasks.
@@ -4146,6 +4832,7 @@ async def async_unload_entry(hass, entry) -> bool:
     for task_key in (
         "notifications_refresh_task",
         "notifications_init_task",
+        "mobile_notification_task",
         "last_called_init_task",
         "service_update_last_called_task",
     ):
@@ -4293,6 +4980,19 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
         return
     # Detach the record before awaiting so nothing can re-home it mid-close.
     account["dnd_updates_stopped"] = True
+    account["last_called_service_unloading"] = True
+    notification_tasks = [
+        task
+        for key in (
+            "notifications_init_task",
+            "notifications_refresh_task",
+            "mobile_notification_task",
+        )
+        if (task := account.get(key)) is not None and not task.done()
+    ]
+    for task in notification_tasks:
+        if not task.done():
+            task.cancel()
     deferred_dnd_tasks = list(account.get("deferred_dnd_tasks") or ())
     for task in deferred_dnd_tasks:
         if not task.done():
@@ -4301,7 +5001,15 @@ async def _retire_runtime_account(hass, email: str, entry) -> None:
         with contextlib.suppress(asyncio.CancelledError):
             await task
     account["deferred_dnd_tasks"] = set()
+    for task in notification_tasks:
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    account["notifications_init_task"] = None
+    account["notifications_refresh_task"] = None
+    account["mobile_notification_task"] = None
     entry.runtime_data = None
+    if unsub := account.pop("mobile_timer_recovery_unsub", None):
+        unsub()
     # Block new HTTP2 reconnect handlers before the snapshot below, as
     # async_unload_entry does, so a close callback racing with the awaits
     # here cannot start a handler that is absent from the snapshot.
@@ -4376,6 +5084,10 @@ async def async_remove_entry(hass, entry) -> bool:
         _pop_relogin_listeners(hass, email, account)
     _stop_display_recovery(hass, email, entry, clear_caches=True)
     await _retire_runtime_account(hass, email, entry)
+    try:
+        await mobile_timer_store(hass, entry.entry_id).async_remove()
+    except OSError as err:
+        _LOGGER.warning("Unable to remove mobile timer storage: %s", err)
     _LOGGER.debug("Removing config entry: %s", hide_email(email))
     config_entries = getattr(hass, "config_entries", None)
     if config_entries is not None and any(

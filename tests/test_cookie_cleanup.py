@@ -34,6 +34,9 @@ def removal_context(tmp_path):
         "_pop_relogin_listeners": lambda *_: None,
         "_retire_runtime_account": AsyncMock(),
         "async_remove_order": AsyncMock(),
+        "mobile_timer_store": Mock(
+            return_value=SimpleNamespace(async_remove=AsyncMock())
+        ),
         "AlexaRuntimeData": dict,
         "_DISPLAY_RELOAD_BUDGET": {"entry": 1},
         "_DISPLAY_PENDING": {"entry": {"SERIAL"}},
@@ -71,6 +74,8 @@ async def test_remove_delegates_to_alexapy(removal_context, caplog):
         assert await namespace["async_remove_entry"](hass, entry)
     delete.assert_awaited_once_with()
     namespace["async_remove_order"].assert_awaited_once_with(hass, entry.entry_id)
+    namespace["mobile_timer_store"].assert_called_once_with(hass, entry.entry_id)
+    namespace["mobile_timer_store"].return_value.async_remove.assert_awaited_once()
     assert not cookie.exists()
     assert ".cookies" in caplog.text
     assert all(

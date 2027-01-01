@@ -852,6 +852,95 @@ async def test_unload_during_http2_connect_cancels_without_retry(
     assert coordinator.async_request_refresh.await_count == 0
 
 
+async def test_setup_task_cancelled_during_http2_connect_starts_no_reconnect(hass):
+    """Cancelling the setup task closes its client without scheduling a reconnect.
+
+    Regression: cleanup of the abandoned client fired its close callback,
+    which started a reconnect task that opened a live stream and could
+    overlap a later setup retry.
+    """
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_EMAIL: EMAIL,
+            CONF_URL: "amazon.com",
+            CONF_SCAN_INTERVAL: SCAN_INTERVAL,
+        },
+        options={},
+        unique_id=f"{EMAIL} - amazon.com",
+    )
+    entry.add_to_hass(hass)
+
+    account = AlexaRuntimeData(config_entry=entry)
+    account["login_obj"] = login = MagicMock()
+    login.email = EMAIL
+    login.url = "https://amazon.com"
+    login.close_requested = False
+    login.status = {"login_successful": True}
+    login.session = SimpleNamespace(closed=False)
+    account["options"] = {}
+    entry.runtime_data = account
+
+    run_started = asyncio.Event()
+    clients: list[SimpleNamespace] = []
+    streams: list[asyncio.Task] = []
+    close_callbacks: list[asyncio.Task] = []
+
+    def make_client(*args, **kwargs):
+        close_callback = kwargs["close_callback"]
+        client = SimpleNamespace()
+
+        async def async_run():
+            # Mirror AlexaPy: the stream task outlives a cancelled waiter.
+            streams.append(asyncio.create_task(asyncio.Event().wait()))
+            run_started.set()
+            await asyncio.Event().wait()
+
+        def on_close(_future=None):
+            # Mirror AlexaPy: cancel the stream and schedule close_callback().
+            for stream in streams:
+                stream.cancel()
+            close_callbacks.append(asyncio.create_task(close_callback()))
+
+        client.async_run = async_run
+        client.on_close = MagicMock(side_effect=on_close)
+        clients.append(client)
+        return client
+
+    sleeps: list = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    with (
+        patch.object(alexa_media, "_register_account_device"),
+        patch.object(alexa_media, "get_metrics", return_value=None),
+        patch.object(alexa_media, "publish_authentication"),
+        patch.object(alexa_media, "HTTP2EchoClient", make_client),
+        patch.object(alexa_media, "_retry_sleep", fake_sleep),
+        patch.object(alexa_media, "AlexaMediaCoordinator", side_effect=_StopSetup),
+    ):
+        setup_task = asyncio.create_task(alexa_media.setup_alexa(hass, entry, login))
+        await asyncio.wait_for(run_started.wait(), timeout=5)
+
+        setup_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await setup_task
+
+        assert len(close_callbacks) == 1
+        await asyncio.gather(*close_callbacks)
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+        assert _reconnect_tasks(account) == set()
+
+    assert not account.get("http2_reconnect_stopped")
+    assert len(clients) == 1
+    assert clients[0].on_close.call_count == 1
+    assert all(stream.done() for stream in streams)
+    assert sleeps == []
+
+
 async def test_client_self_cancelled_error_during_setup_falls_back_to_polling(hass):
     """An internal CancelledError from AlexaPy (e.g. 401/403) does not abort setup."""
     entry = MockConfigEntry(

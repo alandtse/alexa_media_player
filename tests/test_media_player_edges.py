@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+import hashlib
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -2356,6 +2358,78 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
 def _fake_download(url, path):
     with open(path, "wb") as file:
         file.write(url.encode())
+
+
+@pytest.mark.parametrize(
+    "other_url",
+    [
+        "http://src/audio/abc.mp3?voice=en",
+        "https://other/audio/abc.mp3?voice=en",
+        "https://src/other/abc.mp3?voice=en",
+        "https://src/audio/abc.mp3?voice=fr",
+        "https://src/audio/abc.mp3?voice=en&token=a%2Fb",
+        "https://src/audio/../../abc.mp3?voice=en",
+        "https://src/audio/abc.mp3?token=" + "x" * 4096,
+    ],
+    ids=[
+        "scheme",
+        "host",
+        "path",
+        "query",
+        "encoded-query",
+        "dot-segments",
+        "long-url",
+    ],
+)
+@pytest.mark.asyncio
+async def test_play_tts_cloud_say_direct_url_cache(tmp_path, other_url):
+    """Direct URLs use distinct, flat files and reuse the same URL's audio."""
+    hass, runtime = _hass_with_account()
+    client = _client(hass=hass)
+    runtime["login_obj"] = client._login
+    hass.config.path.side_effect = lambda part: str(tmp_path / part)
+    client.async_send_tts = AsyncMock()
+    cache_dir = tmp_path / UPLOAD_PATH
+    cache_dir.mkdir(parents=True)
+    first_url = "https://src/audio/abc.mp3?voice=en"
+    expected_files = {
+        url: cache_dir / f"url_{hashlib.sha256(url.encode()).hexdigest()}_output.mp3"
+        for url in (first_url, other_url)
+    }
+
+    def fake_ffmpeg(command, check):
+        assert check is True
+        source = Path(command[command.index("-i") + 1])
+        partial = Path(command[-1])
+        assert source.parent == partial.parent == cache_dir
+        partial.write_bytes(source.read_bytes())
+
+    with (
+        patch.object(
+            mp.urllib.request, "urlretrieve", side_effect=_fake_download
+        ) as download,
+        patch.object(mp.subprocess, "run", side_effect=fake_ffmpeg) as convert,
+        patch.object(
+            hass,
+            "async_add_executor_job",
+            AsyncMock(side_effect=lambda target, *args: target(*args)),
+        ) as executor,
+    ):
+        for url in (first_url, other_url, first_url):
+            await client.async_play_tts_cloud_say(
+                "https://ha.example/", url, **{ATTR_MEDIA_ANNOUNCE: True}
+            )
+            output = expected_files[url]
+            assert output.read_bytes() == url.encode()
+            client.async_send_tts.assert_awaited_with(
+                f"<audio src='https://ha.example/local/alexa_tts/{output.name}' />"
+            )
+
+    assert [call.args[0] for call in download.call_args_list] == [first_url, other_url]
+    assert convert.call_count == executor.await_count == 2
+    assert client.async_send_tts.await_count == 3
+    assert set(cache_dir.iterdir()) == set(expected_files.values())
+    assert set(tmp_path.rglob("*.mp3")) == set(expected_files.values())
 
 
 def test_fetch_tts_audio_publishes_only_a_complete_file(tmp_path):

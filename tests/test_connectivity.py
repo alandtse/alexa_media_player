@@ -19,6 +19,8 @@ from custom_components.alexa_media.connectivity import (
 )
 from custom_components.alexa_media.const import DOMAIN
 from custom_components.alexa_media.coordinator import AlexaMediaCoordinator
+from custom_components.alexa_media.helpers import get_account
+from custom_components.alexa_media.media_player import AlexaClient
 
 
 def account():
@@ -357,3 +359,83 @@ def test_refresh_completion_preserves_failure_invalidation(success):
         coordinator._async_refresh_finished()
     assert state.values["A"] is (True if success else None)
     assert state.account_available is success
+
+
+def _player_payload(online):
+    """Return a stored Echo payload with the given inventory value."""
+    return {
+        "serialNumber": "A",
+        "accountName": "Kitchen Echo",
+        "deviceFamily": "ECHO",
+        "deviceType": "A3RMGO6LYLH7YN",
+        "appDeviceList": [],
+        "deviceOwnerCustomerId": "CUSTOMER",
+        "softwareVersion": "1",
+        "online": online,
+        "capabilities": [],
+        "clusterMembers": [],
+        "parentClusters": [],
+        "auth_info": {
+            "authenticated": True,
+            "canAccessPrimeMusicContent": False,
+            "customerEmail": "test@example.com",
+            "customerId": "CUSTOMER",
+            "customerName": "Test",
+        },
+    }
+
+
+def _player(hass, runtime):
+    """Create a media player owned by the account, with no network."""
+    login = MagicMock(email="test@example.com", url="amazon.com")
+    runtime["login_obj"] = login
+    install_account(hass, "test@example.com", runtime)
+    client = AlexaClient(None, login)
+    client.hass = hass
+    client.alexa_api = MagicMock()
+    return client, connectivity_state(get_account(hass, "test@example.com"))
+
+
+@pytest.mark.parametrize(
+    ("stored", "status", "expected"),
+    [(True, "OFFLINE", False), (False, "ONLINE", True)],
+)
+async def test_refresh_keeps_pushed_connection_over_stored_payload(
+    stored, status, expected
+):
+    """A stored payload must not undo a newer connection push."""
+    client, state = _player(MagicMock(), account())
+    payload = _player_payload(stored)
+    state.inventory([payload], state.generation)
+    await client.refresh(payload, skip_api=True)
+    assert client.available is stored
+
+    state.push("A", {"dopplerConnectionState": status})
+    await client.refresh(payload, skip_api=True)
+    assert client.available is expected
+
+    # A newer inventory is authoritative again.
+    state.inventory([payload], state.generation)
+    await client.refresh(payload, skip_api=True)
+    assert client.available is stored
+
+
+@pytest.mark.parametrize("online", [True, False])
+@pytest.mark.parametrize("known", [True, False])
+async def test_refresh_uses_payload_without_observation(online, known):
+    """Without an observation the payload decides, also after an account failure."""
+    client, state = _player(MagicMock(), account())
+    payload = _player_payload(online)
+    if known:
+        state.inventory([_player_payload(not online)], state.generation)
+        state.invalidate()
+    await client.refresh(payload, skip_api=True)
+    assert client.available is online
+
+
+async def test_refresh_before_registration_uses_payload():
+    """A client without hass, as during its first initialization, still works."""
+    client = AlexaClient(None, MagicMock(email="test@example.com", url="amazon.com"))
+    client.alexa_api = MagicMock()
+    await client.refresh(_player_payload(False), skip_api=True)
+    assert client.available is False

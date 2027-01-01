@@ -2253,3 +2253,83 @@ def test_service_delete_idless_versionless_timer_cancels_and_allows_restart() ->
     scheduler.run_pending()
 
     assert sensor.hass.bus.fire.call_count == 1
+
+
+@pytest.mark.parametrize("active_stale_record", [False, True])
+def test_delete_push_preserves_protected_finished_timer_completion(
+    active_stale_record,
+) -> None:
+    """DELETE does not cancel a completion protected by finished-timer cleanup."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"tea": TEA_MS, "pasta": 60000}, scheduler)
+    _refresh_timers(sensor, {"tea": 0, "pasta": 16000}, scheduler)
+    finished = sensor._timer_at_zero("tea")
+    assert sensor.begin_timer_cancellation(finished) is None
+    assert "tea" in sensor._cleanup_retained_timers
+
+    _refresh_timers(sensor, {"pasta": 16000}, scheduler)
+    assert "tea" in sensor._expired_trackers
+    if active_stale_record:
+        sensor._all = [
+            (
+                "tea",
+                {
+                    "id": "tea",
+                    "type": "Timer",
+                    "status": "ON",
+                    "version": "1",
+                    "remainingTime": 1000,
+                },
+            )
+        ]
+
+    _send_timer_delete_push(sensor, "tea")
+
+    assert "tea" in sensor._expired_trackers
+    assert not sensor._is_timer_cancelled({"id": "tea", "version": "1"})
+    scheduler.run_pending()
+    assert sorted(_fired_timer_ids(sensor)) == ["pasta", "tea"]
+
+
+def test_delete_push_cancels_retained_timer_with_active_alias() -> None:
+    """DELETE cancels an older retained callback even if a stale alias matched."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_notifications(
+        sensor,
+        {
+            "idx-1": {
+                "id": "tea",
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": None,
+                "remainingTime": TEA_MS,
+            }
+        },
+        scheduler,
+    )
+    sensor._timestamp += AFTER_DEADLINE
+    _refresh_notifications(sensor, {}, scheduler)
+    assert "tea" in sensor._deadline_retained_timers
+    _refresh_notifications(
+        sensor,
+        {
+            "idx-1": {
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": None,
+                "remainingTime": 1000,
+            }
+        },
+        scheduler,
+    )
+    assert "tea" in sensor._expired_trackers
+
+    _send_timer_delete_push(sensor, "idx-1")
+    _refresh_notifications(sensor, {}, scheduler)
+    scheduler.run_pending()
+
+    assert not sensor._expired_trackers
+    sensor.hass.bus.fire.assert_not_called()

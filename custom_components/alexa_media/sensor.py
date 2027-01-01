@@ -1342,6 +1342,12 @@ class AlexaMediaNotificationSensor(SensorEntity):
             return
         key = self._timer_run_key(timer, item_key)
         timer_id, version = key
+        if (
+            timer_id in self._cleanup_retained_timers
+            and self._expired_timer_versions.get(timer_id) == version
+        ):
+            # Deleting a known-finished timer is cleanup; keep its completion.
+            return
         self._remember_timer_run_cancelled(timer, item_key)
 
         # Invalidate the actual callback as well, including one already queued.
@@ -1888,6 +1894,8 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 }
             if not self._notification_matches(notification_id, timer, item_key):
                 continue
+            if timer_id in self._cleanup_retained_timers:
+                continue
             self._remember_timer_run_cancelled(timer, item_key)
             cancel()
             self._expired_trackers.pop(timer_id, None)
@@ -1931,8 +1939,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 key not in handled_keys for key in self._timer_run_keys(timer, item_key)
             ) and self._can_cancel_timer(timer, item_key):
                 self.mark_timer_cancelled(timer, item_key)
-        if not matches and not handled_keys:
-            self._cancel_retained_timer_notification(notification_id)
+        self._cancel_retained_timer_notification(notification_id)
 
     @callback
     def _handle_event(self, event):

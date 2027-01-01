@@ -1123,7 +1123,12 @@ class AlexaMediaServices:
         try:
             success = await request
             if reconcile_on_error and success is False:
+                # AlexaPy can return False after retrying a DELETE whose
+                # response was lost. Only a fresh read can reconcile the outcome.
                 refresh_on_failure = True
+                raise _AmbiguousNotificationWrite(
+                    f"Amazon did not confirm {service} for {entity_id}"
+                )
         except asyncio.CancelledError:
             if reconcile_on_error:
                 refresh_on_failure = True

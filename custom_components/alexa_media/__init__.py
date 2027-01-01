@@ -3271,6 +3271,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         This will only attempt one login before failing.
         """
         http2: Optional[HTTP2EchoClient] = None
+        suppress_close_callback = False
         email = login_obj.email
         try:
             if login_obj.session.closed:
@@ -3281,6 +3282,12 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 return
 
             async def _client_close_callback():
+                if suppress_close_callback:
+                    _LOGGER.debug(
+                        "%s: HTTP2 creation cancelled; ignoring close callback",
+                        hide_email(email),
+                    )
+                    return
                 await _schedule_http2_close_handler(http2)
 
             http2 = HTTP2EchoClient(
@@ -3294,7 +3301,14 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             _LOGGER.debug("%s: Starting HTTP2: %s", hide_email(email), http2)
             await http2.async_run()
         except asyncio.CancelledError as exception_:
+            current_task = asyncio.current_task()
+            task_cancelled = current_task is not None and current_task.cancelling()
             if http2 is not None:
+                # The owning task (setup or reconnect handler) was cancelled,
+                # so this client is abandoned; its close callback must not
+                # start a reconnect that would outlive the cancelled task.
+                # Client-originated cancellations keep the retry path.
+                suppress_close_callback = task_cancelled
                 # AlexaPy's async_run() only cancels its open waiter, so its
                 # stream task, ping task and independent httpx client would
                 # survive the cancellation. Close the client before
@@ -3304,8 +3318,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                 # cannot mask the cancellation or fallback path.
                 with contextlib.suppress(Exception):
                     http2.on_close()
-            current_task = asyncio.current_task()
-            if current_task is not None and current_task.cancelling():
+            if task_cancelled:
                 raise
             _LOGGER.debug(
                 "%s: HTTP2 creation failed: %s", hide_email(email), exception_

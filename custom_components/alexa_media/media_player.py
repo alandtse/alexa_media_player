@@ -8,6 +8,7 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 """
 
 import asyncio
+import hashlib
 import itertools
 import logging
 import os
@@ -2301,31 +2302,37 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
     @_catch_login_errors
     async def async_play_tts_cloud_say(self, public_url, media_id, **kwargs):
-        file_name = media_id
+        file_name = None
         if media_source.is_media_source_id(media_id):
             media = await media_source.async_resolve_media(
                 self.hass, media_id, self.entity_id
             )
-            file_name = media.url[media.url.rindex("/") : media.url.rindex(".")]
+            file_name = media.url[media.url.rindex("/") + 1 : media.url.rindex(".")]
             media_id = async_process_play_media_url(self.hass, media.url)
 
         if kwargs.get(ATTR_MEDIA_ANNOUNCE):
+            if file_name is None:
+                # Keep the full URL (including its query) as the cache identity,
+                # but never use its characters as part of a filesystem path.
+                file_name = f"url_{hashlib.sha256(media_id.encode()).hexdigest()}"
             output_file_name = f"{file_name}_output.mp3"
-            output_file_path = self.hass.config.path(f"{UPLOAD_PATH}{output_file_name}")
+            output_file_path = self.hass.config.path(
+                f"{UPLOAD_PATH}/{output_file_name}"
+            )
 
             # file might already exist -> the same tts is cached from previous calls
             if not os.path.exists(output_file_path):
                 await _async_fetch_tts_audio(self.hass, media_id, output_file_path)
 
             _LOGGER.debug(
-                "%s: %s:Playing %slocal/alexa_tts%s",
+                "%s: %s:Playing %slocal/alexa_tts/%s",
                 hide_email(self._login.email),
                 self,
                 public_url,
                 output_file_name,
             )
             await self.async_send_tts(
-                f"<audio src='{public_url}local/alexa_tts{output_file_name}' />"
+                f"<audio src='{public_url}local/alexa_tts/{output_file_name}' />"
             )
         else:
             await self.async_send_tts(STREAMING_ERROR_MESSAGE)

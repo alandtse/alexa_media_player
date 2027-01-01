@@ -675,7 +675,7 @@ async def test_get_history_records_empty_history_and_missing_state():
         patch("custom_components.alexa_media.services.er.async_get") as registry,
         patch(
             "custom_components.alexa_media.services.AlexaAPI.get_customer_history_records",
-            AsyncMock(return_value=None),
+            AsyncMock(return_value=[]),
         ),
     ):
         registry.return_value.async_get.return_value = SimpleNamespace(
@@ -730,6 +730,26 @@ async def test_get_history_records_handles_account_errors(error):
             report.assert_not_called()
     hass.states.async_set.assert_not_called()
     assert hass.states.get.return_value.attributes["history_records"] == previous
+
+
+@pytest.mark.asyncio
+async def test_get_history_records_failed_response_preserves_records():
+    """alexapy reports an HTTP error or invalid payload by returning None."""
+    services, _, hass = _history_services()
+    call = _call({"entity_id": ENTITY_ID, "entries": 5})
+    with (
+        patch("custom_components.alexa_media.services.er.async_get") as registry,
+        patch(
+            "custom_components.alexa_media.services.AlexaAPI.get_customer_history_records",
+            AsyncMock(return_value=None),
+        ),
+    ):
+        registry.return_value.async_get.return_value = SimpleNamespace(
+            platform=DOMAIN, unique_id=SERIAL
+        )
+        with pytest.raises(HomeAssistantError, match="existing records were preserved"):
+            await services.get_history_records(call)
+    hass.states.async_set.assert_not_called()
 
 
 @pytest.mark.asyncio

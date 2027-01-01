@@ -1771,14 +1771,16 @@ class AlexaMediaServices:
 
         history_data_total: list[dict[str, Any]] = []
 
-        async def _collect_history_for_account(login_obj) -> None:
-            """Collect history entries for a single account matching the target device."""
+        async def _collect_history_for_account(login_obj) -> bool:
+            """Collect matching history for one account; False if the read failed."""
             # Get the history records. Input: time_from, time_to (both None here).
             history_data = await AlexaAPI.get_customer_history_records(
                 login_obj, None, None
             )
-            if not history_data:
-                return
+            # alexapy returns None for a failed read (such as an HTTP error or an
+            # invalid payload) and [] for a genuinely empty history.
+            if history_data is None:
+                return False
 
             for item in history_data:
                 summary = safe_get(item, ["description", "summary"], "")
@@ -1799,6 +1801,7 @@ class AlexaMediaServices:
                     "response": item.get("alexaResponse", ""),
                 }
                 history_data_total.append(entry)
+            return True
 
         # Publish only a complete read, never an empty or partial failed refresh.
         history_fetch_failed = False
@@ -1806,7 +1809,12 @@ class AlexaMediaServices:
             email = getattr(account_dict, "email", "")
             login_obj = account_dict["login_obj"]
             try:
-                await _collect_history_for_account(login_obj)
+                if not await _collect_history_for_account(login_obj):
+                    history_fetch_failed = True
+                    _LOGGER.error(
+                        "No history returned for %s",
+                        hide_email(email),
+                    )
             except AlexapyConnectionError:
                 history_fetch_failed = True
                 _LOGGER.exception(

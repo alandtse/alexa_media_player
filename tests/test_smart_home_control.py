@@ -68,6 +68,7 @@ def _switch(monkeypatch):
 
 
 def _patch_set_light_state(monkeypatch, module, response):
+    monkeypatch.setattr(module.AlexaAPI, "set_light_state_gql", None)
     set_light_state = AsyncMock(return_value=response)
     monkeypatch.setattr(module.AlexaAPI, "set_light_state", set_light_state)
     return set_light_state

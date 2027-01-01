@@ -2548,7 +2548,7 @@ def _fake_ffmpeg(command, *, check, timeout):
     Path(command[-1]).write_bytes(Path(command[2]).read_bytes())
 
 
-@pytest.mark.enable_socket
+@pytest.mark.usefixtures("socket_enabled")
 async def test_fetch_tts_audio_publishes_only_a_complete_file(tmp_path):
     output = tmp_path / "abc_output.mp3"
 
@@ -2566,7 +2566,7 @@ async def test_fetch_tts_audio_publishes_only_a_complete_file(tmp_path):
     assert list(tmp_path.iterdir()) == [output]
 
 
-@pytest.mark.enable_socket
+@pytest.mark.usefixtures("socket_enabled")
 async def test_fetch_tts_audio_is_not_disturbed_by_a_second_player(tmp_path):
     output = tmp_path / "abc_output.mp3"
     entered = asyncio.Event()
@@ -2599,7 +2599,7 @@ async def test_fetch_tts_audio_is_not_disturbed_by_a_second_player(tmp_path):
     assert list(tmp_path.iterdir()) == [output]
 
 
-@pytest.mark.enable_socket
+@pytest.mark.usefixtures("socket_enabled")
 async def test_fetch_tts_audio_leaves_no_file_when_ffmpeg_fails(tmp_path):
     def failing_ffmpeg(command, *, check, timeout):
         Path(command[-1]).write_bytes(b"half")
@@ -2617,7 +2617,7 @@ async def test_fetch_tts_audio_leaves_no_file_when_ffmpeg_fails(tmp_path):
 
 
 @pytest.mark.parametrize("stage", ["headers", "body", "trickle"])
-@pytest.mark.enable_socket
+@pytest.mark.usefixtures("socket_enabled")
 async def test_fetch_tts_audio_download_deadline(tmp_path, monkeypatch, stage):
     release = asyncio.Event()
     output = tmp_path / "abc_output.mp3"
@@ -2656,7 +2656,7 @@ async def test_fetch_tts_audio_download_deadline(tmp_path, monkeypatch, stage):
             release.set()
 
 
-@pytest.mark.enable_socket
+@pytest.mark.usefixtures("socket_enabled")
 async def test_fetch_tts_audio_http_error_and_retry(tmp_path):
     output = tmp_path / "abc_output.mp3"
 
@@ -2679,7 +2679,7 @@ async def test_fetch_tts_audio_http_error_and_retry(tmp_path):
     assert list(tmp_path.iterdir()) == [output]
 
 
-@pytest.mark.enable_socket
+@pytest.mark.usefixtures("socket_enabled")
 async def test_fetch_tts_audio_ffmpeg_timeout_reaps_process(tmp_path, monkeypatch):
     output = tmp_path / "abc_output.mp3"
     pid_file = tmp_path / "child.pid"
@@ -2720,7 +2720,7 @@ async def test_fetch_tts_audio_ffmpeg_timeout_reaps_process(tmp_path, monkeypatc
     assert list(tmp_path.iterdir()) == [output]
 
 
-@pytest.mark.enable_socket
+@pytest.mark.usefixtures("socket_enabled")
 async def test_fetch_tts_audio_cancel_during_response(tmp_path):
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -2750,7 +2750,7 @@ async def test_fetch_tts_audio_cancel_during_response(tmp_path):
                 release.set()
 
 
-@pytest.mark.enable_socket
+@pytest.mark.usefixtures("socket_enabled")
 async def test_fetch_tts_audio_cancel_during_write(tmp_path):
     entered = asyncio.Event()
     release = Event()
@@ -2787,7 +2787,7 @@ async def test_fetch_tts_audio_cancel_during_write(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.enable_socket
+@pytest.mark.usefixtures("socket_enabled")
 @pytest.mark.parametrize("conversion_fails", [False, True])
 async def test_fetch_tts_audio_cancel_during_conversion(tmp_path, conversion_fails):
     entered = asyncio.Event()

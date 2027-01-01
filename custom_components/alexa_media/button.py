@@ -143,7 +143,6 @@ class AlexaRestartButton(ButtonEntity):
     """Restart button for an Echo device."""
 
     _attr_has_entity_name = True
-    _attr_translation_key = "restart"
     _attr_device_class = ButtonDeviceClass.RESTART
     _attr_entity_category = EntityCategory.CONFIG
 

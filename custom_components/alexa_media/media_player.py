@@ -68,6 +68,7 @@ from . import (
     hide_serial,
 )
 from .alexa_media import AlexaMedia
+from .connectivity import connectivity_state
 from .const import (
     DEPENDENT_ALEXA_COMPONENTS,
     LOCAL_SPEAKER,
@@ -1001,6 +1002,25 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
     async def _api_get_state(self):
         return await self.alexa_api.get_state()
 
+    def _observed_online(self, device) -> bool:
+        """Return the newest known connection state of this Echo.
+
+        The stored device payload keeps the ``online`` value of the last
+        inventory, so a later connection push must win over it. The payload is
+        only used while the account has no observation for this Echo.
+        """
+        if self.hass and self._login:
+            account = get_account_or_none(
+                self.hass, self._login.email, getattr(self._login, "url", None)
+            )
+            if account is not None:
+                observed = connectivity_state(account).values.get(
+                    device["serialNumber"]
+                )
+                if isinstance(observed, bool):
+                    return observed
+        return device["online"]
+
     @_catch_login_errors
     async def refresh(self, device=None, skip_api: bool = False, no_throttle=False):
         # pylint: disable=too-many-branches,too-many-statements
@@ -1026,7 +1046,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             self._app_device_list = device["appDeviceList"]
             self._device_owner_customer_id = device["deviceOwnerCustomerId"]
             self._software_version = device["softwareVersion"]
-            self._available = device["online"]
+            self._available = self._observed_online(device)
             self._capabilities = device["capabilities"]
             self._cluster_members = device["clusterMembers"]
             self._parent_clusters = device["parentClusters"]

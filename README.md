@@ -99,6 +99,12 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.archive_list`                  | Archive a custom Alexa list, or restore it.             |
 | `alexa_media.delete_list`                   | Delete a custom Alexa list.                             |
 
+`alexa_media.get_history_records` updates the selected player's `history_records`
+only after every account read succeeds. If any account read fails (a connection,
+login, or rate-limit error, or no usable response from Amazon), existing records
+are preserved rather than replaced by empty or partial history, and the action
+raises a Home Assistant error. A successful empty read still clears the records.
+
 `alexa_media.update_last_called` waits for a direct history refresh attempt for
 each selected account. An active rate-limit cooldown skips the attempt. Amazon
 may still return the previous voice interaction because the latest record is
@@ -223,6 +229,11 @@ response_variable: new_list
 - `alexa_media_alarm_dismissal_event`: fired when an alarm is dismissed.
 - `alexa_media_notification_event`: fired when an alarm, timer or reminder is
   due.
+
+If the outcome of a `delete_timer` request is uncertain, the action reports an error
+and holds the affected timer's expiration event until a fresh notification
+snapshot reconciles it. If no fresh snapshot arrives within 60 seconds, a held
+expiration event is released rather than suppressed indefinitely.
 
 There are no integration-specific conditions.
 

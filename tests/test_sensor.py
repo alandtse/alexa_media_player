@@ -2354,18 +2354,20 @@ def test_delete_push_preserves_cleanup_completion_for_idless_alias() -> None:
     assert "tea" in sensor._cleanup_retained_timers
     _refresh_notifications(sensor, {}, scheduler)
     assert "tea" in sensor._expired_trackers
-    sensor._all = [
-        (
-            "idx-1",
-            {
+    _refresh_notifications(
+        sensor,
+        {
+            "idx-1": {
                 "notificationIndex": "idx-1",
                 "type": "Timer",
                 "status": "ON",
                 "version": "1",
                 "remainingTime": 1000,
-            },
-        )
-    ]
+            }
+        },
+        scheduler,
+    )
+    assert scheduler.pending
 
     _send_timer_delete_push(sensor, "idx-1")
 

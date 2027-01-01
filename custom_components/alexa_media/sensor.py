@@ -1364,7 +1364,20 @@ class AlexaMediaNotificationSensor(SensorEntity):
         key = self._timer_run_key(timer, item_key)
         timer_id, version = key
         if self._is_cleanup_protected_timer(timer, item_key):
-            # Deleting a known-finished timer is cleanup; keep its completion.
+            # Keep the protected completion, but do not let a separate active
+            # alias callback for the same run fire as well.
+            if (
+                self._tracker
+                and self._next
+                and (
+                    self._next is timer
+                    or self._timer_runs_overlap(
+                        self._next, self._next_item_key, timer, item_key
+                    )
+                )
+            ):
+                tracker, self._tracker = self._tracker, None
+                tracker()
             return
         self._remember_timer_run_cancelled(timer, item_key)
 

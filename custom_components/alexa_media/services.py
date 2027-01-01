@@ -1778,7 +1778,8 @@ class AlexaMediaServices:
                 login_obj, None, None
             )
             # alexapy returns None for a failed read (such as an HTTP error or an
-            # invalid payload) and [] for a genuinely empty history.
+            # invalid payload). It returns [] for an empty history and also for a
+            # null customerHistoryRecords, which this check cannot tell apart.
             if history_data is None:
                 return False
 

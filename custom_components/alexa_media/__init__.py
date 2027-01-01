@@ -1984,6 +1984,13 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
             raise
 
         _t_proc = time.monotonic()
+        # Media players read this store while they refresh below.
+        connectivity.inventory(
+            devices,
+            connectivity_generation,
+            cached=_used_cached_devices,
+            previous_inventory=previous_api_devices,
+        )
         new_alexa_clients = []  # list of newly discovered device names
         exclude_filter = []
         include_filter = []
@@ -2095,12 +2102,6 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     .get(serial)
                     .refresh(device, skip_api=True)
                 )
-        connectivity.inventory(
-            devices,
-            connectivity_generation,
-            cached=_used_cached_devices,
-            previous_inventory=previous_api_devices,
-        )
         async_dispatcher_send(
             hass,
             f"{DOMAIN}_{hide_email(email)}"[0:32],

@@ -2,8 +2,9 @@
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from aiohttp import ClientConnectionError
 from alexapy import AlexaAPI
 from alexapy.errors import AlexapyConnectionError, AlexapyTooManyRequestsError
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
@@ -19,6 +20,7 @@ from test_alarm_services import (
     call,
     make_services,
 )
+from test_sensor import _FakeScheduler, _fired_timer_ids, _timer_sensor
 import voluptuous as vol
 
 from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
@@ -85,8 +87,8 @@ async def test_delete_timer_deletes_a_timer(timer_id):
 
 
 @pytest.mark.asyncio
-async def test_refused_timer_delete_does_not_suppress_event():
-    """A timer that Amazon refuses to cancel must still be allowed to expire."""
+async def test_unconfirmed_timer_delete_requests_reconciliation():
+    """A Boolean failure does not establish that Amazon refused cancellation."""
     services, login, schedule = make_services()
     add_timer(services)
     sensor = MagicMock()
@@ -97,18 +99,118 @@ async def test_refused_timer_delete_does_not_suppress_event():
         patch.object(
             AlexaAPI, "delete_notification", autospec=True, return_value=False
         ) as delete,
-        pytest.raises(HomeAssistantError, match="Amazon refused delete_timer"),
+        pytest.raises(HomeAssistantError) as caught,
     ):
         await services.delete_timer(call(timer_id="timer-1"))
 
     delete.assert_awaited_once()
     sensor.begin_timer_cancellation.assert_called_once_with(TIMER)
     sensor.finish_timer_cancellation.assert_called_once_with(
-        sensor.begin_timer_cancellation.return_value, success=False
+        sensor.begin_timer_cancellation.return_value, success=None
     )
+    assert "Amazon did not confirm delete_timer" in str(caught.value)
     schedule.assert_called_once_with(
         services.hass, EMAIL, device_serial=SERIAL, reason="delete_timer", url=login.url
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [404, 503])
+@pytest.mark.parametrize("outcome", ["removed", "present", "replaced", "timeout"])
+async def test_lost_timer_delete_response_reconciles_held_event(status, outcome):
+    """Exercise AlexaPy's real retry and Boolean result with a real timer sensor."""
+    services, login, schedule = make_services()
+    add_timer(services)
+    account = get_account(services.hass, EMAIL)
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({"timer-1": TIMER["remainingTime"]}, scheduler)
+    sensor.hass = services.hass
+    sensor._client.device_serial_number = SERIAL
+    sensor._client._login = login
+    account["entities"]["sensor"] = {SERIAL: {"Timer": sensor}}
+
+    login._refresh_session_if_expired = AsyncMock()
+    login.close_requested = False
+    login.status = {"login_successful": True}
+    login.session.closed = False
+    login.stats = {}
+    response = MagicMock(status=status, content_type="application/json")
+    response.text = AsyncMock(return_value="DELETE failed")
+    attempts = 0
+
+    async def send(*_args, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            # The timer became due while the initial DELETE was in flight.
+            scheduler.run_pending()
+            assert _fired_timer_ids(sensor) == []
+            raise ClientConnectionError("response lost")
+        return response
+
+    unsubscribe = MagicMock()
+    with (
+        patch("alexapy.alexaapi.send_request", side_effect=send),
+        patch("backoff._async.asyncio.sleep", new_callable=AsyncMock),
+        patch("custom_components.alexa_media.sensor.monotonic", return_value=100),
+        patch(
+            "custom_components.alexa_media.sensor.async_call_later",
+            return_value=unsubscribe,
+        ) as later,
+        patch.object(sensor, "schedule_update_ha_state"),
+    ):
+        with pytest.raises(HomeAssistantError) as caught:
+            await services.delete_timer(call(timer_id="timer-1"))
+
+        assert attempts == 2
+        assert _fired_timer_ids(sensor) == []
+        assert "Amazon did not confirm delete_timer" in str(caught.value)
+        schedule.assert_called_once_with(
+            services.hass,
+            EMAIL,
+            device_serial=SERIAL,
+            reason="delete_timer",
+            url=login.url,
+        )
+        assert later.call_args.args[1] == 60
+        timeout = later.call_args.args[2]
+
+        # A pre-write snapshot that omits the timer is not confirmation.
+        account["notifications_read_started"] = 99
+        account["notifications"] = {}
+        sensor._handle_event({"notifications_refreshed": True})
+        assert _fired_timer_ids(sensor) == []
+        assert sensor._pending_timer_cancellations
+        unsubscribe.assert_not_called()
+
+        if outcome == "timeout":
+            timeout(None)
+        else:
+            account["notifications_read_started"] = 101
+            if outcome != "removed":
+                account["notifications"] = {
+                    SERIAL: {
+                        "Timer": {
+                            "timer-idx": {
+                                **TIMER,
+                                "remainingTime": 0,
+                                "version": "2" if outcome == "replaced" else "1",
+                            }
+                        }
+                    }
+                }
+            sensor._handle_event({"notifications_refreshed": True})
+            unsubscribe.assert_called_once_with()
+
+        # A later snapshot or stale timeout must not publish a second event.
+        account["notifications_read_started"] = 102
+        sensor._handle_event({"notifications_refreshed": True})
+        timeout(None)
+
+    assert _fired_timer_ids(sensor) == (
+        ["timer-1"] if outcome in ("present", "timeout") else []
+    )
+    assert not sensor._pending_timer_cancellations
 
 
 @pytest.mark.asyncio

@@ -2333,3 +2333,63 @@ def test_delete_push_cancels_retained_timer_with_active_alias() -> None:
 
     assert not sensor._expired_trackers
     sensor.hass.bus.fire.assert_not_called()
+
+
+def test_delete_push_preserves_cleanup_completion_for_idless_alias() -> None:
+    """An id-less stale alias cannot cancel a cleanup-protected completion."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    record = {
+        "id": "tea",
+        "notificationIndex": "idx-1",
+        "type": "Timer",
+        "status": "ON",
+        "version": "1",
+        "remainingTime": TEA_MS,
+    }
+    _refresh_notifications(sensor, {"idx-1": record}, scheduler)
+    _refresh_notifications(sensor, {"idx-1": {**record, "remainingTime": 0}}, scheduler)
+    finished = sensor._timer_at_zero("tea")
+    assert sensor.begin_timer_cancellation(finished) is None
+    assert "tea" in sensor._cleanup_retained_timers
+    _refresh_notifications(sensor, {}, scheduler)
+    assert "tea" in sensor._expired_trackers
+    sensor._all = [
+        (
+            "idx-1",
+            {
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": "1",
+                "remainingTime": 1000,
+            },
+        )
+    ]
+
+    _send_timer_delete_push(sensor, "idx-1")
+
+    assert "tea" in sensor._expired_trackers
+    assert not sensor._cancelled_timer_runs
+    scheduler.run_pending()
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
+def test_cleanup_protection_helper_checks_identities_and_versions() -> None:
+    """Cleanup protection distinguishes versions and stored retained aliases."""
+    sensor = _timer_sensor({"tea": TEA_MS})
+    sensor._cleanup_retained_timers = {"tea"}
+    sensor._expired_timer_versions = {"tea": "1"}
+    sensor._expired_timer_records = {
+        "tea": ("idx-1", {"id": "tea", "notificationIndex": "idx-1", "version": "1"})
+    }
+
+    assert not sensor._is_cleanup_protected_timer({}, None)
+    assert not sensor._is_cleanup_protected_timer({"id": "tea", "version": "2"})
+    assert sensor._is_cleanup_protected_timer(
+        {"notificationIndex": "idx-1", "version": "1"}
+    )
+    sensor._expired_timer_records.clear()
+    assert not sensor._is_cleanup_protected_timer(
+        {"notificationIndex": "idx-1", "version": "1"}
+    )

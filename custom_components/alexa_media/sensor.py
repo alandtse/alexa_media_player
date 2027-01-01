@@ -1180,6 +1180,27 @@ class AlexaMediaNotificationSensor(SensorEntity):
             if canonical[1] == version:
                 self._cancelled_timer_runs.pop(canonical, None)
 
+    def _is_cleanup_protected_timer(self, timer: dict, item_key=None) -> bool:
+        """Return whether this timer matches a cleanup-protected completion."""
+        if not self._cleanup_retained_timers:
+            return False
+        identities = set(self._timer_identities(timer, item_key))
+        if not identities:
+            return False
+        version = timer.get("version") if isinstance(timer, dict) else None
+        for timer_id in self._cleanup_retained_timers:
+            if self._expired_timer_versions.get(timer_id) != version:
+                continue
+            if timer_id in identities:
+                return True
+            record = self._expired_timer_records.get(timer_id)
+            if record is None:
+                continue
+            record_item_key, record_timer = record
+            if identities & set(self._timer_identities(record_timer, record_item_key)):
+                return True
+        return False
+
     def _can_cancel_timer(self, timer: dict, item_key=None) -> bool:
         """Distinguish a running timer from cleanup of an already-finished one."""
         remaining = timer.get("remainingTime")
@@ -1342,10 +1363,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
             return
         key = self._timer_run_key(timer, item_key)
         timer_id, version = key
-        if (
-            timer_id in self._cleanup_retained_timers
-            and self._expired_timer_versions.get(timer_id) == version
-        ):
+        if self._is_cleanup_protected_timer(timer, item_key):
             # Deleting a known-finished timer is cleanup; keep its completion.
             return
         self._remember_timer_run_cancelled(timer, item_key)
@@ -1894,7 +1912,7 @@ class AlexaMediaNotificationSensor(SensorEntity):
                 }
             if not self._notification_matches(notification_id, timer, item_key):
                 continue
-            if timer_id in self._cleanup_retained_timers:
+            if self._is_cleanup_protected_timer(timer, item_key):
                 continue
             self._remember_timer_run_cancelled(timer, item_key)
             cancel()

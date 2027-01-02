@@ -115,6 +115,7 @@ from .const import (
     STARTUP_MESSAGE,
 )
 from .coordinator import AlexaMediaCoordinator
+from .device_volumes import get_device_volumes
 from .display import _DISPLAY_PENDING, _DISPLAY_RELOAD_BUDGET, _DISPLAY_RELOGIN_REPORTED
 from .exceptions import TimeoutException
 from .helpers import (
@@ -1653,6 +1654,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
         dnd = {}
         notification_states = []
         ascending_alarm_states = None
+        device_volumes = None
         entity_state = {}
 
         # Try to get cached data for faster boot
@@ -1706,6 +1708,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     None,
                     "get_ascending_alarm_states",
                 ),
+                _timed(get_device_volumes(login_obj), None, "get_device_volumes"),
             ]
         else:
             tasks = [
@@ -1727,6 +1730,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                     None,
                     "get_ascending_alarm_states",
                 ),
+                _timed(get_device_volumes(login_obj), None, "get_device_volumes"),
             ]
         if new_devices:
             tasks.append(AlexaAPI.get_authentication(login_obj))
@@ -1757,6 +1761,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             dnd,
                             notification_states,
                             ascending_alarm_states,
+                            device_volumes,
                             *optional_task_results,
                         ) = await asyncio.gather(*tasks)
                     else:
@@ -1767,6 +1772,7 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                             dnd,
                             notification_states,
                             ascending_alarm_states,
+                            device_volumes,
                             *optional_task_results,
                         ) = await asyncio.gather(*tasks)
 
@@ -2069,6 +2075,17 @@ async def setup_alexa(hass, config_entry, login_obj: AlexaLogin):
                         ):
                             device["ascending_alarm"] = dev["ascendingAlarmEnabled"]
                             break
+
+            # A failed read keeps the last speaker volume; a read without this
+            # device drops it, so a stale cached value is not reported
+            if device_volumes is None:
+                last = account_data["devices"]["media_player"].get(serial, {})
+                if "speaker_volume" in last:
+                    device["speaker_volume"] = last["speaker_volume"]
+            elif serial in device_volumes:
+                device["speaker_volume"] = device_volumes[serial]
+            else:
+                device.pop("speaker_volume", None)
 
             # Cached devices keep the last volume, so drop it if this refresh has none
             device.pop("notification_volume", None)

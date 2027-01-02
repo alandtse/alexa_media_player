@@ -36,6 +36,7 @@ from .helpers import (
     config_entry_config,
     get_account,
     get_account_for_entry_or_email,
+    mark_platform_ready,
     safe_get,
 )
 
@@ -62,6 +63,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if not account_url and discovery_info:
         account_url = safe_get(discovery_info, ["config", CONF_URL])
     account_dict = get_account(hass, account, account_url)
+    account_dict["select_add_devices"] = add_devices_callback
     login_obj = account_dict["login_obj"]
     kids_state = async_get_state(hass, account_dict, login_obj)
     media_players = account_dict["entities"]["media_player"]
@@ -113,16 +115,38 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account_dict["entities"]["select"].extend(bluetooth_selects)
 
     if not devices:
+        mark_platform_ready(account_dict, "select")
         return True
 
     async def _add_kids_selects() -> bool:
         selects = account_dict["entities"]["select"]
-        # A failed add is retried, so only list the selects once.
-        selects.extend([s for s in devices if s not in selects])
-        return await add_devices(hide_email(account), devices, add_devices_callback)
+        # A platform refresh recreates only the selects that are not listed yet.
+        listed = {select.unique_id for select in selects}
+        current_clients = account_dict["entities"]["media_player"]
+        current_devices = account_dict["devices"]["media_player"]
+        missing = []
+        for entity in devices:
+            if entity.unique_id in listed:
+                continue
+            serial = getattr(entity, "_serial", None)
+            client = getattr(entity, "_client", None)
+            if serial is not None and (
+                serial not in current_devices
+                or current_clients.get(serial) is not client
+            ):
+                continue
+            missing.append(entity)
+        if not missing:
+            return True
+        added = await add_devices(hide_email(account), missing, add_devices_callback)
+        if added:
+            selects.extend(missing)
+        return added
 
     result = await kids_state.async_add_when_dashboard(_add_kids_selects)
     await kids_state.async_start()
+    if result:
+        mark_platform_ready(account_dict, "select")
     return result
 
 

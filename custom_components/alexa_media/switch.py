@@ -26,6 +26,7 @@ from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import slugify
 
 from . import (
     CONF_EMAIL,
@@ -72,6 +73,7 @@ from .helpers import (
     get_account,
     get_account_for_entry_or_email,
     get_account_or_none,
+    mark_platform_ready,
     safe_get,
 )
 from .services import alarm_days
@@ -98,6 +100,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if not account_url and discovery_info:
         account_url = safe_get(discovery_info, ["config", CONF_URL])
     account_dict = get_account(hass, account, account_url)
+    account_dict["switch_add_devices"] = add_devices_callback
     media_devices = account_dict["devices"]["media_player"]
     entities = account_dict["entities"]
     clients = entities["media_player"]
@@ -312,14 +315,24 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         async def async_add_kids_switches():
             kids_switches = entities["amazon_kids_switch"]
             submitted = {entity.unique_id for entity in kids_switches}
+            current_clients = entities["media_player"]
+            current_devices = account_dict["devices"]["media_player"]
             candidates = {}
             for entity in kids_devices:
-                if entity.unique_id not in submitted:
-                    candidates[id(entity)] = (
-                        entity,
-                        partial(kids_switches.append, entity),
-                    )
-                    submitted.add(entity.unique_id)
+                if entity.unique_id in submitted:
+                    continue
+                serial = getattr(entity, "_serial", None)
+                client = getattr(entity, "_client", None)
+                if serial is not None and (
+                    serial not in current_devices
+                    or current_clients.get(serial) is not client
+                ):
+                    continue
+                candidates[id(entity)] = (
+                    entity,
+                    partial(kids_switches.append, entity),
+                )
+                submitted.add(entity.unique_id)
             return await async_submit(candidates)
 
         await kids_state.async_add_when_dashboard(async_add_kids_switches)
@@ -334,6 +347,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         setup_tasks = account_dict.setdefault("display_setup_tasks", set())
         setup_tasks.add(display_task)
         display_task.add_done_callback(setup_tasks.discard)
+    mark_platform_ready(account_dict, "switch")
     return True
 
 
@@ -347,6 +361,7 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
     account = config[CONF_EMAIL]
     account_dict = get_account_for_entry_or_email(hass, config_entry)
     added: set[str] = set()
+    alarm_entities: dict[str, AlarmSwitch] = {}
 
     @callback
     def update_alarm_switches(event) -> None:
@@ -401,14 +416,42 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
             ):
                 registry.async_remove(entry.entity_id)
                 added.discard(entry.unique_id)
+                alarm_entities.pop(entry.unique_id, None)
         new = [
             AlarmSwitch(account_dict, client, index)
             for unique_id, (client, index) in alarms.items()
             if unique_id not in added
         ]
-        added.update(switch.unique_id for switch in new)
+        for alarm_entity in new:
+            added.add(alarm_entity.unique_id)
+            alarm_entities[alarm_entity.unique_id] = alarm_entity
         async_add_devices(new)
 
+    async def retire_alarm_switches(serial: str) -> None:
+        """Remove alarm switches belonging to a retired Echo."""
+        prefixes = (
+            f"{serial}_alarm_",
+            f"{slugify(f'{serial}_{account}')}_alarm_",
+        )
+        for unique_id in list(added):
+            if not unique_id.startswith(prefixes):
+                continue
+            added.discard(unique_id)
+            entity = alarm_entities.pop(unique_id, None)
+            if entity is not None and getattr(entity, "hass", None) is not None:
+                await entity.async_remove()
+        registry = er.async_get(hass)
+        for entry in er.async_entries_for_config_entry(registry, config_entry.entry_id):
+            if (
+                entry.domain == "switch"
+                and entry.platform == ALEXA_DOMAIN
+                and entry.unique_id.startswith(prefixes)
+            ):
+                registry.async_remove(entry.entity_id)
+                added.discard(entry.unique_id)
+                alarm_entities.pop(entry.unique_id, None)
+
+    account_dict["retire_alarm_switches"] = retire_alarm_switches
     config_entry.async_on_unload(
         async_dispatcher_connect(
             hass, f"{ALEXA_DOMAIN}_{hide_email(account)}"[0:32], update_alarm_switches
@@ -428,6 +471,7 @@ async def async_unload_entry(hass, entry) -> bool:
             await device.async_remove()
     for kids_switch in account_dict["entities"]["amazon_kids_switch"]:
         await kids_switch.async_remove()
+    account_dict.pop("retire_alarm_switches", None)
     return True
 
 

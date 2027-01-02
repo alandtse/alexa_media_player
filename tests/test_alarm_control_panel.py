@@ -830,3 +830,41 @@ class TestAttributeErrorHandling:
 
         # Execution should continue and API call should be made
         mock_player.alexa_api.set_guard_state.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_setup_platform_rejected_guard_add_is_retryable():
+    """A rejected guard entity add does not record it or clear pending."""
+    from custom_components.alexa_media.alarm_control_panel import async_setup_platform
+
+    hass = MagicMock()
+    account = "test@example.com"
+    config = {"email": account}
+    mock_login = MagicMock(email=account)
+    runtime = install_account(
+        hass,
+        account,
+        {
+            "login_obj": mock_login,
+            "coordinator": MagicMock(),
+            "dependent_platform_refresh_pending": {"alarm_control_panel"},
+            "devices": {
+                "media_player": {},
+                "guard": [{"appliance_id": "A_B_C", "id": "guard_id"}],
+            },
+            "entities": {"media_player": {}, "alarm_control_panel": {}},
+        },
+    )
+
+    with patch(
+        "custom_components.alexa_media.alarm_control_panel.add_devices",
+        AsyncMock(side_effect=[False, True]),
+    ) as add_devices:
+        assert await async_setup_platform(hass, config, AsyncMock()) is False
+        assert runtime["entities"]["alarm_control_panel"] == {}
+        assert runtime["dependent_platform_refresh_pending"] == {"alarm_control_panel"}
+        assert await async_setup_platform(hass, config, AsyncMock()) is True
+
+    assert len(runtime["entities"]["alarm_control_panel"]) == 1
+    assert runtime["dependent_platform_refresh_pending"] == set()
+    assert add_devices.await_count == 2

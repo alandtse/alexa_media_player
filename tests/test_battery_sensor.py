@@ -108,3 +108,4 @@ def test_create_battery_sensors_only_for_supported_devices():
 
     assert len(sensors) == 1
     assert account_dict["entities"]["sensor"][ENTITY_ID]["Battery"] is sensors[0]
+    assert create_battery_sensors(account_dict, entities) == []

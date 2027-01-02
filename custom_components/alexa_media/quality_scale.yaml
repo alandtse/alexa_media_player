@@ -102,9 +102,11 @@ rules:
     status: todo
     comment: The options flow exists, but a dedicated reconfigure flow does not.
   repair-issues:
-    status: todo
-    comment: Only the deprecated YAML configuration issue exists today; the leftover-entity repair is parked locally until the reliability gates are ready.
-  stale-devices: done
+    status: done
+    comment: Deprecated YAML configuration raises an error issue, and enabled entity registry entries that are no longer provided raise a fixable warning issue whose repair flow revalidates ownership and inactivity before removing them.
+  stale-devices:
+    status: done
+    comment: Successful discovery prunes devices absent from the current account inventory while preserving live inventory-backed devices and manually allowing removal when a device is no longer live.
 
   # Platinum
   async-dependency: done

@@ -41,6 +41,7 @@ class AmazonKidsState:
         self.devices: dict[str, dict] = {}
         self._options: dict[str, str] = {}
         self._tracked: dict[str, str] = {}
+        self._serial_generations: dict[str, int] = {}
         self._listeners: list = []
         self._refresh_lock = asyncio.Lock()
         self._unsub = None
@@ -49,6 +50,18 @@ class AmazonKidsState:
         self.dashboard_available: bool | None = None
         self._dashboard_waiters: list[Callable[[], Awaitable[bool]]] = []
         self._stopped = False
+        self._started = False
+
+    @property
+    def discovery_pending(self) -> bool:
+        """Return whether active setup or a background refresh is pending."""
+        if not self._started:
+            return False
+        return (
+            self.dashboard_available is None
+            or (self.dashboard_available is True and bool(self._dashboard_waiters))
+            or any(not task.done() for task in self._refresh_tasks)
+        )
 
     def track(self, serial: str, device_type: str) -> None:
         """Register a device to be polled."""
@@ -56,6 +69,12 @@ class AmazonKidsState:
         self.devices.setdefault(
             serial, {"kids": None, "child": None, "last_child": None}
         )
+
+    def untrack(self, serial: str) -> None:
+        """Forget a device that left the account inventory."""
+        self._serial_generations[serial] = self._serial_generations.get(serial, 0) + 1
+        self._tracked.pop(serial, None)
+        self.devices.pop(serial, None)
 
     @callback
     def async_add_listener(self, update_callback) -> callable:
@@ -165,6 +184,7 @@ class AmazonKidsState:
 
     async def async_start(self) -> None:
         """Schedule initialization without holding up platform setup."""
+        self._started = True
         only_unknown = self._unsub is not None
         if not only_unknown:
             self._unsub = async_track_time_interval(
@@ -192,6 +212,7 @@ class AmazonKidsState:
         for task in self._refresh_tasks:
             task.cancel()
         self._stopped = True
+        self._started = False
         self._dashboard_waiters.clear()
 
     async def _async_interval(self, now) -> None:
@@ -259,10 +280,19 @@ class AmazonKidsState:
             )
         else:
             self._set_children(children or [])
-        # Snapshot: a platform still setting up may track a device meanwhile.
-        for serial, device_type in list(
-            (self._tracked if devices is None else devices).items()
-        ):
+        # Snapshot before any await: retirement or a re-track must invalidate
+        # this read even for a serial not reached until later in the loop.
+        tracked = self._tracked if devices is None else devices
+        read_snapshot = [
+            (serial, device_type, self._serial_generations.get(serial, 0))
+            for serial, device_type in list(tracked.items())
+        ]
+        for serial, device_type, generation in read_snapshot:
+            if (
+                serial not in self._tracked
+                or self._serial_generations.get(serial, 0) != generation
+            ):
+                continue
             previous = self.devices.get(serial) or {}
             kids = None
             try:
@@ -294,6 +324,11 @@ class AmazonKidsState:
                     # Child mode implies an assignment, so an empty answer is
                     # a failed lookup; keep the child last seen.
                     child = previous.get("child")
+            if (
+                serial not in self._tracked
+                or self._serial_generations.get(serial, 0) != generation
+            ):
+                continue
             self.devices[serial] = {
                 "kids": kids,
                 "child": child,

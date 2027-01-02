@@ -777,6 +777,20 @@ async def test_disabled_lists_are_not_read(hass, api, entry, account):
     assert read == {"shop-1", "todo-1"}
 
 
+async def test_coordinator_reports_discovery_pending(hass, api, entry, account):
+    """The repair scan waits until the first list read settles."""
+    attach_account(entry, account)
+    coordinator = AlexaListsCoordinator(hass, entry)
+    assert coordinator.discovery_pending is True
+
+    coordinator.data = {}
+    assert coordinator.discovery_pending is False
+
+    coordinator.data = None
+    coordinator.unsupported = True
+    assert coordinator.discovery_pending is False
+
+
 async def test_unsupported_marketplace_creates_nothing(hass, api, entry, account):
     """A marketplace without the list API gets no entities and no requests."""
     account["login_obj"].url = "amazon.nl"

@@ -21,6 +21,35 @@ def test_state_of_unknown_serial_is_default_without_caching():
     assert "missing" not in state.devices
 
 
+def test_discovery_pending_tracks_active_setup_and_background_work():
+    """The repair scan waits only for Kids discovery that actually runs."""
+    state = _state()
+    assert state.discovery_pending is False
+
+    # Waiters on an account without Kids devices never start discovery.
+    state._dashboard_waiters.append(lambda: None)
+    assert state.discovery_pending is False
+
+    state._started = True
+    state.dashboard_available = None
+    assert state.discovery_pending is True
+
+    state.dashboard_available = False
+    assert state.discovery_pending is False
+
+    state.dashboard_available = True
+    assert state.discovery_pending is True
+    state._dashboard_waiters.clear()
+    assert state.discovery_pending is False
+
+    task = MagicMock()
+    task.done.return_value = False
+    state._refresh_tasks.add(task)
+    assert state.discovery_pending is True
+    task.done.return_value = True
+    assert state.discovery_pending is False
+
+
 def test_child_options_skip_missing_ids_and_make_every_label_unique():
     """Duplicate, reserved and missing names still map one label per child."""
     state = _state()

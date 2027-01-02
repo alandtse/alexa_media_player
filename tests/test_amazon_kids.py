@@ -694,3 +694,68 @@ async def test_device_refusing_a_working_login_does_not_block_the_others(kids):
         await state.async_refresh()
     recover.assert_awaited_once_with(state.hass, state.login)
     assert [state.state(serial)["kids"] for serial in "ABC"] == [False, True, True]
+
+
+def test_amazon_kids_untrack_forgets_removed_echo(kids):
+    """Untracking drops polling and cached state for a removed device."""
+    state, _api, _ = kids
+    state.track("A", "echo")
+    state.devices["A"] = {"kids": True, "child": "kid", "last_child": "kid"}
+    state.track("B", "echo")
+
+    state.untrack("A")
+
+    assert "A" not in state._tracked
+    assert "A" not in state.devices
+    assert "B" in state._tracked
+    assert state.state("A") == {"kids": None, "child": None, "last_child": None}
+    state.untrack("missing")
+
+
+@pytest.mark.asyncio
+async def test_untrack_rejects_inflight_read_even_after_retrack(kids):
+    """A read started before retirement cannot repopulate the retired serial."""
+    state, api, _timer = kids
+    state.track("A", "echo")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_mode(_login, serial, _device_type):
+        assert serial == "A"
+        entered.set()
+        await release.wait()
+        return True
+
+    api.get_child_mode.side_effect = slow_mode
+    read = asyncio.create_task(state._async_read())
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    state.untrack("A")
+    state.track("A", "echo")
+    release.set()
+    await read
+    assert state.state("A") == {"kids": None, "child": None, "last_child": None}
+
+
+@pytest.mark.asyncio
+async def test_untrack_other_serial_during_inflight_read_skips_it(kids):
+    """Retiring serial B while serial A is awaited cannot repopulate B."""
+    state, api, _timer = kids
+    state.track("A", "echo")
+    state.track("B", "echo")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_mode(_login, serial, _device_type):
+        if serial == "A":
+            entered.set()
+            await release.wait()
+        return True
+
+    api.get_child_mode.side_effect = slow_mode
+    read = asyncio.create_task(state._async_read())
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    state.untrack("B")
+    release.set()
+    await read
+    assert state.state("A")["kids"] is True
+    assert "B" not in state.devices

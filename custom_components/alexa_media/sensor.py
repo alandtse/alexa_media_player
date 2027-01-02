@@ -69,6 +69,7 @@ from .helpers import (
     get_account,
     get_account_for_entry_or_email,
     is_http2_enabled,
+    mark_platform_ready,
     safe_get,
 )
 from .services import alarm_days
@@ -104,6 +105,19 @@ class _PendingTimerCancellation:
             cancel()
 
 
+def _snapshot_sensor_entries(entries):
+    """Copy nested sensor maps so a rejected add can be rolled back."""
+    if not isinstance(entries, dict):
+        return None
+    return {key: _copy_sensor_entries(value) for key, value in entries.items()}
+
+
+def _copy_sensor_entries(value):
+    if isinstance(value, dict):
+        return {key: _copy_sensor_entries(item) for key, item in value.items()}
+    return value
+
+
 async def async_setup_platform(hass, config, add_devices_callback, discovery_info=None):
     # pylint: disable=too-many-locals
     """Set up the Alexa sensor platform."""
@@ -130,6 +144,8 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     _LOGGER.debug("%s: Loading sensors", hide_email(account))
     if "sensor" not in account_dict["entities"]:
         get_account(hass, account, account_url)["entities"]["sensor"] = {}
+    sensor_entries = account_dict["entities"]["sensor"]
+    sensor_snapshot = _snapshot_sensor_entries(sensor_entries)
     for key, device in account_dict["devices"]["media_player"].items():
         if key not in account_dict["entities"]["media_player"]:
             _LOGGER.debug(
@@ -202,13 +218,19 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if binary_entities and account_dict["options"].get(CONF_EXTENDED_ENTITY_DISCOVERY):
         battery_sensors = create_battery_sensors(account_dict, binary_entities)
 
-    return await add_devices(
+    result = await add_devices(
         hide_email(account),
         devices + temperature_sensors + air_quality_sensors + battery_sensors,
         add_devices_callback,
         include_filter,
         exclude_filter,
     )
+    if not result and sensor_snapshot is not None:
+        sensor_entries.clear()
+        sensor_entries.update(sensor_snapshot)
+    if result:
+        mark_platform_ready(account_dict, "sensor")
+    return result
 
 
 async def async_setup_entry(hass, config_entry, async_add_devices):
@@ -271,11 +293,16 @@ async def create_temperature_sensors(
             )
 
         serial = temp["device_serial"]
+        if "Temperature" in account_dict["entities"]["sensor"].get(serial, {}):
+            continue
 
         # Temperature can be from an Echo OR from an AIAQM endpoint.
         # If it's AIAQM, attach the sensor to the synthetic AIAQM HA device
         # so all AIAQM entities group under one HA device.
         is_aiaqm = bool(temp.get("is_aiaqm"))
+        retired = account_dict.get("retired_echo_serials")
+        if not is_aiaqm and isinstance(retired, set) and serial in retired:
+            continue
         if is_aiaqm:
             device_ident = (ALEXA_DOMAIN, serial)
             aiaqm_device_serial = serial
@@ -372,11 +399,11 @@ async def create_air_quality_sensors(
                 device_serial=serial,
                 debug=debug,
             )
-            account_dict["entities"]["sensor"].setdefault(serial, {})
-            account_dict["entities"]["sensor"][serial].setdefault("Air_Quality", {})
-            account_dict["entities"]["sensor"][serial]["Air_Quality"][
-                sensor.unique_id
-            ] = sensor
+            sensor_map = account_dict["entities"]["sensor"].setdefault(serial, {})
+            air_quality = sensor_map.setdefault("Air_Quality", {})
+            if sensor.unique_id in air_quality:
+                continue
+            air_quality[sensor.unique_id] = sensor
             devices.append(sensor)
     return devices
 
@@ -389,10 +416,11 @@ def create_battery_sensors(account_dict, binary_entities):
     for entity in binary_entities:
         if not entity.get("battery_level"):
             continue
+        sensor_map = account_dict["entities"]["sensor"].setdefault(entity["id"], {})
+        if "Battery" in sensor_map:
+            continue
         sensor = AlexaBatterySensor(coordinator, entity)
-        account_dict["entities"]["sensor"].setdefault(entity["id"], {})[
-            "Battery"
-        ] = sensor
+        sensor_map["Battery"] = sensor
         devices.append(sensor)
 
     return devices

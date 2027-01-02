@@ -14,7 +14,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_URL
 from homeassistant.core import callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
-from homeassistant.util import dt as dt_util
+from homeassistant.util import dt as dt_util, slugify
 import integration_test_helpers
 from integration_test_helpers import (
     ECHO,
@@ -177,6 +177,189 @@ def test_push_healthy_variants(monkeypatch):
     assert alexa_media._push_healthy(account) is True
 
 
+@pytest.mark.asyncio
+async def test_remove_stale_echo_entities_retires_all_dependent_state():
+    """Pruning an Echo removes its dependent entities and runtime bookkeeping."""
+    removed = []
+
+    def _entity(serial=None, via_serial=False, with_hass=True):
+        entity = MagicMock()
+        entity.hass = MagicMock() if with_hass else None
+        entity.async_remove = AsyncMock(side_effect=lambda: removed.append(entity))
+        if serial is not None:
+            if via_serial:
+                entity._serial = serial
+                entity._client = None
+            else:
+                entity._client = SimpleNamespace(device_serial_number=serial)
+        return entity
+
+    sensor = _entity()
+    nested_sensor = _entity()
+    switch = _entity()
+    number = _entity()
+    display_number = _entity()
+    button = _entity()
+    kids_switch = _entity(ECHO)
+    other_kids_switch = _entity("OTHER")
+    select = _entity(ECHO)
+    connectivity = _entity(ECHO, via_serial=True)
+    other_contact = MagicMock()
+    kids_switch_list = [kids_switch, other_kids_switch]
+    select_list = [select]
+    binary_list = [connectivity, other_contact]
+    display_state = MagicMock()
+    cancelled_probe = MagicMock()
+    cancelled_probe.done.return_value = False
+    finished_probe = MagicMock()
+    finished_probe.done.return_value = True
+    kids_state = MagicMock()
+    pending = {ECHO, "OTHER"}
+    retire_alarm_switches = AsyncMock()
+    notifications = {
+        "process_timestamp": object(),
+        ECHO: {"Alarm": {"idx": {}}},
+        "OTHER": {"Alarm": {}},
+    }
+    connectivity_state = SimpleNamespace(discard=MagicMock())
+    account = {
+        "notifications": notifications,
+        "echo_connectivity": connectivity_state,
+        "last_volumes": {ECHO: {"volume": 1}, "OTHER": {"volume": 2}},
+        "last_equalizer": {ECHO: {"bands": []}, "OTHER": {"bands": [1]}},
+        "alarms_restored": {(ECHO, "idx"): 1.0, ("OTHER", "idx"): 1.0},
+        "reported_dismissals": {(ECHO, "idx", 1), ("OTHER", "idx", 1)},
+        "retire_alarm_switches": retire_alarm_switches,
+        "entities": {
+            "sensor": {ECHO: {"Alarm": sensor, "Nested": {"Timer": nested_sensor}}},
+            "switch": {ECHO: {"shuffle": switch}},
+            "number": {
+                ECHO: number,
+                f"{ECHO}_display_brightness": display_number,
+            },
+            "button": {
+                ECHO: button,
+                "routine": _entity(ECHO),
+                "other": MagicMock(),
+            },
+            "amazon_kids_switch": kids_switch_list,
+            "select": select_list,
+            "binary_sensor": binary_list,
+        },
+        "devices": {
+            "switch": {ECHO: {"dnd": True}, "OTHER": {"dnd": True}},
+            "number": {ECHO: {"notification_volume": True}, "OTHER": {}},
+        },
+        "amazon_kids": kids_state,
+        "display_states": {ECHO: display_state, "OTHER": MagicMock()},
+        "display_probes": {ECHO: cancelled_probe, "OTHER": finished_probe},
+        "display_unsupported": {ECHO},
+        "display_probe_failed": {ECHO},
+        "display_probe_pending": pending,
+    }
+
+    await alexa_media._async_remove_stale_echo_entities(
+        MagicMock(async_add_executor_job=AsyncMock()), account, ECHO
+    )
+
+    assert account["entities"]["sensor"] == {}
+    assert account["entities"]["switch"] == {}
+    assert account["entities"]["number"] == {}
+    assert ECHO not in account["entities"]["button"]
+    assert "routine" not in account["entities"]["button"]
+    assert "other" in account["entities"]["button"]
+    assert kids_switch_list == [other_kids_switch]
+    assert select_list == []
+    assert binary_list == [other_contact]
+    for entity in (
+        sensor,
+        nested_sensor,
+        switch,
+        number,
+        display_number,
+        button,
+        kids_switch,
+        select,
+        connectivity,
+    ):
+        entity.async_remove.assert_awaited_once()
+    other_kids_switch.async_remove.assert_not_awaited()
+    assert account["devices"]["switch"] == {"OTHER": {"dnd": True}}
+    assert account["devices"]["number"] == {"OTHER": {}}
+    kids_state.untrack.assert_called_once_with(ECHO)
+    display_state.async_stop.assert_called_once()
+    cancelled_probe.cancel.assert_called_once()
+    finished_probe.cancel.assert_not_called()
+    assert account["display_unsupported"] == set()
+    assert account["display_probe_failed"] == set()
+    assert pending == {"OTHER"}
+    retire_alarm_switches.assert_awaited_once_with(ECHO)
+    assert ECHO not in notifications
+    assert "OTHER" in notifications
+    connectivity_state.discard.assert_called_once_with(ECHO)
+    assert ECHO not in account["last_volumes"]
+    assert ECHO not in account["last_equalizer"]
+    assert all(ECHO not in key for key in account["alarms_restored"])
+    assert all(ECHO not in key for key in account["reported_dismissals"])
+
+
+@pytest.mark.asyncio
+async def test_remove_stale_echo_entities_handles_unadded_and_missing_maps():
+    """Removal skips entities never added and tolerates partial runtime data."""
+    unadded = MagicMock(hass=None)
+    unadded._client = SimpleNamespace(device_serial_number=ECHO)
+    account = {
+        "entities": {
+            "sensor": None,
+            "switch": None,
+            "number": None,
+            "button": None,
+            "amazon_kids_switch": None,
+            "select": "invalid",
+            "binary_sensor": [unadded],
+        },
+        "devices": None,
+    }
+    await alexa_media._async_remove_stale_echo_entities(
+        MagicMock(async_add_executor_job=AsyncMock()), account, ECHO
+    )
+    assert account["entities"]["binary_sensor"] == []
+    unadded.async_remove.assert_not_called()
+    hass = MagicMock()
+    hass.async_add_executor_job = AsyncMock()
+    await alexa_media._async_remove_stale_echo_entities(hass, {"entities": None}, ECHO)
+    await alexa_media._async_remove_stale_echo_entities(
+        hass,
+        {
+            "entities": {
+                "sensor": {ECHO: None},
+                "switch": {ECHO: None},
+                "number": {ECHO: None},
+            },
+            "devices": {"switch": None, "number": None},
+        },
+        ECHO,
+    )
+    await alexa_media._async_remove_stale_echo_entities(
+        hass, {"entities": {}, "amazon_kids": SimpleNamespace()}, ECHO
+    )
+
+
+@pytest.mark.asyncio
+async def test_remove_stale_echo_entities_cancels_idle_display_reload():
+    """Clearing the last pending display probe cancels the scheduled reload."""
+    unsub = MagicMock()
+    hass = MagicMock()
+    account = {
+        "entities": {},
+        "display_probe_pending": {ECHO},
+        "display_reload_unsub": unsub,
+    }
+    await alexa_media._async_remove_stale_echo_entities(hass, account, ECHO)
+    unsub.assert_called_once_with()
+    assert "display_reload_unsub" not in account
+
+
 def test_entity_backed_device_identifiers_cache_and_defensive_checks():
     class BrokenInfo:
         @property
@@ -211,6 +394,140 @@ def test_entity_backed_device_identifiers_cache_and_defensive_checks():
     }
     assert alexa_media._entity_backed_device_identifiers({}) == set()
     assert alexa_media._entity_backed_serials({"entities": None}) == set()
+    assert alexa_media._entity_backed_serials(
+        {
+            "entities": {
+                "sensor": {
+                    "AQM": {"Air_Quality": object()},
+                    "EMPTY": {},
+                    "BAD": None,
+                    "": {"Air_Quality": object()},
+                    1: {"Air_Quality": object()},
+                }
+            }
+        }
+    ) == {"AQM"}
+
+
+def test_live_device_identifiers_collects_inventory_and_entities():
+    """Live identifiers cover account, media players, entities, and inventory."""
+    entry = SimpleNamespace(entry_id="entry", data={"email": EMAIL})
+    entity = SimpleNamespace(
+        device_info=SimpleNamespace(identifiers={(DOMAIN, "ENTITY-ID")})
+    )
+    stale_entity = SimpleNamespace(
+        unique_id="STALE-ENTITY",
+        device_info=SimpleNamespace(identifiers={(DOMAIN, "STALE-ENTITY")}),
+    )
+    account = {
+        "entities": {
+            "media_player": {
+                "ENTITY": entity,
+                "STALE": stale_entity,
+                ECHO: SimpleNamespace(unique_id=ECHO),
+                1: SimpleNamespace(unique_id="IGNORED"),
+            }
+        },
+        "devices": {
+            "media_player": {ECHO: {}},
+            "light": [
+                {"id": "light-id", "device_serial": "light-serial"},
+                {"id": 1},
+                "bad",
+            ],
+            "binary_sensor": [{"id": "contact-id"}],
+            "smart_switch": [{"device_serial": "plug-serial"}],
+            "temperature": [{"id": "temp-id"}],
+            "air_quality": [{"id": "aq-id"}],
+            "aiaqm": [{"id": "aqm-id", "device_serial": "aqm-serial"}],
+            "guard": [{"id": "guard-id"}],
+        },
+    }
+    expected = {
+        "account_entry",
+        "ENTITY-ID",
+        ECHO,
+        slugify(f"{ECHO}_{EMAIL}"),
+        "light-id",
+        "light-serial",
+        "contact-id",
+        "plug-serial",
+        "temp-id",
+        "aq-id",
+        "aqm-id",
+        "aqm-serial",
+        "guard-id",
+    }
+    assert alexa_media._live_device_identifiers(account, entry, EMAIL) == expected
+    # Without email, the slug is omitted but serial identifiers remain.
+    account_no_email = {
+        "devices": {"media_player": {ECHO: {}, "": {}, 1: {}}},
+    }
+    assert alexa_media._live_device_identifiers(account_no_email, entry, None) == {
+        "account_entry",
+        ECHO,
+    }
+    assert alexa_media._live_device_identifiers(
+        {"devices": "invalid"}, entry, EMAIL
+    ) == {
+        "account_entry",
+    }
+    assert alexa_media._live_device_identifiers(
+        {"devices": {"media_player": "invalid", "light": None, "binary_sensor": "bad"}},
+        entry,
+        EMAIL,
+    ) == {"account_entry"}
+
+
+def test_live_device_identifiers_uses_home_assistant_slug():
+    """Media player slug identifiers match the legacy slugify form."""
+    entry = SimpleNamespace(entry_id="entry", data={"email": EMAIL})
+    account = {"devices": {"media_player": {"SERIAL-1": {}}}}
+    assert f"serial_1_{EMAIL}".replace("@", "_").replace(
+        ".", "_"
+    ) in alexa_media._live_device_identifiers(account, entry, EMAIL)
+    assert slugify(f"SERIAL-1_{EMAIL}") in alexa_media._live_device_identifiers(
+        account, entry, EMAIL
+    )
+
+
+@pytest.mark.asyncio
+async def test_remove_config_entry_device_only_for_stale_devices():
+    """Manual device deletion is refused for devices still in the account."""
+    entry = SimpleNamespace(
+        entry_id="entry",
+        data={"email": EMAIL},
+        runtime_data={
+            "entities": {},
+            "should_get_network": False,
+            "devices": {
+                "media_player": {ECHO: {}},
+                "light": [{"id": "light-id"}],
+            },
+        },
+    )
+    hass = MagicMock()
+    live = SimpleNamespace(identifiers={(DOMAIN, ECHO)})
+    inventory = SimpleNamespace(identifiers={(DOMAIN, "light-id")})
+    account = SimpleNamespace(identifiers={(DOMAIN, "account_entry")})
+    stale = SimpleNamespace(identifiers={(DOMAIN, "STALE")})
+    foreign = SimpleNamespace(identifiers={("other", "light-id")})
+
+    assert not await alexa_media.async_remove_config_entry_device(hass, entry, live)
+    assert not await alexa_media.async_remove_config_entry_device(
+        hass, entry, inventory
+    )
+    assert not await alexa_media.async_remove_config_entry_device(hass, entry, account)
+    assert await alexa_media.async_remove_config_entry_device(hass, entry, foreign)
+    assert await alexa_media.async_remove_config_entry_device(hass, entry, stale)
+
+    entry.runtime_data["should_get_network"] = True
+    assert not await alexa_media.async_remove_config_entry_device(hass, entry, stale)
+    entry.runtime_data["should_get_network"] = False
+    entry.runtime_data["devices"] = None
+    assert not await alexa_media.async_remove_config_entry_device(hass, entry, stale)
+    entry.runtime_data = None
+    assert not await alexa_media.async_remove_config_entry_device(hass, entry, live)
 
 
 def test_state_entity_ids_handles_single_sensor_and_alarm_panel():
@@ -1893,3 +2210,86 @@ async def test_superseded_snapshot_names_its_config_entry(hass):
         },
     )
     await captured.close()
+
+
+def test_live_device_identifiers_excludes_retired_echo_cached_rows():
+    """Cached temperature rows for a retired Echo do not keep it live."""
+    entry = SimpleNamespace(entry_id="entry", data={"email": EMAIL})
+    account = {
+        "entities": {},
+        "devices": {
+            "media_player": {},
+            "temperature": [
+                {"id": "retired-temp", "device_serial": "RETIRED"},
+                {"id": "standalone-temp", "device_serial": "STANDALONE"},
+            ],
+        },
+        "retired_echo_serials": {"RETIRED"},
+    }
+    identifiers = alexa_media._live_device_identifiers(account, entry, EMAIL)
+    assert "RETIRED" not in identifiers
+    assert "retired-temp" not in identifiers
+    assert "STANDALONE" in identifiers
+    assert "standalone-temp" in identifiers
+
+
+@pytest.mark.asyncio
+async def test_async_get_devices_tracks_request_outcome_and_empty_cache():
+    """Failed reads report failure and do not leave an authoritative empty cache."""
+    hass = MagicMock()
+    hass.data = {DATA_ALEXAMEDIA: {}}
+    login = MagicMock(email=EMAIL)
+    cache = {}
+    outcome = {"ok": False}
+    with (
+        patch.object(alexa_media.AlexaAPI, "devices", cache),
+        patch.object(
+            alexa_media.AlexaAPI,
+            "_static_request",
+            AsyncMock(return_value=object()),
+        ),
+        patch(
+            "custom_components.alexa_media.get_json_value",
+            AsyncMock(return_value=([], True)),
+        ),
+    ):
+        assert await alexa_media._async_get_devices(hass, login, outcome) == []
+    assert outcome["ok"] is True
+    assert cache[EMAIL] == []
+
+    outcome = {"ok": True}
+    with (
+        patch.object(alexa_media.AlexaAPI, "devices", cache),
+        patch.object(
+            alexa_media.AlexaAPI, "_static_request", AsyncMock(return_value=None)
+        ),
+        patch(
+            "custom_components.alexa_media.get_json_value",
+            AsyncMock(return_value=(None, False)),
+        ),
+    ):
+        assert await alexa_media._async_get_devices(hass, login, outcome) == []
+    assert outcome["ok"] is False
+    assert EMAIL not in cache
+
+
+@pytest.mark.asyncio
+async def test_async_get_devices_maps_transport_errors():
+    """Connection errors keep AlexaPy's setup-retry exception mapping."""
+    from aiohttp import ClientConnectionError
+    from alexapy import AlexapyConnectionError
+
+    hass = MagicMock()
+    hass.data = {DATA_ALEXAMEDIA: {}}
+    login = MagicMock(email=EMAIL)
+    outcome = {"ok": True}
+    with (
+        patch.object(alexa_media.AlexaAPI, "devices", {}),
+        patch.object(
+            alexa_media.AlexaAPI,
+            "_static_request",
+            AsyncMock(side_effect=ClientConnectionError("boom")),
+        ),
+        pytest.raises(AlexapyConnectionError),
+    ):
+        await alexa_media._async_get_devices(hass, login, outcome)

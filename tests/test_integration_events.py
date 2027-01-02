@@ -118,13 +118,32 @@ def _api_patches(**overrides):
         "get_customer_history_records": AsyncMock(return_value=[]),
     }
     values.update(overrides)
+    devices_mock = values.pop("get_devices")
+
+    async def fetch_devices(login):
+        return await devices_mock(login), True
+
     return [
         patch.object(AlexaAPI, "get_entity_state_gql", None, create=True),
         patch.object(alexa_media, "get_entity_data", AsyncMock(return_value={})),
         patch.object(alexa_media, "async_dispatcher_send"),
         patch.object(alexa_media, "_async_update_last_called_global", AsyncMock()),
+        patch.object(
+            alexa_media, "_fetch_devices_from_api", AsyncMock(side_effect=fetch_devices)
+        ),
         *[patch.object(AlexaAPI, name, mock) for name, mock in values.items()],
     ]
+
+
+def _fetch_devices_patch(devices_mock):
+    """Patch the device fetch while keeping tests' list-returning mocks simple."""
+
+    async def fetch_devices(login):
+        return await devices_mock(login), True
+
+    return patch.object(
+        alexa_media, "_fetch_devices_from_api", AsyncMock(side_effect=fetch_devices)
+    )
 
 
 async def _run_update(captured, hass, *, extra=None):
@@ -549,6 +568,37 @@ async def test_http2_push_notifications_and_dnd(hass):
 
 
 @pytest.mark.asyncio
+async def test_bluetooth_update_ignores_device_removed_during_read(hass):
+    """A Bluetooth update returns safely if its Echo is pruned mid-request."""
+    captured, account, _trigger, msg = await _push_setup(hass)
+    connected = _message(
+        "PUSH_BLUETOOTH_STATE_CHANGE",
+        {
+            "dopplerId": {"deviceSerialNumber": ECHO},
+            "bluetoothEvent": "DEVICE_CONNECTED",
+            "bluetoothEventSuccess": True,
+        },
+    )
+
+    async def _removed_during_read(_login):
+        account["devices"]["media_player"].pop(ECHO, None)
+        return {"bluetoothStates": [{"deviceSerialNumber": ECHO}]}
+
+    with (
+        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+        patch.object(
+            AlexaAPI, "get_bluetooth", AsyncMock(side_effect=_removed_during_read)
+        ),
+    ):
+        await msg(connected)
+        await hass.async_block_till_done()
+
+    assert _dispatched(dispatch, "bluetooth_change") == []
+    assert ECHO not in account["devices"]["media_player"]
+    await captured.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("still_logged_in", [False, True])
 async def test_bluetooth_login_error_asks_for_a_login_only_when_needed(
     hass, still_logged_in
@@ -814,14 +864,18 @@ async def test_update_data_account_auth_and_cancel_preconditions(hass):
     # Missing account returns None.
     with (
         patch.object(alexa_media, "get_account_or_none", return_value=None),
-        patch.object(AlexaAPI, "get_devices", AsyncMock()) as get_devices,
+        patch.object(
+            alexa_media, "_fetch_devices_from_api", AsyncMock()
+        ) as get_devices,
     ):
         assert await update() is None
     get_devices.assert_not_awaited()
 
     # Closed session invalidates connectivity and returns None.
     login.session.closed = True
-    with patch.object(AlexaAPI, "get_devices", AsyncMock()) as get_devices:
+    with patch.object(
+        alexa_media, "_fetch_devices_from_api", AsyncMock()
+    ) as get_devices:
         assert await update() is None
     get_devices.assert_not_awaited()
     assert alexa_media.connectivity_state(account).account_available is False
@@ -968,7 +1022,7 @@ async def test_update_data_include_exclude_filters(
         await _run_update(
             captured,
             hass,
-            extra=[patch.object(AlexaAPI, "get_devices", devices_mock)],
+            extra=[_fetch_devices_patch(devices_mock)],
         )
 
     assert "GEXCLUDED" in account["excluded"]
@@ -993,13 +1047,7 @@ async def test_update_data_capability_filter_and_platform_timeout(hass):
         await _run_update(
             captured,
             hass,
-            extra=[
-                patch.object(
-                    AlexaAPI,
-                    "get_devices",
-                    AsyncMock(return_value=[lacking, good]),
-                )
-            ],
+            extra=[_fetch_devices_patch(AsyncMock(return_value=[lacking, good]))],
         )
     assert "GNOCAP" not in account["devices"]["media_player"]
     assert ECHO in account["devices"]["media_player"]
@@ -1019,10 +1067,8 @@ async def test_update_data_capability_filter_and_platform_timeout(hass):
                 captured,
                 hass,
                 extra=[
-                    patch.object(
-                        AlexaAPI,
-                        "get_devices",
-                        AsyncMock(return_value=[_device(SERIAL_NEW, "New Echo")]),
+                    _fetch_devices_patch(
+                        AsyncMock(return_value=[_device(SERIAL_NEW, "New Echo")])
                     )
                 ],
             )
@@ -1065,10 +1111,8 @@ async def test_update_data_network_discovery_discards_initial_entity_poll(hass):
                 captured,
                 hass,
                 extra=[
-                    patch.object(
-                        AlexaAPI,
-                        "get_devices",
-                        AsyncMock(return_value=[_device(ECHO, "Kitchen")]),
+                    _fetch_devices_patch(
+                        AsyncMock(return_value=[_device(ECHO, "Kitchen")])
                     ),
                     patch.object(
                         AlexaAPI,
@@ -1533,4 +1577,54 @@ async def test_probe_worker_refresh_falls_back_to_last_device(hass, fallback_err
                 assert report.called is isinstance(fallback_error, AlexapyLoginError)
         finally:
             await _stop_worker(account)
+    await captured.close()
+
+
+@pytest.mark.asyncio
+async def test_update_data_invalidates_metrics_cache_on_empty_success(hass):
+    """An authoritative empty inventory invalidates the device cache."""
+    metrics = MagicMock()
+    metrics.api_cache.get.return_value = None
+    captured = await capture_setup(
+        hass,
+        metrics=metrics,
+        account_values={"new_devices": True},
+    )
+    key = f"{EMAIL}_{captured.entry.entry_id}_devices"
+
+    await _run_update(captured, hass)
+
+    metrics.api_cache.invalidate.assert_called_once_with(key)
+    metrics.api_cache.cache_set.assert_not_called()
+    await captured.close()
+
+
+@pytest.mark.asyncio
+async def test_update_data_skips_metrics_cache_after_failed_fetch(hass):
+    """A failed fetch with cached devices must not refresh the metrics cache."""
+    metrics = MagicMock()
+    metrics.api_cache.get.return_value = None
+    captured = await capture_setup(
+        hass,
+        metrics=metrics,
+        account_values={"new_devices": True},
+    )
+    cached = _device(ECHO, "Cached", ("UNSUPPORTED",))
+
+    with patch.object(alexa_media.AlexaAPI, "devices", {EMAIL: [cached]}):
+        await _run_update(
+            captured,
+            hass,
+            extra=[
+                patch.object(
+                    alexa_media,
+                    "_fetch_devices_from_api",
+                    AsyncMock(return_value=(None, False)),
+                )
+            ],
+        )
+
+    metrics.api_cache.cache_set.assert_not_called()
+    metrics.api_cache.invalidate.assert_not_called()
+    assert ECHO not in captured.account["devices"]["media_player"]
     await captured.close()

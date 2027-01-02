@@ -6,6 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import timedelta
 import hashlib
+import logging
 import os
 from pathlib import Path
 import sys
@@ -50,6 +51,7 @@ from custom_components.alexa_media.helpers import get_account
 from custom_components.alexa_media.media_player import (
     SUPPORT_ALEXA,
     AlexaClient,
+    async_refresh_media_players,
     async_setup_entry,
     async_setup_platform,
     async_unload_entry,
@@ -422,6 +424,258 @@ async def test_async_setup_platform_dependent_load_when_entry_already_setup():
 
 
 @pytest.mark.asyncio
+async def test_media_player_refresh_helper_handles_missing_adder_and_errors(caplog):
+    """The media-player refresh helper strips credentials and logs failures."""
+    hass = MagicMock()
+    entry = SimpleNamespace(
+        data={
+            CONF_EMAIL: EMAIL,
+            CONF_PASSWORD: "secret",  # noqa: S105  # nosec B105
+            CONF_URL: "amazon.com",
+        },
+        options={},
+    )
+    missing_account = {}
+    assert await async_refresh_media_players(hass, entry, missing_account) is False
+    assert "media_player" in missing_account["dependent_platform_refresh_pending"]
+    assert {
+        "sensor",
+        "switch",
+        "light",
+        "alarm_control_panel",
+    } <= missing_account["dependent_platform_refresh_pending"]
+
+    account = {"media_player_add_devices": MagicMock()}
+    with (
+        patch.object(mp, "async_setup_platform", AsyncMock(return_value=True)) as setup,
+        patch.object(
+            mp, "_async_refresh_dependent_platforms", AsyncMock()
+        ) as refresh_dependents,
+    ):
+        assert await async_refresh_media_players(hass, entry, account) is True
+    passed = setup.await_args.args[1]
+    assert passed[CONF_EMAIL] == EMAIL
+    assert "password" not in passed
+    assert setup.await_args.args[2] is account["media_player_add_devices"]
+    assert setup.await_args.kwargs["refresh"] is True
+    refresh_dependents.assert_awaited_once_with(hass, passed, account)
+    assert "media_player" not in account["dependent_platform_refresh_pending"]
+
+    account["media_player_add_devices"] = MagicMock()
+    with patch.object(
+        mp, "async_setup_platform", AsyncMock(return_value=False)
+    ) as setup_false:
+        assert await async_refresh_media_players(hass, entry, account) is False
+    setup_false.assert_awaited_once()
+    assert "media_player" in account["dependent_platform_refresh_pending"]
+
+    account["dependent_platform_refresh_pending"].discard("media_player")
+    with (
+        patch.object(
+            mp,
+            "async_setup_platform",
+            AsyncMock(side_effect=RuntimeError("refresh failed")),
+        ),
+        caplog.at_level(logging.ERROR, logger=mp.__name__),
+    ):
+        assert await async_refresh_media_players(hass, entry, account) is False
+    assert "media_player" in account["dependent_platform_refresh_pending"]
+    assert "Unable to refresh forwarded media players" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_media_player_refresh_reconciles_forwarded_dependents():
+    """Refresh adds missing clients and reconciles forwarded dependent entities."""
+    _FakeClient.created = []
+    hass, runtime = _hass_with_account()
+    runtime["login_obj"] = _login()
+    runtime["devices"]["media_player"] = {
+        "OLD": _device("OLD", "Old Echo"),
+        "NEW": _device("NEW", "New Echo"),
+    }
+    existing = MagicMock()
+    runtime["entities"]["media_player"] = {"OLD": existing}
+    runtime["account_sensor_forwarded"] = True
+    sensor_adder = MagicMock()
+    runtime["sensor_add_devices"] = sensor_adder
+    runtime["media_player_add_devices"] = MagicMock()
+    entry = SimpleNamespace(
+        data={
+            CONF_EMAIL: EMAIL,
+            CONF_PASSWORD: "secret",  # noqa: S105  # nosec B105
+            CONF_URL: "amazon.com",
+        },
+        options={},
+    )
+    with (
+        patch.object(mp, "create_www_directory", AsyncMock()) as create_dirs,
+        patch.object(mp, "AlexaClient", _FakeClient),
+        patch.object(mp, "add_devices", AsyncMock(return_value=True)) as add_devices,
+        patch.object(mp, "DEPENDENT_ALEXA_COMPONENTS", ["notify", "sensor"]),
+        patch.object(mp, "async_load_platform", MagicMock()) as load_platform,
+        patch(
+            "custom_components.alexa_media.sensor.async_setup_platform", AsyncMock()
+        ) as setup_sensors,
+    ):
+        assert await async_refresh_media_players(hass, entry, runtime)
+
+    assert [client.device["serialNumber"] for client in _FakeClient.created] == ["NEW"]
+    assert runtime["entities"]["media_player"]["OLD"] is existing
+    assert runtime["entities"]["media_player"]["NEW"] is _FakeClient.created[0]
+    add_devices.assert_awaited_once()
+    create_dirs.assert_not_awaited()
+    load_platform.assert_not_called()
+    setup_sensors.assert_awaited_once()
+    assert setup_sensors.await_args.args[0] is hass
+    assert setup_sensors.await_args.args[2] is sensor_adder
+    assert "password" not in setup_sensors.await_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_refresh_dependent_platforms_continues_after_failure(caplog):
+    """A failing dependent platform refresh is logged without blocking others."""
+    hass = MagicMock()
+    runtime = {
+        "sensor_add_devices": MagicMock(),
+        "switch_add_devices": MagicMock(),
+    }
+
+    async def fail_sensor(*_args, **_kwargs):
+        assert "sensor" in runtime["dependent_platform_refresh_pending"]
+        raise RuntimeError("sensor failed")
+
+    sensor_module = SimpleNamespace(
+        async_setup_platform=AsyncMock(side_effect=fail_sensor)
+    )
+    switch_module = SimpleNamespace(async_setup_platform=AsyncMock())
+
+    def import_module(name, package):
+        assert package == mp.__package__
+        return {"sensor": sensor_module, "switch": switch_module}[
+            name.rsplit(".", 1)[-1]
+        ]
+
+    with (
+        patch.object(mp.importlib, "import_module", side_effect=import_module),
+        caplog.at_level(logging.ERROR, logger=mp.__name__),
+    ):
+        await mp._async_refresh_dependent_platforms(hass, {"email": EMAIL}, runtime)
+
+    assert "light" in mp._DEPENDENT_REFRESH_COMPONENTS
+    assert "alarm_control_panel" in mp._DEPENDENT_REFRESH_COMPONENTS
+    assert "Unable to refresh forwarded sensor platform" in caplog.text
+    sensor_module.async_setup_platform.assert_awaited_once()
+    switch_module.async_setup_platform.assert_awaited_once()
+    assert runtime["dependent_platform_refresh_pending"] == {"sensor"}
+
+    switch_module.async_setup_platform = AsyncMock(return_value=False)
+    with patch.object(mp.importlib, "import_module", side_effect=import_module):
+        await mp._async_refresh_dependent_platforms(hass, {"email": EMAIL}, runtime)
+    assert runtime["dependent_platform_refresh_pending"] == {"sensor", "switch"}
+    switch_module.async_setup_platform = AsyncMock()
+
+    entry = SimpleNamespace(
+        data={CONF_EMAIL: EMAIL, CONF_PASSWORD: "secret", CONF_URL: "amazon.com"},
+        options={},
+    )
+    sensor_module.async_setup_platform = AsyncMock()
+    with patch.object(mp.importlib, "import_module", side_effect=import_module):
+        await mp.async_retry_dependent_platforms(hass, entry, runtime)
+    assert runtime["dependent_platform_refresh_pending"] == set()
+    sensor_module.async_setup_platform.assert_awaited_once()
+    assert switch_module.async_setup_platform.await_count == 1
+
+    runtime["dependent_platform_refresh_pending"] = {"sensor"}
+    runtime.pop("sensor_add_devices")
+    with patch.object(mp.importlib, "import_module", side_effect=import_module):
+        await mp.async_retry_dependent_platforms(hass, entry, runtime)
+    assert runtime["dependent_platform_refresh_pending"] == {"sensor"}
+
+
+@pytest.mark.asyncio
+async def test_retry_dependent_platforms_noop_without_pending():
+    """No refresh work runs when no dependent platform failed."""
+    await mp.async_retry_dependent_platforms(MagicMock(), MagicMock(), {})
+    runtime = {"dependent_platform_refresh_pending": {"media_player"}}
+    with patch.object(mp.importlib, "import_module") as import_module:
+        await mp.async_retry_dependent_platforms(MagicMock(), MagicMock(), runtime)
+    import_module.assert_not_called()
+    assert runtime["dependent_platform_refresh_pending"] == {"media_player"}
+
+
+@pytest.mark.asyncio
+async def test_media_player_refresh_keeps_unsubmitted_clients_retryable():
+    """A failed initialization does not record clients before a successful retry."""
+    _FakeClient.created = []
+    hass, runtime = _hass_with_account()
+    runtime["login_obj"] = _login()
+    runtime["devices"]["media_player"] = {
+        "A": _device("A", "Echo A"),
+        "B": _device("B", "Echo B"),
+    }
+    runtime["media_player_add_devices"] = MagicMock()
+    runtime["retired_echo_serials"] = {"A"}
+    entry = SimpleNamespace(
+        data={CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}, options={}
+    )
+    real_init = _FakeClient.init
+    attempts = 0
+
+    async def init(client, device):
+        nonlocal attempts
+        if device["serialNumber"] == "B":
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("init failed")
+        await real_init(client, device)
+
+    with (
+        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "AlexaClient", _FakeClient),
+        patch.object(_FakeClient, "init", init),
+        patch.object(mp, "add_devices", AsyncMock(return_value=True)) as add_devices,
+    ):
+        assert await async_refresh_media_players(hass, entry, runtime) is False
+        assert runtime["entities"]["media_player"] == {}
+        assert runtime["retired_echo_serials"] == {"A"}
+        add_devices.assert_not_awaited()
+
+        assert await async_refresh_media_players(hass, entry, runtime) is True
+
+    assert set(runtime["entities"]["media_player"]) == {"A", "B"}
+    assert runtime["retired_echo_serials"] == set()
+    add_devices.assert_awaited_once()
+    submitted = add_devices.await_args.args[1]
+    assert [client.device["serialNumber"] for client in submitted] == ["A", "B"]
+
+
+@pytest.mark.asyncio
+async def test_media_player_refresh_does_not_record_rejected_clients():
+    """Clients submitted to a rejected add remain retryable."""
+    _FakeClient.created = []
+    hass, runtime = _hass_with_account()
+    runtime["login_obj"] = _login()
+    runtime["devices"]["media_player"] = {"A": _device("A", "Echo A")}
+    runtime["media_player_add_devices"] = MagicMock()
+    entry = SimpleNamespace(
+        data={CONF_EMAIL: EMAIL, CONF_URL: "amazon.com"}, options={}
+    )
+    with (
+        patch.object(mp, "create_www_directory", AsyncMock()),
+        patch.object(mp, "AlexaClient", _FakeClient),
+        patch.object(
+            mp, "add_devices", AsyncMock(side_effect=[False, True])
+        ) as add_devices,
+    ):
+        assert await async_refresh_media_players(hass, entry, runtime) is False
+        assert runtime["entities"]["media_player"] == {}
+        assert await async_refresh_media_players(hass, entry, runtime) is True
+
+    assert set(runtime["entities"]["media_player"]) == {"A"}
+    assert add_devices.await_count == 2
+
+
+@pytest.mark.asyncio
 async def test_async_setup_entry_loads_and_forwards_components():
     entry = MagicMock()
     entry.data = {
@@ -558,39 +812,45 @@ async def test_added_and_removed_from_hass_register_and_remove_listeners():
     runtime["login_obj"] = client._login
     client.refresh = AsyncMock()
     unsub = MagicMock()
+    coordinator_unsub = MagicMock()
     coordinator = MagicMock()
+    coordinator.async_add_listener.return_value = coordinator_unsub
     runtime.coordinator = coordinator
     with patch.object(mp, "async_dispatcher_connect", return_value=unsub) as connect:
         await client.async_added_to_hass()
 
     client.refresh.assert_awaited_once_with(None)
     assert client._listener is unsub
+    assert client._coordinator_unsub is coordinator_unsub
     connect.assert_called_once()
     assert connect.call_args.args[2] == client._handle_event
     coordinator.async_add_listener.assert_called_once_with(client.update)
 
     await client.async_will_remove_from_hass()
     unsub.assert_called_once()
-    coordinator.async_remove_listener.assert_called_once_with(client.update)
+    coordinator_unsub.assert_called_once_with()
+    assert client._coordinator_unsub is None
+    coordinator.async_remove_listener.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_will_remove_from_hass_calls_listener_and_ignores_missing_coordinator():
+async def test_will_remove_from_hass_calls_listener_and_skips_missing_unsub():
     hass, runtime = _hass_with_account()
     client = _client(hass=hass)
     runtime["login_obj"] = client._login
     client._listener = MagicMock()
     coordinator = MagicMock()
-    coordinator.async_remove_listener.side_effect = AttributeError
     runtime.coordinator = coordinator
     await client.async_will_remove_from_hass()
     client._listener.assert_called_once_with()
-    coordinator.async_remove_listener.assert_called_once_with(client.update)
+    coordinator.async_remove_listener.assert_not_called()
 
     client._listener.reset_mock()
+    client._coordinator_unsub = MagicMock()
     runtime.coordinator = None
     await client.async_will_remove_from_hass()
     client._listener.assert_called_once_with()
+    client._coordinator_unsub = None
 
 
 @pytest.mark.asyncio
@@ -3788,3 +4048,55 @@ def test_bluetooth_generated_number_collision_is_order_independent():
             for label, device in client._bluetooth_source_entries()
         }
         assert labels == expected
+
+
+@pytest.mark.asyncio
+async def test_schedule_platform_load_tracks_completion_and_failure():
+    """Platform loads stay pending until the platform marks itself ready."""
+    hass, runtime = _hass_with_account(consume_tasks=False)
+
+    async def succeeds():
+        return True
+
+    task = mp._schedule_platform_load(hass, runtime, "sensor", succeeds())
+    await task
+    await asyncio.sleep(0)
+    assert "sensor" in runtime["dependent_platform_refresh_pending"]
+    assert task not in runtime["platform_load_tasks"]
+
+    async def fails():
+        raise RuntimeError("platform failed")
+
+    failed = mp._schedule_platform_load(hass, runtime, "switch", fails())
+    with pytest.raises(RuntimeError, match="platform failed"):
+        await failed
+    await asyncio.sleep(0)
+    assert "switch" in runtime["dependent_platform_refresh_pending"]
+    assert failed not in runtime["platform_load_tasks"]
+
+    async def hangs():
+        await asyncio.Event().wait()
+
+    cancelled = mp._schedule_platform_load(hass, runtime, "select", hangs())
+    await asyncio.sleep(0)
+    cancelled.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled
+    await asyncio.sleep(0)
+    assert "select" in runtime["dependent_platform_refresh_pending"]
+
+    async def notify_fails():
+        raise RuntimeError("notify failed")
+
+    notify_task = mp._schedule_platform_load(hass, runtime, "notify", notify_fails())
+    with pytest.raises(RuntimeError, match="notify failed"):
+        await notify_task
+    await asyncio.sleep(0)
+    assert "notify" not in runtime["dependent_platform_refresh_pending"]
+
+    from custom_components.alexa_media.helpers import mark_platform_ready
+
+    mark_platform_ready(runtime, "sensor")
+    mark_platform_ready(runtime, "missing")
+    assert "sensor" not in runtime["dependent_platform_refresh_pending"]
+    assert "switch" in runtime["dependent_platform_refresh_pending"]

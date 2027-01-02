@@ -53,6 +53,13 @@ class EchoConnectivityState:
                 self.values[serial] = online
         self.notify()
 
+    def discard(self, serial):
+        """Forget observations for a retired device serial."""
+        removed = self.values.pop(serial, None)
+        self._push_generation.pop(serial, None)
+        if removed is not None:
+            self.notify()
+
     def push(self, serial, payload):
         """Accept only explicit connection changes for known inventory serials."""
         if not isinstance(payload, dict):

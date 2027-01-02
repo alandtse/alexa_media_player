@@ -53,6 +53,7 @@ from .helpers import (
     get_account,
     get_account_for_entry_or_email,
     get_account_or_none,
+    mark_platform_ready,
     safe_get,
 )
 
@@ -75,6 +76,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if not account_url and discovery_info:
         account_url = safe_get(discovery_info, ["config", CONF_URL])
     account_dict = get_account(hass, account, account_url)
+    account_dict["light_add_devices"] = add_devices_callback
     include_filter = config.get(CONF_INCLUDE_DEVICES, [])
     exclude_filter = config.get(CONF_EXCLUDE_DEVICES, [])
     coordinator = account_dict["coordinator"]
@@ -82,8 +84,14 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         "components", set()
     )
     light_entities = safe_get(account_dict, ["devices", "light"], [])
+    existing_ids = {
+        getattr(light, "alexa_entity_id", None)
+        for light in account_dict["entities"]["light"]
+    }
     if light_entities and account_dict["options"].get(CONF_EXTENDED_ENTITY_DISCOVERY):
         for light_entity in light_entities:
+            if light_entity["id"] in existing_ids:
+                continue
             if not (light_entity["is_hue_v1"] and hue_emulated_enabled):
                 _LOGGER.debug(
                     "Creating entity %s for a light with name %s",
@@ -91,7 +99,6 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
                     light_entity["name"],
                 )
                 light = AlexaLight(coordinator, account_dict["login_obj"], light_entity)
-                account_dict["entities"]["light"].append(light)
                 devices.append(light)
             else:
                 _LOGGER.debug(
@@ -99,13 +106,17 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
                     light_entity["name"],
                 )
 
-    return await add_devices(
+    result = await add_devices(
         hide_email(account),
         devices,
         add_devices_callback,
         include_filter,
         exclude_filter,
     )
+    if result:
+        account_dict["entities"]["light"].extend(devices)
+        mark_platform_ready(account_dict, "light")
+    return result
 
 
 async def async_setup_entry(hass, config_entry, async_add_devices):

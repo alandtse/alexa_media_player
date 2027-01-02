@@ -298,6 +298,81 @@ async def test_probe_cancellation_skips_device_and_adds_other_display():
     assert account["entities"]["switch"]["A"] == {}
 
 
+async def test_deferred_kids_switch_rejects_retired_and_replaced_clients():
+    """A delayed dashboard callback only adds current Kids switch clients."""
+    hass = _hass()
+    client = _client(serial="echo")
+    account = install_account(
+        hass,
+        EMAIL,
+        _base_account(
+            devices={
+                "media_player": {
+                    "echo": {
+                        "deviceFamily": "ECHO",
+                        "deviceType": "echo-type",
+                        "capabilities": [],
+                    }
+                },
+                "switch": {},
+                "smart_switch": [],
+                "aiaqm": [],
+            },
+            entities={
+                "media_player": {"echo": client},
+                "switch": {},
+                "smart_switch": [],
+                "amazon_kids_switch": [],
+            },
+        ),
+    )
+    kids = _kids_stub()
+    waiters = []
+
+    async def add_when_dashboard(callback):
+        waiters.append(callback)
+        return True
+
+    kids.async_add_when_dashboard = AsyncMock(side_effect=add_when_dashboard)
+    callback = MagicMock()
+
+    async def add_entities(_account, entities, schedule, *_filters):
+        if entities:
+            schedule(entities, False)
+        return True
+
+    with (
+        patch.object(switch_platform, "async_get_state", return_value=kids),
+        patch.object(
+            switch_platform,
+            "add_devices",
+            AsyncMock(side_effect=add_entities),
+        ),
+    ):
+        assert await async_setup_platform(hass, {"email": EMAIL}, callback)
+        assert len(waiters) == 1
+        account["entities"]["media_player"].pop("echo")
+        account["devices"]["media_player"].pop("echo")
+        assert await waiters[0]() is True
+        assert account["entities"]["amazon_kids_switch"] == []
+        new_client = _client(serial="echo")
+        account["entities"]["media_player"]["echo"] = new_client
+        account["devices"]["media_player"]["echo"] = {
+            "deviceFamily": "ECHO",
+            "deviceType": "echo-type",
+            "capabilities": [],
+        }
+        assert await waiters[0]() is True
+        assert account["entities"]["amazon_kids_switch"] == []
+        assert await async_setup_platform(hass, {"email": EMAIL}, callback)
+        assert await waiters[-1]() is True
+        switches = account["entities"]["amazon_kids_switch"]
+        assert [entity._client for entity in switches] == [new_client]
+        assert [entity.unique_id for entity in switches] == [
+            f"{new_client.unique_id}_amazon_kids_switch"
+        ]
+
+
 async def test_unload_removes_amazon_kids_switches():
     """Unload removes every Amazon Kids switch from the account collection."""
     hass = _hass()

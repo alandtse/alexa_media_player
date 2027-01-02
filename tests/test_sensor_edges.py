@@ -27,6 +27,7 @@ from custom_components.alexa_media.sensor import (
     ReminderSensor,
     TemperatureSensor,
     TimerSensor,
+    _snapshot_sensor_entries,
     async_setup_entry,
     async_setup_platform,
     async_unload_entry,
@@ -339,6 +340,13 @@ async def test_create_temperature_sensors_echo_and_aiaqm():
     assert aqm_sensor._attr_device_info["model"] == "Indoor Air Quality Monitor"
     assert account_dict["entities"]["sensor"]["SERIAL1"]["Temperature"] is echo_sensor
     assert account_dict["entities"]["sensor"]["AIAQM1"]["Temperature"] is aqm_sensor
+    with patch(
+        "custom_components.alexa_media.sensor.parse_temperature_from_coordinator",
+        return_value={"value": 21.5, "scale": "CELSIUS"},
+    ):
+        assert await create_temperature_sensors(account_dict, entities) == []
+    assert account_dict["entities"]["sensor"]["SERIAL1"]["Temperature"] is echo_sensor
+    assert account_dict["entities"]["sensor"]["AIAQM1"]["Temperature"] is aqm_sensor
 
 
 def test_lookup_device_info_matches_echo_and_handles_missing_info():
@@ -453,6 +461,15 @@ async def test_create_air_quality_sensors_skips_bad_entries_and_creates_variants
     assert custom.icon == "mdi:molecule"
     assert custom.unique_id == "aq1_custom"
     assert custom.native_unit_of_measurement is None
+    with patch(
+        "custom_components.alexa_media.sensor.parse_air_quality_from_coordinator",
+        return_value=42,
+    ):
+        assert await create_air_quality_sensors(account_dict, entities) == []
+    assert (
+        account_dict["entities"]["sensor"]["AIAQM1"]["Air_Quality"][humidity.unique_id]
+        is humidity
+    )
 
     stored = account_dict["entities"]["sensor"]["AIAQM1"]["Air_Quality"]
     assert stored[humidity.unique_id] is humidity
@@ -567,6 +584,11 @@ def test_create_battery_sensors_skips_entities_without_battery():
     assert sensor.device_info["identifiers"] == {(ALEXA_DOMAIN, "contact2")}
     assert sensor.device_info["name"] == "Window"
     assert account_dict["entities"]["sensor"]["contact2"]["Battery"] is sensor
+    with patch(
+        "custom_components.alexa_media.sensor.parse_value_from_coordinator",
+        return_value=87,
+    ):
+        assert create_battery_sensors(account_dict, entities) == []
 
     with (
         patch(
@@ -1264,3 +1286,64 @@ def test_timer_process_state_and_attributes():
     assert sensor.icon == "mdi:timer-outline"
     assert sensor.extra_state_attributes["timer"] == "Pizza"
     assert sensor._status == "ON"
+
+
+async def test_sensor_setup_failure_rolls_back_new_sensor_maps():
+    """Rejected sensor submissions restore the previous runtime sensor maps."""
+    hass = MagicMock()
+    coordinator = MagicMock()
+    existing = MagicMock()
+    account_dict = {
+        "devices": {
+            "media_player": {},
+            "binary_sensor": [{"id": "contact1", "name": "Door", "battery_level": 80}],
+        },
+        "entities": {
+            "media_player": {},
+            "sensor": {"OLD": {"Air_Quality": {"uid": existing}}},
+        },
+        "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+        "coordinator": coordinator,
+    }
+    with (
+        patch(
+            "custom_components.alexa_media.sensor.get_account",
+            return_value=account_dict,
+        ),
+        patch(
+            "custom_components.alexa_media.sensor.add_devices",
+            AsyncMock(return_value=False),
+        ),
+    ):
+        assert await async_setup_platform(hass, {"email": EMAIL}, MagicMock()) is False
+
+    assert account_dict["entities"]["sensor"] == {
+        "OLD": {"Air_Quality": {"uid": existing}}
+    }
+    assert _snapshot_sensor_entries(None) is None
+
+
+async def test_temperature_sensor_skips_retired_echo_but_keeps_others():
+    """A retired Echo row is skipped while standalone and AIAQM rows remain."""
+    account_dict = {
+        "coordinator": MagicMock(),
+        "entities": {"sensor": {}, "media_player": {}},
+        "retired_echo_serials": {"RETIRED"},
+    }
+    entities = [
+        {"id": "retired", "name": "Retired", "device_serial": "RETIRED"},
+        {"id": "standalone", "name": "Standalone", "device_serial": "STANDALONE"},
+        {
+            "id": "aqm",
+            "name": "AQM",
+            "device_serial": "AQM-SERIAL",
+            "is_aiaqm": True,
+        },
+    ]
+    with patch(
+        "custom_components.alexa_media.sensor.parse_temperature_from_coordinator",
+        return_value={"value": 20, "scale": "CELSIUS"},
+    ):
+        sensors = await create_temperature_sensors(account_dict, entities)
+    assert {sensor.alexa_entity_id for sensor in sensors} == {"standalone", "aqm"}
+    assert "RETIRED" not in account_dict["entities"]["sensor"]

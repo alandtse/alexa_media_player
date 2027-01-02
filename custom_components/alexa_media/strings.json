@@ -668,6 +668,20 @@
     "deprecated_yaml_configuration": {
       "title": "YAML configuration is deprecated",
       "description": "YAML configuration of Alexa Media Player is deprecated.\nPlease remove `alexa_media` from your configuration, restart Home Assistant and use the UI to configure it instead.\nSettings > Devices & services > Integrations > ADD INTEGRATION"
+    },
+    "stale_entities": {
+      "title": "Stale entities",
+      "fix_flow": {
+        "step": {
+          "confirm": {
+            "title": "Remove stale entities",
+            "description": "Alexa Media Player found {count} entities in the entity registry that it no longer provides:\n\n{entities}\n\nRemove these entities from the entity registry? This cannot be undone."
+          }
+        },
+        "abort": {
+          "discovery_pending": "The Alexa account is still discovering entities. Try again after discovery finishes."
+        }
+      }
     }
   }
 }

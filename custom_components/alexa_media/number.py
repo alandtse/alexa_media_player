@@ -33,6 +33,7 @@ from .helpers import (
     config_entry_config,
     get_account,
     get_account_for_entry_or_email,
+    mark_platform_ready,
     safe_get,
 )
 
@@ -52,6 +53,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
     if not account_url and discovery_info:
         account_url = safe_get(discovery_info, ["config", CONF_URL])
     account_dict = get_account(hass, account, account_url)
+    account_dict["number_add_devices"] = add_devices_callback
     numbers = account_dict["entities"]["number"]
     staged: dict[str, NumberEntity] = {}
     _LOGGER.debug("%s: Loading numbers", hide_email(account))
@@ -167,6 +169,7 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         setup_tasks = account_dict.setdefault("display_setup_tasks", set())
         setup_tasks.add(display_task)
         display_task.add_done_callback(setup_tasks.discard)
+    mark_platform_ready(account_dict, "number")
     return True
 
 

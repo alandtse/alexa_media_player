@@ -32,6 +32,7 @@ from .helpers import (
     config_entry_config,
     get_account,
     get_account_for_entry_or_email,
+    mark_platform_ready,
     safe_get,
 )
 
@@ -65,6 +66,7 @@ async def async_setup_platform(
     if not account_url and discovery_info:
         account_url = safe_get(discovery_info, ["config", CONF_URL])
     account_dict = get_account(hass, account, account_url)
+    account_dict["alarm_control_panel_add_devices"] = add_devices_callback
     guard_media_players = {}
     for key, device in account_dict["devices"]["media_player"].items():
         if key not in account_dict["entities"]["media_player"]:
@@ -99,22 +101,24 @@ async def async_setup_platform(
         account_dict["entities"]["alarm_control_panel"]
     ):
         devices.append(alexa_client)
-        (
-            get_account(hass, account, account_url)["entities"]["alarm_control_panel"][
-                alexa_client.unique_id
-            ]
-        ) = alexa_client
     else:
         _LOGGER.debug(
             "%s: Skipping already added device: %s", hide_email(account), alexa_client
         )
-    return await add_devices(
+    result = await add_devices(
         hide_email(account),
         devices,
         add_devices_callback,
         include_filter,
         exclude_filter,
     )
+    if result:
+        if devices:
+            (
+                account_dict["entities"]["alarm_control_panel"][alexa_client.unique_id]
+            ) = alexa_client
+        mark_platform_ready(account_dict, "alarm_control_panel")
+    return result
 
 
 async def async_setup_entry(hass, config_entry, async_add_devices):

@@ -3,15 +3,21 @@
 import asyncio
 from copy import deepcopy
 from datetime import datetime
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from alexapy import AlexaAPI
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_URL
-from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers import (
+    device_registry as dr,
+    entity_registry as er,
+    issue_registry as ir,
+)
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+import custom_components.alexa_media as alexa_media
 from custom_components.alexa_media.const import (
     CONF_EXCLUDE_DEVICES,
     CONF_INCLUDE_ALEXA_LISTS,
@@ -20,6 +26,7 @@ from custom_components.alexa_media.const import (
     DATA_ALEXAMEDIA,
     DOMAIN,
 )
+from custom_components.alexa_media.repairs import async_refresh_stale_entities_issue
 
 EMAIL = "test@example.com"
 DEVICE_SERIAL = "G090XXXXXXXXXXXX"
@@ -43,9 +50,13 @@ class FakeAlexaLogin:
         self.session = MagicMock(closed=False)
         self.close_requested = False
         self.access_token = None
+        self._headers = {}
         self.close = AsyncMock()
         self.save_cookiefile = AsyncMock()
         self.reset = AsyncMock()
+
+    def _get_cookies_from_session(self):
+        return {}
 
     async def load_cookie(self):
         """Report that no cookie is stored."""
@@ -59,13 +70,20 @@ class FakeAlexaLogin:
 @pytest.fixture
 def amazon_api():
     """Patch the Amazon login layer and every Alexa API call the first refresh makes."""
+    devices = AsyncMock(return_value=[])
+
+    async def fetch_devices(_login):
+        return await devices(_login), True
+
     with (
         patch("custom_components.alexa_media.AlexaLogin", FakeAlexaLogin),
         patch(
             "custom_components.alexa_media.HTTP2EchoClient",
             MagicMock(return_value=MagicMock(async_run=AsyncMock())),
         ),
-        patch.object(AlexaAPI, "get_devices", AsyncMock(return_value=[])) as devices,
+        patch.object(
+            alexa_media, "_fetch_devices_from_api", AsyncMock(side_effect=fetch_devices)
+        ),
         patch.object(AlexaAPI, "get_bluetooth", AsyncMock(return_value={})),
         patch.object(AlexaAPI, "get_device_preferences", AsyncMock(return_value={})),
         patch.object(AlexaAPI, "get_dnd_state", AsyncMock(return_value={})),
@@ -130,6 +148,89 @@ async def test_get_devices_timeout_keeps_registered_devices(hass, amazon_api):
     devices.assert_awaited()
     assert entry.state is ConfigEntryState.SETUP_RETRY
     assert dr.async_get(hass).async_get(device.id) is not None
+
+
+async def test_invalid_device_fetch_keeps_devices_media_player_and_repairs(
+    hass, amazon_api
+):
+    """An invalid device inventory keeps existing entries and pending repairs."""
+    devices, network_details = amazon_api
+    entry, echo_device = _entry_with_registered_device(hass)
+    devices.return_value = [_sample_echo_device()]
+    network_details.return_value = [
+        {
+            "entityId": "light-1",
+            "applianceId": "appliance-1",
+            "friendlyName": "Hall Light",
+            "modelName": "Smart Light",
+            "manufacturerName": "Philips",
+            "applianceTypes": ["LIGHT"],
+            "capabilities": [],
+        }
+    ]
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+        AsyncMock(return_value=None),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    account = entry.runtime_data
+    existing_client = MagicMock(hass=hass)
+    existing_client.async_remove = AsyncMock()
+    account["entities"]["media_player"][DEVICE_SERIAL] = existing_client
+    registry = dr.async_get(hass)
+    stale_device = registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "STALE0000000001")},
+        name="Stale Plug",
+    )
+    stale_entity = er.async_get(hass).async_get_or_create(
+        "switch",
+        DOMAIN,
+        "stale-switch-id",
+        config_entry=entry,
+        suggested_object_id="stale_switch",
+    )
+    async_refresh_stale_entities_issue(hass, entry)
+    issue_id = f"stale_entities_{entry.entry_id}"
+    existing_issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    assert existing_issue is not None
+
+    cached_device = {
+        "serialNumber": "G090OTHER0000001",
+        "accountName": "Other Echo",
+        "capabilities": ["UNSUPPORTED"],
+        "deviceFamily": "ECHO",
+        "deviceType": "A3RMGO6LYLH7YN",
+        "softwareVersion": "1",
+        "online": True,
+        "auth_info": None,
+    }
+    with (
+        patch.object(
+            alexa_media,
+            "_fetch_devices_from_api",
+            AsyncMock(return_value=(None, False)),
+        ),
+        patch.object(AlexaAPI, "devices", {EMAIL: [cached_device]}),
+    ):
+        account["new_devices"] = True
+        await account["coordinator"].async_refresh()
+        await hass.async_block_till_done()
+
+    assert registry.async_get(echo_device.id) is not None
+    assert registry.async_get(stale_device.id) is not None
+    assert DEVICE_SERIAL in account["devices"]["media_player"]
+    assert account["entities"]["media_player"].get(DEVICE_SERIAL) is existing_client
+    existing_client.async_remove.assert_not_awaited()
+    assert DEVICE_SERIAL not in account.get("retired_echo_serials", set())
+    assert er.async_get(hass).async_get(stale_entity.entity_id) is not None
+    current_issue = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    assert current_issue is not None
+    assert current_issue.data["entity_unique_ids"] == (
+        existing_issue.data["entity_unique_ids"]
+    )
 
 
 @pytest.mark.parametrize("network_response", [None, {}, []])
@@ -272,6 +373,263 @@ async def test_successful_discovery_prunes_stale_devices(hass, amazon_api):
     registry = dr.async_get(hass)
     assert registry.async_get(echo_device.id) is not None
     assert registry.async_get(stale_device.id) is None
+
+
+async def test_discovery_pruning_preserves_unmirrored_inventory_devices(
+    hass, amazon_api
+):
+    """Pruning keeps records for devices still present in Alexa inventory."""
+    devices, network_details = amazon_api
+    entry, echo_device = _entry_with_registered_device(hass)
+    registry = dr.async_get(hass)
+    light_device = registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "light-1")},
+        name="Hall Light",
+    )
+    plug_device = registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "plug-1")},
+        name="Coffee Maker",
+    )
+    power_capability = [
+        {
+            "interfaceName": "Alexa.PowerController",
+            "properties": {
+                "retrievable": True,
+                "supported": [{"name": "powerState"}],
+            },
+        }
+    ]
+    devices.return_value = [_sample_echo_device()]
+    network_details.return_value = [
+        {
+            "entityId": "light-1",
+            "applianceId": "appliance-1",
+            "friendlyName": "Hall Light",
+            "modelName": "Smart Light",
+            "manufacturerName": "Amazon",
+            "connectedVia": DEVICE_SERIAL,
+            "applianceTypes": ["LIGHT"],
+            "capabilities": power_capability,
+        },
+        {
+            "entityId": "plug-1",
+            "applianceId": "appliance-2",
+            "friendlyName": "Coffee Maker",
+            "modelName": "Smart Plug",
+            "manufacturerName": "Amazon",
+            "connectedVia": DEVICE_SERIAL,
+            "applianceTypes": ["SMARTPLUG"],
+            "capabilities": power_capability,
+        },
+    ]
+
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+        AsyncMock(return_value=None),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    registry = dr.async_get(hass)
+    assert registry.async_get(echo_device.id) is not None
+    assert registry.async_get(light_device.id) is not None
+    assert registry.async_get(plug_device.id) is not None
+
+
+async def test_coordinator_refresh_prunes_echo_removed_from_account(hass, amazon_api):
+    """A later refresh removes an Echo no longer returned by Amazon."""
+    devices, network_details = amazon_api
+    entry, echo_device = _entry_with_registered_device(hass)
+    devices.return_value = [_sample_echo_device()]
+    network_details.return_value = [
+        {
+            "entityId": "light-1",
+            "applianceId": "appliance-1",
+            "friendlyName": "Hall Light",
+            "modelName": "Smart Light",
+            "manufacturerName": "Philips",
+            "applianceTypes": ["LIGHT"],
+            "capabilities": [],
+        }
+    ]
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+        AsyncMock(return_value=None),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    registry = dr.async_get(hass)
+    assert registry.async_get(echo_device.id) is not None
+    stale_client = MagicMock(hass=MagicMock())
+    stale_client.async_remove = AsyncMock()
+    entry.runtime_data["entities"]["media_player"][DEVICE_SERIAL] = stale_client
+    devices.return_value = []
+    # Simulate the cached device list expiring before the next poll.
+    entry.runtime_data["new_devices"] = True
+    await entry.runtime_data["coordinator"].async_refresh()
+    await hass.async_block_till_done()
+
+    assert entry.runtime_data["devices"]["media_player"] == {}
+    assert entry.runtime_data["entities"]["media_player"] == {}
+    stale_client.async_remove.assert_awaited_once()
+    assert registry.async_get(echo_device.id) is None
+
+
+async def test_removed_echo_rediscovered_without_reload(hass, amazon_api, caplog):
+    """A pruned Echo and media player return after rediscovery without reload."""
+    devices, network_details = amazon_api
+    entry, echo_device = _entry_with_registered_device(hass)
+    hass.config_entries.async_update_entry(
+        entry, options={CONF_INCLUDE_ALEXA_LISTS: False}
+    )
+    sample = _sample_echo_device()
+    sample.update(
+        {
+            "appDeviceList": [],
+            "deviceOwnerCustomerId": "CUSTOMER",
+            "clusterMembers": [],
+            "parentClusters": [],
+            "capabilities": ["TIMERS_AND_ALARMS"],
+            "auth_info": {
+                "authenticated": True,
+                "canAccessPrimeMusicContent": True,
+                "customerEmail": EMAIL,
+                "customerId": "CUSTOMER",
+                "customerName": "Test",
+            },
+        }
+    )
+    devices.return_value = [sample]
+    network_details.return_value = [
+        {
+            "entityId": "light-1",
+            "applianceId": "appliance-1",
+            "friendlyName": "Hall Light",
+            "modelName": "Smart Light",
+            "manufacturerName": "Philips",
+            "applianceTypes": ["LIGHT"],
+            "capabilities": [],
+        }
+    ]
+    with (
+        patch(
+            "custom_components.alexa_media.media_player.create_www_directory",
+            AsyncMock(),
+        ),
+        patch.object(
+            AlexaAPI,
+            "get_authentication",
+            AsyncMock(return_value=sample["auth_info"]),
+        ),
+        patch(
+            "custom_components.alexa_media.media_player.AlexaClient._api_get_state",
+            AsyncMock(return_value={"playerInfo": {"state": "IDLE"}}),
+        ),
+        patch(
+            "custom_components.alexa_media.media_player.DEPENDENT_ALEXA_COMPONENTS",
+            [],
+        ),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        entity_registry = er.async_get(hass)
+        entity_id = entity_registry.async_get_entity_id(
+            "media_player", DOMAIN, DEVICE_SERIAL
+        )
+        assert entity_id is not None
+        assert hass.states.get(entity_id) is not None
+
+        account = entry.runtime_data
+        assert account["entities"]["sensor"][DEVICE_SERIAL]
+        devices.return_value = []
+        account["new_devices"] = True
+        await account["coordinator"].async_refresh()
+        await hass.async_block_till_done()
+        assert dr.async_get(hass).async_get(echo_device.id) is None
+        assert DEVICE_SERIAL not in account["entities"]["media_player"]
+        assert DEVICE_SERIAL not in account["entities"]["sensor"]
+        devices.return_value = [sample]
+        account["new_devices"] = True
+        await account["coordinator"].async_refresh()
+        await hass.async_block_till_done()
+        assert (
+            dr.async_get(hass).async_get_device(identifiers={(DOMAIN, DEVICE_SERIAL)})
+            is not None
+        )
+        assert DEVICE_SERIAL in account["entities"]["media_player"]
+        restored_sensors = account["entities"]["sensor"][DEVICE_SERIAL]
+        assert set(restored_sensors) == {"Alarm", "Timer"}
+        assert all(sensor.hass is hass for sensor in restored_sensors.values())
+
+        devices.return_value = []
+        account["new_devices"] = True
+        await account["coordinator"].async_refresh()
+        await hass.async_block_till_done()
+        assert DEVICE_SERIAL not in account["entities"]["media_player"]
+        assert DEVICE_SERIAL not in account["entities"]["sensor"]
+
+        devices.return_value = [sample]
+        with (
+            patch(
+                "custom_components.alexa_media.media_player.async_refresh_media_players",
+                AsyncMock(return_value=False),
+            ),
+            caplog.at_level(logging.WARNING),
+        ):
+            account["new_devices"] = True
+            await account["coordinator"].async_refresh()
+            await hass.async_block_till_done()
+        assert "Unable to refresh forwarded media players" in caplog.text
+        assert DEVICE_SERIAL not in account["entities"]["media_player"]
+        assert DEVICE_SERIAL not in account["entities"]["sensor"]
+
+        account["new_devices"] = True
+        await account["coordinator"].async_refresh()
+        await hass.async_block_till_done()
+        assert DEVICE_SERIAL in account["entities"]["media_player"]
+        assert DEVICE_SERIAL in account["entities"]["sensor"]
+    restored_device = dr.async_get(hass).async_get_device(
+        identifiers={(DOMAIN, DEVICE_SERIAL)}
+    )
+    assert restored_device is not None
+    restored_entity_id = er.async_get(hass).async_get_entity_id(
+        "media_player", DOMAIN, DEVICE_SERIAL
+    )
+    assert restored_entity_id is not None
+    assert hass.states.get(restored_entity_id).state != "unavailable"
+
+
+async def test_failed_network_discovery_does_not_report_stale_entities(
+    hass, amazon_api
+):
+    """Incomplete discovery must not flag previously valid entities as stale."""
+    devices, network_details = amazon_api
+    entry, _ = _entry_with_registered_device(hass)
+    stale_entity = er.async_get(hass).async_get_or_create(
+        "switch",
+        DOMAIN,
+        "stale-entity-id",
+        config_entry=entry,
+        suggested_object_id="stale_entity",
+    )
+    devices.return_value = [_sample_echo_device()]
+    network_details.return_value = None
+    with patch(
+        "homeassistant.config_entries.ConfigEntries.async_forward_entry_setups",
+        AsyncMock(return_value=None),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.runtime_data["should_get_network"] is True
+    async_refresh_stale_entities_issue(hass, entry)
+    issue_id = f"stale_entities_{entry.entry_id}"
+    assert ir.async_get(hass).async_get_issue(DOMAIN, issue_id) is None
+    assert er.async_get(hass).async_get(stale_entity.entity_id) is not None
 
 
 @pytest.fixture

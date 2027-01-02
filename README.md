@@ -32,6 +32,11 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 - Send speech, announcements, mobile push notifications and drop-in
   notifications through `notify.alexa_media`.
 - Run Alexa routines, skills, sounds and text commands from `play_media`.
+- Uncached Home Assistant TTS announcements have a 60-second audio download
+  deadline and a 30-second FFmpeg conversion timeout. If either times out,
+  the announcement fails without publishing incomplete audio. Cached audio
+  skips both steps. For download failures, check that Home Assistant can
+  reach the resolved TTS audio URL.
 - Next alarm, timer and reminder sensors with dismissal events.
 - A switch for each repeating alarm.
 - Do Not Disturb, shuffle, repeat and Bluetooth switches; a Bluetooth source

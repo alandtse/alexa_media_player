@@ -283,20 +283,20 @@ tzdata = ">=2024.1"
 
 [[package]]
 name = "alexapy"
-version = "1.43.0"
+version = "1.44.0"
 description = "Python API to control Amazon Echo Devices Programmatically."
 optional = false
 python-versions = "<4,>=3.11"
 groups = ["main"]
 files = [
-    {file = "alexapy-1.43.0-py3-none-any.whl", hash = "sha256:c1f75f27bbe8843443452012f7b2447d237e8814598f64d29f57f89cba6177f0"},
-    {file = "alexapy-1.43.0.tar.gz", hash = "sha256:f6bff3561c7a2b5616baee8a614c75367c42ad27a6198e01aadfd37d935bfc3b"},
+    {file = "alexapy-1.44.0-py3-none-any.whl", hash = "sha256:b8929f59f9880ebbb5839bb02bc411f124c539ba91ca25ec59377cbe8accab86"},
+    {file = "alexapy-1.44.0.tar.gz", hash = "sha256:66c8a46a4d750849b52f86347a7ce022de50b58ca671d1acc30e3c8da6ea85cb"},
 ]
 
 [package.dependencies]
 aiofiles = ">=24.1.0,<26.0.0"
 aiohttp = ">=3.8.4,<4.0.0"
-authcaptureproxy = ">=1.3.7,<2.0.0"
+authcaptureproxy = ">=1.3.9,<2.0.0"
 backoff = ">=1.10"
 beautifulsoup4 = "*"
 certifi = ">=2026.10.19"
@@ -506,14 +506,14 @@ files = [
 
 [[package]]
 name = "authcaptureproxy"
-version = "1.3.7"
+version = "1.3.9"
 description = "A Python project to create a proxy to capture authentication information from a webpage. This is useful to capture oauth login details without access to a third-party oauth."
 optional = false
-python-versions = ">=3.10"
+python-versions = ">=3.11"
 groups = ["main"]
 files = [
-    {file = "authcaptureproxy-1.3.7-py3-none-any.whl", hash = "sha256:a33a79dcf566cf129a10872e75f599c44936801f6ac33d2fb04807c517c3924f"},
-    {file = "authcaptureproxy-1.3.7.tar.gz", hash = "sha256:4a48c34ca70bff6cd489050dca6b4025a6c61576766308137879f525233245b2"},
+    {file = "authcaptureproxy-1.3.9-py3-none-any.whl", hash = "sha256:d9d09f4ab20b60e41bd735142dfffc2efe4121ab8b971d99f2f16c2d4f58f3f6"},
+    {file = "authcaptureproxy-1.3.9.tar.gz", hash = "sha256:b91085066e3c31f9877c1128795b3afdab505987f94a7d80141d6c7e73b4589b"},
 ]
 
 [package.dependencies]
@@ -6027,4 +6027,4 @@ ifaddr = ">=0.1.7"
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.13,<4.0"
-content-hash = "1776df6860c626e4ab809de84ad9a6b1860b4a8b96e47b4335e3875a47138fc6"
+content-hash = "65faa1ba0f5942be0cc3e48cba31ff2ed63edd901e88cc21203950080cbb7600"

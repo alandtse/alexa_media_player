@@ -8,7 +8,6 @@ https://community.home-assistant.io/t/echo-devices-alexa-as-media-player-testers
 """
 
 import asyncio
-import contextlib
 import hashlib
 import itertools
 import logging
@@ -16,9 +15,9 @@ import os
 import re
 import subprocess
 from typing import Any, Optional
-import urllib.request
 import uuid
 
+from aiohttp import ClientError, ClientTimeout
 from alexapy import AlexapyLoginError
 from homeassistant import util
 from homeassistant.components import media_source
@@ -48,6 +47,7 @@ from homeassistant.exceptions import (
     ServiceValidationError,
 )
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.discovery import async_load_platform
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
@@ -55,6 +55,7 @@ from homeassistant.helpers.dispatcher import (
 )
 from homeassistant.helpers.event import async_call_later
 from homeassistant.util import slugify
+from yarl import URL
 
 from . import (
     CONF_PUBLIC_URL,
@@ -134,6 +135,9 @@ _LOGGER = logging.getLogger(__name__)
 
 DEPENDENCIES = [ALEXA_DOMAIN]
 
+TTS_DOWNLOAD_TIMEOUT = 60
+TTS_CONVERSION_TIMEOUT = 30
+
 
 async def create_www_directory(hass: HomeAssistant):
     """Create www directory."""
@@ -154,13 +158,47 @@ async def create_www_directory(hass: HomeAssistant):
     await hass.async_add_executor_job(mkdir)
 
 
-def _fetch_tts_audio(media_url: str, output_file_path: str) -> None:
-    """Download TTS audio as an Alexa-compatible MP3. Blocks; run in the executor."""
-    # Players can fetch the same announcement at the same time, so each call works
-    # on its own files, and output_file_path only appears once it is complete.
-    work_path = f"{output_file_path}.{uuid.uuid4().hex}"
-    input_file_path = f"{work_path}_input.mp3"
-    partial_file_path = f"{work_path}_partial.mp3"
+async def _async_tts_executor_job(hass: HomeAssistant, target, *args) -> None:
+    """Wait for a file operation or bounded conversion before cleaning up its files."""
+    job = asyncio.ensure_future(hass.async_add_executor_job(target, *args))
+    try:
+        await asyncio.shield(job)
+    except asyncio.CancelledError:
+        # Cancelling an executor await does not stop a running worker. Even a
+        # second cancellation must not let cleanup race the original job.
+        while not job.done():
+            try:
+                await asyncio.shield(job)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not job.cancelled():
+            job.exception()
+        raise
+
+
+def _append_tts_audio(path: str, chunk: bytes) -> None:
+    """Write one download chunk in the executor."""
+    with open(path, "ab") as audio:
+        audio.write(chunk)
+
+
+def _remove_tts_work_files(*paths: str) -> None:
+    """Remove only the temporary files belonging to this request."""
+    for path in paths:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            _LOGGER.warning("Could not remove a temporary Alexa TTS audio file")
+
+
+def _convert_tts_audio(
+    input_file_path: str, partial_file_path: str, output_file_path: str
+) -> None:
+    """Convert and atomically publish audio in the executor."""
     command = [
         "ffmpeg",
         "-i",
@@ -178,13 +216,75 @@ def _fetch_tts_audio(media_url: str, output_file_path: str) -> None:
         partial_file_path,
     ]
     try:
-        urllib.request.urlretrieve(media_url, input_file_path)  # nosec B310
-        subprocess.run(command, check=True)
-        os.replace(partial_file_path, output_file_path)
+        subprocess.run(command, check=True, timeout=TTS_CONVERSION_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise HomeAssistantError(
+            f"TTS audio conversion timed out after {TTS_CONVERSION_TIMEOUT} seconds"
+        ) from None
+    os.replace(partial_file_path, output_file_path)
+
+
+async def _async_fetch_tts_audio(
+    hass: HomeAssistant, media_url: str, output_file_path: str
+) -> None:
+    """Download and convert TTS audio with independent deadlines."""
+    # Each request owns its work files; only complete output is published.
+    work_path = f"{output_file_path}.{uuid.uuid4().hex}"
+    input_file_path = f"{work_path}_input.mp3"
+    partial_file_path = f"{work_path}_partial.mp3"
+    pending_write: asyncio.Future | None = None
+
+    async def append(chunk: bytes) -> None:
+        nonlocal pending_write
+        pending_write = asyncio.ensure_future(
+            hass.async_add_executor_job(_append_tts_audio, input_file_path, chunk)
+        )
+        await asyncio.shield(pending_write)
+
+    def remove_after_write(write: asyncio.Future) -> None:
+        if not write.cancelled():
+            write.exception()
+        hass.async_add_executor_job(
+            _remove_tts_work_files, input_file_path, partial_file_path
+        )
+
+    try:
+        try:
+            # The outer deadline also covers streaming to disk, not only socket
+            # inactivity. A stalled write must not hold up the deadline.
+            async with asyncio.timeout(TTS_DOWNLOAD_TIMEOUT):
+                session = async_get_clientsession(hass)
+                async with session.get(
+                    URL(media_url, encoded=True),
+                    timeout=ClientTimeout(total=TTS_DOWNLOAD_TIMEOUT),
+                ) as response:
+                    response.raise_for_status()
+                    await append(b"")
+                    async for chunk in response.content.iter_chunked(64 * 1024):
+                        await append(chunk)
+        except TimeoutError:
+            raise HomeAssistantError(
+                f"TTS audio download timed out after {TTS_DOWNLOAD_TIMEOUT} seconds"
+            ) from None
+        except ClientError:
+            # Client exceptions can contain the complete signed media URL.
+            raise HomeAssistantError("TTS audio download failed") from None
+
+        await _async_tts_executor_job(
+            hass,
+            _convert_tts_audio,
+            input_file_path,
+            partial_file_path,
+            output_file_path,
+        )
     finally:
-        for path in (input_file_path, partial_file_path):
-            with contextlib.suppress(FileNotFoundError):
-                os.remove(path)
+        if pending_write is not None and not pending_write.done():
+            # The worker can still create the file, so clean up once it settles.
+            pending_write.add_done_callback(remove_after_write)
+        else:
+            await _async_tts_executor_job(
+                hass, _remove_tts_work_files, input_file_path, partial_file_path
+            )
 
 
 # @retry_async(limit=5, delay=2, catch_exceptions=True)
@@ -2691,9 +2791,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
             # file might already exist -> the same tts is cached from previous calls
             if not os.path.exists(output_file_path):
-                await self.hass.async_add_executor_job(
-                    _fetch_tts_audio, media_id, output_file_path
-                )
+                await _async_fetch_tts_audio(self.hass, media_id, output_file_path)
 
             _LOGGER.debug(
                 "%s: %s:Playing %slocal/alexa_tts/%s",

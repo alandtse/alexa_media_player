@@ -490,7 +490,9 @@ class AlexaMediaFlowHandler(config_entries.ConfigFlow):
         )
         if not self.proxy:
             try:
-                self.proxy = AlexaProxy(
+                # The constructor loads TLS certificates, which blocks.
+                self.proxy = await self.hass.async_add_executor_job(
+                    AlexaProxy,
                     self.login,
                     str(
                         URL(self.config.get(CONF_HASS_URL)).with_path(

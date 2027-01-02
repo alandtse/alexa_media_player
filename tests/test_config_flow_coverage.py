@@ -1,8 +1,11 @@
 """Additional config-flow tests for the Bronze coverage rule."""
 
+import asyncio
 from collections import OrderedDict
 from datetime import datetime, timedelta
 import logging
+import ssl
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -67,6 +70,7 @@ def _flow() -> AlexaMediaFlowHandler:
     flow.hass.config.country = "US"
     flow.hass.config.path = MagicMock(return_value="/config")
     flow.hass.data = {DATA_ALEXAMEDIA: {"config_flows": {}}}
+    flow.hass.async_add_executor_job = asyncio.to_thread
     flow.async_show_form = MagicMock(
         side_effect=lambda **kwargs: {"type": "form", **kwargs}
     )
@@ -928,6 +932,31 @@ async def test_start_proxy_invalid_url_and_missing_session():
 
     result = await flow.async_step_start_proxy()
     assert result == {"type": "external"}
+
+
+@pytest.mark.asyncio
+async def test_start_proxy_loads_certificates_off_the_event_loop():
+    """Building the login proxy doesn't read TLS certificates in the event loop."""
+    flow = _flow()
+    flow.login = _login()
+    flow.login.start_url = YarlURL("https://www.amazon.com/ap/signin")
+    flow.proxy = None
+    flow.flow_id = "flow"
+    flow.config = {CONF_HASS_URL: "http://ha"}
+    threads = []
+    load_verify_locations = ssl.SSLContext.load_verify_locations
+
+    def record_thread(context, *args, **kwargs):
+        threads.append(threading.current_thread())
+        return load_verify_locations(context, *args, **kwargs)
+
+    with patch.object(ssl.SSLContext, "load_verify_locations", record_thread):
+        result = await flow.async_step_start_proxy()
+
+    assert result == {"type": "external"}
+    assert threads
+    assert threading.current_thread() not in threads
+    await flow.proxy.session.aclose()
 
 
 def _request(hass, path="/auth/alexamedia/proxy/flow?config_flow_id=flow", **kwargs):

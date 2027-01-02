@@ -32,6 +32,11 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 - Send speech, announcements, mobile push notifications and drop-in
   notifications through `notify.alexa_media`.
 - Run Alexa routines, skills, sounds and text commands from `play_media`.
+- Uncached Home Assistant TTS announcements have a 60-second audio download
+  deadline and a 30-second FFmpeg conversion timeout. If either times out,
+  the announcement fails without publishing incomplete audio. Cached audio
+  skips both steps. For download failures, check that Home Assistant can
+  reach the resolved TTS audio URL.
 - Next alarm, timer and reminder sensors with dismissal events.
 - A switch for each repeating alarm.
 - Do Not Disturb, shuffle, repeat and Bluetooth switches; a Bluetooth source
@@ -96,6 +101,12 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 | `alexa_media.rename_list`                   | Rename a custom Alexa list.                             |
 | `alexa_media.archive_list`                  | Archive a custom Alexa list, or restore it.             |
 | `alexa_media.delete_list`                   | Delete a custom Alexa list.                             |
+
+`alexa_media.get_history_records` updates the selected player's `history_records`
+only after every account read succeeds. If any account read fails (a connection,
+login, or rate-limit error, or no usable response from Amazon), existing records
+are preserved rather than replaced by empty or partial history, and the action
+raises a Home Assistant error. A successful empty read still clears the records.
 
 `alexa_media.update_last_called` waits for a direct history refresh attempt for
 each selected account. An active rate-limit cooldown skips the attempt. Amazon
@@ -221,6 +232,11 @@ response_variable: new_list
 - `alexa_media_alarm_dismissal_event`: fired when an alarm is dismissed.
 - `alexa_media_notification_event`: fired when an alarm, timer or reminder is
   due.
+
+If the outcome of a `delete_timer` request is uncertain, the action reports an error
+and holds the affected timer's expiration event until a fresh notification
+snapshot reconciles it. If no fresh snapshot arrives within 60 seconds, a held
+expiration event is released rather than suppressed indefinitely.
 
 There are no integration-specific conditions.
 

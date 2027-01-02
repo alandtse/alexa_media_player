@@ -3,8 +3,10 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from alexapy import AlexapyLoginError
+from homeassistant.components.button import ButtonDeviceClass
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 import pytest
+from pytest_homeassistant_custom_component.common import MockEntityPlatform
 from runtime_test_helpers import install_account
 
 from custom_components.alexa_media.button import (
@@ -12,7 +14,7 @@ from custom_components.alexa_media.button import (
     async_setup_platform,
     async_unload_entry,
 )
-from custom_components.alexa_media.const import DATA_ALEXAMEDIA
+from custom_components.alexa_media.const import DATA_ALEXAMEDIA, DOMAIN
 
 EMAIL = "test@example.com"  # noqa: S105
 SERIAL = "G090XXXXXXXXXXXX"
@@ -100,6 +102,26 @@ async def test_setup_creates_button_for_capable_device(mock_hass, mock_account_d
     assert buttons[SERIAL].unique_id == f"{SERIAL}_restart"
     assert mock_add_devices.call_args_list[0].args[1] == [buttons[SERIAL]]
     assert mock_add_devices.call_args_list[1].args[1] == []
+
+
+@pytest.mark.parametrize(
+    ("language", "expected"),
+    [("en", "Restart"), ("es", "Reiniciar"), ("sv", "Starta om")],
+)
+async def test_restart_button_uses_native_device_class_name(
+    hass, button, language, expected
+):
+    """Home Assistant names the button in the user's language."""
+    hass.config.language = language
+    platform = MockEntityPlatform(hass, domain="button", platform_name=DOMAIN)
+    await platform.platform_data.async_load_translations()
+    button.hass = hass
+    button.platform = platform
+    button.platform_data = platform.platform_data
+
+    assert button.device_class is ButtonDeviceClass.RESTART
+    assert button.translation_key is None
+    assert button.name == expected
 
 
 @pytest.mark.asyncio

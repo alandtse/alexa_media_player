@@ -29,6 +29,20 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 
 - Media player controls: play, pause, stop, next/previous, volume, mute,
   shuffle, repeat, Bluetooth source selection and media metadata.
+  If Amazon omits the volume on startup, the last volume observed from Alexa
+  is used when available. The `volume_level_restored` attribute identifies this
+  estimate, which may differ from the Echo if its volume changed while Home
+  Assistant was offline. No volume command is sent during restoration; live
+  readings (including zero) take precedence. Relative volume and restore-volume
+  actions do not use the estimated level as a command target. Mute can still
+  silence a device at zero. When muting from a restored estimate, unmute will
+  not guess the pre-mute level during that session; set an explicit volume
+  instead.
+  Only the last valid observed volume is stored locally per account and
+  device; no notification messages or playback metadata are saved by this cache.
+  When removing an account after rolling back to a version without this cache,
+  remove only the matching `.storage/alexa_media.volume_cache.<entry_id>`
+  file as part of account-removal cleanup (the older version does not manage it).
 - Send speech, announcements, mobile push notifications and drop-in
   notifications through `notify.alexa_media`.
 - Run Alexa routines, skills, sounds and text commands from `play_media`.

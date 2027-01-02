@@ -94,6 +94,7 @@ from .helpers import (
     report_relogin_required,
     safe_get,
 )
+from .volume_cache import VolumeCache, valid_level
 
 SUPPORT_ALEXA = (
     MediaPlayerEntityFeature.PAUSE
@@ -122,6 +123,9 @@ TRANSPORT_FEATURES: dict[str, MediaPlayerEntityFeature] = {
 }
 
 _LOGGER = logging.getLogger(__name__)
+# Allocate an in-memory event order at the start of a poll, or when a
+# push/command is handled. The same order travels with group-member data.
+_VOLUME_EVENT_ORDER = itertools.count(1)
 
 DEPENDENCIES = [ALEXA_DOMAIN]
 
@@ -451,8 +455,16 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._media_player_state = None
         self._media_is_muted = False
         self._media_vol_level = None
+        self._restored_volume: float | None = None
+        self._volume_cache: VolumeCache | None = None
+        self._pending_volume: tuple[tuple[str, str], float] | None = None
+        self._last_volume_order = 0
+        self._last_observed_volume_order: int | None = None
+        self._session_volume_order: int | None = None
+        self._player_info_volume_order: int | None = None
         self._previous_volume = None
         self._saved_volume = None
+        self._muted_without_baseline = False
         self._source = None
         self._source_list = []
         self._connected_bluetooth = None
@@ -510,8 +522,32 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
     async def async_added_to_hass(self):
         """Perform tasks after loading."""
-        # Register event handler on bus
+        account = self._account_record()
+        entry = account.get("config_entry") if account is not None else None
+        if entry is not None:
+            cache = account.get("volume_cache")
+            if cache is None:
+                cache = account["volume_cache"] = VolumeCache(self.hass, entry.entry_id)
+            await cache.async_load()
+            self._volume_cache = cache
+            # init() can obtain a genuine observation before HA registers the
+            # entity. Its follow-up refresh may be throttled.
+            if self._pending_volume is not None:
+                identity, level = self._pending_volume
+                if identity == self._volume_identity:
+                    cache.async_record(*identity, level)
+                self._pending_volume = None
         await self.refresh(self._device)
+        # Restore only the volume estimate, without changing the device or
+        # treating a saved level as a fresh Amazon observation.
+        if (
+            self._media_vol_level is None
+            and self._volume_cache
+            and self._volume_identity
+        ):
+            self._restored_volume = self._volume_cache.level(*self._volume_identity)
+
+        # Register event handler on bus
         self._listener = async_dispatcher_connect(
             self.hass,
             f"{ALEXA_DOMAIN}_{hide_email(self._login.email)}"[0:32],
@@ -590,6 +626,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
 
         async def _wait_player_info(media_id, timeout=3):
             self._player_info = None
+            self._player_info_volume_order = None
             start = util.dt.as_timestamp(util.utcnow())
             while (
                 self._player_info is None
@@ -666,6 +703,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     f"Match media_id: {media_id} in waiting_media_id:{self._waiting_media_id} , player_info: {player_info}"
                 )
                 self._player_info = player_info
+                self._player_info_volume_order = next(_VOLUME_EVENT_ORDER)
                 info_changed = True
         elif "parent_state" in event:
             event_serial = safe_get(
@@ -677,14 +715,25 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     hide_serial(event_serial),
                     hide_serial(event),
                 )
-                parent_state = event.get("parent_state", {})
-                if parent_state.get("volume") is None:
+                parent_state = event.get("parent_state", {}).copy()
+                volume_order = event.get("volume_order")
+                if volume_order is None:
+                    volume_order = next(_VOLUME_EVENT_ORDER)
+                has_volume = (
+                    parent_state.get("volume") is not None
+                    and volume_order > self._last_volume_order
+                )
+                if not has_volume:
+                    parent_state["_volume_fallback"] = True
                     parent_state["volume"] = {
                         "muted": self._media_is_muted,
                         "volume": self._media_vol_level,
                     }
-                self._set_attrs(parent_state)
+                self._set_attrs(
+                    parent_state, observe_volume=has_volume, volume_order=volume_order
+                )
                 self._player_info = parent_state
+                self._player_info_volume_order = volume_order
                 if parent_state.get("state") == "PLAYING" and (
                     parentSerial := (
                         safe_get(
@@ -762,6 +811,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         # Synthesize a Bluetooth media session when /api/np/player
                         # does not expose active Bluetooth playback state.
                         _LOGGER.debug("Creating synthesized Bluetooth media session")
+                        self._session_volume_order = None
                         self._session = {
                             "mediaId": "BluetoothMediaId",
                             "state": None,
@@ -779,7 +829,11 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                             },
                             "volume": {
                                 "muted": self._media_is_muted,
-                                "volume": int((self._media_vol_level or 0) * 100),
+                                "volume": (
+                                    int(self._media_vol_level * 100)
+                                    if self._media_vol_level is not None
+                                    else None
+                                ),
                             },
                         }
 
@@ -830,8 +884,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     self._session["mainArt"]["artType"] = "IconArtSource"
                     self._session["mainArt"]["iconId"] = "bluetooth-art"
 
-                    self._set_attrs(self._session)
                     self._session["_bluetooth_fallback"] = True
+                    self._set_attrs(self._session, observe_volume=False)
 
                 elif self._session and self._session.get("_bluetooth_fallback"):
                     # Clear the old Bluetooth session, not native Echo playback.
@@ -901,7 +955,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                             "isMuted", False
                         )
                         self._media_is_muted = self._session["volume"]["muted"]
-                    self._media_vol_level = player_state["volumeSetting"] / 100
+                    volume = player_state["volumeSetting"]
+                    if type(volume) in (int, float):
+                        self._observe_volume(volume / 100)
                     if self.hass and self.schedule_update_ha_state:
                         self.schedule_update_ha_state()
                 elif "dopplerConnectionState" in player_state:
@@ -1005,6 +1061,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         # self._media_vol_level = None
         self._attr_supported_features = SUPPORT_ALEXA
         self._player_info = None
+        self._player_info_volume_order = None
 
     def _set_authentication_details(self, auth):
         """Set Authentication based off auth."""
@@ -1092,6 +1149,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     )
         session = None
         api_call = False
+        observe_volume = True
+        volume_order = None
         if self.available:
             _LOGGER.debug(
                 "%s: Refreshing %s",
@@ -1153,6 +1212,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     self._playing_parent = parent
                     parent_session = parent.session
                 if parent_session:
+                    # A cached parent session keeps the order of the original
+                    # sample, rather than becoming a new observation.
+                    volume_order = parent._session_volume_order
                     session = parent_session.copy()
                     # Remember the group, so commands still reach it once it pauses
                     session["dopplerId"] = {
@@ -1161,22 +1223,25 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                     }
                     session["isPlayingInLemur"] = False
                     session["lemurVolume"] = None
-                    if parent_session.get("lemurVolume") and self.device_serial_number:
-                        member_volume = safe_get(
-                            parent_session,
-                            ["lemurVolume", "memberVolume", self.device_serial_number],
-                        )
-                        if member_volume is not None:
-                            session["volume"] = member_volume
+                    # A group-wide volume is not an observation for this Echo.
+                    session["volume"] = safe_get(
+                        parent_session,
+                        ["lemurVolume", "memberVolume", self.device_serial_number],
+                    )
                     session = {"playerInfo": session}
                 else:
                     self._playing_parent = None
                     if self._player_info:
+                        volume_order = self._player_info_volume_order
                         _player_info = self._player_info.copy()
                         if self._session:
                             _player_info["volume"] = self._session.get("volume", {})
+                            # Reusing a previous session is not a new volume
+                            # observation. A composite value in this event is.
+                            observe_volume = bool(_player_info.get("lemurVolume"))
                         session = {"playerInfo": _player_info}
                     else:
+                        volume_order = next(_VOLUME_EVENT_ORDER)
                         session = await self._api_get_state(no_throttle=no_throttle)
                         _LOGGER.debug("Returned data of _api_get_state(): %s", session)
                         api_call = True
@@ -1191,10 +1256,17 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         # poll keeps the last push-derived shuffle/repeat feature bits. Capture them
         # before _clear_media_details() resets supported_features.
         previous_features = self._attr_supported_features
+        previous_muted = self._media_is_muted
         self._clear_media_details()
-        # update the session if it exists
+        # Update session metadata independently of volume observation order.
         self._session = session.get("playerInfo") if session else None
+        self._session_volume_order = None
         if self._session:
+            if volume_order is None:
+                volume_order = next(_VOLUME_EVENT_ORDER)
+            self._session_volume_order = volume_order
+            if volume_order <= self._last_volume_order:
+                self._media_is_muted = previous_muted
             if self._session.get("isPlayingInLemur"):
                 if menbers_volume := safe_get(
                     self._session, ["lemurVolume", "memberVolume"], {}
@@ -1212,7 +1284,10 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                             async_dispatcher_send(
                                 self.hass,
                                 f"{ALEXA_DOMAIN}_{hide_email(self._login.email)}"[0:32],
-                                {"parent_state": json_payload},
+                                {
+                                    "parent_state": json_payload,
+                                    "volume_order": volume_order,
+                                },
                             )
 
             if _transport := self._session.get("transport"):
@@ -1259,7 +1334,13 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                         self._attr_supported_features ^= feature
 
             if self._session.get("state"):
-                self._set_attrs(self._session)
+                self._set_attrs(
+                    self._session,
+                    observe_volume=observe_volume
+                    and not self._session.get("_bluetooth_fallback")
+                    and not self._session.get("_volume_fallback"),
+                    volume_order=volume_order,
+                )
                 # Safely access 'http2' setting
                 push_disabled = not is_http2_enabled(
                     self.hass, self._login.email, getattr(self._login, "url", None)
@@ -1514,7 +1595,7 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             )
         )
 
-    def _set_attrs(self, player_info):
+    def _set_attrs(self, player_info, *, observe_volume=True, volume_order=None):
         """Set player attributes by player info dict."""
         self._media_player_state = player_info.get("state")
         self._media_title = safe_get(player_info, ["infoText", "title"])
@@ -1523,6 +1604,8 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         self._media_image_url = safe_get(player_info, ["mainArt", "url"])
         self._media_pos = safe_get(player_info, ["progress", "mediaProgress"])
         self._media_duration = safe_get(player_info, ["progress", "mediaLength"])
+        if volume_order is not None and volume_order <= self._last_volume_order:
+            return
         muted = volume = None
         if not player_info.get("lemurVolume"):
             if player_info.get("volume") is not None:
@@ -1537,11 +1620,37 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
                 volume = safe_get(composite, ["volume"])
         if muted is not None:
             self._media_is_muted = muted
-        if volume is not None and isinstance(volume, (int, float)):
+        if observe_volume and type(volume) in (int, float):
             if isinstance(volume, int) or volume > 1:
-                self._media_vol_level = volume / 100
+                self._observe_volume(volume / 100, volume_order=volume_order)
             else:
-                self._media_vol_level = float(volume)
+                self._observe_volume(float(volume), volume_order=volume_order)
+
+    @property
+    def _volume_identity(self) -> tuple[str, str] | None:
+        """Identify a device independently of its display or entity name."""
+        owner = self._device_owner_customer_id
+        serial = self._device_serial_number
+        if isinstance(owner, str) and owner and isinstance(serial, str) and serial:
+            return owner, serial
+        return None
+
+    def _observe_volume(self, level, *, volume_order=None):
+        """Persist a valid observation unless superseded by a newer event."""
+        if not valid_level(level):
+            return
+        if volume_order is None:
+            volume_order = next(_VOLUME_EVENT_ORDER)
+        if volume_order <= self._last_volume_order:
+            return
+        self._last_volume_order = self._last_observed_volume_order = volume_order
+        self._media_vol_level = float(level)
+        self._restored_volume = None
+        if identity := self._volume_identity:
+            if self._volume_cache:
+                self._volume_cache.async_record(*identity, level)
+            else:
+                self._pending_volume = (identity, float(level))
 
     @property
     def available(self):
@@ -1953,15 +2062,19 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             return
 
         # Save the current volume level before we change it
-        _LOGGER.debug("Saving previous volume level: %s", self.volume_level)
-        self._previous_volume = self.volume_level
+        _LOGGER.debug("Saving previous volume level: %s", self._media_vol_level)
+        self._previous_volume = self._media_vol_level
 
+        # Invalidate polls started before this command without persisting the
+        # optimistic command target as a genuine observation.
+        volume_order = self._last_volume_order = next(_VOLUME_EVENT_ORDER)
         # Change the volume level on the device
         if self.hass:
             self.hass.async_create_task(self.alexa_api.set_volume(volume))
         else:
             await self.alexa_api.set_volume(volume)
-        self._media_vol_level = volume
+        if self._last_volume_order == volume_order:
+            self._media_vol_level = volume
 
         # Let http2push update the new volume level
         if not is_http2_enabled(
@@ -1970,9 +2083,23 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             # Otherwise we do it ourselves
             await self.async_update()
 
+    async def async_volume_up(self):
+        """Do not derive an absolute command from a stale volume estimate."""
+        if self._media_vol_level is None and self._restored_volume is not None:
+            return
+        await super().async_volume_up()
+
+    async def async_volume_down(self):
+        """Do not derive an absolute command from a stale volume estimate."""
+        if self._media_vol_level is None and self._restored_volume is not None:
+            return
+        await super().async_volume_down()
+
     @property
     def volume_level(self):
         """Return the volume level of the client (0..1)."""
+        if self._media_vol_level is None:
+            return self._restored_volume
         return self._media_vol_level
 
     @property
@@ -1991,9 +2118,37 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
         if not self.available:
             return
 
+        estimated_only = (
+            self._media_vol_level is None and self._restored_volume is not None
+        )
+        # Silencing always uses fixed zero; unmute must not guess the level
+        # that existed before a mute performed with only an estimate.
+        if not mute and (estimated_only or self._muted_without_baseline):
+            _LOGGER.debug(
+                "%s: No known pre-mute level; set an explicit volume instead",
+                self.entity_id,
+            )
+            return
+
+        if mute:
+            # A zero from Alexa after muting is not a pre-mute observation.
+            # Start a new known-baseline mute cycle only after a genuine
+            # non-zero reading, not an optimistic absolute set.
+            self._muted_without_baseline = estimated_only or (
+                self._muted_without_baseline
+                and not (
+                    self._media_vol_level is not None
+                    and self._media_vol_level > 0
+                    and self._last_volume_order == self._last_observed_volume_order
+                )
+            )
+            self._saved_volume = (
+                None if self._muted_without_baseline else self._media_vol_level
+            )
+
+        self._last_volume_order = next(_VOLUME_EVENT_ORDER)
         self._media_is_muted = mute
         if mute:
-            self._saved_volume = self.volume_level
             if self.hass:
                 self.hass.async_create_task(self.alexa_api.set_volume(0))
             else:
@@ -2572,6 +2727,9 @@ class AlexaClient(MediaPlayerDevice, AlexaMedia):
             "bluetooth_list": self._bluetooth_list,
             "history_records": self._history_records,
             "previous_volume": self._previous_volume,
+            "volume_level_restored": (
+                self._media_vol_level is None and self._restored_volume is not None
+            ),
             "last_message": last_message.get("message"),
             "last_message_type": last_message.get("type"),
             "last_message_timestamp": last_message.get("timestamp"),

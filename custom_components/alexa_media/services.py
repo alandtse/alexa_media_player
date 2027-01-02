@@ -869,6 +869,10 @@ class AlexaMediaServices:
         previous_volume = state.attributes.get("previous_volume")
         current_volume = state.attributes.get("volume_level")
 
+        if previous_volume is None and state.attributes.get("volume_level_restored"):
+            _LOGGER.warning("Waiting for a live volume before restoring %s", entity_id)
+            return False
+
         if previous_volume is None:
             _LOGGER.warning(
                 "Previous volume not found for %s; attempting to use current volume level: %s",

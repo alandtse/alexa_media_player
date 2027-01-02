@@ -304,6 +304,26 @@ async def test_restore_volume_missing_registry_state_and_volumes():
         )
 
         hass.services.async_call.reset_mock()
+        hass.states.get.return_value = SimpleNamespace(
+            attributes={"volume_level": 0.06, "volume_level_restored": True}
+        )
+        assert await services.restore_volume(call) is False
+        hass.services.async_call.assert_not_awaited()
+
+        hass.states.get.return_value = SimpleNamespace(
+            attributes={"volume_level": 0, "volume_level_restored": False}
+        )
+        assert await services.restore_volume(call) is True
+        hass.services.async_call.assert_awaited_once_with(
+            domain="media_player",
+            service="volume_set",
+            service_data={"volume_level": 0},
+            target={"entity_id": ENTITY_ID},
+            context=call.context,
+            blocking=True,
+        )
+
+        hass.services.async_call.reset_mock()
         hass.states.get.return_value = SimpleNamespace(attributes={})
         assert await services.restore_volume(call) is False
         hass.services.async_call.assert_not_awaited()

@@ -470,6 +470,42 @@ def retry_async(
     return wrap
 
 
+async def async_send_playback_mode(alexa_api: Any, command: str, value: bool) -> bool:
+    """Send a shuffle/repeat command and return whether Alexa accepted it.
+
+    AlexaPy's ``shuffle`` and ``repeat`` helpers return ``None`` both when the
+    command succeeds and when Amazon rejects it with an HTTP error status.
+    Send the same media command through ``_post_request``, which returns a
+    response on success and ``None`` for HTTP 4xx/5xx responses. Authentication
+    (401), rate-limit (429) and transport exceptions propagate to the caller.
+    """
+    mode = command.lower()
+    if mode not in ("shuffle", "repeat"):
+        return False
+    device = getattr(alexa_api, "_device", None)
+    serial = getattr(device, "device_serial_number", None)
+    device_type = getattr(device, "_device_type", None)
+    if not serial or not device_type:
+        return False
+    response = await alexa_api._post_request(
+        "/api/np/command",
+        data={
+            "type": f"{'Shuffle' if mode == 'shuffle' else 'Repeat'}Command",
+            mode: value,
+        },
+        query={
+            "deviceSerialNumber": serial,
+            "deviceType": device_type,
+        },
+    )
+    if response is None:
+        return False
+    release = getattr(response, "release", None)
+    if callable(release):
+        release()
+    return True
+
+
 @wrapt.decorator
 async def _catch_login_errors(func, instance, args, kwargs) -> Any:
     """Detect AlexapyLoginError and attempt relogin."""

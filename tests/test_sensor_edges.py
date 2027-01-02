@@ -814,7 +814,8 @@ def test_process_raw_notifications_tracks_dismissal_and_cancels_tracker():
     sensor._amz_id = "a1"
     sensor._status = "ON"
     sensor._version = "1"
-    sensor._tracker = MagicMock()
+    tracker = MagicMock()
+    sensor._tracker = tracker
     sensor._n_dict = {
         "a1": {
             "id": "a1",
@@ -834,7 +835,8 @@ def test_process_raw_notifications_tracks_dismissal_and_cancels_tracker():
         sensor._process_raw_notifications()
 
     assert sensor._dismissed == now.isoformat()
-    sensor._tracker.assert_called_once()
+    tracker.assert_called_once()
+    assert sensor._tracker is None
     track.assert_not_called()
 
 

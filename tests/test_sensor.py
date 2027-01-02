@@ -1971,6 +1971,96 @@ def test_delete_marker_versionless_allows_numeric_successor_only() -> None:
     assert not sensor._cancelled_timer_runs
 
 
+def test_retiring_delete_marker_updates_alias_running_evidence() -> None:
+    """An id-less successor blocks the cancelled run's late completion."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_notifications(
+        sensor,
+        {
+            "idx-1": {
+                "id": "tea",
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": "1",
+                "remainingTime": TEA_MS,
+            }
+        },
+        scheduler,
+    )
+    _send_timer_delete_push(sensor, "idx-1")
+    assert sensor._running_timer_runs == {"tea": "1"}
+
+    _refresh_notifications(
+        sensor,
+        {
+            "idx-1": {
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": "2",
+                "remainingTime": TEA_MS,
+            }
+        },
+        scheduler,
+    )
+
+    assert not sensor._cancelled_timer_runs
+    assert sensor._running_timer_runs == {"tea": "2"}
+    _superseded_timers(sensor, {"tea": 0}, version="1")
+    assert _fired_timer_ids(sensor) == []
+
+    scheduler.run_pending()
+    fired = [
+        call.kwargs["event_data"]["event"][1]
+        for call in sensor.hass.bus.fire.call_args_list
+    ]
+    assert [(timer.get("id"), timer.get("version")) for timer in fired] == [(None, "2")]
+
+
+def test_retiring_delete_marker_keeps_newer_running_version() -> None:
+    """Retiring an older marker cannot downgrade newer running evidence."""
+    scheduler = _FakeScheduler()
+    sensor = _timer_sensor({}, scheduler)
+    _refresh_notifications(
+        sensor,
+        {
+            "idx-1": {
+                "id": "tea",
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": "5",
+                "remainingTime": TEA_MS,
+            }
+        },
+        scheduler,
+    )
+    sensor._remember_timer_run_cancelled(
+        {"id": "tea", "notificationIndex": "idx-1", "version": "1"}
+    )
+
+    _refresh_notifications(
+        sensor,
+        {
+            "idx-1": {
+                "notificationIndex": "idx-1",
+                "type": "Timer",
+                "status": "ON",
+                "version": "2",
+                "remainingTime": TEA_MS,
+            }
+        },
+        scheduler,
+    )
+
+    assert not sensor._cancelled_timer_runs
+    assert sensor._running_timer_runs["tea"] == "5"
+    _superseded_timers(sensor, {"tea": 0}, version="5")
+    assert _fired_timer_ids(sensor) == ["tea"]
+
+
 def test_delete_marker_keeps_newest_version_across_identity_change() -> None:
     """A delayed DELETE cannot weaken a newer marker across timer identities."""
     sensor = _timer_sensor({"tea": TEA_MS})

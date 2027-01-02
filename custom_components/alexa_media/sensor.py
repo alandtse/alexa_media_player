@@ -1133,8 +1133,14 @@ class AlexaMediaNotificationSensor(SensorEntity):
             if not self._version_is_newer(canonical[1], version)
         ]
         if not active:
+            identities = set(self._timer_identities(timer, item_key))
             for canonical in matched:
-                self._cancelled_timer_runs.pop(canonical, None)
+                identities.update(self._cancelled_timer_runs.pop(canonical, None) or ())
+            for identity in identities:
+                if identity in self._running_timer_runs and self._version_is_newer(
+                    self._running_timer_runs[identity], version
+                ):
+                    self._running_timer_runs[identity] = version
             return False
         if len(matched) > 1:
             self._remember_timer_run_cancelled(timer, item_key)

@@ -29,6 +29,11 @@ Allows for control of Amazon Echo products as home assistant media devices with 
 
 - Media player controls: play, pause, stop, next/previous, volume, mute,
   shuffle, repeat, Bluetooth source selection and media metadata.
+- Speaker groups and stereo/subwoofer pairs report `group_members` while they
+  play or are paused, and `speaker_group_members` at all times: the entity of
+  each speaker in the group, with a pair inside a group listed as its speakers.
+  Use it to act on every speaker of a group, for example to change their
+  volumes one by one.
 - Send speech, announcements, mobile push notifications and drop-in
   notifications through `notify.alexa_media`.
 - Run Alexa routines, skills, sounds and text commands from `play_media`.

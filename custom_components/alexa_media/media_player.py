@@ -222,10 +222,26 @@ async def _async_fetch_tts_audio(
     work_path = f"{output_file_path}.{uuid.uuid4().hex}"
     input_file_path = f"{work_path}_input.mp3"
     partial_file_path = f"{work_path}_partial.mp3"
+    pending_write: asyncio.Future | None = None
+
+    async def append(chunk: bytes) -> None:
+        nonlocal pending_write
+        pending_write = asyncio.ensure_future(
+            hass.async_add_executor_job(_append_tts_audio, input_file_path, chunk)
+        )
+        await asyncio.shield(pending_write)
+
+    def remove_after_write(write: asyncio.Future) -> None:
+        if not write.cancelled():
+            write.exception()
+        hass.async_add_executor_job(
+            _remove_tts_work_files, input_file_path, partial_file_path
+        )
+
     try:
         try:
             # The outer deadline also covers streaming to disk, not only socket
-            # inactivity. File writes must settle before cleanup on cancellation.
+            # inactivity. A stalled write must not hold up the deadline.
             async with asyncio.timeout(TTS_DOWNLOAD_TIMEOUT):
                 session = async_get_clientsession(hass)
                 async with session.get(
@@ -233,13 +249,9 @@ async def _async_fetch_tts_audio(
                     timeout=ClientTimeout(total=TTS_DOWNLOAD_TIMEOUT),
                 ) as response:
                     response.raise_for_status()
-                    await _async_tts_executor_job(
-                        hass, _append_tts_audio, input_file_path, b""
-                    )
+                    await append(b"")
                     async for chunk in response.content.iter_chunked(64 * 1024):
-                        await _async_tts_executor_job(
-                            hass, _append_tts_audio, input_file_path, chunk
-                        )
+                        await append(chunk)
         except TimeoutError:
             raise HomeAssistantError(
                 f"TTS audio download timed out after {TTS_DOWNLOAD_TIMEOUT} seconds"
@@ -256,9 +268,13 @@ async def _async_fetch_tts_audio(
             output_file_path,
         )
     finally:
-        await _async_tts_executor_job(
-            hass, _remove_tts_work_files, input_file_path, partial_file_path
-        )
+        if pending_write is not None and not pending_write.done():
+            # The worker can still create the file, so clean up once it settles.
+            pending_write.add_done_callback(remove_after_write)
+        else:
+            await _async_tts_executor_job(
+                hass, _remove_tts_work_files, input_file_path, partial_file_path
+            )
 
 
 # @retry_async(limit=5, delay=2, catch_exceptions=True)

@@ -2751,38 +2751,61 @@ async def test_fetch_tts_audio_cancel_during_response(tmp_path):
 
 
 @pytest.mark.usefixtures("socket_enabled")
-async def test_fetch_tts_audio_cancel_during_write(tmp_path):
+@pytest.mark.parametrize("write_fails", [False, True])
+@pytest.mark.parametrize("stopped_by", ["deadline", "cancel"])
+async def test_fetch_tts_audio_stops_during_stalled_write(
+    tmp_path, monkeypatch, stopped_by, write_fails
+):
+    """The caller gets the result at once; cleanup waits for the stalled write."""
     entered = asyncio.Event()
+    removed = asyncio.Event()
     release = Event()
     loop = asyncio.get_running_loop()
-    original = mp._append_tts_audio
+    original_append = mp._append_tts_audio
+    original_remove = mp._remove_tts_work_files
 
     def blocked_write(path, chunk):
         if chunk:
             loop.call_soon_threadsafe(entered.set)
-            assert release.wait(3)
-        original(path, chunk)
+            assert release.wait(5)
+        original_append(path, chunk)
+        if chunk and write_fails:
+            raise OSError("disk full")
 
-    output = tmp_path / "abc_output.mp3"
+    def remove(*paths):
+        original_remove(*paths)
+        loop.call_soon_threadsafe(removed.set)
+
+    if stopped_by == "deadline":
+        monkeypatch.setattr(mp, "TTS_DOWNLOAD_TIMEOUT", 0.5)
+        expected = pytest.raises(HomeAssistantError, match="download timed out")
+    else:
+        expected = pytest.raises(asyncio.CancelledError)
+
     async with _tts_http(_tts_response) as (hass, url):
         with (
             patch.object(mp, "_append_tts_audio", side_effect=blocked_write),
+            patch.object(mp, "_remove_tts_work_files", side_effect=remove),
             patch.object(mp.subprocess, "run") as run,
         ):
             task = asyncio.create_task(
-                mp._async_fetch_tts_audio(hass, url + "abc.mp3", str(output))
+                mp._async_fetch_tts_audio(
+                    hass, url + "abc.mp3", str(tmp_path / "abc_output.mp3")
+                )
             )
             try:
                 await asyncio.wait_for(entered.wait(), 3)
-                task.cancel()
-                await asyncio.sleep(0)
-                task.cancel()
-                await asyncio.sleep(0)
-                assert not task.done()
+                if stopped_by == "cancel":
+                    task.cancel()
+                with expected:
+                    await asyncio.wait_for(asyncio.shield(task), 3)
+                # The write is still blocked, so its file must not be removed yet.
+                assert not release.is_set()
+                assert not removed.is_set()
+                assert list(tmp_path.iterdir())
             finally:
                 release.set()
-                with pytest.raises(asyncio.CancelledError):
-                    await task
+            await asyncio.wait_for(removed.wait(), 3)
             run.assert_not_called()
     assert not list(tmp_path.iterdir())
 
@@ -2822,6 +2845,8 @@ async def test_fetch_tts_audio_cancel_during_conversion(tmp_path, conversion_fai
             )
             try:
                 await asyncio.wait_for(entered.wait(), 3)
+                task.cancel()
+                await asyncio.sleep(0)
                 task.cancel()
                 await asyncio.sleep(0)
                 assert not task.done()

@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import timedelta
 import hashlib
 import logging
 import os
 from pathlib import Path
+import sys
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from aiohttp import ClientSession, web
+from aiohttp.test_utils import TestServer
 from alexapy import AlexapyLoginError
 from homeassistant.components.media_player.const import (
     ATTR_GROUP_MEMBERS,
@@ -2649,9 +2654,7 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
             mp, "async_process_play_media_url", return_value="http://processed/abc.mp3"
         ) as process,
         patch.object(mp.os.path, "exists", return_value=False),
-        patch.object(mp.urllib.request, "urlretrieve") as urlretrieve,
-        patch.object(mp.subprocess, "run") as run,
-        patch.object(hass, "async_add_executor_job", AsyncMock()) as executor,
+        patch.object(mp, "_async_fetch_tts_audio", AsyncMock()) as fetch,
     ):
         await client.async_play_tts_cloud_say(
             "https://ha.example/",
@@ -2662,12 +2665,7 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
     resolve.assert_awaited_once_with(hass, "media-source://tts/abc", client.entity_id)
     process.assert_called_once_with(hass, "http://src/abc.mp3")
     output_path = str(tmp_path / f"{UPLOAD_PATH}/abc_output.mp3")
-    # The download and ffmpeg go to the executor, never on the event loop.
-    executor.assert_awaited_once_with(
-        mp._fetch_tts_audio, "http://processed/abc.mp3", output_path
-    )
-    urlretrieve.assert_not_called()
-    run.assert_not_called()
+    fetch.assert_awaited_once_with(hass, "http://processed/abc.mp3", output_path)
     client.async_send_tts.assert_awaited_once_with(
         "<audio src='https://ha.example/local/alexa_tts/abc_output.mp3' />"
     )
@@ -2680,46 +2678,35 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
             mp.media_source,
             "async_resolve_media",
             AsyncMock(return_value=SimpleNamespace(url="http://src/abc.mp3")),
-        ) as resolve,
+        ),
         patch.object(
             mp, "async_process_play_media_url", return_value="http://processed/abc.mp3"
         ),
         patch.object(mp.os.path, "exists", return_value=True),
-        patch.object(mp.urllib.request, "urlretrieve") as urlretrieve,
-        patch.object(mp.subprocess, "run", MagicMock()) as run,
-        patch.object(hass, "async_add_executor_job", AsyncMock()) as executor,
+        patch.object(mp, "_async_fetch_tts_audio", AsyncMock()) as fetch,
     ):
         await client.async_play_tts_cloud_say(
             "https://ha.example/",
             "media-source://tts/abc",
             **{ATTR_MEDIA_ANNOUNCE: True},
         )
-    resolve.assert_awaited_once_with(hass, "media-source://tts/abc", client.entity_id)
-    urlretrieve.assert_not_called()
-    executor.assert_not_awaited()
-    run.assert_not_called()
+    fetch.assert_not_awaited()
     client.async_send_tts.assert_awaited_once_with(
         "<audio src='https://ha.example/local/alexa_tts/abc_output.mp3' />"
     )
 
-    # A failing ffmpeg conversion raises from the checked subprocess call.
+    # Failed conversion must not dispatch playback.
     client.async_send_tts.reset_mock()
     failure = mp.subprocess.CalledProcessError(1, ["ffmpeg"])
     with (
         patch.object(mp.media_source, "is_media_source_id", return_value=False),
         patch.object(mp.os.path, "exists", return_value=False),
-        patch.object(mp.urllib.request, "urlretrieve"),
-        patch.object(mp.subprocess, "run", side_effect=failure),
-        patch.object(
-            hass,
-            "async_add_executor_job",
-            AsyncMock(side_effect=lambda target, *args: target(*args)),
-        ),
+        patch.object(mp, "_async_fetch_tts_audio", AsyncMock(side_effect=failure)),
+        pytest.raises(mp.subprocess.CalledProcessError),
     ):
-        with pytest.raises(mp.subprocess.CalledProcessError):
-            await client.async_play_tts_cloud_say(
-                "https://ha.example/", "local.mp3", **{ATTR_MEDIA_ANNOUNCE: True}
-            )
+        await client.async_play_tts_cloud_say(
+            "https://ha.example/", "local.mp3", **{ATTR_MEDIA_ANNOUNCE: True}
+        )
     client.async_send_tts.assert_not_awaited()
 
     # Non-announce path sends the streaming error message.
@@ -2731,11 +2718,6 @@ async def test_play_tts_cloud_say_announcement_and_ffmpeg_branches(tmp_path):
         await client.async_play_tts_cloud_say("https://ha.example/", "x.mp3")
     client.async_send_tts.assert_awaited_once_with(STREAMING_ERROR_MESSAGE)
     warning.assert_called_once_with(STREAMING_ERROR_MESSAGE)
-
-
-def _fake_download(url, path):
-    with open(path, "wb") as file:
-        file.write(url.encode())
 
 
 @pytest.mark.parametrize(
@@ -2775,24 +2757,13 @@ async def test_play_tts_cloud_say_direct_url_cache(tmp_path, other_url):
         for url in (first_url, other_url)
     }
 
-    def fake_ffmpeg(command, check):
-        assert check is True
-        source = Path(command[command.index("-i") + 1])
-        partial = Path(command[-1])
-        assert source.parent == partial.parent == cache_dir
-        partial.write_bytes(source.read_bytes())
+    async def fake_fetch(_hass, url, output_path):
+        assert Path(output_path).parent == cache_dir
+        Path(output_path).write_bytes(url.encode())
 
-    with (
-        patch.object(
-            mp.urllib.request, "urlretrieve", side_effect=_fake_download
-        ) as download,
-        patch.object(mp.subprocess, "run", side_effect=fake_ffmpeg) as convert,
-        patch.object(
-            hass,
-            "async_add_executor_job",
-            AsyncMock(side_effect=lambda target, *args: target(*args)),
-        ) as executor,
-    ):
+    with patch.object(
+        mp, "_async_fetch_tts_audio", AsyncMock(side_effect=fake_fetch)
+    ) as fetch:
         for url in (first_url, other_url, first_url):
             await client.async_play_tts_cloud_say(
                 "https://ha.example/", url, **{ATTR_MEDIA_ANNOUNCE: True}
@@ -2803,78 +2774,372 @@ async def test_play_tts_cloud_say_direct_url_cache(tmp_path, other_url):
                 f"<audio src='https://ha.example/local/alexa_tts/{output.name}' />"
             )
 
-    assert [call.args[0] for call in download.call_args_list] == [first_url, other_url]
-    assert convert.call_count == executor.await_count == 2
+    assert [call.args[1] for call in fetch.await_args_list] == [first_url, other_url]
     assert client.async_send_tts.await_count == 3
     assert set(cache_dir.iterdir()) == set(expected_files.values())
     assert set(tmp_path.rglob("*.mp3")) == set(expected_files.values())
 
 
-def test_fetch_tts_audio_publishes_only_a_complete_file(tmp_path):
+@asynccontextmanager
+async def _tts_http(handler):
+    """Use a real HTTP client/server and executor without contacting Alexa."""
+    app = web.Application()
+    app.router.add_get("/{name}", handler)
+    loop = asyncio.get_running_loop()
+    hass = SimpleNamespace(
+        async_add_executor_job=lambda target, *args: loop.run_in_executor(
+            None, target, *args
+        )
+    )
+    async with TestServer(app) as server, ClientSession() as session:
+        with patch.object(mp, "async_get_clientsession", return_value=session):
+            yield hass, str(server.make_url("/"))
+
+
+async def _tts_response(request):
+    return web.Response(body=request.raw_path.encode())
+
+
+def _fake_ffmpeg(command, *, check, timeout):
+    assert check is True
+    assert timeout == mp.TTS_CONVERSION_TIMEOUT
+    assert command[0] == "ffmpeg"
+    assert command[-1].endswith(".mp3")
+    Path(command[-1]).write_bytes(Path(command[2]).read_bytes())
+
+
+@pytest.mark.usefixtures("socket_enabled")
+async def test_fetch_tts_audio_publishes_only_a_complete_file(tmp_path):
     output = tmp_path / "abc_output.mp3"
 
-    def fake_ffmpeg(command, check):
-        assert check is True
-        assert command[0] == "ffmpeg"
-        with open(command[command.index("-i") + 1], "rb") as file:
-            assert file.read() == b"http://src/abc.mp3"
-        # ffmpeg picks the container from the extension
-        assert command[-1].endswith(".mp3")
-        with open(command[-1], "wb") as file:
-            file.write(b"converted")
-        # Still converting: another player must not find a cached file yet
+    def fake_ffmpeg(command, *, check, timeout):
+        _fake_ffmpeg(command, check=check, timeout=timeout)
         assert not output.exists()
 
-    with (
-        patch.object(mp.urllib.request, "urlretrieve", side_effect=_fake_download),
-        patch.object(mp.subprocess, "run", side_effect=fake_ffmpeg),
-    ):
-        mp._fetch_tts_audio("http://src/abc.mp3", str(output))
+    async with _tts_http(_tts_response) as (hass, url):
+        with patch.object(mp.subprocess, "run", side_effect=fake_ffmpeg):
+            await mp._async_fetch_tts_audio(
+                hass, url + "abc.mp3?sig=a%2Fb%2B", str(output)
+            )
 
-    assert output.read_bytes() == b"converted"
+    assert output.read_bytes() == b"/abc.mp3?sig=a%2Fb%2B"
     assert list(tmp_path.iterdir()) == [output]
 
 
-def test_fetch_tts_audio_is_not_disturbed_by_a_second_player(tmp_path):
-    """A second player can fetch the same audio while the first one converts it."""
+@pytest.mark.usefixtures("socket_enabled")
+async def test_fetch_tts_audio_is_not_disturbed_by_a_second_player(tmp_path):
     output = tmp_path / "abc_output.mp3"
+    entered = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
     inputs = []
 
-    def fake_ffmpeg(command, check):
-        source = command[command.index("-i") + 1]
-        inputs.append(source)
-        if len(inputs) == 1:
-            mp._fetch_tts_audio("http://src/second.mp3", str(output))
-        with open(source, "rb") as file:
-            audio = file.read()
-        with open(command[-1], "wb") as file:
-            file.write(audio)
+    def fake_ffmpeg(command, *, check, timeout):
+        inputs.append(command[2])
+        if Path(command[2]).read_bytes() == b"/first.mp3":
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(3)
+        _fake_ffmpeg(command, check=check, timeout=timeout)
 
-    with (
-        patch.object(mp.urllib.request, "urlretrieve", side_effect=_fake_download),
-        patch.object(mp.subprocess, "run", side_effect=fake_ffmpeg),
-    ):
-        mp._fetch_tts_audio("http://src/first.mp3", str(output))
+    async with _tts_http(_tts_response) as (hass, url):
+        with patch.object(mp.subprocess, "run", side_effect=fake_ffmpeg):
+            first = asyncio.create_task(
+                mp._async_fetch_tts_audio(hass, url + "first.mp3", str(output))
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                await mp._async_fetch_tts_audio(hass, url + "second.mp3", str(output))
+                assert output.read_bytes() == b"/second.mp3"
+            finally:
+                release.set()
+                await first
 
     assert len(set(inputs)) == 2
-    assert output.read_bytes() == b"http://src/first.mp3"
+    assert output.read_bytes() == b"/first.mp3"
     assert list(tmp_path.iterdir()) == [output]
 
 
-def test_fetch_tts_audio_leaves_no_file_when_ffmpeg_fails(tmp_path):
-    def failing_ffmpeg(command, check):
-        with open(command[-1], "wb") as file:
-            file.write(b"half")
+@pytest.mark.usefixtures("socket_enabled")
+async def test_fetch_tts_audio_leaves_no_file_when_ffmpeg_fails(tmp_path):
+    def failing_ffmpeg(command, *, check, timeout):
+        Path(command[-1]).write_bytes(b"half")
         raise mp.subprocess.CalledProcessError(1, command)
 
-    with (
-        patch.object(mp.urllib.request, "urlretrieve", side_effect=_fake_download),
-        patch.object(mp.subprocess, "run", side_effect=failing_ffmpeg),
-        pytest.raises(mp.subprocess.CalledProcessError),
-    ):
-        mp._fetch_tts_audio("http://src/abc.mp3", str(tmp_path / "abc_output.mp3"))
-
+    async with _tts_http(_tts_response) as (hass, url):
+        with (
+            patch.object(mp.subprocess, "run", side_effect=failing_ffmpeg),
+            pytest.raises(mp.subprocess.CalledProcessError),
+        ):
+            await mp._async_fetch_tts_audio(
+                hass, url + "abc.mp3", str(tmp_path / "abc_output.mp3")
+            )
     assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("stage", ["headers", "body", "trickle"])
+@pytest.mark.usefixtures("socket_enabled")
+async def test_fetch_tts_audio_download_deadline(tmp_path, monkeypatch, stage):
+    release = asyncio.Event()
+    output = tmp_path / "abc_output.mp3"
+
+    async def stalled(request):
+        if stage == "headers":
+            await release.wait()
+            return web.Response(body=b"late")
+        response = web.StreamResponse()
+        await response.prepare(request)
+        try:
+            await response.write(b"partial")
+            if stage == "body":
+                await release.wait()
+            else:
+                while not release.is_set():
+                    await asyncio.sleep(0.02)
+                    await response.write(b"x")
+        except ConnectionResetError:
+            pass
+        return response
+
+    monkeypatch.setattr(mp, "TTS_DOWNLOAD_TIMEOUT", 0.2)
+    async with _tts_http(stalled) as (hass, url):
+        try:
+            with (
+                patch.object(mp.subprocess, "run") as run,
+                pytest.raises(HomeAssistantError, match="download timed out"),
+            ):
+                await asyncio.wait_for(
+                    mp._async_fetch_tts_audio(hass, url + "abc.mp3", str(output)), 3
+                )
+            run.assert_not_called()
+            assert not list(tmp_path.iterdir())
+        finally:
+            release.set()
+
+
+@pytest.mark.usefixtures("socket_enabled")
+async def test_fetch_tts_audio_http_error_and_retry(tmp_path):
+    output = tmp_path / "abc_output.mp3"
+
+    async def handler(request):
+        if request.match_info["name"] == "fail":
+            return web.Response(status=503)
+        return web.Response(body=b"audio")
+
+    async with _tts_http(handler) as (hass, url):
+        with patch.object(mp.subprocess, "run", side_effect=_fake_ffmpeg) as run:
+            with pytest.raises(HomeAssistantError, match="download failed") as error:
+                await mp._async_fetch_tts_audio(
+                    hass, url + "fail?authSig=secret", str(output)
+                )
+            assert "secret" not in str(error.value)
+            run.assert_not_called()
+            assert not list(tmp_path.iterdir())
+            await mp._async_fetch_tts_audio(hass, url + "success", str(output))
+    assert output.read_bytes() == b"audio"
+    assert list(tmp_path.iterdir()) == [output]
+
+
+@pytest.mark.usefixtures("socket_enabled")
+async def test_fetch_tts_audio_ffmpeg_timeout_reaps_process(tmp_path, monkeypatch):
+    output = tmp_path / "abc_output.mp3"
+    pid_file = tmp_path / "child.pid"
+    real_run = mp.subprocess.run
+
+    def stalled_ffmpeg(command, *, check, timeout):
+        # Simulate another request publishing while this one is stalled.
+        output.write_bytes(b"other request")
+        real_run(
+            [
+                sys.executable,
+                "-c",
+                "import os, pathlib, sys, time; "
+                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); "
+                "pathlib.Path(sys.argv[2]).write_bytes(b'partial'); time.sleep(60)",
+                str(pid_file),
+                command[-1],
+            ],
+            check=check,
+            timeout=timeout,
+        )
+
+    monkeypatch.setattr(mp, "TTS_CONVERSION_TIMEOUT", 1)
+    async with _tts_http(_tts_response) as (hass, url):
+        with (
+            patch.object(mp.subprocess, "run", side_effect=stalled_ffmpeg),
+            pytest.raises(HomeAssistantError, match="conversion timed out"),
+        ):
+            await asyncio.wait_for(
+                mp._async_fetch_tts_audio(hass, url + "abc.mp3", str(output)), 4
+            )
+
+    pid = int(pid_file.read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    pid_file.unlink()
+    assert output.read_bytes() == b"other request"
+    assert list(tmp_path.iterdir()) == [output]
+
+
+@pytest.mark.usefixtures("socket_enabled")
+async def test_fetch_tts_audio_cancel_during_response(tmp_path):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stalled(request):
+        response = web.StreamResponse()
+        await response.prepare(request)
+        await response.write(b"partial")
+        entered.set()
+        await release.wait()
+        return response
+
+    output = tmp_path / "abc_output.mp3"
+    async with _tts_http(stalled) as (hass, url):
+        with patch.object(mp.subprocess, "run") as run:
+            task = asyncio.create_task(
+                mp._async_fetch_tts_audio(hass, url + "abc.mp3", str(output))
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 3)
+                run.assert_not_called()
+                assert not list(tmp_path.iterdir())
+            finally:
+                release.set()
+
+
+@pytest.mark.usefixtures("socket_enabled")
+@pytest.mark.parametrize("write_fails", [False, True])
+@pytest.mark.parametrize("stopped_by", ["deadline", "cancel"])
+async def test_fetch_tts_audio_stops_during_stalled_write(
+    tmp_path, monkeypatch, stopped_by, write_fails
+):
+    """The caller gets the result at once; cleanup waits for the stalled write."""
+    entered = asyncio.Event()
+    removed = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+    original_append = mp._append_tts_audio
+    original_remove = mp._remove_tts_work_files
+
+    def blocked_write(path, chunk):
+        if chunk:
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+        original_append(path, chunk)
+        if chunk and write_fails:
+            raise OSError("disk full")
+
+    def remove(*paths):
+        original_remove(*paths)
+        loop.call_soon_threadsafe(removed.set)
+
+    if stopped_by == "deadline":
+        monkeypatch.setattr(mp, "TTS_DOWNLOAD_TIMEOUT", 0.5)
+        expected = pytest.raises(HomeAssistantError, match="download timed out")
+    else:
+        expected = pytest.raises(asyncio.CancelledError)
+
+    async with _tts_http(_tts_response) as (hass, url):
+        with (
+            patch.object(mp, "_append_tts_audio", side_effect=blocked_write),
+            patch.object(mp, "_remove_tts_work_files", side_effect=remove),
+            patch.object(mp.subprocess, "run") as run,
+        ):
+            task = asyncio.create_task(
+                mp._async_fetch_tts_audio(
+                    hass, url + "abc.mp3", str(tmp_path / "abc_output.mp3")
+                )
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                if stopped_by == "cancel":
+                    task.cancel()
+                with expected:
+                    await asyncio.wait_for(asyncio.shield(task), 3)
+                # The write is still blocked, so its file must not be removed yet.
+                assert not release.is_set()
+                assert not removed.is_set()
+                assert list(tmp_path.iterdir())
+            finally:
+                release.set()
+            await asyncio.wait_for(removed.wait(), 3)
+            run.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.usefixtures("socket_enabled")
+@pytest.mark.parametrize("conversion_fails", [False, True])
+async def test_fetch_tts_audio_cancel_during_conversion(tmp_path, conversion_fails):
+    entered = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+    output = tmp_path / "abc_output.mp3"
+
+    def blocked_ffmpeg(command, *, check, timeout):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(3)
+        _fake_ffmpeg(command, check=check, timeout=timeout)
+        if conversion_fails:
+            raise mp.subprocess.CalledProcessError(1, command)
+
+    async with _tts_http(_tts_response) as (hass, url):
+        client_hass, runtime = _hass_with_account()
+        client_hass.async_add_executor_job = hass.async_add_executor_job
+        client_hass.config.path.return_value = str(output)
+        client = _client(hass=client_hass)
+        runtime["login_obj"] = client._login
+        client.async_send_tts = AsyncMock()
+        with (
+            patch.object(mp.media_source, "is_media_source_id", return_value=False),
+            patch.object(mp.subprocess, "run", side_effect=blocked_ffmpeg),
+        ):
+            task = asyncio.create_task(
+                client.async_play_tts_cloud_say(
+                    "https://ha.example/",
+                    url + "abc.mp3",
+                    **{ATTR_MEDIA_ANNOUNCE: True},
+                )
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+            finally:
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        client.async_send_tts.assert_not_awaited()
+
+    if conversion_fails:
+        assert not list(tmp_path.iterdir())
+    else:
+        assert output.read_bytes() == b"/abc.mp3"
+        assert list(tmp_path.iterdir()) == [output]
+
+
+def test_remove_tts_work_files_continues_after_cleanup_error(tmp_path, caplog):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.write_bytes(b"first")
+    second.write_bytes(b"second")
+    original = os.remove
+
+    def remove(path):
+        if path == str(first):
+            raise PermissionError("cannot remove")
+        original(path)
+
+    with patch.object(mp.os, "remove", side_effect=remove):
+        mp._remove_tts_work_files(str(first), str(second))
+    assert first.exists()
+    assert not second.exists()
+    assert "Could not remove a temporary Alexa TTS audio file" in caplog.text
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,8 @@ from contextlib import contextmanager, suppress
 from copy import deepcopy
 from dataclasses import dataclass
 import datetime
+from decimal import Decimal, InvalidOperation
+import inspect
 import logging
 import math
 import time
@@ -158,6 +160,89 @@ ALARM_DAY_PRESETS = {
 ALARM_DATE_PRESETS = ("today", "tomorrow")
 ALARM_DAY_OPTIONS = (*ALARM_DAYS, *ALARM_DAY_PRESETS, *ALARM_DATE_PRESETS)
 MUSIC_ALARM_TYPES = ("default", "music")
+ATTR_SMART_ALARM_WINDOW = "smart_alarm_window"
+ATTR_WAKE_UP_LIGHTS = "wake_up_lights"
+# The Alexa app offers a 10 to 60 minute wake-up window in 5 minute steps.
+SMART_ALARM_WINDOW_MIN = 10
+SMART_ALARM_WINDOW_MAX = 60
+SMART_ALARM_WINDOW_STEP = 5
+
+
+def _smart_alarm_window_range_error() -> vol.Invalid:
+    return vol.Invalid(
+        f"smart_alarm_window must be between {SMART_ALARM_WINDOW_MIN} and "
+        f"{SMART_ALARM_WINDOW_MAX} minutes"
+    )
+
+
+def _smart_alarm_window(value: Any) -> int:
+    if isinstance(value, str):
+        # Parse strings exactly: float("45.000000000000001") is 45.0 and
+        # float("9.9999999999999999") is 10.0, which would wrongly pass the
+        # whole-number and range checks below.
+        try:
+            number = Decimal(value)
+        except InvalidOperation as err:
+            raise vol.Invalid("smart_alarm_window must be a number") from err
+        if not number.is_finite():
+            raise vol.Invalid("smart_alarm_window must be a number")
+        if not SMART_ALARM_WINDOW_MIN <= number <= SMART_ALARM_WINDOW_MAX:
+            raise _smart_alarm_window_range_error()
+        if number != number.to_integral_value():
+            raise vol.Invalid("smart_alarm_window must be a whole number of minutes")
+        minutes = int(number)
+    else:
+        # Coerce through float so 45.5 is rejected instead of truncated to 45.
+        # vol.Coerce only catches ValueError/TypeError; an int too large for a
+        # float (e.g. 10**400) raises OverflowError, so report it as invalid.
+        try:
+            number = vol.All(
+                vol.Coerce(float),
+                vol.Range(SMART_ALARM_WINDOW_MIN, SMART_ALARM_WINDOW_MAX),
+            )(value)
+        except OverflowError as err:
+            raise _smart_alarm_window_range_error() from err
+        if not number.is_integer():
+            raise vol.Invalid("smart_alarm_window must be a whole number of minutes")
+        minutes = int(number)
+    if minutes % SMART_ALARM_WINDOW_STEP:
+        raise vol.Invalid(
+            f"smart_alarm_window must be a multiple of {SMART_ALARM_WINDOW_STEP}"
+        )
+    return minutes
+
+
+def alarm_extensions(
+    smart_alarm_window: int | None, wake_up_lights: bool | None
+) -> list[dict[str, Any]]:
+    """Build the alarm extensions the Alexa app sends (issue #3691)."""
+    extensions: list[dict[str, Any]] = []
+    if wake_up_lights is not None:
+        extensions.append(
+            {
+                "name": "WAKE_UP_LIGHTS",
+                "enablement": "ENABLED" if wake_up_lights else "DISABLED",
+            }
+        )
+    if smart_alarm_window is not None:
+        extensions.append(
+            {
+                "name": "SMART_SLEEP_ALARM",
+                "enablement": "ENABLED",
+                "properties": {"wakeWindowInMinutes": smart_alarm_window},
+            }
+        )
+    return extensions
+
+
+def _alexapy_sends_alarm_extensions() -> bool:
+    try:
+        parameters = inspect.signature(AlexaAPI.create_alarm).parameters
+    except (TypeError, ValueError):
+        return False
+    return "extensions" in parameters
+
+
 LIST_ALARMS_SCHEMA = vol.Schema({vol.Required(ATTR_ENTITY_ID): cv.entity_id})
 
 
@@ -191,6 +276,8 @@ CREATE_ALARM_SCHEMA = vol.Schema(
         vol.Optional("alarm_type", default="default"): vol.In(MUSIC_ALARM_TYPES),
         vol.Optional("music_provider"): cv.string,
         vol.Optional("music_entity"): cv.string,
+        vol.Optional(ATTR_SMART_ALARM_WINDOW): _smart_alarm_window,
+        vol.Optional(ATTR_WAKE_UP_LIGHTS): cv.boolean,
     }
 )
 ALARM_SCHEMA = vol.Schema(
@@ -1242,6 +1329,8 @@ class AlexaMediaServices:
             call.ATTR_ENTITY_ID {str} -- Alexa Media Player entity.
             call.ATTR_TIME {time} -- Time the alarm rings.
             call.ATTR_DAYS {list[str]} -- Days to repeat on, empty for a one-off.
+            call.smart_alarm_window {int} -- Smart alarm wake-up window in minutes.
+            call.wake_up_lights {bool} -- Turn wake-up lights on or off.
 
         """
         entity_id = call.data.get(ATTR_ENTITY_ID)
@@ -1260,6 +1349,14 @@ class AlexaMediaServices:
                 )
         elif music_provider or music_entity:
             raise ServiceValidationError("Music parameters require alarm_type: music")
+        extensions = alarm_extensions(
+            call.data.get(ATTR_SMART_ALARM_WINDOW), call.data.get(ATTR_WAKE_UP_LIGHTS)
+        )
+        if extensions and not _alexapy_sends_alarm_extensions():
+            raise ServiceValidationError(
+                "Smart alarm and wake-up lights need a newer AlexaPy that can "
+                "send alarm extensions. No alarm created."
+            )
         login_obj, serial, device_type, time_zone = self._resolve_alarm_device(
             entity_id, require_valid_zone=True
         )
@@ -1292,14 +1389,19 @@ class AlexaMediaServices:
                 raise ServiceValidationError(
                     "Cached music alarm ID is invalid"
                 ) from err
+        create_args = (
+            login_obj,
+            serial,
+            device_type,
+            alarm_when,
+            alarm_repeat,
+            f"MUSIC-{music_alarm_id}" if alarm_type == "music" else sound_id,
+        )
         return await self._change_alarm(
-            AlexaAPI.create_alarm(
-                login_obj,
-                serial,
-                device_type,
-                alarm_when,
-                alarm_repeat,
-                f"MUSIC-{music_alarm_id}" if alarm_type == "music" else sound_id,
+            (
+                AlexaAPI.create_alarm(*create_args, extensions=extensions)
+                if extensions
+                else AlexaAPI.create_alarm(*create_args)
             ),
             login_obj,
             serial,

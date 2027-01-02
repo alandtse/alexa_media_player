@@ -309,6 +309,43 @@ async def test_options_flow_preserves_hidden_polling_interval():
 
 
 @pytest.mark.asyncio
+async def test_options_form_preserves_newer_discovery_change_while_open():
+    """Submitting an old form must not overwrite a newer discovery toggle."""
+    entry = MagicMock(
+        entry_id="entry-id",
+        data={"email": EMAIL},
+        options={
+            "extended_entity_discovery": True,
+            "queue_delay": 1.5,
+        },
+    )
+    flow = OptionsFlowHandler(entry)
+    flow.hass = MagicMock()
+    flow.handler = entry.entry_id
+    flow._config_entry = entry
+    flow.hass.config_entries.async_get_known_entry.return_value = entry
+    flow.async_show_form = MagicMock(side_effect=lambda **kw: {"type": "form", **kw})
+    flow.async_create_entry = MagicMock(
+        side_effect=lambda **kw: {"type": "create_entry", **kw}
+    )
+
+    form = await flow.async_step_init()
+    defaults = form["data_schema"]({})
+    assert defaults["extended_entity_discovery"] is True
+
+    # An automation toggles discovery off and another option changes while the
+    # operator still has the old form open.
+    entry.options = {
+        "extended_entity_discovery": False,
+        "queue_delay": 3.0,
+    }
+    result = await flow.async_step_init({**defaults, "queue_delay": 2.0})
+
+    assert result["data"]["extended_entity_discovery"] is False
+    assert result["data"]["queue_delay"] == 2.0
+
+
+@pytest.mark.asyncio
 async def test_reauth_payload_uses_effective_settings():
     """Starting reauth reads options after the settings leave entry data."""
     hass = MagicMock()

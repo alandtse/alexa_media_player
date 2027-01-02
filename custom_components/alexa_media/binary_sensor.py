@@ -38,6 +38,8 @@ from .helpers import (
     config_entry_config,
     get_account,
     get_account_for_entry_or_email,
+    name_passes_filter,
+    platform_refresh_config,
     safe_get,
 )
 
@@ -79,10 +81,18 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
 
     # Inventory has already passed AMP's device name/capability filters.
     # Discover independently of media_player entity creation or enablement.
-    discovered = set()
+    existing_entities = account_dict["entities"]["binary_sensor"]
+    existing_ids = {
+        unique_id
+        for entity in existing_entities
+        if isinstance((unique_id := getattr(entity, "unique_id", None)), str)
+    }
+    connectivity_ids = account_dict.setdefault("connectivity_discovered_ids", set())
+    discovered = set(connectivity_ids) | existing_ids
 
     def discover_connectivity():
         entities = []
+        new_ids = []
         for serial, device in account_dict["devices"]["media_player"].items():
             if not _is_echo(device):
                 continue
@@ -90,10 +100,16 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
             if unique_id in discovered:
                 continue
             discovered.add(unique_id)
+            new_ids.append(unique_id)
             entity = EchoConnectivitySensor(coordinator, account_dict, serial, account)
             entities.append(entity)
         if entities:
-            add_devices_callback(entities)
+            try:
+                add_devices_callback(entities)
+            except Exception:
+                discovered.difference_update(new_ids)
+                raise
+            connectivity_ids.update(new_ids)
 
     discover_connectivity()
     # Also discover devices on later inventory updates without another request.
@@ -102,15 +118,23 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         account_dict
     ).add_listener(discover_connectivity)
     binary_entities = safe_get(account_dict, ["devices", "binary_sensor"], [])
+    new_contacts: list[BinarySensorEntity] = []
     if binary_entities and account_dict["options"].get(CONF_EXTENDED_ENTITY_DISCOVERY):
         for binary_entity in binary_entities:
+            if binary_entity["id"] in existing_ids:
+                continue
+            if not name_passes_filter(
+                binary_entity["name"], include_filter, exclude_filter
+            ):
+                continue
             _LOGGER.debug(
                 "Creating entity %s for a binary_sensor with name %s",
                 hide_serial(binary_entity["id"]),
                 binary_entity["name"],
             )
             contact_sensor = AlexaContact(coordinator, binary_entity)
-            account_dict["entities"]["binary_sensor"].append(contact_sensor)
+            existing_ids.add(contact_sensor.unique_id)
+            new_contacts.append(contact_sensor)
             devices.append(contact_sensor)
 
     # Amazon Kids (child mode) sensor per Echo device.
@@ -130,7 +154,9 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
             continue
         kids_state.track(client.device_serial_number, device_type)
         kids_sensor = AmazonKidsSensor(kids_state, client)
-        account_dict["entities"]["binary_sensor"].append(kids_sensor)
+        if kids_sensor.unique_id in existing_ids:
+            continue
+        existing_ids.add(kids_sensor.unique_id)
         kids_devices.append(kids_sensor)
 
     result = await add_devices(
@@ -140,30 +166,60 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
         include_filter,
         exclude_filter,
     )
+    if result and new_contacts:
+        existing_entities.extend(new_contacts)
     if kids_devices:
-        await kids_state.async_start()
         # Already scoped via the media_player entities, so no extra name filter.
-        result = (
-            await add_devices(hide_email(account), kids_devices, add_devices_callback)
-            and result
+        kids_result = await add_devices(
+            hide_email(account), kids_devices, add_devices_callback
         )
+        if kids_result:
+            existing_entities.extend(kids_devices)
+            await kids_state.async_start()
+        result = kids_result and result
     return result
+
+
+async def async_refresh_binary_sensors(hass, config, account_dict) -> bool:
+    """Refresh an already-forwarded binary sensor platform with current inventory."""
+    adder = account_dict.get("binary_sensor_add_devices")
+    if adder is None:
+        return False
+    refresh_config = platform_refresh_config(config)
+    try:
+        return bool(await async_setup_platform(hass, refresh_config, adder))
+    except Exception:  # pylint: disable=broad-except
+        _LOGGER.exception(
+            "%s: Unable to refresh forwarded binary sensors",
+            hide_email(config[CONF_EMAIL]),
+        )
+        return False
 
 
 async def async_setup_entry(hass, config_entry, async_add_devices):
     """Set up the Alexa sensor platform by config_entry."""
-    return await async_setup_platform(
+    result = await async_setup_platform(
         hass, config_entry_config(config_entry), async_add_devices, discovery_info=None
     )
+    if not result:
+        return False
+    account = get_account_for_entry_or_email(hass, config_entry)
+    account["binary_sensor_add_devices"] = async_add_devices
+    account["account_binary_sensor_forwarded"] = True
+    return True
 
 
 async def async_unload_entry(hass, entry) -> bool:
     """Unload a config entry."""
     account_dict = get_account_for_entry_or_email(hass, entry)
     account_dict.pop("connectivity_discovery_unsub", lambda: None)()
+    account_dict.pop("connectivity_discovered_ids", None)
     _LOGGER.debug("Attempting to unload binary sensors")
-    for binary_sensor in tuple(account_dict["entities"]["binary_sensor"]):
+    binary_sensors = account_dict["entities"]["binary_sensor"]
+    for binary_sensor in tuple(binary_sensors):
         await binary_sensor.async_remove()
+        if binary_sensor in binary_sensors:
+            binary_sensors.remove(binary_sensor)
     return True
 
 

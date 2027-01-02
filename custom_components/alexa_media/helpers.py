@@ -16,14 +16,20 @@ from typing import Any, Callable, Optional, TypeVar, overload
 from alexapy import AlexaAPI, AlexapyLoginCloseRequested, AlexapyLoginError, hide_email
 from alexapy.alexalogin import AlexaLogin
 from dictor import dictor
-from homeassistant.const import CONF_EMAIL, CONF_URL
+from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, CONF_URL
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConditionErrorMessage
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.instance_id import async_get as async_get_instance_id
 import wrapt
 
-from .const import CONFIG_ENTRY_OPTION_KEYS, DATA_ALEXAMEDIA, EXCEPTION_TEMPLATE
+from .const import (
+    CONF_OAUTH,
+    CONF_OTPSECRET,
+    CONFIG_ENTRY_OPTION_KEYS,
+    DATA_ALEXAMEDIA,
+    EXCEPTION_TEMPLATE,
+)
 
 _LOGGER = logging.getLogger(__name__)
 ArgType = TypeVar("ArgType")
@@ -34,6 +40,20 @@ def config_entry_option(config_entry, key: str, default: Any | None = None) -> A
     if key in config_entry.options:
         return config_entry.options[key]
     return config_entry.data.get(key, default)
+
+
+SENSITIVE_PLATFORM_CONFIG_KEYS = frozenset((CONF_PASSWORD, CONF_OAUTH, CONF_OTPSECRET))
+
+
+def platform_refresh_config(config: Any) -> dict:
+    """Return a platform setup config without credentials."""
+    if not isinstance(config, dict):
+        return {}
+    return {
+        key: value
+        for key, value in config.items()
+        if key not in SENSITIVE_PLATFORM_CONFIG_KEYS
+    }
 
 
 def entry_runtime_data(config_entry) -> Any | None:
@@ -221,6 +241,20 @@ def _coerce_filter(value: Any) -> set[str]:
 
     token = _norm_filter_token(value)
     return {token} if token else set()
+
+
+def name_passes_filter(
+    name: str | None,
+    include_filter: str | list[str] | set[str] | tuple[str, ...] | None = None,
+    exclude_filter: str | list[str] | set[str] | tuple[str, ...] | None = None,
+) -> bool:
+    """Return whether a plain device name passes include/exclude filters."""
+    token = _norm_filter_token(name)
+    include_set = _coerce_filter(include_filter)
+    exclude_set = _coerce_filter(exclude_filter)
+    if include_set and (not token or token not in include_set):
+        return False
+    return not (exclude_set and token and token in exclude_set)
 
 
 async def add_devices(

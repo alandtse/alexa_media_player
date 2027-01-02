@@ -33,13 +33,7 @@ from homeassistant.components.media_player.const import (
     MediaType,
     RepeatMode,
 )
-from homeassistant.const import (
-    CONF_EMAIL,
-    CONF_NAME,
-    CONF_PASSWORD,
-    CONF_URL,
-    STATE_UNAVAILABLE,
-)
+from homeassistant.const import CONF_EMAIL, CONF_NAME, CONF_URL, STATE_UNAVAILABLE
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import (
     ConfigEntryNotReady,
@@ -70,6 +64,8 @@ from . import (
 from .alexa_media import AlexaMedia
 from .connectivity import connectivity_state
 from .const import (
+    CONF_EXCLUDE_DEVICES,
+    CONF_INCLUDE_DEVICES,
     DEPENDENT_ALEXA_COMPONENTS,
     LOCAL_SPEAKER,
     MIN_TIME_BETWEEN_FORCED_SCANS,
@@ -91,6 +87,7 @@ from .helpers import (
     is_http2_enabled,
     iter_account_records,
     last_called_target_key,
+    platform_refresh_config,
     report_relogin_required,
     safe_get,
 )
@@ -331,19 +328,85 @@ async def async_setup_platform(hass, config, add_devices_callback, discovery_inf
 
         sensor_adder = account_dict.get("sensor_add_devices")
         if sensor_adder:
-            await setup_sensors(hass, config, sensor_adder)
+            await setup_sensors(hass, platform_refresh_config(config), sensor_adder)
+    switch_refresh_pending = account_dict.get("switch_refresh_pending")
+    refresh_config = None
+    if result and (
+        account_dict.get("account_switch_forwarded")
+        or account_dict.get("account_light_forwarded")
+        or account_dict.get("account_binary_sensor_forwarded")
+    ):
+        refresh_config = dict(config or {})
+        if discovery_info:
+            discovery_config = safe_get(discovery_info, ["config"], {}) or {}
+            for key in (CONF_INCLUDE_DEVICES, CONF_EXCLUDE_DEVICES):
+                if key not in refresh_config and key in discovery_config:
+                    refresh_config[key] = discovery_config[key]
+        refresh_config[CONF_EMAIL] = account
+        if account_url:
+            refresh_config[CONF_URL] = account_url
+        refresh_config = platform_refresh_config(refresh_config)
+    if result and account_dict.get("account_switch_forwarded") and refresh_config:
+        switch_adder = account_dict.get("switch_add_devices")
+        if switch_adder and (devices or switch_refresh_pending):
+            from .switch import async_refresh_switches
+
+            if await async_refresh_switches(hass, refresh_config, account_dict):
+                account_dict.pop("switch_refresh_pending", None)
+            else:
+                account_dict["switch_refresh_pending"] = refresh_config
+                _LOGGER.warning(
+                    "%s: Unable to refresh forwarded switches; will retry",
+                    hide_email(account),
+                )
+    if result and refresh_config:
+        if account_dict.get("account_light_forwarded") and account_dict.get(
+            "light_add_devices"
+        ):
+            from .light import async_refresh_lights
+
+            if await async_refresh_lights(hass, refresh_config, account_dict):
+                account_dict.pop("light_refresh_pending", None)
+            else:
+                account_dict["light_refresh_pending"] = refresh_config
+                _LOGGER.warning(
+                    "%s: Unable to refresh forwarded lights; will retry",
+                    hide_email(account),
+                )
+        if account_dict.get("account_binary_sensor_forwarded") and account_dict.get(
+            "binary_sensor_add_devices"
+        ):
+            from .binary_sensor import async_refresh_binary_sensors
+
+            if await async_refresh_binary_sensors(hass, refresh_config, account_dict):
+                account_dict.pop("binary_sensor_refresh_pending", None)
+            else:
+                account_dict["binary_sensor_refresh_pending"] = refresh_config
+                _LOGGER.warning(
+                    "%s: Unable to refresh forwarded binary sensors; will retry",
+                    hide_email(account),
+                )
     if result and entry_setup:
         _LOGGER.debug("Detected config entry already setup, using load platform")
+        cleaned_config = platform_refresh_config(config)
         for component in DEPENDENT_ALEXA_COMPONENTS:
             if component == "sensor" and account_dict.get("account_sensor_forwarded"):
+                continue
+            if component == "switch" and account_dict.get("account_switch_forwarded"):
+                continue
+            if component == "light" and account_dict.get("account_light_forwarded"):
+                continue
+            if component == "binary_sensor" and account_dict.get(
+                "account_binary_sensor_forwarded"
+            ):
                 continue
             hass.async_create_task(
                 async_load_platform(
                     hass,
                     component,
                     ALEXA_DOMAIN,
-                    {CONF_NAME: ALEXA_DOMAIN, "config": config},
-                    config,
+                    {CONF_NAME: ALEXA_DOMAIN, "config": cleaned_config},
+                    cleaned_config,
                 )
             )
     return result
@@ -359,15 +422,23 @@ async def async_setup_entry(hass, config_entry, async_add_devices):
         for component in DEPENDENT_ALEXA_COMPONENTS:
             if component == "sensor" and account_dict.get("account_sensor_forwarded"):
                 continue
+            if component == "switch" and account_dict.get("account_switch_forwarded"):
+                continue
+            if component == "light" and account_dict.get("account_light_forwarded"):
+                continue
+            if component == "binary_sensor" and account_dict.get(
+                "account_binary_sensor_forwarded"
+            ):
+                continue
             try:
                 entry_setup = len(account_dict["entities"][component])
             except (TypeError, KeyError):
                 entry_setup = 1
             if entry_setup or component == "notify":
                 _LOGGER.debug("%s: Loading %s", hide_email(account), component)
-                cleaned_config = config_entry_config(config_entry)
-                cleaned_config.pop(CONF_PASSWORD, None)
-                # CONF_PASSWORD contains sensitive info which is no longer needed
+                cleaned_config = platform_refresh_config(
+                    config_entry_config(config_entry)
+                )
                 hass.async_create_task(
                     async_load_platform(
                         hass,

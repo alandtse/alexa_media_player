@@ -92,6 +92,10 @@ CONFIG_ENTRY_OPTION_KEYS = (
 
 EXCEPTION_TEMPLATE = "An exception of type {0} occurred. Arguments:\n{1!r}"
 
+# Runtime-data bookkeeping for applying the account connected-devices switch.
+CONNECTED_DEVICES_RELOAD_PENDING = "connected_devices_reload_pending"
+CONNECTED_DEVICES_RELOAD_FAILED = "connected_devices_reload_failed"
+
 DEFAULT_DEBUG = False
 DEFAULT_EXTENDED_ENTITY_DISCOVERY = False
 DEFAULT_INCLUDE_ALEXA_LISTS = True

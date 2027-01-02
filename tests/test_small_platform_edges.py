@@ -6,7 +6,7 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from alexapy import AlexapyConnectionError
+from alexapy import AlexapyConnectionError, hide_email
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 import pytest
 from runtime_test_helpers import install_account, remove_account
@@ -102,6 +102,40 @@ async def test_binary_sensor_setup_adds_extended_discovery_contact():
     assert add.await_args.args[2] is callback
 
 
+async def test_binary_sensor_setup_skips_extended_discovery_contact_when_disabled():
+    """Extended discovery off creates no Alexa-connected contact sensors."""
+    hass = _hass()
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "devices": {
+                "media_player": {},
+                "binary_sensor": [{"id": "contact-1", "name": "Back Door"}],
+            },
+            "entities": {
+                "media_player": {},
+                "binary_sensor": [],
+            },
+            "options": {CONF_EXTENDED_ENTITY_DISCOVERY: False},
+            "coordinator": MagicMock(),
+            "login_obj": MagicMock(email=EMAIL, url="amazon.com"),
+        },
+    )
+    callback = MagicMock()
+
+    with patch.object(
+        binary_platform, "add_devices", AsyncMock(return_value=True)
+    ) as add:
+        assert await binary_platform.async_setup_platform(
+            hass, {"email": EMAIL}, callback
+        )
+
+    assert account["entities"]["binary_sensor"] == []
+    add.assert_awaited_once()
+    assert add.await_args.args[1] == []
+
+
 async def test_binary_sensor_setup_adds_kids_sensor_for_echo():
     """A Kids-capable Echo with a media player gets a shared-state sensor."""
     hass = _hass()
@@ -160,10 +194,18 @@ async def test_binary_sensor_setup_entry_delegates_to_platform():
         options={CONF_INCLUDE_DEVICES: ["From options"]},
     )
     add = MagicMock()
+    account = {}
 
-    with patch.object(
-        binary_platform, "async_setup_platform", AsyncMock(return_value=True)
-    ) as setup:
+    with (
+        patch.object(
+            binary_platform, "async_setup_platform", AsyncMock(return_value=True)
+        ) as setup,
+        patch.object(
+            binary_platform,
+            "get_account_for_entry_or_email",
+            return_value=account,
+        ),
+    ):
         assert await binary_platform.async_setup_entry(hass, entry, add)
 
     setup.assert_awaited_once_with(
@@ -172,6 +214,286 @@ async def test_binary_sensor_setup_entry_delegates_to_platform():
         add,
         discovery_info=None,
     )
+    assert account["account_binary_sensor_forwarded"] is True
+    assert account["binary_sensor_add_devices"] is add
+
+
+async def test_binary_sensor_setup_entry_failure_does_not_mark_forwarded():
+    """A failed platform setup does not claim forwarding completed."""
+    hass = MagicMock()
+    entry = SimpleNamespace(data={"email": EMAIL}, options={})
+    add = MagicMock()
+    account = {}
+    with (
+        patch.object(
+            binary_platform, "async_setup_platform", AsyncMock(return_value=False)
+        ),
+        patch.object(
+            binary_platform,
+            "get_account_for_entry_or_email",
+            return_value=account,
+        ),
+    ):
+        assert await binary_platform.async_setup_entry(hass, entry, add) is False
+    assert "account_binary_sensor_forwarded" not in account
+
+
+async def test_binary_sensor_refresh_adds_only_new_inventory_entities():
+    """A refresh adds new contact/Echo sensors without duplicating existing ones."""
+    hass = _hass()
+    client = _client("echo")
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "devices": {
+                "media_player": {
+                    "echo": {
+                        "deviceFamily": "ECHO",
+                        "deviceType": "echo-type",
+                        "capabilities": [],
+                    }
+                },
+                "binary_sensor": [{"id": "contact-1", "name": "Back Door"}],
+            },
+            "entities": {
+                "media_player": {"echo": client},
+                "binary_sensor": [],
+            },
+            "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+            "coordinator": MagicMock(last_update_success=True),
+            "login_obj": MagicMock(email=EMAIL, url="amazon.com"),
+        },
+    )
+    kids = MagicMock()
+    kids.track = MagicMock()
+    kids.async_start = AsyncMock()
+    callback = MagicMock()
+    with (
+        patch.object(binary_platform, "async_get_state", return_value=kids),
+        patch.object(
+            binary_platform, "add_devices", AsyncMock(return_value=True)
+        ) as add,
+    ):
+        assert await binary_platform.async_setup_platform(
+            hass, {"email": EMAIL}, callback
+        )
+        account["devices"]["binary_sensor"].append(
+            {"id": "contact-2", "name": "Front Door"}
+        )
+        assert await binary_platform.async_setup_platform(
+            hass, {"email": EMAIL}, callback
+        )
+
+    added = [entity for call in add.await_args_list for entity in call.args[1]]
+    added.extend(entity for call in callback.call_args_list for entity in call.args[0])
+    unique_ids = [entity.unique_id for entity in added]
+    assert unique_ids.count("contact-1") == 1
+    assert unique_ids.count("contact-2") == 1
+    assert unique_ids.count(f"{client.unique_id}_amazon_kids") == 1
+    assert unique_ids.count(binary_platform._connectivity_unique_id("echo", EMAIL)) == 1
+    contacts = [
+        entity
+        for entity in account["entities"]["binary_sensor"]
+        if isinstance(entity, AlexaContact)
+    ]
+    assert [entity.unique_id for entity in contacts] == ["contact-1", "contact-2"]
+
+
+async def test_binary_sensor_refresh_respects_filters_and_rechecks_renamed_inventory():
+    """A filtered contact is not cached and is added after a matching rename."""
+    hass = _hass()
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "devices": {
+                "media_player": {},
+                "binary_sensor": [{"id": "contact-1", "name": "Back Door"}],
+            },
+            "entities": {"media_player": {}, "binary_sensor": []},
+            "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+            "coordinator": MagicMock(last_update_success=True),
+            "login_obj": MagicMock(email=EMAIL, url="amazon.com"),
+        },
+    )
+    callback = MagicMock()
+    config = {"email": EMAIL, "include_devices": ["Front Door"]}
+    with (
+        patch.object(binary_platform, "async_get_state", return_value=MagicMock()),
+        patch.object(
+            binary_platform, "add_devices", AsyncMock(return_value=True)
+        ) as add,
+    ):
+        assert await binary_platform.async_setup_platform(hass, config, callback)
+        assert account["entities"]["binary_sensor"] == []
+        assert add.await_args.args[1] == []
+
+        account["devices"]["binary_sensor"][0]["name"] = "Front Door"
+        assert await binary_platform.async_setup_platform(hass, config, callback)
+
+    contacts = account["entities"]["binary_sensor"]
+    assert [entity.unique_id for entity in contacts] == ["contact-1"]
+    assert [entity.unique_id for entity in add.await_args.args[1]] == ["contact-1"]
+
+
+async def test_binary_sensor_refresh_retries_after_failed_add():
+    """An add failure does not cache skips for contacts, kids, or connectivity."""
+    hass = _hass()
+    client = _client("echo")
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "devices": {
+                "media_player": {
+                    "echo": {
+                        "deviceFamily": "ECHO",
+                        "deviceType": "echo-type",
+                        "capabilities": [],
+                    }
+                },
+                "binary_sensor": [{"id": "contact-1", "name": "Back Door"}],
+            },
+            "entities": {
+                "media_player": {"echo": client},
+                "binary_sensor": [],
+            },
+            "options": {CONF_EXTENDED_ENTITY_DISCOVERY: True},
+            "coordinator": MagicMock(last_update_success=True),
+            "login_obj": MagicMock(email=EMAIL, url="amazon.com"),
+        },
+    )
+    kids = MagicMock()
+    kids.track = MagicMock()
+    kids.async_start = AsyncMock()
+    callback = MagicMock()
+    with (
+        patch.object(binary_platform, "async_get_state", return_value=kids),
+        patch.object(
+            binary_platform,
+            "add_devices",
+            AsyncMock(side_effect=[False, False, True, True]),
+        ) as add,
+    ):
+        assert not await binary_platform.async_setup_platform(
+            hass, {"email": EMAIL}, callback
+        )
+        assert account["entities"]["binary_sensor"] == []
+        assert await binary_platform.async_setup_platform(
+            hass, {"email": EMAIL}, callback
+        )
+
+    assert [entity.unique_id for entity in account["entities"]["binary_sensor"]] == [
+        "contact-1",
+        "echo_amazon_kids",
+    ]
+    assert add.await_count == 4
+
+
+async def test_binary_sensor_connectivity_add_failure_rolls_back_ids():
+    """A rejected connectivity add leaves the ID retryable and adds on retry."""
+    hass = _hass()
+    account = install_account(
+        hass,
+        EMAIL,
+        {
+            "devices": {
+                "media_player": {
+                    "echo": {"deviceFamily": "ECHO", "accountName": "Kitchen Echo"}
+                },
+                "binary_sensor": [],
+            },
+            "entities": {"media_player": {}, "binary_sensor": []},
+            "options": {},
+            "coordinator": MagicMock(last_update_success=True),
+            "login_obj": MagicMock(email=EMAIL, url="amazon.com"),
+        },
+    )
+    callback = MagicMock(side_effect=[RuntimeError("rejected"), None])
+    with (
+        patch.object(binary_platform, "async_get_state", return_value=MagicMock()),
+        patch.object(binary_platform, "add_devices", AsyncMock(return_value=True)),
+    ):
+        with pytest.raises(RuntimeError, match="rejected"):
+            await binary_platform.async_setup_platform(hass, {"email": EMAIL}, callback)
+        assert account["connectivity_discovered_ids"] == set()
+        assert await binary_platform.async_setup_platform(
+            hass, {"email": EMAIL}, callback
+        )
+
+    assert callback.call_count == 2
+    assert account["connectivity_discovered_ids"] == {
+        binary_platform._connectivity_unique_id("echo", EMAIL)
+    }
+
+
+async def test_binary_sensor_unload_removes_entities_and_discovery_ids():
+    """Unload removes binary sensors and clears tracked connectivity IDs."""
+    entity = MagicMock()
+    entity.async_remove = AsyncMock()
+    account = {
+        "entities": {"binary_sensor": [entity]},
+        "connectivity_discovered_ids": {"echo_test_example_com_connectivity"},
+    }
+    with patch.object(
+        binary_platform,
+        "get_account_for_entry_or_email",
+        return_value=account,
+    ):
+        assert await binary_platform.async_unload_entry(
+            MagicMock(), SimpleNamespace(data={"email": EMAIL})
+        )
+
+    entity.async_remove.assert_awaited_once()
+    assert account["entities"]["binary_sensor"] == []
+    assert "connectivity_discovered_ids" not in account
+
+
+async def test_binary_sensor_refresh_helper_cleans_config_and_handles_failures(
+    caplog,
+):
+    """The refresh helper skips missing adders, strips passwords, and logs errors."""
+    hass = MagicMock()
+    assert (
+        await binary_platform.async_refresh_binary_sensors(hass, {"email": EMAIL}, {})
+        is False
+    )
+
+    account = {"binary_sensor_add_devices": MagicMock()}
+    config = {
+        "email": EMAIL,
+        "password": "secret",  # noqa: S105  # nosec B105
+        "otp_secret": "OTP",  # noqa: S105  # nosec B105
+        "oauth": {"access_token": "token"},  # noqa: S105  # nosec B105
+        "url": "amazon.com",
+    }
+    with patch.object(
+        binary_platform, "async_setup_platform", AsyncMock(return_value=True)
+    ) as setup:
+        assert (
+            await binary_platform.async_refresh_binary_sensors(hass, config, account)
+            is True
+        )
+    passed = setup.await_args.args[1]
+    assert passed["email"] == EMAIL
+    assert not ({"password", "otp_secret", "oauth"} & set(passed))
+    assert config["password"] == "secret"
+
+    with (
+        patch.object(
+            binary_platform,
+            "async_setup_platform",
+            AsyncMock(side_effect=RuntimeError("refresh failed")),
+        ),
+        caplog.at_level(logging.ERROR, logger=binary_platform.__name__),
+    ):
+        assert (
+            await binary_platform.async_refresh_binary_sensors(hass, config, account)
+            is False
+        )
+    assert "Unable to refresh forwarded binary sensors" in caplog.text
+    assert hide_email(EMAIL) in caplog.text
 
 
 def test_contact_sensor_properties_and_state():

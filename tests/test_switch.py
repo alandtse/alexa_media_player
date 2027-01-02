@@ -299,7 +299,10 @@ def switch_setup(monkeypatch, mock_hass, mock_account_dict):
     account["entities"]["media_player"] = {"echo": client}
     account = install_account(mock_hass, "test@example.com", account)
     entry = SimpleNamespace(
-        data={"email": "test@example.com"}, options={}, async_on_unload=MagicMock()
+        entry_id="entry-test",
+        data={"email": "test@example.com"},
+        options={},
+        async_on_unload=MagicMock(),
     )
     kids = SimpleNamespace(
         track=MagicMock(), async_add_when_dashboard=AsyncMock(), async_start=AsyncMock()
@@ -358,7 +361,11 @@ async def test_retry_submits_only_missing_switches(mock_hass, switch_setup, fail
     }
 
     def schedule(entities, _):
-        queued.extend(entity.unique_id for entity in entities)
+        queued.extend(
+            entity.unique_id
+            for entity in entities
+            if not entity.unique_id.endswith("_connected_devices")
+        )
 
     await switch_platform.async_setup_entry(mock_hass, entry, schedule)
     await _drain_display_registration(account)
@@ -451,6 +458,7 @@ async def test_reload_resubmits_after_scheduled_add_fails(mock_hass, switch_setu
             "amazon_kids_switch": [],
         },
     }
+    reloaded.pop("account_connected_devices_switch", None)
     install_account(mock_hass, entry.data["email"], reloaded)
     queued.clear()
     await switch_platform.async_setup_entry(mock_hass, entry, schedule)
@@ -512,7 +520,16 @@ async def test_display_probe_exception_keeps_setup_loaded(
     assert await switch_platform.async_setup_entry(mock_hass, entry, add)
     await _drain_display_registration(account)
     # The filtered switches and the LED batch were submitted; no display batch.
-    assert add.call_count == 2
+    echo_batches = [
+        call.args[0]
+        for call in add.call_args_list
+        if call.args[0]
+        and all(
+            not entity.unique_id.endswith("_connected_devices")
+            for entity in call.args[0]
+        )
+    ]
+    assert len(echo_batches) == 2
     switches = account["entities"]["switch"].get("echo", {})
     assert "display_power" not in switches
     assert "adaptive_brightness" not in switches

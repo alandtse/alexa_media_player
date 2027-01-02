@@ -14,6 +14,7 @@ from custom_components.alexa_media.helpers import (
     add_devices,
     is_http2_enabled,
     last_called_target_key,
+    platform_refresh_config,
     report_relogin_required,
     safe_get,
 )
@@ -668,3 +669,22 @@ def test_report_relogin_required_requires_status_by_default():
     assert report_relogin_required(hass, login, "test@example.com") is False
 
     hass.bus.async_fire.assert_not_called()
+
+
+def test_platform_refresh_config_omits_credentials():
+    """Platform refresh configs never retain password, OTP, or OAuth data."""
+    config = {
+        "email": "test@example.com",
+        "url": "amazon.com",
+        "password": "secret",  # noqa: S105  # nosec B105
+        "otp_secret": "OTP",  # noqa: S105  # nosec B105
+        "oauth": {"access_token": "token"},  # noqa: S105  # nosec B105
+        "include_devices": "Kitchen",
+    }
+
+    assert platform_refresh_config(config) == {
+        "email": "test@example.com",
+        "url": "amazon.com",
+        "include_devices": "Kitchen",
+    }
+    assert platform_refresh_config(None) == {}

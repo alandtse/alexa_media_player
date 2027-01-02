@@ -2243,22 +2243,25 @@ class AlexaMediaServices:
         create or delete whose answer was lost would run twice.
         """
         # pylint: disable=import-outside-toplevel
-        from .todo import ACCOUNT_KEY, _access_token_usable, async_renew_refused_token
+        from .todo import (
+            ACCOUNT_KEY,
+            _access_token_usable,
+            async_renew_refused_token,
+            list_request_token,
+        )
 
         login_obj = account["login_obj"]
         coordinator = account.get(ACCOUNT_KEY)
         # A renewal that failed before the request is not tried again after it.
         renewal_failed = False
         if coordinator is None and not _access_token_usable(login_obj):
-            renewal_failed = not await async_renew_refused_token(
-                login_obj, getattr(login_obj, "access_token", None)
-            )
-        rejected = getattr(login_obj, "access_token", None)
+            renewal_failed = not await async_renew_refused_token(login_obj, None)
+        rejected = list_request_token(login_obj)
         try:
             return await request(login_obj, *args, **kwargs)
         except AlexapyLoginError as err:
             if coordinator is not None:
-                await coordinator.async_report_login_error(login_obj)
+                await coordinator.async_report_login_error(login_obj, rejected)
             elif (
                 (
                     renewal_failed

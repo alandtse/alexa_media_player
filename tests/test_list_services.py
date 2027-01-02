@@ -612,7 +612,7 @@ async def test_alexa_errors_are_reported(
     coordinator = accounts[EMAIL][ACCOUNT_KEY]
     if error is AlexapyLoginError:
         coordinator.async_report_login_error.assert_awaited_once_with(
-            accounts[EMAIL]["login_obj"]
+            accounts[EMAIL]["login_obj"], None
         )
     else:
         coordinator.async_report_login_error.assert_not_awaited()
@@ -684,6 +684,20 @@ async def test_expired_token_without_lists_is_renewed_before_the_request(
 
     login.refresh_access_token.assert_awaited_once()
     assert seen == ["renewed"]
+
+
+async def test_same_token_renewed_before_refused_request(hass, call, amazon, accounts):
+    """A successful early renewal must not mask a later refusal."""
+    login = _renewable_login(accounts, time.time() - 60)
+    login.access_token = "renewed"  # nosec B105
+    amazon.get_lists.side_effect = AlexapyLoginError
+    with (
+        patch("custom_components.alexa_media.services.report_relogin_required"),
+        pytest.raises(HomeAssistantError, match="refused the login"),
+    ):
+        await call("get_lists")
+    assert login.refresh_access_token.await_count == 2
+    amazon.get_lists.assert_awaited_once()
 
 
 async def test_refused_token_without_lists_is_renewed_not_relogged(
@@ -847,3 +861,21 @@ async def test_a_slower_delete_retry_succeeds_after_the_entity_is_removed(
     await call("delete_list", {"list_id": "gone"})
 
     amazon.get_lists.assert_awaited_once()
+
+
+async def test_refused_create_keeps_original_token(call, amazon, accounts):
+    """A concurrent renewal must not cause a write to be replayed."""
+    login = accounts[EMAIL]["login_obj"]
+    login.access_token = "original"  # nosec B105
+
+    async def create(login, name):
+        login.access_token = "replacement"  # nosec B105
+        raise AlexapyLoginError("401")
+
+    amazon.create_list.side_effect = create
+    with pytest.raises(HomeAssistantError, match="refused the login"):
+        await call("create_list", {"name": "Garden"})
+    amazon.create_list.assert_awaited_once()
+    accounts[EMAIL][ACCOUNT_KEY].async_report_login_error.assert_awaited_once_with(
+        login, "original"
+    )

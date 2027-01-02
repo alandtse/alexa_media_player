@@ -354,12 +354,14 @@ def _async_on_state_change_if_supported(config_entry, callback):
     return register(callback)
 
 
-def _clear_display_relogin_marker(hass, email: str, account=None) -> None:
-    """Allow a later display failure to report after account auth recovers."""
+def _clear_relogin_markers(hass, email: str, account=None) -> None:
+    """Allow later display and list failures to report after account auth recovers."""
     if account is None:
         account = get_account_or_none(hass, email)
     if account is not None:
         account["display_relogin_reported"] = False
+        if (lists := account.get("alexa_lists")) is not None:
+            lists.reset_login_error()
         entry = account.get("config_entry")
         entry_id = getattr(entry, "entry_id", None)
         if entry_id:
@@ -1174,6 +1176,7 @@ async def async_setup_entry(hass, config_entry):
                     return
                 # await login_obj.login()
                 if await test_login_status(hass, config_entry, login_obj):
+                    _clear_relogin_markers(hass, email, account_data)
                     publish_authentication(account_data)
                     await setup_alexa(hass, config_entry, login_obj)
             finally:
@@ -1189,7 +1192,7 @@ async def async_setup_entry(hass, config_entry):
             _LOGGER.debug("Received Login success: %s", event)
             account_data = get_account_for_entry_or_email(hass, config_entry)
             login_obj: AlexaLogin = account_data.get("login_obj")
-            _clear_display_relogin_marker(hass, email, account_data)
+            _clear_relogin_markers(hass, email, account_data)
             publish_authentication(account_data)
             await setup_alexa(hass, config_entry, login_obj)
 
@@ -1380,7 +1383,7 @@ async def async_setup_entry(hass, config_entry):
         # reaching a handler while the account is retrying or reauthorizing.
         account_data["relogin_unsubs"] = (relogin_unsub, login_success_unsub)
         if await test_login_status(hass, config_entry, login):
-            _clear_display_relogin_marker(hass, email, account_data)
+            _clear_relogin_markers(hass, email, account_data)
             publish_authentication(account_data)
             _LOGGER.debug("[BOOT] test_login_status in %.2fs", time.monotonic() - _t)
             _t = time.monotonic()

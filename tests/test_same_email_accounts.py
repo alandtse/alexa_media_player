@@ -528,9 +528,11 @@ async def test_global_last_called_update_does_not_use_a_sibling() -> None:
             "get_last_device_serial",
             AsyncMock(return_value=last_called),
         ),
-        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+        patch(
+            "custom_components.alexa_media.last_called.async_dispatcher_send"
+        ) as dispatch,
     ):
-        await alexa_media._async_update_last_called_global(hass, us_login, EMAIL)
+        await alexa_media.refresh_last_called(hass, us_login, EMAIL)
 
     assert uk.get("last_called") is None
     dispatch.assert_not_called()
@@ -555,9 +557,11 @@ async def test_global_last_called_update_discards_a_replaced_runtime() -> None:
             "get_last_device_serial",
             AsyncMock(side_effect=_read),
         ),
-        patch.object(alexa_media, "async_dispatcher_send") as dispatch,
+        patch(
+            "custom_components.alexa_media.last_called.async_dispatcher_send"
+        ) as dispatch,
     ):
-        await alexa_media._async_update_last_called_global(hass, us_login, EMAIL)
+        await alexa_media.refresh_last_called(hass, us_login, EMAIL)
 
     assert us.get("last_called") is None
     dispatch.assert_not_called()

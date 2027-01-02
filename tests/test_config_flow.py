@@ -594,6 +594,11 @@ class TestConfigFlowProxyReuse:
             async def post(self, path):
                 return await self.request("POST", path)
 
+        async def run_in_executor(func, *args):
+            return await asyncio.to_thread(func, *args)
+
+        hass.async_add_executor_job = run_in_executor
+
         async def start(flow_id):
             flow = AlexaMediaFlowHandler()
             flow.hass = hass
